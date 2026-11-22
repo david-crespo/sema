@@ -414,8 +414,8 @@ test.describe("seen and new activity", () => {
     await expect(page.getByText("Still happens on 2.1")).toBeVisible()
     await expect(page.getByText("Stack trace attached")).toHaveCount(0)
   })
-  // Bug: hidden until reload when new activity syncs before the page hears it left
-  test.fixme("a thread marked done just before new activity arrives comes back when the page hears of it", async ({
+
+  test("a thread marked done just before new activity arrives comes back when the page hears of it", async ({
     page,
     github,
     start,
@@ -541,6 +541,100 @@ test.describe("acting on threads", () => {
     await toast(page).getByRole("button", { name: /undo/i }).click()
     await expect(toast(page)).toContainText(/restored in sema only/i)
     await expect(row(page, "Crash on save")).toBeVisible()
+  })
+
+  test("Undo after Done while new activity arrives lists the thread once, with the new activity", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "x",
+      title: "Crash on save",
+      kind: "Issue",
+      events: [comment("bob", "Stack trace attached", 30)],
+    })
+    const sema = await start()
+    const updates = await pauseLiveUpdates(page)
+    await page.goto(sema.url)
+    await openThread(page, "Crash on save")
+
+    updates.pause()
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    const undo = toast(page).getByRole("button", { name: /undo/i })
+    await expect(undo).toBeVisible()
+    addEvents(github, "x", [comment("carol", "Still happens on 2.1", 1)])
+    await sema.sync()
+    await undo.click()
+    await expect(toast(page)).toContainText(/undone/i)
+    updates.resume()
+
+    await expect(row(page, "Crash on save")).toHaveCount(1)
+    expect(journal(sema, "x")).toEqual([
+      ["done", "user"],
+      ["undo", "user"],
+    ])
+    await openThread(page, "Crash on save")
+    await expect(page.getByText("Still happens on 2.1")).toBeVisible()
+  })
+
+  test("an action sema fails to record leaves the thread in the list and says so", async ({
+    page,
+    github,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/status of 500/)
+    putThread(github, { id: "a", title: "Crash on save", kind: "Issue" })
+    const sema = await start()
+    await page.route("**/api/act", (route) =>
+      route.fulfill({ status: 500, body: "disk full" }),
+    )
+    await page.goto(sema.url)
+    await openThread(page, "Crash on save")
+
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(toast(page)).toContainText(/couldn't mark done/i)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    expect(journal(sema, "a")).toEqual([])
+  })
+
+  test("threads acted on stay out of the list while sema is slow to record them, as other threads arrive", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save", kind: "Issue" })
+    putThread(github, { id: "b", title: "Add caching" })
+    const sema = await start()
+    const recorded = Promise.withResolvers<void>()
+    await page.route("**/api/act", async (route) => {
+      await recorded.promise
+      await route.continue()
+    })
+    await page.goto(sema.url)
+
+    await openThread(page, "Crash on save")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    // A new thread brings a view that still lists the one marked done
+    putThread(github, { id: "c", title: "Release checklist", kind: "Issue" })
+    await sema.sync()
+    await expect(row(page, "Release checklist")).toBeVisible()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+
+    await openThread(page, "Add caching")
+    await page.getByRole("button", { name: "Unsubscribe", exact: true }).click()
+    await expect(row(page, "Add caching")).toHaveCount(0)
+    recorded.resolve()
+    await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    await expect(row(page, "Add caching")).toHaveCount(0)
+    await expect(row(page, "Release checklist")).toBeVisible()
+    expect(journal(sema, "a")).toEqual([["done", "user"]])
+    expect(journal(sema, "b")).toEqual([
+      ["unsubscribe", "user"],
+      ["done", "user"],
+    ])
   })
 
   test("acting on a thread that changed since it was shown doesn't go through, and shows the new activity", async ({

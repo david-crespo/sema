@@ -6,6 +6,7 @@ import {
   expect,
   holdLiveUpdates,
   journal,
+  pauseLiveUpdates,
   putThread,
   row,
   swipe,
@@ -89,5 +90,31 @@ test.describe("swiping @touch", () => {
     await expect(toast(page)).toContainText(/new activity/i)
     await expect(row(page, "Crash on save")).toBeVisible()
     expect(journal(sema, "s")).toEqual([])
+  })
+
+  test("a row swiped done just before new activity arrives comes back when the page hears of it", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "x",
+      title: "Crash on save",
+      events: [comment("bob", "Stack trace attached", 30)],
+    })
+    const sema = await start()
+    const updates = await pauseLiveUpdates(page)
+    await page.goto(sema.url)
+    await expect(row(page, "Crash on save")).toBeVisible()
+
+    // The page hears of nothing until after the new activity is synced
+    updates.pause()
+    await swipe(page, row(page, "Crash on save"), 250)
+    await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
+    addEvents(github, "x", [comment("carol", "Still happens on 2.1", 1)])
+    await sema.sync()
+    updates.resume()
+
+    await expect(row(page, "Crash on save")).toBeVisible()
   })
 })

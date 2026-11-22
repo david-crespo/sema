@@ -10,8 +10,9 @@ import type { InboxView, OpenWhat, ThreadRow, UserAct } from "../src/types.ts"
 
 export const view = signal<InboxView | null>(null)
 export const loadError = signal("")
-/** Threads acted on that the server may still list */
-export const gone = signal<ReadonlySet<string>>(new Set())
+/** Threads acted on that the server may still list, each with the
+ *  `updatedAt` of the sighting acted on */
+export const gone = signal<ReadonlyMap<string, string>>(new Map())
 export const route = signal(parseHash(location.hash))
 
 interface Nav {
@@ -38,10 +39,12 @@ export const nav: Nav = {
 
 export const findRow = (id: string) => view.value?.rows.find((r) => r.id === id) ?? null
 
-function setGone(id: string, on: boolean) {
-  const next = new Set(gone.value)
-  if (on) next.add(id)
-  else next.delete(id)
+/** Hide a thread until the server drops the sighting at `updatedAt`, or
+ *  show it again when `updatedAt` is null */
+function setGone(id: string, updatedAt: string | null) {
+  const next = new Map(gone.value)
+  if (updatedAt === null) next.delete(id)
+  else next.set(id, updatedAt)
   gone.value = next
 }
 
@@ -128,10 +131,14 @@ function apply(next: InboxView) {
   if (v && next.boot === v.boot && next.version < v.version) return
   view.value = next
   loadError.value = ""
-  const ids = new Set(next.rows.map((r) => r.id))
-  if ([...gone.value].some((id) => !ids.has(id))) {
-    gone.value = new Set([...gone.value].filter((id) => ids.has(id)))
-  }
+  // A thread stays hidden while the view still has the sighting acted on, or
+  // an older one. A view without it, or with newer activity, ends the hiding.
+  const listed = new Map(next.rows.map((r) => [r.id, r.updatedAt]))
+  const kept = [...gone.value].filter(([id, at]) => {
+    const now = listed.get(id)
+    return now !== undefined && now <= at
+  })
+  if (kept.length < gone.value.size) gone.value = new Map(kept)
 }
 
 export async function load(since: number | null = null) {
@@ -172,7 +179,7 @@ export async function commitAction(id: string, act: UserAct, fromThread: boolean
   const shown = fromThread && nav.shown?.id === id ? nav.shown : row
   if (!shown) return
   const { past, verb } = ACT_LABELS[act]
-  setGone(id, true)
+  setGone(id, shown.updatedAt)
   if (fromThread) goToList(false, backList(row))
   const text = row ? `${past}: ${row.title}` : past
   showToast(text, { ms: 0 })
@@ -188,7 +195,7 @@ export async function commitAction(id: string, act: UserAct, fromThread: boolean
     const ms = undoWindowMs(undoMs, Date.now() - started)
     showToast(text, ms > 0 ? { canUndo: true, ms, batch } : {})
   } catch (e) {
-    setGone(id, false)
+    setGone(id, null)
     if (!(e instanceof HttpError && e.status === 409)) {
       showToast(`Couldn't ${verb}: ${errorText(e)}`, { ms: 5000 })
       return
@@ -212,7 +219,7 @@ export async function undo() {
     const res = await serial(() => api.undo.$post({ json: { batch } }))
     if (!res.ok) throw await httpError(res)
     const { threads } = checked((s) => s.Undone, await res.json())
-    for (const thread of threads) setGone(thread.id, false)
+    for (const thread of threads) setGone(thread.id, null)
     await load().catch(() => {})
     showToast(undoMessage(threads, view.value?.mode), { ms: 2500 })
   } catch (e) {

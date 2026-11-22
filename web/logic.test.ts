@@ -119,7 +119,7 @@ describe("routes and lists", () => {
       ({ id, filteredBy: filtered ? { id: "r", name: "r" } : null }) as ThreadRow
     const lists = partition(
       [row("a", false), row("b", true), row("c", false)],
-      new Set(["c"]),
+      new Map([["c", "2026-01-01T00:00:00.000Z"]]),
     )
     expect(lists.inbox.map((r) => r.id)).toEqual(["a"])
     expect(lists.filtered.map((r) => r.id)).toEqual(["b"])

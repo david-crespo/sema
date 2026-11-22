@@ -24,7 +24,7 @@ export const sameRoute = (a: Route, b: Route) =>
   a.kind === b.kind && (a.kind !== "thread" || (b.kind === "thread" && a.id === b.id))
 
 /** Rows split into the Inbox and Filtered lists, leaving out acted-on threads */
-export function partition(rows: ThreadRow[], gone: ReadonlySet<string>) {
+export function partition(rows: ThreadRow[], gone: ReadonlyMap<string, string>) {
   const visible = rows.filter((r) => !gone.has(r.id))
   return {
     inbox: visible.filter((r) => !r.filteredBy),
