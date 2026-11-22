@@ -1,4 +1,7 @@
-// Shared domain types and pure helpers for sema.
+// Shared domain types, schemas for the shapes sema stores as JSON, and pure
+// helpers.
+
+import { z } from "zod"
 
 export type NotificationReason =
   | "author"
@@ -48,10 +51,12 @@ export type WriteMode = (typeof WRITE_MODES)[number]
 
 /** Where a journal entry came from: the write mode of the process that
  *  created it, or the gh-notif import. Only `live` entries are ever sent. */
-export type Origin = WriteMode | "import"
+export const Origin = z.enum([...WRITE_MODES, "import"])
+export type Origin = z.infer<typeof Origin>
 
 /** Who recorded a journal entry */
-export type Actor = "user" | "own" | "merged" | "rule"
+export const Actor = z.enum(["user", "own", "merged", "rule"])
+export type Actor = z.infer<typeof Actor>
 
 /** User-initiated actions accepted by the API */
 export const USER_ACTS = ["done", "unsubscribe"] as const
@@ -69,24 +74,28 @@ export interface ShownThread {
 export type UndoOutcome = "undone" | "alreadySent" | "nothing"
 
 /** Journal action kinds */
-export type Act = UserAct | "undo"
+export const Act = z.enum([...USER_ACTS, "undo"])
+export type Act = z.infer<typeof Act>
 
 /** Outbound GitHub API write calls */
-export type Call = "done" | "unsubscribe" | "subscribe"
+export const Call = z.enum(["done", "unsubscribe", "subscribe"])
+export type Call = z.infer<typeof Call>
 
 /** Delivery state for a journal entry's GitHub call. `simulated` is a call
  *  completed locally without any GitHub delivery; `sent` is a confirmed one;
  *  `unknown` is a live send interrupted before its outcome was recorded. */
-export type GithubState =
-  | "none"
-  | "waiting"
-  | "sending"
-  | "sent"
-  | "simulated"
-  | "unknown"
-  | "failed"
-  | "superseded"
-  | "stale"
+export const GithubState = z.enum([
+  "none",
+  "waiting",
+  "sending",
+  "sent",
+  "simulated",
+  "unknown",
+  "failed",
+  "superseded",
+  "stale",
+])
+export type GithubState = z.infer<typeof GithubState>
 
 export const OPEN_WHATS = ["thread", "github"] as const
 export type OpenWhat = (typeof OPEN_WHATS)[number]
@@ -99,20 +108,15 @@ export type ThreadKind =
   | "Commit"
   | (string & {})
 
-export type ThreadState =
-  | "open"
-  | "draft"
-  | "merged"
-  | "closed"
-  | "completed"
-  | "not planned"
-
-export type ReviewState =
-  | "APPROVED"
-  | "CHANGES_REQUESTED"
-  | "COMMENTED"
-  | "DISMISSED"
-  | (string & {})
+export const ThreadState = z.enum([
+  "open",
+  "draft",
+  "merged",
+  "closed",
+  "completed",
+  "not planned",
+])
+export type ThreadState = z.infer<typeof ThreadState>
 
 export type NewsEventKind =
   | "commented"
@@ -162,30 +166,32 @@ export interface ThreadNotification {
   }
 }
 
-/** Normalized timeline event or PR review comment */
-export interface TimelineEvent {
-  event: NewsEventKind | (string & {})
-  id?: number
-  sha?: string
-  who: string | null
+/** Normalized timeline event or PR review comment, as stored */
+export const TimelineEvent = z.object({
+  event: z.string(),
+  id: z.number().optional(),
+  sha: z.string().optional(),
+  who: z.string().nullable(),
   /** Canonical UTC ISO-8601 timestamp (YYYY-MM-DDTHH:mm:ss.sssZ) */
-  at: string | null
+  at: z.string().nullable(),
   /** Fallback commit author name when no login is present */
-  name?: string
+  name: z.string().optional(),
   /** Markdown source body, or commit message */
-  body?: string | null
+  body: z.string().nullish(),
   /** GitHub-rendered HTML body */
-  bodyHtml?: string | null
-  url?: string | null
-  state?: ReviewState
+  bodyHtml: z.string().nullish(),
+  url: z.string().nullish(),
+  /** Review state, such as APPROVED or CHANGES_REQUESTED */
+  state: z.string().optional(),
   /** User login ("alice") or qualified team ("org/team") */
-  requested?: string
+  requested: z.string().optional(),
   /** File path, line, and trailing diff hunk for review comments */
-  path?: string
-  line?: number
-  diffHunk?: string
-  rename?: { from: string; to: string }
-}
+  path: z.string().optional(),
+  line: z.number().optional(),
+  diffHunk: z.string().optional(),
+  rename: z.object({ from: z.string(), to: z.string() }).optional(),
+})
+export type TimelineEvent = z.infer<typeof TimelineEvent>
 
 /** A timeline event enriched with mention detection */
 export type NewsItem = TimelineEvent & { mentionsYou: boolean }
@@ -198,7 +204,7 @@ export interface SnapshotItem {
   at: string | null
   body: string | null
   mentionsYou: boolean
-  state?: ReviewState
+  state?: string
   requested?: string
   path?: string
   line?: number
@@ -206,18 +212,20 @@ export interface SnapshotItem {
   rename?: { from: string; to: string }
 }
 
-export interface ThreadSize {
-  additions: number
-  deletions: number
-  files: number
-}
+export const ThreadSize = z.object({
+  additions: z.number(),
+  deletions: z.number(),
+  files: z.number(),
+})
+export type ThreadSize = z.infer<typeof ThreadSize>
 
-export interface ThreadComment {
-  author: string | null
-  url: string | null
-  body: string | null
-  bodyHtml: string | null
-}
+export const ThreadComment = z.object({
+  author: z.string().nullable(),
+  url: z.string().nullable(),
+  body: z.string().nullable(),
+  bodyHtml: z.string().nullable(),
+})
+export type ThreadComment = z.infer<typeof ThreadComment>
 
 /** Compact per-sighting snapshot retained for offline filter evaluation */
 export interface SightingSnapshot {
@@ -273,7 +281,7 @@ export interface ThreadItem {
   body: string | null
   bodyHtml: string | null
   url: string | null
-  state?: ReviewState
+  state?: string
   requested?: string
   path?: string
   line?: number

@@ -8,29 +8,31 @@
 
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
-import { DatabaseSync } from "node:sqlite"
+import { DatabaseSync, type SQLOutputValue } from "node:sqlite"
+import { z } from "zod"
 import {
+  Act,
+  Actor,
+  Call,
   DIRECT_REASONS,
+  GithubState,
+  Origin,
+  ThreadComment,
+  ThreadSize,
+  ThreadState,
+  TimelineEvent,
   UNADDRESSED_REASONS,
   canonicalIso,
-  type Act,
-  type Actor,
-  type Call,
-  type GithubState,
+  errorMessage,
   type JournalEntry,
   type NotificationReason,
   type OpenWhat,
-  type Origin,
   type SendFailure,
   type ShownThread,
   type SightingSnapshot,
-  type ThreadComment,
   type ThreadKind,
   type ThreadNotification,
   type ThreadRow,
-  type ThreadSize,
-  type ThreadState,
-  type TimelineEvent,
   type UndoOutcome,
   type UserAct,
 } from "./types.ts"
@@ -190,8 +192,19 @@ export interface TimelineTarget {
 
 type Channel = "subscription" | "done"
 
-const json = <T>(text: unknown): T => JSON.parse(text as string) as T
-const str = (v: unknown) => (v ?? null) as string | null
+type Value = SQLOutputValue | undefined
+
+/** A TEXT column's value */
+function text(v: Value): string {
+  if (typeof v !== "string")
+    throw new Error(`Expected text in the database, got ${typeof v}`)
+  return v
+}
+const str = (v: Value): string | null => (v === null || v === undefined ? null : text(v))
+const json = <T>(schema: z.ZodType<T>, v: Value): T => schema.parse(JSON.parse(text(v)))
+const Labels = z.array(z.string())
+const Events = z.array(TimelineEvent)
+const Failed = GithubState.extract(["failed", "unknown"])
 
 /** Return IDs of entries not reversed by another live entry. Entries must be
  *  ordered ascending by ID so each entry's reversers appear after it. */
@@ -231,17 +244,13 @@ export class Store {
         this.#lock.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT")
       } catch (e) {
         this.#lock.close()
-        throw new Error(
-          `${path} is in use by another sema process (${(e as Error).message})`,
-        )
+        throw new Error(`${path} is in use by another sema process (${errorMessage(e)})`)
       }
     }
     this.#db = new DatabaseSync(path)
     this.#db.exec("PRAGMA foreign_keys = ON")
     this.#db.exec("PRAGMA journal_mode = WAL")
-    const { user_version: version } = this.#db.prepare("PRAGMA user_version").get() as {
-      user_version: number
-    }
+    const version = Number(this.#db.prepare("PRAGMA user_version").get()?.user_version)
     if (version > SCHEMA_VERSION) {
       throw new Error(`${path} is from a newer sema (schema ${version})`)
     }
@@ -300,15 +309,16 @@ export class Store {
       .map((r) => ({
         id: Number(r.id),
         batch: Number(r.batch),
-        threadId: r.thread_id as string,
-        at: r.at as string,
-        actor: r.actor as Actor,
-        what: r.what as Act,
+        threadId: text(r.thread_id),
+        at: text(r.at),
+        actor: Actor.parse(r.actor),
+        what: Act.parse(r.what),
         notificationId: Number(r.notification_id),
         reverses: r.reverses === null ? null : Number(r.reverses),
-        call: str(r.call) as Call | null,
-        origin: r.origin as Origin,
-        github: r.github as GithubState,
+        // A call sema doesn't know reads as no call, which write() refuses
+        call: Call.nullable().catch(null).parse(r.call),
+        origin: Origin.parse(r.origin),
+        github: GithubState.parse(r.github),
         sendAt: r.send_at === null ? null : Number(r.send_at),
         sentAt: str(r.sent_at),
         error: str(r.error),
@@ -327,7 +337,7 @@ export class Store {
       .all(threadId)
     if (!notes.length) return { unsubscribed: false, unresolved: [] }
 
-    const updatedAtById = new Map(notes.map((n) => [Number(n.id), n.updated_at as string]))
+    const updatedAtById = new Map(notes.map((n) => [Number(n.id), text(n.updated_at)]))
 
     const entries = this.#entries("thread_id = ?", threadId)
     const byId = new Map(entries.map((e) => [e.id, e]))
@@ -338,9 +348,7 @@ export class Store {
     // Every sighting after the last live done is in the inbox, own activity
     // included: the own rule's done is what clears it, so undoing that done
     // brings the thread back.
-    const unresolved = notes.filter(
-      (n) => (n.updated_at as string) > (clearedThrough ?? ""),
-    )
+    const unresolved = notes.filter((n) => text(n.updated_at) > (clearedThrough ?? ""))
     const inbox = unresolved.length > 0
     // The row shows the newest sighting caused by someone else, among the
     // unresolved ones when the thread is in the inbox.
@@ -398,7 +406,7 @@ export class Store {
        WHERE id = ?`,
     ).run(
       Number(latest.id),
-      latest.updated_at as string,
+      text(latest.updated_at),
       inbox ? 1 : 0,
       unsubscribed ? 1 : 0,
       clearedThrough,
@@ -408,7 +416,7 @@ export class Store {
       threadId,
     )
 
-    return { unsubscribed, unresolved: unresolved.map((n) => n.updated_at as string) }
+    return { unsubscribed, unresolved: unresolved.map((n) => text(n.updated_at)) }
   }
 
   /** Recompute derived state for every thread */
@@ -418,7 +426,7 @@ export class Store {
 
   #refreshAll() {
     for (const row of this.#db.prepare("SELECT id FROM threads").all()) {
-      this.#refresh(row.id as string)
+      this.#refresh(text(row.id))
     }
   }
 
@@ -485,7 +493,7 @@ export class Store {
         "SELECT thread_id AS id, max(updated_at) AS updated_at FROM notifications GROUP BY thread_id",
       )
       .all()
-    return new Map(rows.map((r) => [r.id as string, r.updated_at as string]))
+    return new Map(rows.map((r) => [text(r.id), text(r.updated_at)]))
   }
 
   /** Record a fetched notification sighting, persist any timeline, and apply
@@ -608,11 +616,11 @@ export class Store {
       )
       .all()
       .map((r) => ({
-        id: r.id as string,
-        repo: r.repo as string,
-        kind: r.kind as string,
+        id: text(r.id),
+        repo: text(r.repo),
+        kind: text(r.kind),
         number: Number(r.number),
-        updatedAt: r.newest_at as string,
+        updatedAt: text(r.newest_at),
       }))
   }
 
@@ -671,18 +679,18 @@ export class Store {
       )
       .all()
       .map((r) => ({
-        id: r.id as string,
-        repo: r.repo as string,
-        kind: r.kind as ThreadKind,
+        id: text(r.id),
+        repo: text(r.repo),
+        kind: text(r.kind),
         number: r.number === null ? null : Number(r.number),
-        title: r.title as string,
-        url: r.url as string,
-        reason: r.reason as NotificationReason,
-        updatedAt: r.updated_at as string,
-        state: str(r.state) as ThreadState | null,
+        title: text(r.title),
+        url: text(r.url),
+        reason: text(r.reason),
+        updatedAt: text(r.updated_at),
+        state: ThreadState.nullable().parse(r.state),
         author: str(r.author),
-        labels: json<string[]>(r.labels_json),
-        size: r.size_json ? json<ThreadSize>(r.size_json) : null,
+        labels: json(Labels, r.labels_json),
+        size: r.size_json ? json(ThreadSize, r.size_json) : null,
         unsubscribed: r.unsubscribed === 1,
         filteredBy: null,
       }))
@@ -718,24 +726,24 @@ export class Store {
       : null
 
     return {
-      id: r.id as string,
-      repo: r.repo as string,
-      kind: r.kind as ThreadKind,
+      id: text(r.id),
+      repo: text(r.repo),
+      kind: text(r.kind),
       number: r.number === null ? null : Number(r.number),
-      url: r.url as string,
-      title: r.title as string,
-      reason: r.reason as NotificationReason,
-      updatedAt: r.updated_at as string,
-      newestUpdatedAt: r.newest_at as string,
-      state: str(r.state) as ThreadState | null,
+      url: text(r.url),
+      title: text(r.title),
+      reason: text(r.reason),
+      updatedAt: text(r.updated_at),
+      newestUpdatedAt: text(r.newest_at),
+      state: ThreadState.nullable().parse(r.state),
       author: str(r.author),
-      labels: json<string[]>(r.labels_json),
-      size: r.size_json ? json<ThreadSize>(r.size_json) : null,
+      labels: json(Labels, r.labels_json),
+      size: r.size_json ? json(ThreadSize, r.size_json) : null,
       inbox: r.inbox === 1,
       unsubscribed: r.unsubscribed === 1,
       body: str(r.body),
       bodyHtml: str(r.body_html),
-      comment: r.comment_json ? json<ThreadComment>(r.comment_json) : null,
+      comment: r.comment_json ? json(ThreadComment, r.comment_json) : null,
       clearedSince: str(clearedRow?.updated_at),
       clearedActor: done?.actor ?? null,
     }
@@ -754,8 +762,8 @@ export class Store {
       .prepare("SELECT updated_at, events_json FROM timelines WHERE thread_id = ?")
       .get(threadId)
     if (!row) return null
-    const updatedAt = canonicalIso(row.updated_at as string) ?? (row.updated_at as string)
-    const events = json<TimelineEvent[]>(row.events_json)
+    const updatedAt = canonicalIso(text(row.updated_at)) ?? text(row.updated_at)
+    const events = json(Events, row.events_json)
     this.#timelines.set(threadId, { updatedAt, events })
     return updatedAt >= minIso ? events : null
   }
@@ -797,11 +805,11 @@ export class Store {
       )
       .all()
       .map((r) => ({
-        id: r.id as string,
-        repo: r.repo as string,
-        kind: r.kind as string,
+        id: text(r.id),
+        repo: text(r.repo),
+        kind: text(r.kind),
         number: Number(r.number),
-        updatedAt: r.newest_at as string,
+        updatedAt: text(r.newest_at),
       }))
   }
 
@@ -836,15 +844,15 @@ export class Store {
       { id: number; actor: Actor; what: Act; reverses: number | null; noteAt: string }[]
     >()
     for (const r of journalRows) {
-      const tid = r.thread_id as string
+      const tid = text(r.thread_id)
       let list = byThread.get(tid)
       if (!list) byThread.set(tid, (list = []))
       list.push({
         id: Number(r.id),
-        actor: r.actor as Actor,
-        what: r.what as Act,
+        actor: Actor.parse(r.actor),
+        what: Act.parse(r.what),
         reverses: r.reverses === null ? null : Number(r.reverses),
-        noteAt: r.note_at as string,
+        noteAt: text(r.note_at),
       })
     }
 
@@ -865,8 +873,8 @@ export class Store {
     )
     const out = new Map<string, InboxFilterContext>()
     for (const r of threads) {
-      const id = r.id as string
-      const newestAt = r.newest_at as string
+      const id = text(r.id)
+      const newestAt = text(r.newest_at)
       const tlUpdatedAt = str(r.tl_updated_at)
       let events: TimelineEvent[] | null = null
       if (tlUpdatedAt && tlUpdatedAt >= newestAt) {
@@ -876,14 +884,14 @@ export class Store {
         } else {
           const raw = getEventsJson.get(id)
           if (raw) {
-            events = json<TimelineEvent[]>(raw.events_json)
+            events = json(Events, raw.events_json)
             this.#timelines.set(id, { updatedAt: tlUpdatedAt, events })
           }
         }
       }
       const cleared = clearedByThread.get(id)
       out.set(id, {
-        body: r.body as string,
+        body: text(r.body),
         clearedSince: cleared?.since ?? null,
         clearedActor: cleared?.actor ?? null,
         events,
@@ -982,7 +990,7 @@ export class Store {
     const rows = this.#db
       .prepare("SELECT item_key FROM seen_items WHERE thread_id = ?")
       .all(threadId)
-    return new Set(rows.map((r) => r.item_key as string))
+    return new Set(rows.map((r) => text(r.item_key)))
   }
 
   /** Record that the user opened a thread or followed a GitHub link (local only) */
@@ -1092,9 +1100,9 @@ export class Store {
       })
       .map((e) => ({
         threadId: e.threadId,
-        title: title.get(e.threadId)!.title as string,
+        title: text(title.get(e.threadId)?.title),
         call: e.call,
-        github: e.github as SendFailure["github"],
+        github: Failed.parse(e.github),
         error: e.error,
       }))
   }

@@ -7,11 +7,10 @@
 
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
+import { z } from "zod"
 import {
   canonicalIso,
   type Call,
-  type ReviewState,
-  type ThreadKind,
   type ThreadNotification,
   type TimelineEvent,
 } from "./types.ts"
@@ -19,23 +18,25 @@ import {
 const execFileAsync = promisify(execFile)
 const API = "https://api.github.com"
 
-/** Raw GitHub subject fields used for issues, PRs, comments, and releases */
-export interface Subject {
-  html_url?: string
-  body?: string | null
-  body_html?: string | null
-  user?: { login: string } | null
-  author?: { login: string } | null
-  labels?: { name: string }[]
-  state?: string
-  state_reason?: string | null
-  merged?: boolean
-  merged_by?: { login: string } | null
-  draft?: boolean
-  additions?: number
-  deletions?: number
-  changed_files?: number
-}
+const Login = z.object({ login: z.string() }).nullish()
+
+/** GitHub subject fields used for issues, PRs, comments, and releases */
+const Subject = z.object({
+  html_url: z.string().nullish(),
+  body: z.string().nullish(),
+  body_html: z.string().nullish(),
+  user: Login,
+  author: Login,
+  labels: z.array(z.object({ name: z.string() })).nullish(),
+  state: z.string().nullish(),
+  state_reason: z.string().nullish(),
+  merged: z.boolean().nullish(),
+  draft: z.boolean().nullish(),
+  additions: z.number().optional(),
+  deletions: z.number().nullish(),
+  changed_files: z.number().nullish(),
+})
+export type Subject = z.infer<typeof Subject>
 
 export interface Listing {
   threads: ThreadNotification[]
@@ -93,45 +94,21 @@ function writeRequest(op: Call, threadId: string) {
   throw new Error(`Refusing write: unknown operation ${String(op)}`)
 }
 
-interface RawNotification {
-  id: string
-  reason: string
-  unread: boolean
-  updated_at: string
-  repository: { full_name: string }
-  subject: {
-    title: string
-    type: string
-    url: string | null
-    latest_comment_url: string | null
-  }
-}
-
-interface RawEvent {
-  event?: string
-  id?: number | null
-  sha?: string
-  actor?: { login: string } | null
-  user?: { login: string } | null
-  created_at?: string
-  submitted_at?: string
-  body?: string | null
-  body_html?: string | null
-  html_url?: string
-  state?: string
-  message?: string
-  author?: { name?: string; date?: string }
-  requested_reviewer?: { login: string } | null
-  requested_team?: { slug: string } | null
-  rename?: { from: string; to: string } | null
-  path?: string
-  line?: number | null
-  original_line?: number | null
-  diff_hunk?: string
-}
-
-function normalizeNotification(n: RawNotification): ThreadNotification {
-  return {
+const Notification = z
+  .object({
+    id: z.string(),
+    reason: z.string(),
+    unread: z.boolean(),
+    updated_at: z.string(),
+    repository: z.object({ full_name: z.string() }),
+    subject: z.object({
+      title: z.string(),
+      type: z.string(),
+      url: z.string().nullable(),
+      latest_comment_url: z.string().nullable(),
+    }),
+  })
+  .transform((n): ThreadNotification => ({
     id: n.id,
     reason: n.reason,
     unread: n.unread,
@@ -139,12 +116,39 @@ function normalizeNotification(n: RawNotification): ThreadNotification {
     repo: n.repository.full_name,
     subject: {
       title: n.subject.title,
-      kind: n.subject.type as ThreadKind,
+      kind: n.subject.type,
       url: n.subject.url,
       latestCommentUrl: n.subject.latest_comment_url,
     },
-  }
-}
+  }))
+
+/** Timeline event, review, commit, or review comment fields used for news */
+const RawEvent = z.object({
+  event: z.string().nullish(),
+  id: z.number().nullish(),
+  sha: z.string().nullish(),
+  actor: Login,
+  user: Login,
+  created_at: z.string().nullish(),
+  submitted_at: z.string().nullish(),
+  body: z.string().nullish(),
+  body_html: z.string().nullish(),
+  html_url: z.string().nullish(),
+  state: z.string().nullish(),
+  message: z.string().nullish(),
+  author: z.object({ name: z.string().nullish(), date: z.string().nullish() }).nullish(),
+  requested_reviewer: Login,
+  requested_team: z.object({ slug: z.string() }).nullish(),
+  rename: z.object({ from: z.string(), to: z.string() }).nullish(),
+  path: z.string().nullish(),
+  line: z.number().nullish(),
+  original_line: z.number().nullish(),
+  diff_hunk: z.string().nullish(),
+})
+type RawEvent = z.infer<typeof RawEvent>
+
+const User = z.object({ login: z.string(), name: z.string().nullish() })
+const Team = z.object({ slug: z.string(), organization: z.object({ login: z.string() }) })
 
 function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEvent {
   const org = repo.split("/")[0] ?? ""
@@ -164,7 +168,7 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
     body: e.body ?? e.message ?? null,
     bodyHtml: e.body_html ?? null,
     url: e.html_url ?? null,
-    ...(e.state && { state: e.state as ReviewState }),
+    ...(e.state && { state: e.state }),
     ...(requested && { requested }),
     ...(e.path && { path: e.path }),
     ...((e.line ?? e.original_line) && { line: (e.line ?? e.original_line)! }),
@@ -221,7 +225,7 @@ export function createGitHubClient(
     })
   }
 
-  async function getAll<T>(first: string): Promise<T[]> {
+  async function getAll<T>(first: string, schema: z.ZodType<T>): Promise<T[]> {
     const items: T[] = []
     let url: string | null = first
     while (url) {
@@ -229,7 +233,7 @@ export function createGitHubClient(
         headers: { accept: "application/vnd.github.full+json" },
       })
       if (!res.ok) throw new Error(`GitHub ${res.status} for ${url}: ${await res.text()}`)
-      items.push(...((await res.json()) as T[]))
+      items.push(...z.array(schema).parse(await res.json()))
       url = res.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null
     }
     return items
@@ -280,8 +284,7 @@ export function createGitHubClient(
           throw new Error(`GitHub ${res.status} listing notifications: ${await res.text()}`)
         }
         first ??= res
-        const page = (await res.json()) as RawNotification[]
-        for (const n of page) threads.push(normalizeNotification(n))
+        threads.push(...z.array(Notification).parse(await res.json()))
         url = res.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null
       }
       return {
@@ -297,19 +300,21 @@ export function createGitHubClient(
       })
       if (res.status === 404 || res.status === 410) return null
       if (!res.ok) throw new Error(`GitHub ${res.status} for ${url}: ${await res.text()}`)
-      return (await res.json()) as Subject
+      return Subject.parse(await res.json())
     },
 
     async getTimeline(repo: string, number: number): Promise<TimelineEvent[]> {
-      const raw = await getAll<RawEvent>(
+      const raw = await getAll(
         `${API}/repos/${repo}/issues/${number}/timeline?per_page=100`,
+        RawEvent,
       )
       return raw.map((e) => eventOf(e, repo))
     },
 
     async getReviewComments(repo: string, number: number): Promise<TimelineEvent[]> {
-      const raw = await getAll<RawEvent>(
+      const raw = await getAll(
         `${API}/repos/${repo}/pulls/${number}/comments?per_page=100`,
+        RawEvent,
       )
       return raw.map((e) => eventOf(e, repo, "review_comment"))
     },
@@ -319,14 +324,12 @@ export function createGitHubClient(
         headers: { accept: "application/vnd.github+json" },
       })
       if (!res.ok) throw new Error(`GitHub ${res.status} for /user: ${await res.text()}`)
-      const user = (await res.json()) as { login: string; name?: string | null }
+      const user = User.parse(await res.json())
       return { login: user.login, name: user.name ?? null }
     },
 
     async myTeams(): Promise<string[]> {
-      const raw = await getAll<{ slug: string; organization: { login: string } }>(
-        `${API}/user/teams?per_page=100`,
-      )
+      const raw = await getAll(`${API}/user/teams?per_page=100`, Team)
       return raw.map((t) => `${t.organization.login}/${t.slug}`)
     },
 
