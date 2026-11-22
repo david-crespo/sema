@@ -170,6 +170,8 @@ const RawEvent = z.object({
   line: z.number().nullish(),
   original_line: z.number().nullish(),
   diff_hunk: z.string().nullish(),
+  pull_request_review_id: z.number().nullish(),
+  in_reply_to_id: z.number().nullish(),
 })
 type RawEvent = z.infer<typeof RawEvent>
 
@@ -200,6 +202,8 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
     ...((e.line ?? e.original_line) && { line: (e.line ?? e.original_line)! }),
     ...(e.diff_hunk && { diffHunk: e.diff_hunk.split("\n").slice(-4).join("\n") }),
     ...(e.rename && { rename: { from: e.rename.from, to: e.rename.to } }),
+    ...(e.pull_request_review_id != null && { reviewId: e.pull_request_review_id }),
+    ...(e.in_reply_to_id != null && { inReplyTo: e.in_reply_to_id }),
   }
 }
 

@@ -284,6 +284,31 @@ describe("github client", () => {
     ])
   })
 
+  test("keeps the review and the replied-to comment of review comments", async () => {
+    const client = createGitHubClient(
+      ONE_TOKEN,
+      async () =>
+        new Response(
+          JSON.stringify([
+            { id: 5, user: { login: "bob" }, pull_request_review_id: 50, path: "a.ts" },
+            {
+              id: 6,
+              user: { login: "carol" },
+              pull_request_review_id: 60,
+              in_reply_to_id: 5,
+              path: "a.ts",
+            },
+          ]),
+          { status: 200 },
+        ),
+    )
+    const events = await client.getReviewComments("acme/core", 7)
+    expect(events.map((e) => [e.id, e.reviewId, e.inReplyTo])).toEqual([
+      [5, 50, undefined],
+      [6, 60, 5],
+    ])
+  })
+
   test("writes send exactly the three notification requests without following redirects", async () => {
     const { client, sent } = recordingClient()
     await client.write("done", "42")

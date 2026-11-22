@@ -1,6 +1,6 @@
 // In-memory GitHub client for tests: a mutable `state` holds the notification
-// listing, subjects, and timelines that the client serves, and records
-// listing requests and writes.
+// listing, subjects, timelines, and PR review comments that the client serves,
+// and records listing requests and writes.
 
 import type { GitHubClient, Listing, Subject } from "./github.ts"
 import type { ThreadNotification, TimelineEvent } from "./types.ts"
@@ -58,7 +58,7 @@ export function makeFakeGitHub() {
       },
     } as Record<string, Subject>,
     timelines: {} as Record<string, TimelineEvent[]>,
-    reviewComments: [] as TimelineEvent[],
+    reviewComments: {} as Record<string, TimelineEvent[]>,
     timelineFetches: 0,
     timelineError: null as Error | null,
     writes: [] as string[],
@@ -83,8 +83,8 @@ export function makeFakeGitHub() {
       if (state.timelineError) throw state.timelineError
       return state.timelines[`${repo}#${number}`] ?? []
     },
-    async getReviewComments() {
-      return state.reviewComments
+    async getReviewComments(repo: string, number: number) {
+      return state.reviewComments[`${repo}#${number}`] ?? []
     },
     async viewer() {
       return { login: "me", name: "Me Myself" }

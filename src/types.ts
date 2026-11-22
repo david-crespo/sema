@@ -203,6 +203,9 @@ export const TimelineEvent = z.object({
   line: z.number().optional(),
   diffHunk: z.string().optional(),
   rename: z.object({ from: z.string(), to: z.string() }).optional(),
+  /** For a review comment, the review it belongs to and the comment it replies to */
+  reviewId: z.number().optional(),
+  inReplyTo: z.number().optional(),
 })
 export type TimelineEvent = z.infer<typeof TimelineEvent>
 
@@ -306,6 +309,9 @@ export const ThreadItem = TimelineEvent.pick({
   mentionsYou: z.boolean(),
   seen: z.boolean(),
   hiddenBy: FilterMatch.nullable(),
+  /** For a review comment, the keys of its review and of the comment it replies to */
+  review: z.string().optional(),
+  replyTo: z.string().optional(),
 })
 export type ThreadItem = z.infer<typeof ThreadItem>
 
@@ -459,6 +465,8 @@ export function toThreadItem(
     ...(e.line !== undefined && { line: e.line }),
     ...(e.diffHunk && { diffHunk: e.diffHunk }),
     ...(e.rename && { rename: e.rename }),
+    ...(e.reviewId !== undefined && { review: `reviewed:${e.reviewId}` }),
+    ...(e.inReplyTo !== undefined && { replyTo: `review_comment:${e.inReplyTo}` }),
     mentionsYou: e.mentionsYou,
     seen,
     hiddenBy,

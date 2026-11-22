@@ -110,6 +110,35 @@ describe("Inbox", () => {
     expect(content!.items[0]).not.toHaveProperty("sha")
   })
 
+  test("thread items link review comments to their review and the comment they reply to", async () => {
+    const { state, client } = makeFakeGitHub()
+    state.inbox = [makeNotification("1", T1)]
+    const at = (m: number) => `2026-11-20T10:0${m}:00.000Z`
+    state.timelines["o/r#7"] = [
+      { event: "reviewed", id: 50, who: "bob", at: at(1), state: "COMMENTED" },
+    ]
+    state.reviewComments["o/r#7"] = [
+      { event: "review_comment", id: 5, who: "bob", at: at(0), reviewId: 50 },
+      {
+        event: "review_comment",
+        id: 6,
+        who: "carol",
+        at: at(2),
+        reviewId: 60,
+        inReplyTo: 5,
+      },
+    ]
+    const { inbox } = makeInbox(client)
+    await inbox.view()
+    await inbox.idle()
+    const content = await inbox.thread("1")
+    expect(content!.items.map((e) => [e.key, e.review, e.replyTo])).toEqual([
+      ["review_comment:5", "reviewed:50", undefined],
+      ["reviewed:50", undefined, undefined],
+      ["review_comment:6", "reviewed:60", "review_comment:5"],
+    ])
+  })
+
   test("simulate mode completes queue locally without sending GitHub writes; live mode sends writes", async () => {
     const { state, client } = makeFakeGitHub()
     const { inbox: sim, store: simStore } = makeInbox(client, {
