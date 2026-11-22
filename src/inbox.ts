@@ -5,7 +5,7 @@
 
 import { match } from "ts-pattern"
 import { evaluateFilters, readFiltersFile, type LoadedFilters } from "./filters.ts"
-import type { GitHubClient, RequestError, Subject } from "./github.ts"
+import { RequestError, type GitHubClient, type Subject } from "./github.ts"
 import {
   Store,
   type FetchedSighting,
@@ -15,6 +15,7 @@ import {
 } from "./store.ts"
 import {
   canonicalIso,
+  errorMessage,
   itemKey,
   newsOf,
   toSnapshotItems,
@@ -469,7 +470,7 @@ export class Inbox {
   async #sync(force: boolean): Promise<boolean> {
     const db = this.#store
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
-    const failed: Error[] = []
+    const failed: string[] = []
     const fetchedIds = new Set<string>()
 
     if (listing) {
@@ -519,7 +520,7 @@ export class Inbox {
             )
           }
         } catch (e) {
-          failed.push(e as Error)
+          failed.push(errorMessage(e))
         }
       })
 
@@ -556,7 +557,7 @@ export class Inbox {
     if (this.#closed) return false
     db.setMeta("synced_at", new Date().toISOString())
     this.#error = failed.length
-      ? `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]!.message}`
+      ? `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
       : null
     this.#scheduleSends()
     this.#backfillTimelines()
@@ -764,7 +765,9 @@ export class Inbox {
       try {
         this.#store.finish(e, await this.#deliver(e))
       } catch (err) {
-        const { message, rateLimit, unknownOutcome } = err as RequestError
+        const { message, rateLimit, unknownOutcome } = RequestError.catch({
+          message: errorMessage(err),
+        }).parse(err)
         if (rateLimit) {
           // Retry when GitHub says to, holding back the rest of the queue
           const wait = Math.max(rateLimit.retryAfterMs ?? RATE_LIMIT_MS, 1000)

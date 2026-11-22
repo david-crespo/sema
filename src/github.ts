@@ -49,7 +49,11 @@ export type RateLimited = Error & { rateLimit: { retryAfterMs: number | null } }
 
 /** A failed request. `rateLimit` is set when GitHub asked for a retry later,
  *  and `unknownOutcome` when no response came back, so a write may have landed. */
-export type RequestError = Error & Partial<RateLimited> & { unknownOutcome?: boolean }
+export const RequestError = z.object({
+  message: z.string(),
+  rateLimit: z.object({ retryAfterMs: z.number().or(z.nan()).nullable() }).optional(),
+  unknownOutcome: z.boolean().optional(),
+})
 
 export interface GitHubClient {
   listInbox(since: string | null): Promise<Listing | null>
@@ -258,15 +262,15 @@ export function createGitHubClient(
     if (after) {
       throw Object.assign(error, {
         rateLimit: { retryAfterMs: Number(after) * 1000 },
-      }) as RateLimited
+      })
     }
     if (res.headers.get("x-ratelimit-remaining") === "0" && reset) {
       throw Object.assign(error, {
         rateLimit: { retryAfterMs: Number(reset) * 1000 - Date.now() },
-      }) as RateLimited
+      })
     }
     if (res.status === 429 || (res.status === 403 && /rate limit/i.test(text))) {
-      throw Object.assign(error, { rateLimit: { retryAfterMs: null } }) as RateLimited
+      throw Object.assign(error, { rateLimit: { retryAfterMs: null } })
     }
     throw error
   }
