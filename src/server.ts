@@ -1,13 +1,14 @@
 // HTTP layer for sema: checks the Host header against an allowlist and
 // Sec-Fetch-Site on POSTs, validates each route's input, calls Inbox, and
 // serves the page, with the current inbox view in it, under a
-// Content-Security-Policy. The chained app's type is the page's typed API
-// client.
+// Content-Security-Policy. Responses are compressed when the client accepts
+// it. The chained app's type is the page's typed API client.
 
 import { serveStatic } from "@hono/node-server/serve-static"
 import { zValidator } from "@hono/zod-validator"
 import { Hono, type ValidationTargets } from "hono"
 import { bodyLimit } from "hono/body-limit"
+import { compress } from "hono/compress"
 import { HTTPException } from "hono/http-exception"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -120,6 +121,7 @@ export function createApp(options: ServerOptions) {
       }
       await next()
     })
+    .use(compress())
     .use(
       bodyLimit({
         maxSize: MAX_BODY_BYTES,

@@ -65,7 +65,7 @@ Tokens are never logged. The startup log shows which setup is in use and the own
 - `src/store.ts` — SQLite store (`node:sqlite`), append-only journal, sighting snapshots, timelines, seen items, opens
 - `src/filters.ts` — `filters.json` parser, compiler, and read-time evaluator
 - `src/inbox.ts` — sync engine, automatic rules, delayed send queue, and thread content assembly
-- `src/server.ts` — Hono app: security checks, validated `/api/*` JSON routes, static file serving
+- `src/server.ts` — Hono app: security checks, validated `/api/*` JSON routes, the page with the inbox view in it, static files, and compression
 - `src/main.ts` — process entry point
 - `web/` — the page: Preact components, gestures, seen tracking, the typed API client, and the stylesheets (`style.css`, `github-markdown.min.css`); `web/logic.ts` has the parts that need no DOM
 - `web/public/` — files copied into the build as they are (the license for `github-markdown.min.css`)

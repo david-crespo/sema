@@ -1,6 +1,7 @@
 import { serve, type ServerType } from "@hono/node-server"
 import { request as httpRequest } from "node:http"
 import type { AddressInfo } from "node:net"
+import { gunzipSync } from "node:zlib"
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -21,7 +22,11 @@ for (const css of ["style.css", "github-markdown.min.css"]) {
   writeFileSync(join(STATIC_DIR, css), "body {}")
 }
 mkdirSync(join(STATIC_DIR, "assets"))
-writeFileSync(join(STATIC_DIR, "assets", "index-B1x2Y3z4.js"), "console.log(1)")
+writeFileSync(
+  join(STATIC_DIR, "assets", "index-B1x2Y3z4.js"),
+  "console.log(1)\n".repeat(100),
+)
+writeFileSync(join(STATIC_DIR, "assets", "index-C5d6E7f8.css"), "body {}\n".repeat(200))
 const T0 = "2026-11-20T10:00:00.000Z"
 
 /** The inbox view in a page, as the page reads it */
@@ -113,13 +118,17 @@ function rawRequest(
       (res) => {
         const chunks: Buffer[] = []
         res.on("data", (c: Buffer) => chunks.push(c))
-        res.on("end", () =>
+        res.on("end", () => {
+          const body = Buffer.concat(chunks)
           resolveReq({
             status: res.statusCode ?? 0,
             headers: res.headers,
-            body: Buffer.concat(chunks).toString("utf8"),
-          }),
-        )
+            body: (res.headers["content-encoding"] === "gzip" && body.length
+              ? gunzipSync(body)
+              : body
+            ).toString("utf8"),
+          })
+        })
       },
     )
     req.on("error", rejectReq)
@@ -386,5 +395,43 @@ describe("HTTP server", () => {
     expect((await fetch(`${base}/assets/nope.js`)).headers.get("cache-control")).toBe(
       "no-store",
     )
+  })
+  test("compresses responses when the client accepts it, including the long-poll", async () => {
+    const { port } = await start()
+    await inbox!.idle()
+    const get = (path: string, encoding?: string, method = "GET") =>
+      rawRequest(port, {
+        method,
+        path,
+        headers: { host: "localhost", ...(encoding && { "accept-encoding": encoding }) },
+      })
+
+    for (const path of [
+      "/",
+      "/api/inbox",
+      "/assets/index-B1x2Y3z4.js",
+      "/assets/index-C5d6E7f8.css",
+    ]) {
+      const plain = await get(path)
+      const gzipped = await get(path, "gzip, deflate, br")
+      expect([plain.status, gzipped.status]).toEqual([200, 200])
+      expect(plain.headers["content-encoding"]).toBeUndefined()
+      expect(gzipped.headers["content-encoding"]).toBe("gzip")
+      expect(gzipped.headers["vary"]).toContain("Accept-Encoding")
+      expect(gzipped.body.length).toBeGreaterThan(0)
+      if (path !== "/") expect(gzipped.body).toBe(plain.body)
+    }
+    const head = await get("/api/inbox", "gzip", "HEAD")
+    expect(head.status).toBe(200)
+    expect(head.body).toBe("")
+
+    // A long-poll answers, compressed, once the inbox changes
+    const { version } = JSON.parse((await get("/api/inbox")).body) as InboxView
+    const poll = get(`/api/inbox?since=${version}`, "gzip")
+    await new Promise((r) => setTimeout(r, 50))
+    void inbox!.sync(true)
+    const res = await poll
+    expect(res.headers["content-encoding"]).toBe("gzip")
+    expect((JSON.parse(res.body) as InboxView).version).toBeGreaterThan(version)
   })
 })
