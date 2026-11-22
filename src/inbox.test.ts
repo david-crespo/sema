@@ -1,0 +1,358 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterEach, describe, expect, test } from "vitest"
+import type { GitHubClient, Listing, Subject } from "./github.ts"
+import { Inbox } from "./inbox.ts"
+import { Store } from "./store.ts"
+import type { ThreadNotification, TimelineEvent, WriteMode } from "./types.ts"
+
+const PR_URL = "https://api.github.com/repos/o/r/pulls/7"
+const COMMENT_URL = "https://api.github.com/repos/o/r/issues/comments/99"
+const T0 = "2026-11-20T10:00:00.000Z"
+const T1 = "2026-11-20T11:00:00.000Z"
+
+const makeNotification = (
+  id: string,
+  updatedAt = T0,
+  reason = "subscribed",
+  repo = "o/r",
+): ThreadNotification => ({
+  id,
+  reason,
+  unread: true,
+  updatedAt,
+  repo,
+  subject: {
+    title: `Thread ${id}`,
+    kind: "PullRequest",
+    url: PR_URL,
+    latestCommentUrl: COMMENT_URL,
+  },
+})
+
+function makeFakeGitHub() {
+  const state = {
+    inbox: [makeNotification("1"), makeNotification("2")] as ThreadNotification[],
+    unchanged: false,
+    subjects: {
+      [PR_URL]: {
+        html_url: "https://github.com/o/r/pull/7",
+        body: "Opening **markdown**",
+        body_html: "<p>Opening <strong>markdown</strong></p>",
+        user: { login: "alice" },
+        labels: [{ name: "api" }],
+        state: "open",
+        additions: 120,
+        deletions: 30,
+        changed_files: 4,
+      },
+      [COMMENT_URL]: {
+        html_url: "https://github.com/o/r/pull/7#c99",
+        body: "Latest comment",
+        body_html: "<p>Latest comment</p>",
+        user: { login: "bob" },
+      },
+    } as Record<string, Subject>,
+    timelines: {} as Record<string, TimelineEvent[]>,
+    reviewComments: [] as TimelineEvent[],
+    timelineFetches: 0,
+    writes: [] as string[],
+  }
+
+  const client: GitHubClient = {
+    async listInbox(since: string | null): Promise<Listing | null> {
+      if (since && state.unchanged) return null
+      return { threads: state.inbox, lastModified: "etag-1", pollSeconds: 60 }
+    },
+    async getSubject(url: string) {
+      return state.subjects[url] ?? null
+    },
+    async getTimeline(repo: string, number: number) {
+      state.timelineFetches++
+      return state.timelines[`${repo}#${number}`] ?? []
+    },
+    async getReviewComments() {
+      return state.reviewComments
+    },
+    async viewer() {
+      return "me"
+    },
+    async myTeams() {
+      return ["o/web"]
+    },
+    async markDone(id: string) {
+      state.writes.push(`done ${id}`)
+    },
+    async unsubscribe(id: string) {
+      state.writes.push(`unsubscribe ${id}`)
+    },
+    async subscribe(id: string) {
+      state.writes.push(`subscribe ${id}`)
+    },
+  }
+
+  return { state, client }
+}
+
+describe("Inbox", () => {
+  let tmp: string | null = null
+  const openInboxes: Inbox[] = []
+
+  const makeInbox = (
+    github: GitHubClient,
+    opts: {
+      dbPath?: string
+      mode?: WriteMode
+      skipRepos?: string[]
+      filtersPath?: string | null
+      undoMs?: number
+    } = {},
+  ) => {
+    const store = new Store(opts.dbPath ?? ":memory:")
+    const inbox = new Inbox({
+      store,
+      github,
+      mode: opts.mode ?? "simulate",
+      skipRepos: opts.skipRepos,
+      filtersPath: opts.filtersPath,
+      undoMs: opts.undoMs ?? 20,
+      simulatedMs: 0,
+    })
+    openInboxes.push(inbox)
+    return { inbox, store }
+  }
+
+  afterEach(() => {
+    for (const i of openInboxes.splice(0)) i.close()
+    if (tmp) rmSync(tmp, { recursive: true, force: true })
+    tmp = null
+  })
+
+  test("syncs inbox with If-Modified-Since, skips configured repos, and serves full thread content", async () => {
+    const { state, client } = makeFakeGitHub()
+    state.inbox = [
+      makeNotification("1", T0, "subscribed", "o/r"),
+      makeNotification("skip", T0, "subscribed", "o/secret"),
+    ]
+    state.timelines["o/r#7"] = [
+      {
+        event: "commented",
+        id: 101,
+        who: "bob",
+        at: T0,
+        body: "Looks **good** @me",
+        bodyHtml: "<p>Looks <strong>good</strong> @me</p>",
+        url: "https://github.com/o/r/pull/7#issuecomment-101",
+      },
+    ]
+
+    const { inbox } = makeInbox(client, { skipRepos: ["O/SECRET"] })
+    await inbox.view()
+    await inbox.idle()
+    const v = await inbox.view()
+    expect(v.rows.map((r) => r.id)).toEqual(["1"])
+    expect(v.mode).toBe("simulate")
+    expect(v.rows[0]).toMatchObject({
+      repo: "o/r",
+      number: 7,
+      title: "Thread 1",
+      author: "alice",
+      labels: ["api"],
+      size: { additions: 120, deletions: 30, files: 4 },
+    })
+
+    // 304 skips refetch; force sync fetches new sighting
+    state.unchanged = true
+    state.inbox = [makeNotification("1", T1, "subscribed", "o/r")]
+    inbox.sync()
+    await inbox.idle()
+    expect((await inbox.view()).rows[0]?.updatedAt).toBe(T0)
+
+    inbox.sync(true)
+    await inbox.idle()
+    expect((await inbox.view()).rows[0]?.updatedAt).toBe(T1)
+
+    // Single thread route returns markdown + HTML and does not leak raw id/sha/name
+    const content = await inbox.thread("1")
+    expect(content).not.toBeNull()
+    expect(content!.body).toBe("Opening **markdown**")
+    expect(content!.bodyHtml).toBe("<p>Opening <strong>markdown</strong></p>")
+    expect(content!.items).toHaveLength(1)
+    expect(content!.items[0]).toMatchObject({
+      key: "commented:101",
+      body: "Looks **good** @me",
+      bodyHtml: "<p>Looks <strong>good</strong> @me</p>",
+      mentionsYou: true,
+      seen: false,
+      hiddenBy: null,
+    })
+    expect(content!.items[0]).not.toHaveProperty("id")
+    expect(content!.items[0]).not.toHaveProperty("sha")
+  })
+
+  test("simulate mode completes queue locally without sending GitHub writes; live mode sends writes", async () => {
+    const { state, client } = makeFakeGitHub()
+    const { inbox: sim, store: simStore } = makeInbox(client, {
+      mode: "simulate",
+      undoMs: 15,
+    })
+    await sim.view()
+    await sim.idle()
+    sim.act(["1"], "unsubscribe")
+    await expect
+      .poll(() => simStore.journalFor("1").every((e) => e.github === "sent"))
+      .toBe(true)
+    expect(state.writes).toEqual([])
+
+    const { inbox: live, store: liveStore } = makeInbox(client, {
+      mode: "live",
+      undoMs: 15,
+    })
+    await live.view()
+    await live.idle()
+    live.act(["1"], "unsubscribe")
+    await expect
+      .poll(() => liveStore.journalFor("1").every((e) => e.github === "sent"))
+      .toBe(true)
+    expect(state.writes).toEqual(["unsubscribe 1", "done 1"])
+
+    live.undo()
+    await expect.poll(() => liveStore.journalFor("1").at(-2)?.github).toBe("sent")
+    expect(state.writes).toEqual(["unsubscribe 1", "done 1", "subscribe 1"])
+  })
+
+  test("hold mode never drains pending calls", async () => {
+    const { state, client } = makeFakeGitHub()
+    const { inbox, store } = makeInbox(client, { mode: "hold", undoMs: 5 })
+    await inbox.view()
+    await inbox.idle()
+    inbox.act(["1"], "done")
+    await new Promise((r) => setTimeout(r, 40))
+    expect(state.writes).toEqual([])
+    expect(store.journalFor("1")[0]?.github).toBe("held")
+  })
+
+  test("automatic rules archive own-activity-only and user-merged PRs", async () => {
+    const { state, client } = makeFakeGitHub()
+    const pr2 = "https://api.github.com/repos/o/r/pulls/8"
+    state.subjects[PR_URL] = {
+      ...state.subjects[PR_URL],
+      user: { login: "me" },
+      state: "open",
+    }
+    state.subjects[pr2] = {
+      html_url: "https://github.com/o/r/pull/8",
+      body: "PR 8",
+      body_html: "<p>PR 8</p>",
+      user: { login: "alice" },
+      state: "closed",
+      merged: true,
+    }
+    state.inbox = [
+      makeNotification("own", T0, "author"),
+      {
+        ...makeNotification("merged", T0, "comment"),
+        subject: {
+          title: "Merged PR",
+          kind: "PullRequest",
+          url: pr2,
+          latestCommentUrl: null,
+        },
+      },
+    ]
+    state.timelines["o/r#7"] = [
+      { event: "commented", id: 1, who: "me", at: T0, body: "self note" },
+    ]
+    state.timelines["o/r#8"] = [
+      {
+        event: "commented",
+        id: 2,
+        who: "alice",
+        at: "2026-11-20T09:00:00.000Z",
+        body: "ready",
+      },
+      { event: "merged", id: 3, who: "me", at: T0 },
+    ]
+
+    const { inbox, store } = makeInbox(client, { mode: "simulate" })
+    await inbox.view()
+    await inbox.idle()
+
+    expect((await inbox.view()).rows).toEqual([])
+    expect(store.journalFor("own")[0]?.actor).toBe("own")
+    expect(store.journalFor("merged")[0]?.actor).toBe("merged")
+  })
+
+  test("evaluates filters.json on read, keeps human comments past bot floods, and preserves state across restarts", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const filtersPath = join(tmp, "filters.json")
+    writeFileSync(
+      filtersPath,
+      JSON.stringify({
+        rules: [
+          {
+            id: "bots",
+            name: "bots",
+            itemActors: ["ci[bot]"],
+          },
+        ],
+      }),
+    )
+
+    const { state, client } = makeFakeGitHub()
+    state.inbox = [makeNotification("1", T0), makeNotification("2", T0)]
+    state.timelines["o/r#7"] = [
+      { event: "commented", id: 10, who: "ci[bot]", at: T0, body: "build ok" },
+    ]
+
+    const { inbox: first } = makeInbox(client, { dbPath, filtersPath })
+    await first.view()
+    await first.idle()
+
+    const v1 = await first.view()
+    expect(v1.rows.every((r) => r.filteredBy?.id === "bots")).toBe(true)
+
+    const t1 = await first.thread("1")
+    expect(t1?.items[0]?.hiddenBy).toEqual({ id: "bots", name: "bots", scope: "item" })
+    expect(first.markSeen("1", ["commented:10"])).toBe(true)
+    const fetchesBeforeRestart = state.timelineFetches
+    first.close()
+
+    // Reopen on the same DB: seen state and timelines survive without refetching
+    const { inbox: second } = makeInbox(client, { dbPath, filtersPath })
+    const t2 = await second.thread("1")
+    expect(t2?.items[0]?.seen).toBe(true)
+    expect(state.timelineFetches).toBe(fetchesBeforeRestart)
+    second.close()
+
+    // A human comment earlier than 25 bot comments is not crowded out by trimming
+    const { state: floodState, client: floodClient } = makeFakeGitHub()
+    floodState.inbox = [makeNotification("flood", T1)]
+    const floodEvents: TimelineEvent[] = [
+      {
+        event: "commented",
+        id: 1,
+        who: "alice",
+        at: "2026-11-20T10:00:00.000Z",
+        body: "Important human comment",
+      },
+    ]
+    for (let i = 0; i < 25; i++) {
+      floodEvents.push({
+        event: "commented",
+        id: 100 + i,
+        who: "ci[bot]",
+        at: new Date(Date.parse("2026-11-20T10:01:00.000Z") + i * 1000).toISOString(),
+        body: `bot #${i}`,
+      })
+    }
+    floodState.timelines["o/r#7"] = floodEvents
+    const { inbox: floodInbox } = makeInbox(floodClient, { filtersPath })
+    await floodInbox.view()
+    await floodInbox.idle()
+    const ft = await floodInbox.thread("flood")
+    expect(ft?.items.some((e) => e.who === "alice")).toBe(true)
+  })
+})

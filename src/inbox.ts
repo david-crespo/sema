@@ -1,0 +1,712 @@
+// Inbox coordinator: syncs GitHub notifications into Store, applies automatic
+// rules (own-activity-only, user-merged PR, unsubscribed non-addressed),
+// evaluates read-time filters, assembles thread content, and drains the delayed
+// send queue according to the configured write mode.
+
+import { evaluateFilters, readFiltersFile, type LoadedFilters } from "./filters.ts"
+import type { GitHubClient, Subject } from "./github.ts"
+import { Store, type FetchedSighting, type SendOptions } from "./store.ts"
+import {
+  canonicalIso,
+  itemKey,
+  newsOf,
+  toSnapshotItems,
+  toThreadItem,
+  trimThreadItems,
+  type Actor,
+  type Call,
+  type InboxView,
+  type NewsItem,
+  type OpenWhat,
+  type SightingSnapshot,
+  type ThreadComment,
+  type ThreadContent,
+  type ThreadItem,
+  type ThreadNotification,
+  type ThreadSize,
+  type ThreadState,
+  type TimelineEvent,
+  type UserAct,
+  type WriteMode,
+} from "./types.ts"
+
+export const UNDO_MS = 4000
+const OPEN_MS = 90_000
+const WAIT_MS = 25_000
+const SIMULATED_MS = 50
+const NO_FILTERS: LoadedFilters = { rules: [], error: null }
+
+const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
+  t.number !== null && (t.kind === "Issue" || t.kind === "PullRequest")
+
+const subjectLogin = (s: Subject | null): string | null =>
+  s?.user?.login ?? s?.author?.login ?? null
+
+async function pool<T>(
+  items: T[],
+  n: number,
+  f: (item: T) => Promise<void>,
+): Promise<void> {
+  const queue = [...items]
+  const worker = async () => {
+    for (let item = queue.shift(); item !== undefined; item = queue.shift()) await f(item)
+  }
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker))
+}
+
+/** Timestamp when `login` merged a PR, or null if not a PR or not merged by them */
+export function mergedByUserAt(
+  events: readonly TimelineEvent[],
+  t: { kind: string },
+  login: string,
+): string | null {
+  if (t.kind !== "PullRequest") return null
+  return (
+    events
+      .filter((e) => e.event === "merged" && e.who === login && e.at)
+      .map((e) => canonicalIso(e.at) ?? e.at!)
+      .sort()
+      .at(-1) ?? null
+  )
+}
+
+/** True when `login` merged the PR and nobody else acted after that merge */
+export function mergedByOwn(
+  events: readonly TimelineEvent[],
+  t: { kind: string; author: string | null },
+  login: string,
+): boolean {
+  const mergedAt = mergedByUserAt(events, t, login)
+  if (!mergedAt) return false
+  return events
+    .filter((e) => e.at && (canonicalIso(e.at) ?? e.at) > mergedAt)
+    .map((e) => (e.event === "committed" && t.author === login ? login : e.who))
+    .every((who) => who === login)
+}
+
+/** True when every event between `previous` and `updatedAt` (including opening
+ *  the thread when `previous` is null) was performed by `login` */
+export function onlyOwn(
+  events: readonly TimelineEvent[],
+  t: { author: string | null; updatedAt: string },
+  previous: string | null,
+  login: string,
+): boolean {
+  const prevIso = canonicalIso(previous) ?? ""
+  const upIso = canonicalIso(t.updatedAt) ?? t.updatedAt
+  const whos = events
+    .filter((e) => {
+      if (!e.at) return false
+      const at = canonicalIso(e.at) ?? e.at
+      return at > prevIso && at <= upIso
+    })
+    .map((e) => (e.event === "committed" && t.author === login ? login : e.who))
+  if (!previous) whos.push(t.author)
+  return whos.length > 0 && whos.every((who) => who === login)
+}
+
+function newItems(
+  events: TimelineEvent[],
+  t: { kind: string; author: string | null },
+  clearedSince: string | null,
+  clearedActor: Actor | null,
+  me: { login: string; teams: string[] },
+): { cleared: boolean; items: NewsItem[] } {
+  const since =
+    clearedActor === "merged"
+      ? (mergedByUserAt(events, t, me.login) ?? clearedSince)
+      : clearedSince
+  const items = newsOf(events, since, me).filter((e) =>
+    e.event === "committed" ? t.author !== me.login : e.who !== me.login,
+  )
+  return { cleared: since !== null, items }
+}
+
+function normalizeState(s: Subject | null, kind: string): ThreadState | null {
+  if (!s?.state) return null
+  if (s.merged) return "merged"
+  if (s.draft && s.state === "open") return "draft"
+  if (s.state === "closed" && kind === "Issue") {
+    return s.state_reason === "not_planned" ? "not planned" : "completed"
+  }
+  if (s.state === "open" || s.state === "closed") return s.state
+  return null
+}
+
+/** Fetch a notification's subject and optional latest comment from GitHub */
+export async function fetchThreadSubject(
+  github: Pick<GitHubClient, "getSubject">,
+  n: ThreadNotification,
+): Promise<Omit<FetchedSighting, "snapshot" | "own" | "mergedOwn" | "events">> {
+  const { subject, repo } = n
+  const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
+  const s = subject.url ? await github.getSubject(subject.url) : null
+  const commentUrl =
+    subject.latestCommentUrl !== subject.url ? subject.latestCommentUrl : null
+  const c = commentUrl ? await github.getSubject(commentUrl) : null
+
+  const size: ThreadSize | null =
+    s?.additions !== undefined
+      ? { additions: s.additions, deletions: s.deletions ?? 0, files: s.changed_files ?? 0 }
+      : null
+
+  const comment: ThreadComment | null = c
+    ? {
+        author: subjectLogin(c),
+        url: c.html_url ?? null,
+        body: c.body ?? null,
+        bodyHtml: c.body_html ?? null,
+      }
+    : null
+
+  return {
+    repo,
+    kind: subject.kind,
+    number,
+    url: s?.html_url ?? `https://github.com/${repo}`,
+    title: subject.title,
+    state: normalizeState(s, subject.kind),
+    author: subjectLogin(s),
+    labels: s?.labels?.map((l) => l.name) ?? [],
+    size,
+    body: s?.body ?? null,
+    bodyHtml: s?.body_html ?? null,
+    comment,
+  }
+}
+
+export interface InboxOptions {
+  store: Store
+  github: GitHubClient
+  mode: WriteMode
+  skipRepos?: string[]
+  filtersPath?: string | null
+  undoMs?: number
+  simulatedMs?: number
+  waitMs?: number
+}
+
+export class Inbox {
+  readonly mode: WriteMode
+  #store: Store
+  #github: GitHubClient
+  #skipRepos: Set<string>
+  #filtersPath: string | null
+  #undoMs: number
+  #simulatedMs: number
+  #waitMs: number
+  #version = 0
+  #waiters = new Set<() => void>()
+  #syncing: Promise<void> | null = null
+  #syncTimer: ReturnType<typeof setTimeout> | undefined
+  #pollMs = 60_000
+  #lastAsked = 0
+  #error: string | null = null
+  #sendTimer: ReturnType<typeof setTimeout> | undefined
+  #sending = false
+  #closed = false
+  #boot = `${Date.now()}`
+  #me: Promise<{ login: string; teams: string[] }> | null = null
+  #timelines = new Map<string, Promise<TimelineEvent[]>>()
+  #checkedMerged = new Set<string>()
+  #backfilling: Promise<void> | null = null
+  #backfillTried = new Set<string>()
+
+  constructor(options: InboxOptions) {
+    this.mode = options.mode
+    this.#store = options.store
+    this.#github = options.github
+    this.#skipRepos = new Set((options.skipRepos ?? []).map((r) => r.toLowerCase()))
+    this.#filtersPath = options.filtersPath ?? null
+    this.#undoMs = options.undoMs ?? UNDO_MS
+    this.#simulatedMs = options.simulatedMs ?? SIMULATED_MS
+    this.#waitMs = options.waitMs ?? WAIT_MS
+    // Resume any pending sends recovered on startup unless holding writes.
+    if (this.mode !== "hold") this.#scheduleSends()
+  }
+
+  #changed() {
+    this.#version++
+    for (const wake of this.#waiters) wake()
+  }
+
+  #sendOptions(): SendOptions {
+    return { paused: this.mode === "hold", delayMs: this.#undoMs }
+  }
+
+  #loadFilters(): Promise<LoadedFilters> {
+    if (!this.#filtersPath) return Promise.resolve(NO_FILTERS)
+    return readFiltersFile(this.#filtersPath)
+  }
+
+  /** Return the current inbox view. When `since` matches the current version,
+   *  waits up to `waitMs` for the next state change before responding. */
+  async view(since: number | null = null): Promise<InboxView> {
+    if (this.#closed) throw new Error("Inbox is closed")
+    this.#lastAsked = Date.now()
+    if (!this.#syncing && !this.#syncTimer) this.sync()
+    if (since === this.#version) {
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer)
+          this.#waiters.delete(wake)
+          resolve()
+        }
+        const timer = setTimeout(wake, this.#waitMs)
+        this.#waiters.add(wake)
+      })
+    }
+    this.#lastAsked = Date.now()
+
+    const loaded = await this.#loadFilters()
+    const rows = this.#store.inboxRows()
+
+    if (loaded.rules.length) {
+      const me = await this.#who().catch(() => ({ login: "", teams: [] }))
+      const contexts = this.#store.inboxFilterData()
+      for (const r of rows) {
+        const ctx = contexts.get(r.id)
+        if (ctx?.events) {
+          const { cleared, items } = newItems(
+            ctx.events,
+            r,
+            ctx.clearedSince,
+            ctx.clearedActor,
+            me,
+          )
+          r.filteredBy = evaluateFilters(loaded.rules, {
+            repo: r.repo,
+            reason: r.reason,
+            title: r.title,
+            author: r.author,
+            body: ctx.body,
+            cleared,
+            items,
+          }).filteredBy
+        } else {
+          r.filteredBy = evaluateFilters(loaded.rules, {
+            repo: r.repo,
+            reason: r.reason,
+            title: r.title,
+            author: r.author,
+            body: ctx?.body ?? "",
+            cleared: ctx?.clearedSince !== null && ctx?.clearedSince !== undefined,
+            items: null,
+          }).filteredBy
+        }
+      }
+    }
+
+    if (!this.#syncing) this.#backfillTimelines()
+
+    return {
+      boot: this.#boot,
+      version: this.#version,
+      mode: this.mode,
+      rows,
+      syncing: this.#syncing !== null,
+      syncedAt: this.#store.meta("synced_at"),
+      error: this.#error,
+      filterError: loaded.error,
+    }
+  }
+
+  /** Fetch full thread content for the thread detail view in one call */
+  async thread(id: string): Promise<ThreadContent | null> {
+    if (this.#closed) throw new Error("Inbox is closed")
+    const t = this.#store.threadData(id)
+    if (!t) return null
+
+    const loaded = await this.#loadFilters()
+    let cleared = t.clearedSince !== null
+    let items: ThreadItem[] = []
+    let filteredBy = null
+
+    if (isIssueOrPr(t)) {
+      const [me, events] = await Promise.all([
+        this.#who().catch(() => ({ login: "", teams: [] })),
+        this.#events({
+          id: t.id,
+          repo: t.repo,
+          kind: t.kind,
+          number: t.number!,
+          updatedAt: t.newestUpdatedAt,
+        }),
+      ])
+      const computed = newItems(events, t, t.clearedSince, t.clearedActor, me)
+      cleared = computed.cleared
+      const evalResult = loaded.rules.length
+        ? evaluateFilters(loaded.rules, {
+            repo: t.repo,
+            reason: t.reason,
+            title: t.title,
+            author: t.author,
+            body: t.body ?? "",
+            cleared,
+            items: computed.items,
+          })
+        : { filteredBy: null, hiddenBy: computed.items.map(() => null) }
+      filteredBy = evalResult.filteredBy
+      const seen = this.#store.seenKeys(id)
+      const allItems = computed.items.map((e, i) =>
+        toThreadItem(e, seen.has(itemKey(e)), evalResult.hiddenBy[i] ?? null),
+      )
+      items = trimThreadItems(allItems, cleared)
+    } else if (loaded.rules.length) {
+      filteredBy = evaluateFilters(loaded.rules, {
+        repo: t.repo,
+        reason: t.reason,
+        title: t.title,
+        author: t.author,
+        body: t.body ?? "",
+        cleared,
+        items: null,
+      }).filteredBy
+    }
+
+    return {
+      id: t.id,
+      repo: t.repo,
+      kind: t.kind,
+      number: t.number,
+      title: t.title,
+      url: t.url,
+      reason: t.reason,
+      updatedAt: t.updatedAt,
+      state: t.state,
+      author: t.author,
+      labels: t.labels,
+      size: t.size,
+      inbox: t.inbox,
+      unsubscribed: t.unsubscribed,
+      filteredBy,
+      cleared,
+      body: t.body,
+      bodyHtml: t.bodyHtml,
+      comment: t.comment,
+      items,
+    }
+  }
+
+  /** Trigger a GitHub inbox sync if none is running. `force` bypasses If-Modified-Since. */
+  sync(force = false) {
+    if (this.#closed) return
+    if (force) this.#backfillTried.clear()
+    clearTimeout(this.#syncTimer)
+    this.#syncTimer = undefined
+    this.#syncing ??= this.#sync(force)
+      .catch((e: Error) => {
+        this.#error = e.message
+      })
+      .finally(() => {
+        this.#syncing = null
+        if (this.#closed) return
+        this.#changed()
+        if (Date.now() - this.#lastAsked < OPEN_MS) {
+          this.#syncTimer = setTimeout(() => this.sync(), this.#pollMs)
+        }
+      })
+    this.#changed()
+  }
+
+  async #sync(force: boolean) {
+    const db = this.#store
+    const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
+    const failed: Error[] = []
+    const fetchedIds = new Set<string>()
+    let login: string | null | undefined
+    const getLogin = () =>
+      login !== undefined
+        ? Promise.resolve(login)
+        : this.#who().then(
+            (me) => (login = me.login),
+            () => (login = null),
+          )
+
+    if (listing) {
+      this.#pollMs = listing.pollSeconds * 1000
+      const threads = this.#skipRepos.size
+        ? listing.threads.filter((n) => !this.#skipRepos.has(n.repo.toLowerCase()))
+        : listing.threads
+      const known = db.updatedAts()
+      const changed = threads.filter((n) => known.get(n.id) !== n.updatedAt)
+      const who = await getLogin()
+
+      await pool(changed, 8, async (n) => {
+        fetchedIds.add(n.id)
+        try {
+          const subject = await fetchThreadSubject(this.#github, n)
+          const { news, own, mergedOwn, events } = await this.#judge(
+            {
+              id: n.id,
+              repo: subject.repo,
+              kind: subject.kind,
+              number: subject.number,
+              author: subject.author,
+              updatedAt: n.updatedAt,
+            },
+            who,
+          )
+          const snapshot: SightingSnapshot = {
+            v: 1,
+            repo: subject.repo,
+            kind: subject.kind,
+            number: subject.number,
+            title: subject.title,
+            body: subject.body,
+            comment: subject.comment
+              ? { author: subject.comment.author, body: subject.comment.body }
+              : null,
+            state: subject.state,
+            author: subject.author,
+            labels: subject.labels,
+            size: subject.size,
+            reason: n.reason,
+            unsubscribed: db.isUnsubscribed(n.id),
+            items: toSnapshotItems(news ?? []),
+          }
+          if (!this.#closed) {
+            db.record(
+              n,
+              { ...subject, snapshot, own, mergedOwn, events },
+              this.#sendOptions(),
+            )
+          }
+        } catch (e) {
+          failed.push(e as Error)
+        }
+      })
+
+      if (this.#closed) return
+      db.setListedUrls(threads)
+      if (!failed.length) db.setMeta("last_modified", listing.lastModified)
+    }
+
+    // Check existing inbox PRs already in merged state that haven't been
+    // evaluated for the merged-by-user rule at their current updated_at.
+    const candidates = db
+      .inboxMergedPrs()
+      .filter(
+        (c) =>
+          !this.#skipRepos.has(c.repo.toLowerCase()) &&
+          !fetchedIds.has(c.id) &&
+          !this.#checkedMerged.has(`${c.id}@${c.updatedAt}`),
+      )
+    if (candidates.length) {
+      const who = await getLogin()
+      if (who && !this.#closed) {
+        const done: string[] = []
+        await pool(candidates, 4, async (c) => {
+          const events = await this.#events(c).catch(() => null)
+          if (!events) return
+          this.#checkedMerged.add(`${c.id}@${c.updatedAt}`)
+          if (mergedByOwn(events, c, who)) done.push(c.id)
+        })
+        if (!this.#closed && done.length) db.markMerged(done, this.#sendOptions())
+      }
+    }
+
+    if (this.#closed) return
+    db.setMeta("synced_at", new Date().toISOString())
+    this.#error = failed.length
+      ? `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]!.message}`
+      : null
+    this.#scheduleSends()
+    this.#backfillTimelines()
+  }
+
+  #who() {
+    return (this.#me ??= Promise.all([
+      this.#github.viewer(),
+      this.#github.myTeams().catch(() => []),
+    ])
+      .then(([login, teams]) => ({ login, teams }))
+      .catch((e: Error) => {
+        this.#me = null
+        throw e
+      }))
+  }
+
+  #backfillTimelines() {
+    if (this.#closed || this.#backfilling) return
+    const candidates = this.#store
+      .missingTimelines()
+      .filter(
+        (c) =>
+          !this.#skipRepos.has(c.repo.toLowerCase()) &&
+          !this.#backfillTried.has(`${c.id}@${c.updatedAt}`),
+      )
+    if (!candidates.length) return
+    for (const c of candidates) this.#backfillTried.add(`${c.id}@${c.updatedAt}`)
+    this.#backfilling = pool(candidates, 4, async (c) => {
+      if (this.#closed) return
+      const events = await this.#events(c).catch(() => null)
+      if (events && !this.#closed) this.#changed()
+    }).finally(() => {
+      this.#backfilling = null
+    })
+  }
+
+  #events(t: {
+    id: string
+    repo: string
+    kind: string
+    number: number
+    updatedAt: string
+  }): Promise<TimelineEvent[]> {
+    const key = `${t.id}@${t.updatedAt}`
+    let events = this.#timelines.get(key)
+    if (!events) {
+      const stored = this.#closed ? null : this.#store.timeline(t.id, t.updatedAt)
+      if (stored) {
+        events = Promise.resolve(stored)
+        this.#timelines.set(key, events)
+        return events
+      }
+      events = Promise.all([
+        this.#github.getTimeline(t.repo, t.number),
+        t.kind === "PullRequest"
+          ? this.#github.getReviewComments(t.repo, t.number)
+          : Promise.resolve([]),
+      ])
+        .then(([timeline, reviewComments]) => {
+          const all = [...timeline, ...reviewComments]
+          if (!this.#closed && this.#store.hasThread(t.id)) {
+            this.#store.saveTimeline(t.id, t.updatedAt, all)
+          }
+          return all
+        })
+        .catch((e: Error) => {
+          this.#timelines.delete(key)
+          throw e
+        })
+      this.#timelines.set(key, events)
+    }
+    return events
+  }
+
+  async #judge(
+    t: {
+      id: string
+      repo: string
+      kind: string
+      number: number | null
+      author: string | null
+      updatedAt: string
+    },
+    login: string | null,
+  ): Promise<{
+    news?: NewsItem[] | null
+    own: boolean | null
+    mergedOwn: boolean
+    events?: TimelineEvent[] | null
+  }> {
+    if (!isIssueOrPr(t)) return { own: null, mergedOwn: false }
+    const previous = this.#store.previousSeen(t.id, t.updatedAt)
+    try {
+      const [me, events] = await Promise.all([
+        this.#who(),
+        this.#events({
+          id: t.id,
+          repo: t.repo,
+          kind: t.kind,
+          number: t.number!,
+          updatedAt: t.updatedAt,
+        }),
+      ])
+      if (login) this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
+      return {
+        news: newsOf(events, previous, me),
+        own: onlyOwn(events, t, previous, me.login),
+        mergedOwn: mergedByOwn(events, t, me.login),
+        events,
+      }
+    } catch {
+      return { news: null, own: null, mergedOwn: false }
+    }
+  }
+
+  act(threadIds: string[], act: UserAct): number | null {
+    const batch = this.#store.act(threadIds, act, this.#sendOptions())
+    if (batch !== null) this.#didWrite()
+    return batch
+  }
+
+  undo(ids: number[] | null = null): string[] | null {
+    const threads = this.#store.undo(ids, this.#sendOptions())
+    if (threads) this.#didWrite()
+    return threads
+  }
+
+  markSeen(threadId: string, keys: string[]): boolean {
+    return this.#store.markSeen(threadId, keys)
+  }
+
+  recordOpen(threadId: string, what: OpenWhat, itemKey: string | null = null): boolean {
+    return this.#store.recordOpen(threadId, what, itemKey)
+  }
+
+  #didWrite() {
+    this.#changed()
+    this.#scheduleSends()
+  }
+
+  #scheduleSends() {
+    clearTimeout(this.#sendTimer)
+    if (this.#closed || this.mode === "hold") return
+    const at = this.#store.nextSendAt()
+    if (at === null) return
+    this.#sendTimer = setTimeout(() => void this.#sendDue(), Math.max(0, at - Date.now()))
+  }
+
+  async #executeCall(call: Call, threadId: string): Promise<void> {
+    if (this.mode === "simulate") {
+      if (this.#simulatedMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, this.#simulatedMs))
+      }
+      return
+    }
+    if (this.mode !== "live") return
+    if (call === "done") return this.#github.markDone(threadId)
+    if (call === "unsubscribe") return this.#github.unsubscribe(threadId)
+    return this.#github.subscribe(threadId)
+  }
+
+  async #sendDue() {
+    if (this.#sending || this.mode === "hold") return
+    this.#sending = true
+    try {
+      for (const e of this.#store.due()) {
+        if (!this.#store.claim(e)) continue
+        let error: string | null = null
+        try {
+          await this.#executeCall(e.call!, e.threadId)
+        } catch (err) {
+          error = (err as Error).message
+        }
+        if (this.#closed) return
+        this.#store.finish(e, error)
+        this.#changed()
+      }
+    } finally {
+      this.#sending = false
+      this.#scheduleSends()
+    }
+  }
+
+  /** Wait until no background sync or backfill is running */
+  async idle(): Promise<void> {
+    while (this.#syncing || this.#backfilling) {
+      await Promise.allSettled([this.#syncing, this.#backfilling])
+    }
+  }
+
+  close() {
+    if (this.#closed) return
+    this.#closed = true
+    clearTimeout(this.#syncTimer)
+    clearTimeout(this.#sendTimer)
+    for (const wake of this.#waiters) wake()
+    this.#store.close()
+  }
+}
