@@ -484,8 +484,23 @@ body {
 
 /* Thread view */
 .thread-head {
-  padding: 14px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  padding: 14px;
   border-bottom: 1px solid var(--border);
+}
+
+.thread-head.is-solo {
+  border-bottom: 0;
+}
+
+.thread-body {
+  margin-top: 10px;
+}
+
+.thread-body:empty,
+.timeline:empty {
+  display: none;
 }
 
 .thread-meta {
@@ -531,7 +546,7 @@ body {
 }
 
 .timeline-label {
-  margin: 14px 0 4px;
+  margin: 18px 0 4px;
   font-size: 12px;
   font-weight: 600;
   text-transform: uppercase;
@@ -681,19 +696,28 @@ body {
 }
 
 .event-chevron {
-  display: inline-block;
-  width: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
+  align-self: center;
   color: var(--muted);
-  font-size: 11px;
 }
 
 .event-chevron::before {
-  content: "▾";
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 0.12s ease;
 }
 
 .event-card.is-collapsed .event-chevron::before {
-  content: "▸";
+  transform: translateX(-2px) rotate(-45deg);
 }
 
 .event-card-head .event-who {
@@ -921,6 +945,33 @@ body {
   .timeline {
     padding-bottom: calc(76px + env(safe-area-inset-bottom));
   }
+  .thread-head:has(.body-more) {
+    padding-bottom: 6px;
+  }
+  .thread-head.is-solo {
+    padding-bottom: calc(76px + env(safe-area-inset-bottom));
+  }
+}
+
+@media (min-width: 700px) {
+  .thread-head:has(.body-more) .thread-actions {
+    margin-top: 8px;
+  }
+  .thread-head.is-solo .thread-meta {
+    order: 0;
+  }
+  .thread-head.is-solo .thread-title {
+    order: 1;
+  }
+  .thread-head.is-solo .thread-actions {
+    order: 2;
+  }
+  .thread-head.is-solo .thread-body {
+    order: 3;
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+  }
 }
 
 @media (max-width: 480px) {
@@ -941,7 +992,9 @@ body {
     padding: 10px 12px;
   }
   .thread-head {
-    padding: 12px;
+    padding-top: 12px;
+    padding-left: 12px;
+    padding-right: 12px;
   }
   .timeline {
     padding-left: 12px;
@@ -950,4 +1003,36 @@ body {
   .thread-title {
     font-size: 17px;
   }
+}
+
+/* The opening post, cut off at about an inch until asked for */
+.body-preview {
+  min-width: 0;
+}
+
+#inbox-app .body-preview.is-clamped .event-body {
+  max-height: 96px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, #000 58%, transparent);
+  -webkit-mask-image: linear-gradient(to bottom, #000 58%, transparent);
+}
+
+#inbox-app .body-more {
+  display: block;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 0 2px;
+  margin-top: 2px;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  touch-action: manipulation;
+}
+
+#inbox-app .body-more:hover {
+  color: var(--ink);
 }

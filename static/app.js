@@ -568,36 +568,47 @@ function startSeenObserver(threadId) {
   }
 }
 
-function renderThreadFallback(data) {
-  if (data.comment?.bodyHtml?.trim() || data.comment?.body?.trim()) {
-    const who = esc(data.comment.author || "someone")
-    const action = data.comment.url
-      ? `<a href="${esc(data.comment.url)}" target="_blank" rel="noreferrer" data-open-github="detail">commented</a>`
-      : "commented"
-    const bodyHtml = data.comment.bodyHtml?.trim()
-      ? data.comment.bodyHtml
-      : `<p>${esc(data.comment.body ?? "")}</p>`
-    return `<p class="timeline-label">Latest comment</p>
-      <article class="event-card">
-        <div class="event-card-head">
-          <span class="event-who">${who}</span>
-          <span>${action}</span>
-        </div>
-        <div class="event-body markdown-body">${bodyHtml}</div>
-      </article>`
+function renderLatestComment(comment) {
+  const who = esc(comment.author || "someone")
+  const action = comment.url
+    ? `<a href="${esc(comment.url)}" target="_blank" rel="noreferrer" data-open-github="detail">commented</a>`
+    : "commented"
+  const bodyHtml = comment.bodyHtml?.trim()
+    ? comment.bodyHtml
+    : `<p>${esc(comment.body ?? "")}</p>`
+  return `<p class="timeline-label">Latest comment</p>
+    <article class="event-card">
+      <div class="event-card-head">
+        <span class="event-who">${who}</span>
+        <span>${action}</span>
+      </div>
+      <div class="event-body markdown-body">${bodyHtml}</div>
+    </article>`
+}
+
+/** The thread's opening post, clamped when activity follows or full when it is
+ *  the only content on the page */
+function renderBodyPreview(data, { clamp = true } = {}) {
+  if (!data.bodyHtml?.trim() && !data.body?.trim()) return ""
+  const bodyHtml = data.bodyHtml?.trim() ? data.bodyHtml : `<p>${esc(data.body ?? "")}</p>`
+  if (!clamp) {
+    return `<div class="body-preview"><div class="event-body markdown-body">${bodyHtml}</div></div>`
   }
-  if (data.bodyHtml?.trim() || data.body?.trim()) {
-    const label = data.kind === "Release" ? "Release notes" : "Description"
-    const bodyHtml = data.bodyHtml?.trim()
-      ? data.bodyHtml
-      : `<p>${esc(data.body ?? "")}</p>`
-    return `<p class="timeline-label">${label}</p>
-      <article class="event-card">
-        ${data.author ? `<div class="event-card-head"><span class="event-who">${esc(data.author)}</span></div>` : ""}
-        <div class="event-body markdown-body">${bodyHtml}</div>
-      </article>`
+  return `<div class="body-preview is-clamped">
+      <div class="event-body markdown-body">${bodyHtml}</div>
+      <button type="button" class="body-more" data-action="toggle-body" aria-expanded="false">Show more</button>
+    </div>`
+}
+
+/** Drop the cut-off from a body that already fits */
+function fitBodyPreview(root) {
+  const card = root.querySelector(".body-preview.is-clamped")
+  const body = card?.querySelector(".event-body")
+  if (!card || !body) return
+  if (body.scrollHeight <= body.clientHeight + 4) {
+    card.classList.remove("is-clamped")
+    card.querySelector(".body-more")?.remove()
   }
-  return `<div class="status-box">No unseen activity.</div>`
 }
 
 async function fetchThread(id) {
@@ -608,11 +619,19 @@ async function fetchThread(id) {
   return res.json()
 }
 
-function renderThreadShell(root, headerHtml, thread, rule, canDone, bodyHtml) {
+function renderThreadShell(
+  root,
+  headerHtml,
+  thread,
+  rule,
+  canDone,
+  timelineHtml,
+  { openingHtml = "", solo = false } = {},
+) {
   const k = kindInfo(thread)
   const num = thread.number ? `#${thread.number}` : ""
   root.innerHTML = `${headerHtml}
-    <section class="thread-head">
+    <section class="thread-head${solo ? " is-solo" : ""}">
       <div class="thread-meta">
         <span class="thread-kind state-${k.color}">${iconSvg(k.icon, k.color, k.label)}${esc(k.label)}</span>
         <span>${esc(thread.repo)}${num ? ` ${esc(num)}` : ""}</span>
@@ -621,15 +640,14 @@ function renderThreadShell(root, headerHtml, thread, rule, canDone, bodyHtml) {
         ${rule ? `<span class="rule-badge">${esc(rule.name)}</span>` : ""}
       </div>
       <h1 class="thread-title">${esc(thread.title)}</h1>
+      <div class="thread-body" id="thread-body">${openingHtml}</div>
       <div class="thread-actions">
         ${canDone ? `<button type="button" class="btn btn-primary" data-action="done">Done</button>` : ""}
         ${canDone ? `<button type="button" class="btn" data-action="unsubscribe">Unsubscribe</button>` : ""}
         <a class="btn btn-external" href="${esc(thread.url)}" target="_blank" rel="noreferrer" data-open-github="thread">Open on GitHub ↗</a>
       </div>
     </section>
-    <section class="timeline" id="thread-timeline">
-      ${bodyHtml}
-    </section>`
+    <section class="timeline" id="thread-timeline">${timelineHtml}</section>`
 }
 
 function renderThread(force = false) {
@@ -715,10 +733,19 @@ async function loadThreadContent(id, row, headerHtml) {
   }
 
   document.title = `${data.title} · Inbox`
-  const itemsHtml =
-    Array.isArray(data.items) && data.items.length > 0
-      ? renderNewsItems(data.items)
-      : renderThreadFallback(data)
+  const hasItems = Array.isArray(data.items) && data.items.length > 0
+  const hasComment =
+    !hasItems && Boolean(data.comment?.bodyHtml?.trim() || data.comment?.body?.trim())
+  const hasBody = Boolean(data.bodyHtml?.trim() || data.body?.trim())
+  const solo = !hasItems && !hasComment && hasBody
+  const openingHtml = hasBody ? renderBodyPreview(data, { clamp: !solo }) : ""
+  const timelineHtml = hasItems
+    ? `<p class="timeline-label">New activity</p>` + renderNewsItems(data.items)
+    : hasComment
+      ? renderLatestComment(data.comment)
+      : solo
+        ? ""
+        : `<div class="status-box">No unseen activity.</div>`
 
   if (!row) {
     renderThreadShell(
@@ -727,14 +754,19 @@ async function loadThreadContent(id, row, headerHtml) {
       data,
       rowFilter(data),
       Boolean(data.inbox) && !gone.has(data.id),
-      itemsHtml,
+      timelineHtml,
+      { openingHtml, solo },
     )
   } else {
+    root.querySelector(".thread-head")?.classList.toggle("is-solo", solo)
+    const bodyEl = root.querySelector("#thread-body")
+    if (bodyEl) bodyEl.innerHTML = openingHtml
     const timeline = root.querySelector("#thread-timeline")
-    if (timeline) timeline.innerHTML = itemsHtml
+    if (timeline) timeline.innerHTML = timelineHtml
   }
 
-  if (Array.isArray(data.items) && data.items.length > 0) {
+  fitBodyPreview(root)
+  if (hasItems) {
     startSeenObserver(data.id)
   }
 }
@@ -1244,6 +1276,13 @@ app.addEventListener("click", (e) => {
     if (card) {
       const collapsed = card.classList.toggle("is-collapsed")
       btn.setAttribute("aria-expanded", String(!collapsed))
+    }
+  } else if (action === "toggle-body") {
+    const card = btn.closest(".body-preview")
+    if (card) {
+      const clamped = card.classList.toggle("is-clamped")
+      btn.setAttribute("aria-expanded", String(!clamped))
+      btn.textContent = clamped ? "Show more" : "Show less"
     }
   } else if (action === "back") goToList(true)
   else if (action === "done") actOnThread("done")
