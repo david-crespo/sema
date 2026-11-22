@@ -11,7 +11,14 @@ import {
 } from "node:http"
 import { join } from "node:path"
 import type { Inbox } from "./inbox.ts"
-import { isRecord, OPEN_WHATS, USER_ACTS, type OpenWhat, type UserAct } from "./types.ts"
+import {
+  isRecord,
+  OPEN_WHATS,
+  USER_ACTS,
+  type OpenWhat,
+  type ShownThread,
+  type UserAct,
+} from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
@@ -208,28 +215,28 @@ export function createServer(options: ServerOptions): Server {
         sendText(res, body.status, body.message)
         return
       }
-      const { act, thread, threads } = body.value
+      // Each thread comes with the sighting (updatedAt) the page showed for it
+      const { act, threads } = body.value
       if (typeof act !== "string" || !(USER_ACTS as readonly string[]).includes(act)) {
         sendText(res, 400, `act must be one of ${USER_ACTS.join(", ")}`)
         return
       }
-      const ids: string[] = []
-      if (typeof thread === "string" && thread.trim()) ids.push(thread.trim())
-      if (Array.isArray(threads)) {
-        for (const item of threads) {
-          if (typeof item !== "string" || !item.trim()) {
-            sendText(res, 400, "threads must be an array of non-empty strings")
-            return
-          }
-          ids.push(item.trim())
+      const shown: ShownThread[] = []
+      for (const item of Array.isArray(threads) ? threads : []) {
+        const { id, updatedAt } = isRecord(item) ? item : {}
+        if (typeof id !== "string" || !id.trim() || typeof updatedAt !== "string") {
+          sendText(res, 400, "threads must be an array of { id, updatedAt }")
+          return
         }
+        shown.push({ id: id.trim(), updatedAt })
       }
-      if (!ids.length) {
-        sendText(res, 400, "Missing thread or threads")
+      if (!shown.length) {
+        sendText(res, 400, "Missing threads")
         return
       }
-      const batch = inbox.act(ids, act as UserAct)
-      sendJson(res, 200, { ok: true, batch })
+      const { batch, stale } = inbox.act(shown, act as UserAct)
+      if (stale.length) sendJson(res, 409, { ok: false, stale })
+      else sendJson(res, 200, { ok: true, batch })
       return
     }
 

@@ -18,6 +18,9 @@ const COMMENT_URL = "https://api.github.com/repos/o/r/issues/comments/99"
 const T0 = "2026-11-20T10:00:00.000Z"
 const T1 = "2026-11-20T11:00:00.000Z"
 
+/** Threads as the page shows them at their first sighting */
+const shown = (...ids: string[]) => ids.map((id) => ({ id, updatedAt: T0 }))
+
 const makeNotification = (
   id: string,
   updatedAt = T0,
@@ -199,7 +202,7 @@ describe("Inbox", () => {
     })
     await sim.view()
     await sim.idle()
-    sim.act(["1"], "unsubscribe")
+    sim.act(shown("1"), "unsubscribe")
     await expect
       .poll(() => simStore.journalFor("1").every((e) => e.github === "simulated"))
       .toBe(true)
@@ -211,7 +214,7 @@ describe("Inbox", () => {
     })
     await live.view()
     await live.idle()
-    live.act(["1"], "unsubscribe")
+    live.act(shown("1"), "unsubscribe")
     await expect
       .poll(() => liveStore.journalFor("1").every((e) => e.github === "sent"))
       .toBe(true)
@@ -360,7 +363,7 @@ describe("Inbox", () => {
     const { inbox: first } = makeInbox(client, { dbPath, undoMs: 60_000 })
     await first.view()
     await first.idle()
-    first.act(ids, "done")
+    first.act(shown(...ids), "done")
     await first.close()
     const raw = new DatabaseSync(dbPath)
     raw.exec(`UPDATE journal SET send_at = 0, origin = 'live';
@@ -388,13 +391,13 @@ describe("Inbox", () => {
     const { inbox: sim, store: simStore } = makeInbox(client, { dbPath, undoMs: 0 })
     await sim.view()
     await sim.idle()
-    const completed = sim.act(["1"], "unsubscribe")!
+    const { batch: completed } = sim.act(shown("1"), "unsubscribe")
     await expect
       .poll(() => simStore.journalFor("1").map((e) => e.github))
       .toEqual(["simulated", "simulated"])
     await sim.close()
     const { inbox: sim2 } = makeInbox(client, { dbPath, undoMs: 60_000 })
-    sim2.act(["2"], "unsubscribe")
+    sim2.act(shown("2"), "unsubscribe")
     await sim2.close()
     new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
 
@@ -421,7 +424,7 @@ describe("Inbox", () => {
     ])
 
     // A live action is sent
-    live.act(["2"], "done")
+    live.act(shown("2"), "done")
     await expect.poll(() => state.writes).toEqual(["done 2"])
   })
 
@@ -434,7 +437,7 @@ describe("Inbox", () => {
     await first.idle()
     await first.close()
     const { inbox: live } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
-    live.act(["1"], "done")
+    live.act(shown("1"), "done")
     await live.close()
     new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
 
@@ -457,8 +460,8 @@ describe("Inbox", () => {
     const { inbox: first } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
     await first.view()
     await first.idle()
-    first.act(["1"], "done")
-    first.act(["2"], "unsubscribe")
+    first.act(shown("1"), "done")
+    first.act(shown("2"), "unsubscribe")
     await first.close()
     // The process died after claiming both threads' first calls
     const raw = new DatabaseSync(dbPath)
@@ -482,6 +485,79 @@ describe("Inbox", () => {
     await expect.poll(() => state.writes).toEqual(["subscribe 2"])
   })
 
+  test("an action on a sighting older than the stored one does nothing", async () => {
+    const { state, client } = makeFakeGitHub()
+    const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 0 })
+    await inbox.view()
+    await inbox.idle()
+    // The page shows thread 1 at T0, then a sync stores T1
+    state.inbox = [makeNotification("1", T1), makeNotification("2")]
+    inbox.sync()
+    await inbox.idle()
+
+    expect(inbox.act(shown("1", "2"), "done")).toEqual({ batch: null, stale: ["1"] })
+    expect(store.journalFor("1")).toEqual([])
+    expect(store.journalFor("2")).toEqual([])
+    inbox.act([{ id: "1", updatedAt: T1 }], "done")
+    await expect.poll(() => state.writes).toEqual(["done 1"])
+  })
+
+  test("before sending, the sender syncs and drops a done that newer activity made stale", async () => {
+    const { state, client } = makeFakeGitHub()
+    const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 30 })
+    await inbox.view()
+    await inbox.idle()
+    inbox.act(shown("1"), "done")
+    // GitHub has a newer sighting that sema has not synced yet
+    state.inbox = [makeNotification("1", T1), makeNotification("2")]
+    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("stale")
+    expect(state.writes).toEqual([])
+    expect((await inbox.view()).rows.map((r) => [r.id, r.updatedAt])).toContainEqual([
+      "1",
+      T1,
+    ])
+  })
+
+  test("a sync error before sending defers the send", async () => {
+    const { state, client } = makeFakeGitHub()
+    let failListing = false
+    const github: GitHubClient = {
+      ...client,
+      async listInbox(since) {
+        if (failListing) throw new Error("GitHub 502 listing notifications")
+        return client.listInbox(since)
+      },
+    }
+    const { inbox, store } = makeInbox(github, { mode: "live", undoMs: 10 })
+    await inbox.view()
+    await inbox.idle()
+    failListing = true
+    const before = Date.now()
+    inbox.act(shown("1"), "done")
+    await new Promise((r) => setTimeout(r, 60))
+    expect(state.writes).toEqual([])
+    const [entry] = store.journalFor("1")
+    expect(entry?.github).toBe("waiting")
+    expect(entry!.sendAt! - before).toBeGreaterThan(30_000)
+  })
+
+  test("writes queued for a repo later added to skipRepos are not sent", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const { state, client } = makeFakeGitHub()
+    const { inbox: first } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
+    await first.view()
+    await first.idle()
+    first.act(shown("1"), "done")
+    await first.close()
+    new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
+
+    const { store } = makeInbox(client, { dbPath, mode: "live", skipRepos: ["O/R"] })
+    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("failed")
+    expect(store.journalFor("1")[0]?.error).toBe("Not sent: o/r is in skipRepos")
+    expect(state.writes).toEqual([])
+  })
+
   test("close waits for an in-flight write and records its outcome", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
     const dbPath = join(tmp, "sema.db")
@@ -498,7 +574,7 @@ describe("Inbox", () => {
     const { inbox } = makeInbox(github, { dbPath, mode: "live", undoMs: 0 })
     await inbox.view()
     await inbox.idle()
-    inbox.act(["1"], "done")
+    inbox.act(shown("1"), "done")
     await expect.poll(() => state.writes).toEqual(["done 1"])
 
     let closed = false

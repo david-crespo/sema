@@ -61,6 +61,10 @@ const makeSighting = (
 
 const LIVE = { delayMs: 0, origin: "live" } as const
 
+/** Threads as the page shows them at their first sighting */
+const shown = (...ids: string[]) =>
+  ids.map((id) => ({ id, updatedAt: "2026-11-20T10:00:00.000Z" }))
+
 describe("Store", () => {
   let tmp: string | null = null
   const openStores: Store[] = []
@@ -96,7 +100,7 @@ describe("Store", () => {
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
 
     // Unsubscribe marks both unsubscribed and done as one batch
-    const batch = store.act(["1"], "unsubscribe", {
+    const { batch } = store.act(shown("1"), "unsubscribe", {
       delayMs: 5000,
       origin: "live",
     } as const)
@@ -118,7 +122,7 @@ describe("Store", () => {
     ])
 
     // Unsubscribe again, simulate send completing, then undo -> queues subscribe
-    store.act(["1"], "unsubscribe", LIVE)
+    store.act(shown("1"), "unsubscribe", LIVE)
     for (const e of store.due("live")) {
       expect(store.claim(e)).toBe(true)
       store.finish(e, "sent")
@@ -143,7 +147,7 @@ describe("Store", () => {
       },
     })
     store.record(rel, makeSighting(rel, { kind: "Release", number: null }), LIVE)
-    store.act(["rel-1"], "unsubscribe", LIVE)
+    store.act(shown("rel-1"), "unsubscribe", LIVE)
     expect(store.journalFor("rel-1").map((e) => [e.what, e.call, e.github])).toEqual([
       ["unsubscribe", null, "none"],
       ["done", "done", "waiting"],
@@ -179,7 +183,7 @@ describe("Store", () => {
     // 3. Unsubscribed thread ignores later non-addressed activity, resurfaces on mention
     const u1 = makeNotification({ id: "u-1", updatedAt: "2026-11-20T10:00:00.000Z" })
     store.record(u1, makeSighting(u1), LIVE)
-    store.act(["u-1"], "unsubscribe", LIVE)
+    store.act(shown("u-1"), "unsubscribe", LIVE)
     const u2 = makeNotification({
       id: "u-1",
       reason: "subscribed",
@@ -203,7 +207,7 @@ describe("Store", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T10:00:00.000Z" })
     store.record(n1, makeSighting(n1), LIVE)
-    store.act(["s-1"], "done", LIVE)
+    store.act(shown("s-1"), "done", LIVE)
     const [entry] = store.due("live")
     expect(entry).toBeDefined()
 
@@ -223,8 +227,8 @@ describe("Store", () => {
       const n = makeNotification({ id })
       s1.record(n, makeSighting(n), LIVE)
     }
-    s1.act(["r-1", "r-2"], "done", LIVE)
-    s1.act(["r-3"], "done", { delayMs: 0, origin: "simulate" })
+    s1.act(shown("r-1", "r-2"), "done", LIVE)
+    s1.act(shown("r-3"), "done", { delayMs: 0, origin: "simulate" })
     for (const e of [...s1.due("live"), ...s1.due("simulate")])
       expect(s1.claim(e)).toBe(true)
     // r-2 is undone while its request is in flight
@@ -290,8 +294,8 @@ describe("Store", () => {
       const n = makeNotification({ id })
       s1.record(n, makeSighting(n), LIVE)
     }
-    s1.act(["1"], "unsubscribe", LIVE)
-    s1.act(["2", "3"], "done", LIVE)
+    s1.act(shown("1"), "unsubscribe", LIVE)
+    s1.act(shown("2", "3"), "done", LIVE)
     s1.close()
     // Rewrite the file into its schema 1 shape: no origin column, simulated
     // completions recorded as sent, and a held entry.

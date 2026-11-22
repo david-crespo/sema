@@ -30,6 +30,8 @@ By default, `sema` binds to `127.0.0.1:7440`, stores state in `~/.local/state/se
 
 Each journal entry records the mode it was created in. A process only delivers entries from its own mode, so switching to `live` never sends a write queued or simulated in `simulate`.
 
+A `live` process syncs with GitHub before each round of sends. A `done` for a thread with activity newer than the user saw is dropped, and a failed sync postpones the sends until the next poll. Writes for a repo in `skipRepos` are never sent, including ones queued before the repo was added.
+
 ### GitHub token
 
 - `SEMA_GITHUB_TOKEN`: token for GitHub API requests. Falls back to `gh auth token` when unset.

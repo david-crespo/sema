@@ -20,6 +20,7 @@ import {
   type NotificationReason,
   type OpenWhat,
   type Origin,
+  type ShownThread,
   type SightingSnapshot,
   type ThreadComment,
   type ThreadKind,
@@ -877,15 +878,31 @@ export class Store {
   }
 
   /** Record a user action (`done` or `unsubscribe`, which also marks `done`)
-   *  on one or more threads as a single undoable batch. */
-  act(threadIds: string[], act: UserAct, options: SendOptions): number | null {
+   *  on one or more threads as a single undoable batch. When a thread's
+   *  current sighting is not the one the user was shown, records nothing and
+   *  returns those threads as stale. */
+  act(
+    shown: ShownThread[],
+    act: UserAct,
+    options: SendOptions,
+  ): { batch: number | null; stale: string[] } {
     return this.#tx(() => {
-      const entries = threadIds.flatMap((threadId) => {
-        if (!this.hasThread(threadId)) return []
-        const acts: Act[] = act === "unsubscribe" ? ["unsubscribe", "done"] : ["done"]
-        return acts.map((what) => ({ threadId, what }))
-      })
-      return entries.length ? this.#append("user", entries, options) : null
+      const current = this.#db.prepare("SELECT updated_at FROM threads WHERE id = ?")
+      const ids: string[] = []
+      const stale: string[] = []
+      for (const { id, updatedAt } of shown) {
+        const row = current.get(id)
+        if (!row) continue
+        if (row.updated_at === (canonicalIso(updatedAt) ?? updatedAt)) ids.push(id)
+        else stale.push(id)
+      }
+      if (stale.length) return { batch: null, stale }
+      const acts: Act[] = act === "unsubscribe" ? ["unsubscribe", "done"] : ["done"]
+      const entries = ids.flatMap((threadId) => acts.map((what) => ({ threadId, what })))
+      return {
+        batch: entries.length ? this.#append("user", entries, options) : null,
+        stale,
+      }
     })
   }
 
@@ -967,6 +984,15 @@ export class Store {
       )
       .get(origin)!
     return at === null ? null : Number(at)
+  }
+
+  /** Delay waiting entries created with `origin` until at least `until` (ms) */
+  postpone(origin: Origin, until: number) {
+    this.#db
+      .prepare(
+        "UPDATE journal SET send_at = max(send_at, ?) WHERE github = 'waiting' AND origin = ?",
+      )
+      .run(until, origin)
   }
 
   /** Transition a waiting entry to `sending`. A `done` whose thread has since

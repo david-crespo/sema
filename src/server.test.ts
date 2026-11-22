@@ -237,12 +237,20 @@ describe("HTTP server", () => {
       ).status,
     ).toBe(200)
 
+    // An act on a sighting other than the current one is refused
+    const act = (updatedAt: string) =>
+      fetch(`${base}/api/act`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ threads: [{ id: "t1", updatedAt }], act: "done" }),
+      })
+    const staleRes = await act("2026-11-19T10:00:00.000Z")
+    expect(staleRes.status).toBe(409)
+    expect(await staleRes.json()).toEqual({ ok: false, stale: ["t1"] })
+    expect(store.journalFor("t1")).toEqual([])
+
     // Act (done) and undo
-    const actRes = await fetch(`${base}/api/act`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ thread: "t1", act: "done" }),
-    })
+    const actRes = await act(T0)
     expect(actRes.status).toBe(200)
     expect(
       ((await (await fetch(`${base}/api/inbox`)).json()) as { rows: unknown[] }).rows,

@@ -37,6 +37,12 @@ export type Actor = "user" | "own" | "merged" | "rule"
 export const USER_ACTS = ["done", "unsubscribe"] as const
 export type UserAct = (typeof USER_ACTS)[number]
 
+/** A thread the user acted on, with the sighting the page showed for it */
+export interface ShownThread {
+  id: string
+  updatedAt: string
+}
+
 /** Journal action kinds */
 export type Act = UserAct | "undo"
 

@@ -18,6 +18,7 @@ import {
   type JournalEntry,
   type NewsItem,
   type OpenWhat,
+  type ShownThread,
   type SightingSnapshot,
   type ThreadComment,
   type ThreadContent,
@@ -197,7 +198,7 @@ export class Inbox {
   #waitMs: number
   #version = 0
   #waiters = new Set<() => void>()
-  #syncing: Promise<void> | null = null
+  #syncing: Promise<boolean> | null = null
   #syncTimer: ReturnType<typeof setTimeout> | undefined
   #pollMs = 60_000
   #lastAsked = 0
@@ -388,15 +389,17 @@ export class Inbox {
     }
   }
 
-  /** Trigger a GitHub inbox sync if none is running. `force` bypasses If-Modified-Since. */
-  sync(force = false) {
-    if (this.#closed) return
+  /** Trigger a GitHub inbox sync if none is running. `force` bypasses
+   *  If-Modified-Since. Resolves to whether the sync fetched everything. */
+  sync(force = false): Promise<boolean> {
+    if (this.#closed) return Promise.resolve(false)
     if (force) this.#backfillTried.clear()
     clearTimeout(this.#syncTimer)
     this.#syncTimer = undefined
     this.#syncing ??= this.#sync(force)
       .catch((e: Error) => {
         this.#error = e.message
+        return false
       })
       .finally(() => {
         this.#syncing = null
@@ -407,9 +410,10 @@ export class Inbox {
         }
       })
     this.#changed()
+    return this.#syncing
   }
 
-  async #sync(force: boolean) {
+  async #sync(force: boolean): Promise<boolean> {
     const db = this.#store
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: Error[] = []
@@ -477,7 +481,7 @@ export class Inbox {
         }
       })
 
-      if (this.#closed) return
+      if (this.#closed) return false
       db.setListedUrls(threads)
       if (!failed.length) db.setMeta("last_modified", listing.lastModified)
     }
@@ -506,13 +510,14 @@ export class Inbox {
       }
     }
 
-    if (this.#closed) return
+    if (this.#closed) return false
     db.setMeta("synced_at", new Date().toISOString())
     this.#error = failed.length
       ? `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]!.message}`
       : null
     this.#scheduleSends()
     this.#backfillTimelines()
+    return !failed.length
   }
 
   #who() {
@@ -626,11 +631,11 @@ export class Inbox {
     }
   }
 
-  act(threadIds: string[], act: UserAct): number | null {
+  act(shown: ShownThread[], act: UserAct) {
     if (this.#closed) throw new Error("Inbox is closed")
-    const batch = this.#store.act(threadIds, act, this.#sendOptions())
-    if (batch !== null) this.#didWrite()
-    return batch
+    const result = this.#store.act(shown, act, this.#sendOptions())
+    if (result.batch !== null) this.#didWrite()
+    return result
   }
 
   undo(ids: number[] | null = null): string[] | null {
@@ -672,6 +677,9 @@ export class Inbox {
   /** Send a claimed entry, or simulate it in simulate mode */
   async #deliver(e: JournalEntry): Promise<"sent" | "simulated"> {
     if (e.origin !== this.mode) throw new Error(`Entry ${e.id} is from ${e.origin} mode`)
+    const repo = this.#store.threadData(e.threadId)?.repo.toLowerCase()
+    if (!repo || this.#skipRepos.has(repo))
+      throw new Error(`Not sent: ${repo} is in skipRepos`)
     if (this.mode === "live") {
       await this.#github.write(e.call!, e.threadId)
       return "sent"
@@ -683,6 +691,15 @@ export class Inbox {
   }
 
   async #sendDue() {
+    // A live send first syncs, so that claim() can see newer activity on
+    // GitHub. When the sync fails, sends wait for the next poll.
+    if (this.mode === "live" && this.#store.due("live").length) {
+      await this.#syncing
+      if (!(await this.sync())) {
+        this.#store.postpone("live", Date.now() + this.#pollMs)
+        return
+      }
+    }
     for (const e of this.#store.due(this.mode)) {
       if (this.#closed) return
       if (!this.#store.claim(e)) continue

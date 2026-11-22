@@ -54,6 +54,7 @@ let loggedOpenThreadId = null
 let threadLoadSeq = 0
 let writes = Promise.resolve()
 let seenTracker = null
+let shownThread = null // { id, updatedAt } of the thread content on screen
 
 let swipe = null
 const animatingOut = new Set()
@@ -677,6 +678,7 @@ function renderThread(force = false) {
   if (!force && renderedThreadKey === key) return
   stopSeenObserver({ flush: true })
   renderedThreadKey = key
+  shownThread = null
 
   if (row) {
     if (loggedOpenThreadId !== row.id) {
@@ -727,6 +729,7 @@ async function loadThreadContent(id, row, headerHtml) {
     recordOpen(data.id, "thread")
   }
 
+  shownThread = { id: data.id, updatedAt: data.updatedAt }
   document.title = `${data.title} · Inbox`
   const hasItems = Array.isArray(data.items) && data.items.length > 0
   const hasComment =
@@ -778,7 +781,10 @@ function post(path, body) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
     })
-    if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`)
+    if (!r.ok) {
+      const message = (await r.text()) || `HTTP ${r.status}`
+      throw Object.assign(new Error(message), { status: r.status })
+    }
     return r
   })
   writes = res.catch(() => {})
@@ -817,6 +823,8 @@ const ACT_LABELS = {
 
 async function commitAction(id, act, { fromThread = false } = {}) {
   const row = findRow(id)
+  const updatedAt =
+    fromThread && shownThread?.id === id ? shownThread.updatedAt : row?.updatedAt
   const { past, verb } = ACT_LABELS[act]
   gone.add(id)
   if (fromThread) {
@@ -831,11 +839,21 @@ async function commitAction(id, act, { fromThread = false } = {}) {
   }
   showUndoBar(row ? `${past}: ${row.title}` : past, { canUndo: true, ms: UNDO_BAR_MS })
   try {
-    await post("/act", { thread: id, act })
+    await post("/act", { threads: [{ id, updatedAt }], act })
   } catch (e) {
     gone.delete(id)
-    showUndoBar(`Couldn't ${verb}: ${e.message}`, { canUndo: false, ms: 5000 })
-    draw()
+    if (e.status !== 409) {
+      showUndoBar(`Couldn't ${verb}: ${e.message}`, { canUndo: false, ms: 5000 })
+      draw()
+      return
+    }
+    // The thread changed since it was shown: show it again instead of acting
+    await load().catch(() => {})
+    if (fromThread) {
+      history.replaceState(null, "", `#thread/${encodeURIComponent(id)}`)
+      onRouteChange()
+    } else draw()
+    showUndoBar(`New activity, not changed: ${row?.title ?? "thread"}`, { ms: 5000 })
   }
 }
 
