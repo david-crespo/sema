@@ -1,31 +1,28 @@
 import { describe, expect, test } from "vitest"
-import { createGitHubClient, resolveTokens, type RateLimited } from "./github.ts"
+import { createGitHubClient, resolveToken, type RateLimited } from "./github.ts"
 
 describe("github client", () => {
-  test("routes /notifications* calls to notificationsToken and content calls to primary token", async () => {
+  test("sends the token with every request", async () => {
     const seen: { url: string; auth: string | null; method: string }[] = []
-    const client = createGitHubClient(
-      { token: "primary-tok", notificationsToken: "notif-tok" },
-      async (input, init) => {
-        const url = String(input)
-        const headers = new Headers(init?.headers)
-        seen.push({
-          url,
-          auth: headers.get("authorization"),
-          method: init?.method ?? "GET",
+    const client = createGitHubClient("tok", async (input, init) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      seen.push({
+        url,
+        auth: headers.get("authorization"),
+        method: init?.method ?? "GET",
+      })
+      if (url.includes("/notifications?all=true")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "last-modified": "Mon, 01 Jan 2026 00:00:00 GMT" },
         })
-        if (url.includes("/notifications?all=true")) {
-          return new Response(JSON.stringify([]), {
-            status: 200,
-            headers: { "last-modified": "Mon, 01 Jan 2026 00:00:00 GMT" },
-          })
-        }
-        if (url.endsWith("/user")) {
-          return new Response(JSON.stringify({ login: "alice" }), { status: 200 })
-        }
-        return new Response(null, { status: 204 })
-      },
-    )
+      }
+      if (url.endsWith("/user")) {
+        return new Response(JSON.stringify({ login: "alice" }), { status: 200 })
+      }
+      return new Response(null, { status: 204 })
+    })
 
     await client.listInbox(null)
     await client.viewer()
@@ -34,72 +31,69 @@ describe("github client", () => {
     await client.subscribe("42")
 
     expect(seen.map((s) => [s.method, new URL(s.url).pathname, s.auth])).toEqual([
-      ["GET", "/notifications", "Bearer notif-tok"],
-      ["GET", "/user", "Bearer primary-tok"],
-      ["DELETE", "/notifications/threads/42", "Bearer notif-tok"],
-      ["PUT", "/notifications/threads/42/subscription", "Bearer notif-tok"],
-      ["PUT", "/notifications/threads/42/subscription", "Bearer notif-tok"],
+      ["GET", "/notifications", "Bearer tok"],
+      ["GET", "/user", "Bearer tok"],
+      ["DELETE", "/notifications/threads/42", "Bearer tok"],
+      ["PUT", "/notifications/threads/42/subscription", "Bearer tok"],
+      ["PUT", "/notifications/threads/42/subscription", "Bearer tok"],
     ])
   })
 
   test("handles 304 Not Modified and pagination on listInbox", async () => {
     let calls = 0
-    const client = createGitHubClient(
-      { token: "tok", notificationsToken: null },
-      async (input, init) => {
-        calls++
-        const url = String(input)
-        const headers = new Headers(init?.headers)
-        if (headers.get("if-modified-since") === "same") {
-          return new Response(null, { status: 304 })
-        }
-        if (url.includes("page=2")) {
-          return new Response(
-            JSON.stringify([
-              {
-                id: "2",
-                reason: "subscribed",
-                unread: true,
-                updated_at: "2026-11-20T10:00:00Z",
-                repository: { full_name: "o/r" },
-                subject: {
-                  title: "Two",
-                  type: "Issue",
-                  url: null,
-                  latest_comment_url: null,
-                },
-              },
-            ]),
-            { status: 200 },
-          )
-        }
+    const client = createGitHubClient("tok", async (input, init) => {
+      calls++
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      if (headers.get("if-modified-since") === "same") {
+        return new Response(null, { status: 304 })
+      }
+      if (url.includes("page=2")) {
         return new Response(
           JSON.stringify([
             {
-              id: "1",
-              reason: "mention",
+              id: "2",
+              reason: "subscribed",
               unread: true,
-              updated_at: "2026-11-20T11:00:00+01:00",
+              updated_at: "2026-11-20T10:00:00Z",
               repository: { full_name: "o/r" },
               subject: {
-                title: "One",
-                type: "PullRequest",
+                title: "Two",
+                type: "Issue",
                 url: null,
                 latest_comment_url: null,
               },
             },
           ]),
+          { status: 200 },
+        )
+      }
+      return new Response(
+        JSON.stringify([
           {
-            status: 200,
-            headers: {
-              "last-modified": "same",
-              "x-poll-interval": "30",
-              link: '<https://api.github.com/notifications?page=2>; rel="next"',
+            id: "1",
+            reason: "mention",
+            unread: true,
+            updated_at: "2026-11-20T11:00:00+01:00",
+            repository: { full_name: "o/r" },
+            subject: {
+              title: "One",
+              type: "PullRequest",
+              url: null,
+              latest_comment_url: null,
             },
           },
-        )
-      },
-    )
+        ]),
+        {
+          status: 200,
+          headers: {
+            "last-modified": "same",
+            "x-poll-interval": "30",
+            link: '<https://api.github.com/notifications?page=2>; rel="next"',
+          },
+        },
+      )
+    })
 
     const listing = await client.listInbox(null)
     expect(listing?.threads.map((t) => [t.id, t.updatedAt])).toEqual([
@@ -117,7 +111,7 @@ describe("github client", () => {
   test("attaches rateLimit metadata on 429 and never leaks token in errors", async () => {
     const secret = "ghp_super_secret_token_value"
     const client = createGitHubClient(
-      { token: secret, notificationsToken: null },
+      secret,
       async () =>
         new Response("rate limit exceeded", {
           status: 429,
@@ -138,7 +132,7 @@ describe("github client", () => {
 
   test("normalizes timeline timestamps, requested_team, and rename payloads", async () => {
     const client = createGitHubClient(
-      { token: "tok", notificationsToken: null },
+      "tok",
       async () =>
         new Response(
           JSON.stringify([
@@ -185,11 +179,7 @@ describe("github client", () => {
     ])
   })
 
-  test("resolveTokens reads env vars without invoking gh", async () => {
-    const tokens = await resolveTokens({
-      SEMA_GITHUB_TOKEN: "tok-main",
-      SEMA_GITHUB_NOTIFICATIONS_TOKEN: "tok-notif",
-    })
-    expect(tokens).toEqual({ token: "tok-main", notificationsToken: "tok-notif" })
+  test("resolveToken reads SEMA_GITHUB_TOKEN without invoking gh", async () => {
+    expect(await resolveToken({ SEMA_GITHUB_TOKEN: " tok-main " })).toBe("tok-main")
   })
 })

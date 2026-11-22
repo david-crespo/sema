@@ -1,11 +1,11 @@
 // Process entry point for sema.
-// Loads config and GitHub tokens, opens the local SQLite store, starts the
+// Loads config and the GitHub token, opens the local SQLite store, starts the
 // HTTP server bound to 127.0.0.1, and logs the active write mode on startup.
 
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { loadConfig } from "./config.ts"
-import { createGitHubClient, resolveTokens } from "./github.ts"
+import { createGitHubClient, resolveToken } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { createServer } from "./server.ts"
 import { Store } from "./store.ts"
@@ -14,10 +14,10 @@ const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 
 async function main() {
   const config = loadConfig()
-  const tokens = await resolveTokens()
+  const token = await resolveToken()
   const dbPath = join(config.stateDir, "sema.db")
   const store = new Store(dbPath)
-  const github = createGitHubClient(tokens)
+  const github = createGitHubClient(token)
   const inbox = new Inbox({
     store,
     github,

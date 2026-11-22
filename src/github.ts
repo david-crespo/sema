@@ -1,8 +1,7 @@
 // GitHub REST API client and token resolution.
 //
-// Notifications endpoints (/notifications*) can use a separate token
-// (SEMA_GITHUB_NOTIFICATIONS_TOKEN) when set; all other endpoints use
-// SEMA_GITHUB_TOKEN, falling back to `gh auth token`. Tokens are never logged.
+// The token comes from SEMA_GITHUB_TOKEN, falling back to `gh auth token`.
+// Tokens are never logged.
 
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
@@ -16,11 +15,6 @@ import {
 
 const execFileAsync = promisify(execFile)
 const API = "https://api.github.com"
-
-export interface GitHubTokens {
-  token: string
-  notificationsToken: string | null
-}
 
 /** Raw GitHub subject fields used for issues, PRs, comments, and releases */
 export interface Subject {
@@ -140,11 +134,8 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
   }
 }
 
-/** Resolve GitHub tokens from environment variables or `gh auth token` */
-export async function resolveTokens(
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<GitHubTokens> {
-  const notificationsToken = env.SEMA_GITHUB_NOTIFICATIONS_TOKEN?.trim() || null
+/** Resolve the GitHub token from SEMA_GITHUB_TOKEN or `gh auth token` */
+export async function resolveToken(env: NodeJS.ProcessEnv = process.env): Promise<string> {
   let token = env.SEMA_GITHUB_TOKEN?.trim() || ""
   if (!token) {
     try {
@@ -152,41 +143,24 @@ export async function resolveTokens(
         encoding: "utf8",
       })
       token = stdout.trim()
-    } catch {
-      throw new Error(
-        "No GitHub token found: set SEMA_GITHUB_TOKEN or sign in with `gh auth login`",
-      )
-    }
+    } catch {}
   }
   if (!token) {
     throw new Error(
       "No GitHub token found: set SEMA_GITHUB_TOKEN or sign in with `gh auth login`",
     )
   }
-  return { token, notificationsToken }
+  return token
 }
 
-function isNotificationsUrl(url: string): boolean {
-  try {
-    const { pathname } = new URL(url)
-    return pathname === "/notifications" || pathname.startsWith("/notifications/")
-  } catch {
-    return false
-  }
-}
-
-/** Create a GitHub REST API client using the supplied token(s) */
+/** Create a GitHub REST API client using the supplied token */
 export function createGitHubClient(
-  tokens: GitHubTokens,
+  token: string,
   fetchImpl: typeof fetch = fetch,
 ): GitHubClient {
   const ghFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
-    const authToken =
-      isNotificationsUrl(url) && tokens.notificationsToken
-        ? tokens.notificationsToken
-        : tokens.token
     const headers = new Headers(init.headers)
-    headers.set("authorization", `Bearer ${authToken}`)
+    headers.set("authorization", `Bearer ${token}`)
     headers.set("x-github-api-version", "2022-11-28")
     headers.set("user-agent", "sema")
     if (init.body !== undefined && !headers.has("content-type")) {

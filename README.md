@@ -28,10 +28,9 @@ By default, `sema` binds to `127.0.0.1:7440`, stores state in `~/.local/state/se
 - `simulate` (default): queues writes with the normal undo delay and simulates completion locally without calling GitHub.
 - `live`: sends `done`, `unsubscribe`, and `subscribe` calls to GitHub after the undo delay.
 
-### GitHub tokens
+### GitHub token
 
-- `SEMA_GITHUB_TOKEN`: primary token for GitHub API requests. Falls back to `gh auth token` when unset.
-- `SEMA_GITHUB_NOTIFICATIONS_TOKEN`: optional separate token used only for `/notifications*` endpoints (useful with a classic `notifications`-scoped token paired with a fine-grained token).
+- `SEMA_GITHUB_TOKEN`: token for GitHub API requests. Falls back to `gh auth token` when unset.
 
 Tokens are never logged.
 
