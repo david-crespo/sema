@@ -1,0 +1,78 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "ignorePatterns": ["static/github-markdown.min.css"],
+  "overrides": [
+    {
+      "files": ["src/types.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["./*"],
+                "message": "src/types.ts is the bottom layer and must not import local modules"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/github.ts", "src/store.ts", "src/filters.ts", "src/config.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "./github.ts",
+                  "./store.ts",
+                  "./filters.ts",
+                  "./config.ts",
+                  "./inbox.ts",
+                  "./server.ts",
+                  "./main.ts"
+                ],
+                "message": "Bottom-layer modules may only import src/types.ts and Node built-ins"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/inbox.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["./server.ts", "./main.ts", "./config.ts"],
+                "message": "src/inbox.ts sits below server.ts and main.ts"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/server.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["./main.ts"],
+                "message": "src/server.ts sits below main.ts"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

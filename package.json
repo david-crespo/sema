@@ -1,0 +1,30 @@
+{
+  "name": "sema",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Standalone GitHub notifications inbox",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "start": "node src/main.ts",
+    "fmt": "oxfmt --write .",
+    "fmt:check": "oxfmt --check .",
+    "lint": "oxlint",
+    "tsc": "tsc --noEmit",
+    "test": "vitest run",
+    "ci": "npm run tsc && npm run lint && npm run fmt:check && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "oxfmt": "^0.79.0",
+    "oxlint": "^1.94.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "allowScripts": {
+    "fsevents": false
+  }
+}
