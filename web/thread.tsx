@@ -3,18 +3,19 @@
 
 import { Fragment, type AnchorHTMLAttributes } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
-import { match } from "ts-pattern"
 import { api, checked, errorText, httpError } from "./api.ts"
 import {
+  dayOf,
   fullTime,
   hasText,
   hunkLines,
+  itemLook,
   kindInfo,
   oneLineDesc,
-  reviewStateText,
   timeline,
   type ReviewThread,
   type TimelineEntry,
+  timeOf,
   when,
 } from "./logic.ts"
 import { Icon, ModePill, Status } from "./parts.tsx"
@@ -33,7 +34,7 @@ import {
   seenQueue,
   view,
 } from "./state.ts"
-import type { ThreadComment, ThreadContent, ThreadRow } from "../src/types.ts"
+import type { ThreadComment, ThreadContent, ThreadItem, ThreadRow } from "../src/types.ts"
 
 export function ThreadView({ id }: { id: string }) {
   const row = findRow(id)
@@ -191,25 +192,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
           ) : items.length ? (
             <>
               <p class="timeline-label">New activity</p>
-              {timeline(items).map((u, i) =>
-                match(u)
-                  .with({ kind: "item" }, (u) => (
-                    <Fragment key={u.entry.item.key || i}>
-                      <Item entry={u.entry} thread={id} />
-                      {u.threads.map((t) => (
-                        <CommentThread key={t.comments[0]!.item.key} t={t} thread={id} />
-                      ))}
-                    </Fragment>
-                  ))
-                  .with({ kind: "thread" }, (u) => (
-                    <CommentThread
-                      key={u.thread.comments[0]!.item.key}
-                      t={u.thread}
-                      thread={id}
-                    />
-                  ))
-                  .exhaustive(),
-              )}
+              <Rows items={items} thread={id} />
             </>
           ) : comment ? (
             <LatestComment comment={comment} thread={id} />
@@ -217,6 +200,29 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
             !solo && <Status text="No unseen activity." />
           ))}
       </section>
+    </>
+  )
+}
+
+/** The timeline's rows, each review thread after the review it belongs to,
+ *  with the date above the first row of each day more than a day ago */
+function Rows({ items, thread }: { items: ThreadItem[]; thread: string }) {
+  const rows = timeline(items).flatMap((u) =>
+    u.kind === "item" ? [u.entry, ...u.threads] : [u.thread],
+  )
+  const days = rows.map((r) => dayOf(("comments" in r ? r.comments.at(-1)! : r).item.at))
+  return (
+    <>
+      {rows.map((r, i) => (
+        <Fragment key={("comments" in r ? r.comments[0]! : r).item.key || i}>
+          {days[i] && days[i] !== days[i - 1] && <p class="timeline-day">{days[i]}</p>}
+          {"comments" in r ? (
+            <CommentThread t={r} thread={thread} />
+          ) : (
+            <Item entry={r} thread={thread} />
+          )}
+        </Fragment>
+      ))}
     </>
   )
 }
@@ -274,15 +280,20 @@ function LatestComment({ comment, thread }: { comment: ThreadComment; thread: st
       <p class="timeline-label">Latest comment</p>
       <article class="event-card">
         <div class="event-card-head">
-          <span class="event-who">{comment.author || "someone"}</span>
-          <span>
-            {comment.url ? (
-              <GithubLink href={comment.url} thread={thread}>
-                commented
-              </GithubLink>
-            ) : (
-              "commented"
-            )}
+          <span class="event-mark" aria-hidden="true">
+            <Avatar login={comment.author} />
+          </span>
+          <span class="event-desc">
+            <span class="event-who">{comment.author || "someone"}</span>
+            <span class="event-action">
+              {comment.url ? (
+                <GithubLink href={comment.url} thread={thread}>
+                  commented
+                </GithubLink>
+              ) : (
+                "commented"
+              )}
+            </span>
           </span>
         </div>
         <div {...markdown(comment.bodyHtml, comment.body)} />
@@ -291,10 +302,12 @@ function LatestComment({ comment, thread }: { comment: ThreadComment; thread: st
   )
 }
 
-const When = ({ at }: { at: string | null }) =>
+/** A row's time: the time of day under the timeline's date, or with `dated`
+ *  the date as well */
+const When = ({ at, dated }: { at: string | null; dated?: boolean }) =>
   at ? (
     <time class="event-when" title={fullTime(at)}>
-      {when(at)}
+      {dated ? when(at) : timeOf(at)}
     </time>
   ) : null
 
@@ -316,19 +329,29 @@ function CommentThread({ t, thread }: { t: ReviewThread; thread: string }) {
           aria-expanded={!collapsed}
           onClick={() => setCollapsed(!collapsed)}
         >
-          <span class="event-chevron" aria-hidden="true"></span>
-          <code class="file-ref">{`${root.path ?? "code"}${root.line ? `:${root.line}` : ""}`}</code>
-          {collapsed && (
-            <>
+          <span class="event-mark" aria-hidden="true">
+            <Icon name="code-review" color="gray" title="" />
+          </span>
+          <span class="event-desc">
+            <code class="file-ref">
+              <bdi>
+                {(root.path ?? "code")
+                  .split("/")
+                  .map((part, i) => [i > 0 && ["/", !collapsed && <wbr />], part])}
+                {root.line ? `:${root.line}` : ""}
+              </bdi>
+            </code>
+            {collapsed && (
               <span class="event-action">
                 {`${n} comment${n === 1 ? "" : "s"}, last ${last.who || "someone"}`}
               </span>
-              <When at={last.at} />
-            </>
-          )}
+            )}
+          </span>
+          {collapsed && <When at={last.at} />}
+          <span class="event-chevron" aria-hidden="true"></span>
         </button>
       </div>
-      <div class="event-card-content">
+      <div class="event-card-content" hidden={collapsed}>
         {root.diffHunk && (
           <pre class="diff-hunk">
             {hunkLines(root.diffHunk).map((l, i) => [
@@ -337,29 +360,31 @@ function CommentThread({ t, thread }: { t: ReviewThread; thread: string }) {
             ])}
           </pre>
         )}
-        <div class="thread-comments">
-          {!unfolded && (
-            <button type="button" class="body-more" onClick={() => setUnfolded(true)}>
-              {`${t.folded} earlier comment${t.folded === 1 ? "" : "s"}`}
-            </button>
-          )}
-          {t.comments.map(
-            (c, i) =>
-              (unfolded || i >= t.folded) && (
-                <Item
-                  key={c.item.key || i}
-                  entry={i < t.folded ? { ...c, collapsed: false } : c}
-                  thread={thread}
-                />
-              ),
-          )}
-        </div>
+        {!unfolded && (
+          <button type="button" class="body-more" onClick={() => setUnfolded(true)}>
+            {`${t.folded} earlier comment${t.folded === 1 ? "" : "s"}`}
+          </button>
+        )}
+        {t.comments.map(
+          (c, i) =>
+            (unfolded || i >= t.folded) && (
+              <Item
+                key={c.item.key || i}
+                entry={i < t.folded ? { ...c, collapsed: false } : c}
+                thread={thread}
+                reply
+              />
+            ),
+        )}
       </div>
     </article>
   )
 }
 
-function Item({ entry, thread }: { entry: TimelineEntry; thread: string }) {
+/** A timeline item, or with `reply` a comment inside a review thread, which
+ *  has its date and no verb */
+function Item(props: { entry: TimelineEntry; thread: string; reply?: boolean }) {
+  const { entry, thread } = props
   const { item: e } = entry
   const [collapsed, setCollapsed] = useState(entry.collapsed)
   const who = <span class="event-who">{e.who || "someone"}</span>
@@ -368,20 +393,36 @@ function Item({ entry, thread }: { entry: TimelineEntry; thread: string }) {
       bot
     </span>
   )
-  const when = <When at={e.at} />
+  const when = <When at={e.at} dated={props.reply} />
   const end = entry.tracked && (
     <span class="item-end" data-seen-key={e.key} aria-hidden="true" />
   )
-  const flags = `${e.seen ? " is-seen" : ""}${e.hiddenBy ? " is-bot" : ""}`
+  const look = itemLook(e)
+  const flags = ` is-${look.kind}${e.hiddenBy ? " is-bot" : ""}`
+  const action = !props.reply && (
+    <span class={`event-action${look.tone ? ` state-${look.tone}` : ""}`}>
+      {oneLineDesc(e)}
+    </span>
+  )
   const key = e.key || undefined
+  const mark = (
+    <span class="event-mark" aria-hidden="true">
+      {look.kind === "speech" ? (
+        <Avatar login={e.who} />
+      ) : (
+        <Icon name={look.icon} color={look.tone ?? "gray"} title="" />
+      )}
+    </span>
+  )
 
   if (!entry.card) {
     return (
       <div class={`event-line${flags}`} data-item-key={key}>
+        {mark}
         <span class="event-desc">
           {who}
           {bot}
-          {oneLineDesc(e)}
+          {action}
         </span>
         {when}
         {end}
@@ -400,31 +441,50 @@ function Item({ entry, thread }: { entry: TimelineEntry; thread: string }) {
           aria-expanded={!collapsed}
           onClick={() => setCollapsed(!collapsed)}
         >
-          <span class="event-chevron" aria-hidden="true"></span>
-          {who}
-          {bot}
-          <span class="event-action">
-            {e.event === "reviewed" ? reviewStateText(e.state) : "commented"}
+          {mark}
+          <span class="event-desc">
+            {who}
+            {bot}
+            {action}
           </span>
-          {when}
+          {!e.url && when}
+          <span class="event-chevron" aria-hidden="true"></span>
         </button>
         {e.url && (
           <GithubLink
-            class="event-ext"
+            class="event-link"
             href={e.url}
             thread={thread}
             item={key}
             title="Open on GitHub"
             aria-label="Open on GitHub"
           >
-            ↗
+            {e.at ? when : "↗"}
           </GithubLink>
         )}
       </div>
-      <div class="event-card-content">
+      <div class="event-card-content" hidden={collapsed}>
         <div {...markdown(e.bodyHtml, e.body)} />
       </div>
       {end}
     </article>
+  )
+}
+
+/** A GitHub avatar, or the login's first letter when there is no image */
+function Avatar({ login }: { login: string | null }) {
+  const [failed, setFailed] = useState(false)
+  if (!login || failed || !/^[A-Za-z0-9-]+$/.test(login))
+    return <span class="avatar">{(login || "?")[0]!.toUpperCase()}</span>
+  return (
+    <img
+      class="avatar"
+      src={`https://github.com/${login}.png?size=48`}
+      alt=""
+      width={24}
+      height={24}
+      loading="lazy"
+      onError={() => setFailed(true)}
+    />
   )
 }

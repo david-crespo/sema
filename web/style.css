@@ -31,6 +31,7 @@
   --swipe-unsub-soft-ink: #9a3412;
   --swipe-unsub-bg: #c2410c;
   --swipe-unsub-ink: #ffffff;
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -550,237 +551,256 @@ body {
 }
 
 .timeline-label {
-  margin: 18px 0 4px;
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  color: var(--muted);
-}
-
-.event-line {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: 8px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--border);
+  margin: 16px 0 8px;
   font-size: 13px;
-  line-height: 1.4;
-  color: var(--muted);
-}
-
-.event-line .event-who {
-  color: var(--ink);
   font-weight: 600;
-  margin-right: 5px;
+  color: var(--ink-strong);
 }
 
-.event-line.is-seen,
-.event-line.is-bot {
-  opacity: 0.56;
-}
-
-.event-line.is-seen .event-who,
-.event-line.is-bot .event-who {
+/* The date over a day's rows, with a rule from it to the edge */
+.timeline-day {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 20px 0 8px;
+  font-size: 12px;
   color: var(--muted);
-  font-weight: 500;
 }
 
-.bot-label {
-  display: inline-block;
-  padding: 0 5px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  font-size: 11px;
-  line-height: 1.5;
+.timeline-day::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--border);
+}
+
+/* Every row is the same grid: a marker, the text, the time, and a caret
+   column that only a row that opens fills */
+.event-line,
+.event-card-head,
+.event-card-toggle {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto 12px;
+  column-gap: 8px;
+  align-items: start;
+  font-size: 14px;
+  line-height: 24px;
   color: var(--muted);
-  flex-shrink: 0;
 }
 
-.event-line .bot-label {
-  margin-right: 5px;
+.event-line,
+.event-card {
+  position: relative;
+  margin-top: 8px;
 }
 
-.event-line .event-desc {
+.event-mark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 1lh;
+}
+
+.event-desc {
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.event-line .event-when {
+.event-who {
+  margin-right: 6px;
+  font-weight: 600;
+  color: var(--ink-strong);
+}
+
+.is-bot .event-who {
+  color: var(--muted);
+}
+
+.event-when {
+  grid-column: 3;
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
+.event-chevron {
+  grid-column: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 1lh;
+}
+
+.event-chevron::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  transition: transform 0.12s ease;
+}
+
+.is-collapsed > .event-card-head .event-chevron::before {
+  transform: translateX(-2px) rotate(-45deg);
+}
+
+.bot-label {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 16px;
+}
+
 .item-end {
-  display: block;
+  position: absolute;
+  bottom: 0;
   width: 1px;
   height: 1px;
-  pointer-events: none;
   visibility: hidden;
 }
 
-.event-line .item-end {
-  position: absolute;
-  left: 0;
-  bottom: 0;
+.event-line {
+  padding: 4px 0;
 }
 
-.event-card {
-  padding: 10px 0 12px;
-  border-bottom: 1px solid var(--border);
-  min-width: 0;
-}
-
-.event-card.is-collapsed {
+/* Bookkeeping: small quiet lines with a small icon, tight together in a run */
+.event-line.is-book {
   padding: 2px 0;
+  font-size: 13px;
+  line-height: 20px;
 }
 
-.event-card.is-collapsed .event-card-content {
-  display: none;
+.timeline > .is-book + .is-book {
+  margin-top: 0;
+}
+
+.is-book .event-who {
+  font-weight: 400;
+  color: var(--ink);
+}
+
+/* A decision has a round badge in its state color, and its verb in the same */
+.is-decision .event-mark .icon {
+  width: 24px;
+  height: 24px;
+  padding: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  fill: var(--page-bg);
+}
+
+.is-decision .event-action {
+  font-weight: 600;
+}
+
+/* A person's avatar is round and a bot's is square */
+.avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--selected);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--muted);
+}
+
+.is-bot .avatar {
+  border-radius: 4px;
+}
+
+/* What opens is a box: a filled bar to tap, and under it when open the
+   content on the page's background. The box reaches past the timeline's
+   edges by its padding, so its marker and text line up with the lines
+   outside it. */
+.timeline > .event-card {
+  margin-inline: -9px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: clip;
+}
+
+.timeline > .event-card > .event-card-head {
+  background: var(--surface);
+}
+
+.timeline > .event-card > .event-card-content {
+  border-top: 1px solid var(--border);
 }
 
 .event-card-head {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 13px;
-  color: var(--muted);
-  margin-bottom: 6px;
+  padding: 10px 8px;
 }
 
-.event-card.is-collapsed .event-card-head {
-  margin-bottom: 0;
-}
-
-#inbox-app .event-card-toggle {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 6px;
-  min-height: 36px;
-  padding: 6px 0;
-  background: transparent;
+/* The bar is one button from edge to edge. The time, when it links to
+   GitHub, lies over the button in the time column. */
+.event-card-toggle {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  grid-template-columns: subgrid;
+  margin: -10px -8px;
+  padding: 10px 8px;
+  background: none;
   border: 0;
   text-align: left;
-  color: inherit;
   touch-action: manipulation;
 }
 
-#inbox-app .event-card.is-collapsed .event-card-toggle {
-  flex-wrap: nowrap;
-  align-items: center;
-  min-height: 44px;
-  opacity: 0.72;
-}
-
-#inbox-app .event-card.is-collapsed .event-card-toggle .event-who {
-  color: var(--ink);
-  font-weight: 500;
-  flex-shrink: 0;
-}
-
-#inbox-app .event-card.is-bot .event-card-toggle {
-  opacity: 0.6;
-}
-
-#inbox-app .event-card.is-bot .event-card-toggle .event-who {
+#inbox-app .event-link {
+  grid-column: 3;
+  grid-row: 1;
+  z-index: 1;
+  margin: -10px -8px;
+  padding: 10px 8px;
   color: var(--muted);
-  font-weight: 500;
+  text-decoration: underline color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 3px;
 }
 
-#inbox-app .event-card.is-collapsed .event-card-toggle .event-action {
-  min-width: 0;
+.event-card .event-body {
+  padding: 12px 8px;
+}
+
+/* A review thread: its location in the bar, then its diff and its comments,
+   each under a rule. The location breaks only after a slash. Folded, it is
+   one line cut from the left, which keeps the file name and line, and the
+   summary has a second line. */
+.file-ref {
+  display: block;
+  padding: 3px 0;
+  font: 12px/18px var(--mono);
+  color: var(--ink-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.event-chevron {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  align-self: center;
-  color: var(--muted);
+.is-collapsed > .event-card-head .file-ref {
+  direction: rtl;
+  text-align: left;
 }
 
-.event-chevron::before {
-  content: "";
-  width: 8px;
-  height: 8px;
-  border-right: 2px solid currentColor;
-  border-bottom: 2px solid currentColor;
-  transform: translateY(-2px) rotate(45deg);
-  transition: transform 0.12s ease;
-}
-
-.event-card.is-collapsed .event-chevron::before {
-  transform: translateX(-2px) rotate(-45deg);
-}
-
-.event-card-head .event-who {
-  color: var(--ink-strong);
-  font-weight: 600;
-}
-
-.event-card-head .event-when {
-  margin-left: auto;
-  flex-shrink: 0;
-  font-size: 12px;
+.review-thread .event-action {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-#inbox-app .event-ext,
-#inbox-app .event-ext:visited {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 32px;
-  min-height: 36px;
-  color: var(--muted);
-  text-decoration: none;
-  flex-shrink: 0;
-  border-radius: 6px;
-}
-
-#inbox-app .event-ext:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-
-.file-ref {
-  font:
-    12px/1.35 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 1px 5px;
-  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 18px;
 }
 
 .diff-hunk {
-  margin: 6px 0 8px;
+  margin: 0;
   padding: 4px 0;
-  font:
-    12px/1.45 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  font: 12px/18px var(--mono);
   overflow-x: auto;
   white-space: pre;
-  max-width: 100%;
 }
 
 .diff-hunk span {
@@ -789,31 +809,28 @@ body {
   padding: 0 8px;
 }
 
-.diff-hunk .add {
+.diff-hunk .add,
+#inbox-app .markdown-body .blob-code-addition {
   background: var(--diff-add);
 }
 
-.diff-hunk .del {
+.diff-hunk .del,
+#inbox-app .markdown-body .blob-code-deletion {
   background: var(--diff-del);
 }
 
-/* A review thread: its location (with, when folded, a summary on the next
-   line), its diff, and its comments beside a rule */
-#inbox-app .review-thread > .event-card-head .event-card-toggle {
-  flex-wrap: wrap;
+#inbox-app .review-thread :is(.event-card, .body-more) {
+  margin: 0;
+  border-top: 1px solid var(--border);
 }
 
-.review-thread .file-ref {
-  max-width: calc(100% - 24px);
+#inbox-app .review-thread .body-more {
+  min-height: 44px;
+  padding: 0 8px;
 }
 
-.thread-comments {
-  padding-left: 10px;
-  border-left: 2px solid var(--border);
-}
-
-.thread-comments > .event-card:last-child {
-  border-bottom: 0;
+.review-thread .event-body {
+  padding-top: 0;
 }
 
 /* Markdown body */
@@ -848,7 +865,7 @@ body {
 }
 
 #inbox-app .markdown-body code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono);
   font-size: 0.9em;
 }
 
@@ -857,6 +874,38 @@ body {
   padding: 0 12px;
   border-left: 3px solid var(--border);
   color: var(--muted);
+}
+
+/* GitHub's suggested change: the old text and the new, each on its diff color */
+#inbox-app .markdown-body .js-suggested-changes-blob {
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow: clip;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+#inbox-app .markdown-body .js-suggested-changes-blob > :first-child {
+  padding: 4px 8px;
+}
+
+#inbox-app .markdown-body .js-suggested-changes-blob table {
+  display: table;
+  width: 100%;
+  margin: 0;
+}
+
+#inbox-app .markdown-body .blob-num {
+  display: none;
+}
+
+#inbox-app .markdown-body .blob-code-inner {
+  padding: 4px 8px;
+  border: 0;
+  font: 12px/18px var(--mono);
+  color: var(--ink);
+  white-space: pre-wrap;
 }
 
 #inbox-app .markdown-body img,

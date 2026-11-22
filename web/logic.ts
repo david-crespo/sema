@@ -44,24 +44,34 @@ export function ago(iso: string | null): string {
   return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" })
 }
 
-/** How long ago within the last day, and after that the local date and
- *  time, like "Nov 19, 2:30pm" (with the year when it isn't this one) */
-export function when(iso: string | null): string {
-  if (!iso) return ""
+const recent = (iso: string) => Date.now() - Date.parse(iso) < 24 * 60 * 60_000
+
+/** The local date of a time more than a day ago, like "Nov 19" (with the year
+ *  when it isn't this one), and "" for a later time */
+export function dayOf(iso: string | null | undefined): string {
+  if (!iso || recent(iso)) return ""
   const date = new Date(iso)
-  if (Date.now() - date.getTime() < 24 * 60 * 60_000) return ago(iso)
   const sameYear = date.getFullYear() === new Date().getFullYear()
-  const day = date.toLocaleDateString(undefined, {
+  return date.toLocaleDateString(undefined, {
     month: "short",
     day: "numeric",
     ...(!sameYear && { year: "numeric" }),
   })
-  const time = date
+}
+
+/** How long ago within the last day, and after that the local time of day,
+ *  like "2:30pm" */
+export function timeOf(iso: string | null): string {
+  if (!iso || recent(iso)) return ago(iso)
+  return new Date(iso)
     .toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
     .replace(/\s+/g, "")
     .toLowerCase()
-  return `${day}, ${time}`
 }
+
+/** The date and time together, like "Nov 19, 2:30pm" */
+export const when = (iso: string | null) =>
+  [dayOf(iso), timeOf(iso)].filter(Boolean).join(", ")
 
 export function fullTime(iso: string | null): string {
   if (!iso) return ""
@@ -136,6 +146,38 @@ export function oneLineDesc(e: ThreadItem): string {
       return msg ? `committed: ${msg}` : "pushed a commit"
     })
     .otherwise((event) => event.replaceAll("_", " "))
+}
+
+type Look = {
+  kind: "speech" | "decision" | "book"
+  icon: IconName
+  tone?: "open" | "closed" | "done"
+}
+
+const DECISIONS: Partial<Record<string, Look>> = {
+  approved: { kind: "decision", icon: "check", tone: "open" },
+  "requested changes": { kind: "decision", icon: "file-diff", tone: "closed" },
+  merged: { kind: "decision", icon: "pr-merged", tone: "done" },
+  closed: { kind: "decision", icon: "pr-closed", tone: "closed" },
+  reopened: { kind: "decision", icon: "issue-reopened", tone: "open" },
+}
+
+const BOOK_ICONS: Partial<Record<string, IconName>> = {
+  committed: "git-commit",
+  head_ref_force_pushed: "repo-push",
+  ready_for_review: "pr-open",
+  convert_to_draft: "pr-draft",
+  review_requested: "eye",
+  renamed: "pencil",
+}
+
+/** Whether an item is something a person wrote, a decision, or bookkeeping,
+ *  with its icon and, for a decision, its state color */
+export function itemLook(e: ThreadItem): Look {
+  const decision = DECISIONS[e.event === "reviewed" ? reviewStateText(e.state) : e.event]
+  if (decision) return decision
+  if (MESSAGE_EVENTS.has(e.event)) return { kind: "speech", icon: "comment" }
+  return { kind: "book", icon: BOOK_ICONS[e.event] ?? "dot-fill" }
 }
 
 export interface TimelineEntry {
