@@ -1,5 +1,6 @@
 // In-memory GitHub client for tests: a mutable `state` holds the notification
-// listing, subjects, and timelines that the client serves, and records writes.
+// listing, subjects, and timelines that the client serves, and records
+// listing requests and writes.
 
 import type { GitHubClient, Listing, Subject } from "./github.ts"
 import type { ThreadNotification, TimelineEvent } from "./types.ts"
@@ -32,6 +33,11 @@ export function makeFakeGitHub() {
   const state = {
     inbox: [makeNotification("1"), makeNotification("2")] as ThreadNotification[],
     unchanged: false,
+    /** GitHub's X-Poll-Interval */
+    pollSeconds: 60,
+    listingError: null as Error | null,
+    /** When each listing was requested, by Date.now() */
+    listings: [] as number[],
     subjects: {
       [PR_URL]: {
         html_url: "https://github.com/o/r/pull/7",
@@ -60,8 +66,14 @@ export function makeFakeGitHub() {
 
   const client: GitHubClient = {
     async listInbox(since: string | null): Promise<Listing | null> {
+      state.listings.push(Date.now())
+      if (state.listingError) throw state.listingError
       if (since && state.unchanged) return null
-      return { threads: state.inbox, lastModified: "etag-1", pollSeconds: 60 }
+      return {
+        threads: state.inbox,
+        lastModified: "etag-1",
+        pollSeconds: state.pollSeconds,
+      }
     },
     async getSubject(url: string) {
       return state.subjects[url] ?? null

@@ -7,6 +7,7 @@ import { z } from "zod"
 import { errorCode, WRITE_MODES } from "./types.ts"
 
 export const DEFAULT_PORT = 7440
+export const DEFAULT_IDLE_SYNC_SECONDS = 15 * 60
 
 export function defaultStateDir(env: NodeJS.ProcessEnv = process.env): string {
   const base = env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state")
@@ -21,10 +22,18 @@ function expandHome(p: string): string {
 
 const absolute = (p: string) => resolve(expandHome(p))
 
+const fromString = (v: unknown) => (typeof v === "string" ? Number(v) : v)
+
 const PORT_ERROR = "port must be an integer between 0 and 65535"
 const Port = z.preprocess(
-  (v) => (typeof v === "string" ? Number(v) : v),
+  fromString,
   z.int(PORT_ERROR).min(0, PORT_ERROR).max(65535, PORT_ERROR),
+)
+
+const IDLE_SYNC_ERROR = "idleSyncSeconds must be 0 (off) or at least 60"
+const IdleSyncSeconds = z.preprocess(
+  fromString,
+  z.number(IDLE_SYNC_ERROR).refine((s) => s === 0 || s >= 60, IDLE_SYNC_ERROR),
 )
 
 const Mode = z.enum(WRITE_MODES, `mode must be one of ${WRITE_MODES.join(", ")}`)
@@ -47,6 +56,7 @@ const ConfigFile = z.strictObject(
     skipRepos: strings("skipRepos").optional(),
     allowedHosts: strings("allowedHosts").optional(),
     filtersPath: path("filtersPath").optional(),
+    idleSyncSeconds: IdleSyncSeconds.optional(),
   },
   {
     error: (issue) =>
@@ -108,6 +118,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       fromEnv("SEMA_FILTERS_PATH", z.string().transform(absolute)) ??
       file.filtersPath ??
       join(stateDir, "filters.json"),
+    idleSyncSeconds:
+      fromEnv("SEMA_IDLE_SYNC_SECONDS", IdleSyncSeconds) ??
+      file.idleSyncSeconds ??
+      DEFAULT_IDLE_SYNC_SECONDS,
     configPath,
   }
 }

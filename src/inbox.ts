@@ -40,6 +40,8 @@ import {
 } from "./types.ts"
 
 export const UNDO_MS = 4000
+/** How often to sync while a page is open, unless GitHub's X-Poll-Interval is longer */
+export const POLL_MS = 60_000
 const RATE_LIMIT_MS = 60_000
 const OPEN_MS = 90_000
 const WAIT_MS = 25_000
@@ -238,6 +240,9 @@ export interface InboxOptions {
   undoMs?: number
   simulatedMs?: number
   waitMs?: number
+  /** How often to sync while no page has requested the inbox recently. With 0,
+   *  the default, the inbox syncs only while a page is open. */
+  idleSyncMs?: number
 }
 
 export class Inbox {
@@ -249,12 +254,15 @@ export class Inbox {
   #undoMs: number
   #simulatedMs: number
   #waitMs: number
+  #idleSyncMs: number
   #version = 0
   #waiters = new Set<() => void>()
   #syncing: Promise<boolean> | null = null
   #syncTimer: ReturnType<typeof setTimeout> | undefined
-  #pollMs = 60_000
+  #pollMs = POLL_MS
   #lastAsked = 0
+  #syncedAt = 0
+  #notBefore = 0
   #error: string | null = null
   #sendTimer: ReturnType<typeof setTimeout> | undefined
   #sending: Promise<void> | null = null
@@ -275,8 +283,10 @@ export class Inbox {
     this.#undoMs = options.undoMs ?? UNDO_MS
     this.#simulatedMs = options.simulatedMs ?? SIMULATED_MS
     this.#waitMs = options.waitMs ?? WAIT_MS
+    this.#idleSyncMs = options.idleSyncMs ?? 0
     // Resume any pending sends recovered on startup.
     this.#scheduleSends()
+    this.#scheduleSync()
   }
 
   #changed() {
@@ -298,7 +308,7 @@ export class Inbox {
   async view(since: number | null = null): Promise<InboxView> {
     if (this.#closed) throw new Error("Inbox is closed")
     this.#lastAsked = Date.now()
-    if (!this.#syncing && !this.#syncTimer) this.sync()
+    this.#scheduleSync()
     if (since === this.#version) {
       await new Promise<void>((resolve) => {
         const wake = () => {
@@ -449,22 +459,40 @@ export class Inbox {
     if (this.#closed) return Promise.resolve(false)
     if (force) this.#backfillTried.clear()
     clearTimeout(this.#syncTimer)
-    this.#syncTimer = undefined
     this.#syncing ??= this.#sync(force)
-      .catch((e: Error) => {
-        this.#error = e.message
+      .catch((e: unknown) => {
+        const { message, rateLimit } = RequestError.catch({
+          message: errorMessage(e),
+        }).parse(e)
+        this.#error = message
+        const wait = rateLimit?.retryAfterMs
+        if (wait) this.#notBefore = Date.now() + wait
         return false
       })
       .finally(() => {
         this.#syncing = null
+        this.#syncedAt = Date.now()
         if (this.#closed) return
         this.#changed()
-        if (Date.now() - this.#lastAsked < OPEN_MS) {
-          this.#syncTimer = setTimeout(() => this.sync(), this.#pollMs)
-        }
+        this.#scheduleSync()
       })
     this.#changed()
     return this.#syncing
+  }
+
+  /** Sync now if a sync is due, or set the timer for when it will be. A sync
+   *  is due a poll interval after the last one ended while a page has
+   *  requested the inbox recently, or an idle interval after it otherwise. It
+   *  is never due before GitHub's poll interval or a rate limit's retry time. */
+  #scheduleSync() {
+    clearTimeout(this.#syncTimer)
+    if (this.#closed || this.#syncing) return
+    const open = Date.now() - this.#lastAsked < OPEN_MS
+    const every = open ? this.#pollMs : this.#idleSyncMs
+    if (!every) return
+    const at = Math.max(this.#syncedAt + Math.max(every, this.#pollMs), this.#notBefore)
+    if (at <= Date.now()) void this.sync()
+    else this.#syncTimer = setTimeout(() => this.#scheduleSync(), at - Date.now())
   }
 
   async #sync(force: boolean): Promise<boolean> {

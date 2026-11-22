@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { makeFakeGitHub, makeNotification, PR_URL, T0, T1 } from "./fake-github.ts"
 import { createGitHubClient, type GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
@@ -24,6 +24,7 @@ describe("Inbox", () => {
       skipRepos?: string[]
       filtersPath?: string | null
       undoMs?: number
+      idleSyncMs?: number
     } = {},
   ) => {
     const store = new Store(opts.dbPath ?? ":memory:")
@@ -35,6 +36,7 @@ describe("Inbox", () => {
       filtersPath: opts.filtersPath,
       undoMs: opts.undoMs ?? 20,
       simulatedMs: 0,
+      idleSyncMs: opts.idleSyncMs,
     })
     openInboxes.push(inbox)
     return { inbox, store }
@@ -213,8 +215,6 @@ describe("Inbox", () => {
         ...(state.timelines["o/r#7"] ?? []),
         comment(id, updatedAt),
       ]
-      // view() starts a sync of its own, so wait for that one first
-      await inbox.idle()
       await inbox.sync(true)
       await inbox.idle()
       return (await inbox.view()).rows.map((r) => r.id)
@@ -1025,5 +1025,164 @@ describe("Inbox", () => {
     const { store } = makeInbox(client, { dbPath, mode: "live" })
     expect(store.journalFor("1").map((e) => e.github)).toEqual(["sent"])
     expect(state.writes).toEqual(["done 1"])
+  })
+
+  describe("background sync", () => {
+    const MIN = 60_000
+    const IDLE = 15 * MIN
+    beforeEach(() => vi.useFakeTimers())
+    afterEach(() => vi.useRealTimers())
+
+    /** An inbox that syncs every IDLE with no page open, and when it listed
+     *  notifications, in ms since it started */
+    const start = (
+      opts: { mode?: WriteMode; undoMs?: number; idleSyncMs?: number } = {},
+      setup: (state: ReturnType<typeof makeFakeGitHub>["state"]) => void = () => {},
+    ) => {
+      const fake = makeFakeGitHub()
+      setup(fake.state)
+      const t0 = Date.now()
+      const { inbox, store } = makeInbox(fake.client, { idleSyncMs: IDLE, ...opts })
+      const after = async (ms: number) => {
+        await vi.advanceTimersByTimeAsync(ms)
+        await inbox.idle()
+      }
+      const listed = () => fake.state.listings.map((t) => t - t0)
+      return { ...fake, inbox, store, after, listed }
+    }
+
+    test("syncs at startup, then every idle interval with no page open", async () => {
+      const { inbox, after, listed } = start()
+      await inbox.idle()
+      expect(listed()).toEqual([0])
+      await after(IDLE - 1)
+      expect(listed()).toEqual([0])
+      await after(1)
+      expect(listed()).toEqual([0, IDLE])
+      await after(IDLE)
+      expect(listed()).toEqual([0, IDLE, 2 * IDLE])
+    })
+
+    test("a page asking soon after a sync moves the next one to the poll interval", async () => {
+      const { inbox, after, listed } = start()
+      await inbox.idle()
+      await after(MIN / 2)
+      await inbox.view()
+      await inbox.idle()
+      expect(listed()).toEqual([0])
+      await after(MIN / 2 - 1)
+      expect(listed()).toEqual([0])
+      await after(1)
+      expect(listed()).toEqual([0, MIN])
+    })
+
+    test("a page asking when the data is stale syncs at once, and the schedule falls back to idle once it stops asking", async () => {
+      const { inbox, after, listed } = start()
+      await inbox.idle()
+      await after(5 * MIN)
+      await inbox.view()
+      await inbox.idle()
+      expect(listed()).toEqual([0, 5 * MIN])
+      // The page asks every 30 seconds until minute 8
+      for (let i = 0; i < 6; i++) {
+        await after(MIN / 2)
+        await inbox.view()
+      }
+      expect(listed()).toEqual([0, 5, 6, 7, 8].map((m) => m * MIN))
+      // A page that asked within 90 seconds still counts as open
+      await after(MIN)
+      await after(MIN)
+      expect(listed()).toEqual([0, 5, 6, 7, 8, 9].map((m) => m * MIN))
+      // Minute 10 is now, so the next sync is 14 minutes away
+      await after(IDLE - MIN - 1)
+      expect(listed()).toEqual([0, 5, 6, 7, 8, 9].map((m) => m * MIN))
+      await after(1)
+      expect(listed()).toEqual([0, 5, 6, 7, 8, 9, 9 + 15].map((m) => m * MIN))
+    })
+
+    test("GitHub's poll interval wins over shorter intervals", async () => {
+      const { inbox, after, listed } = start({}, (state) => (state.pollSeconds = 20 * 60))
+      await inbox.idle()
+      await after(IDLE)
+      expect(listed()).toEqual([0])
+      // Neither a page asking nor stale data syncs sooner
+      await inbox.view()
+      await after(5 * MIN - 1)
+      await inbox.view()
+      expect(listed()).toEqual([0])
+      await after(1)
+      expect(listed()).toEqual([0, 20 * MIN])
+      await after(20 * MIN)
+      expect(listed()).toEqual([0, 20 * MIN, 40 * MIN])
+    })
+
+    test("a failed sync is shown and followed by another at the idle interval", async () => {
+      const { state, inbox, after, listed } = start({}, (state) => {
+        state.listingError = new Error("GitHub 502 listing notifications: bad gateway")
+      })
+      await inbox.idle()
+      await after(IDLE - 1)
+      expect(listed()).toEqual([0])
+      await after(1)
+      expect(listed()).toEqual([0, IDLE])
+      expect((await inbox.view()).error).toBe(
+        "GitHub 502 listing notifications: bad gateway",
+      )
+
+      state.listingError = null
+      await after(MIN)
+      expect(listed()).toEqual([0, IDLE, IDLE + MIN])
+      expect((await inbox.view()).error).toBeNull()
+    })
+
+    test("a rate-limited sync waits until GitHub's retry time", async () => {
+      const { state, inbox, after, listed } = start({}, (state) => {
+        state.listingError = Object.assign(new Error("GitHub 429 listing notifications"), {
+          rateLimit: { retryAfterMs: 40 * MIN },
+        })
+      })
+      await inbox.idle()
+      state.listingError = null
+      await after(IDLE)
+      await inbox.view()
+      await after(40 * MIN - IDLE - 1)
+      expect(listed()).toEqual([0])
+      await after(1)
+      expect(listed()).toEqual([0, 40 * MIN])
+    })
+
+    test("with background sync off, nothing syncs until a page asks", async () => {
+      const { inbox, after, listed } = start({ idleSyncMs: 0 })
+      await after(2 * IDLE)
+      expect(listed()).toEqual([])
+      await inbox.view()
+      await inbox.idle()
+      expect(listed()).toEqual([2 * IDLE])
+    })
+
+    test("close leaves no timer and starts no sync", async () => {
+      const { inbox, after, listed } = start()
+      await inbox.idle()
+      await inbox.view()
+      await inbox.close()
+      expect(vi.getTimerCount()).toBe(0)
+      await after(2 * IDLE)
+      expect(listed()).toEqual([0])
+    })
+
+    test("in live mode, a send syncs first and that sync replaces the scheduled one", async () => {
+      const { state, inbox, after, listed } = start({ mode: "live", undoMs: 10_000 })
+      await inbox.idle()
+      await after(MIN)
+      inbox.act(shown("1"), "done")
+      await after(10_000)
+      const sent = MIN + 10_000
+      expect(state.writes).toEqual(["done 1"])
+      expect(listed()).toEqual([0, sent])
+      await after(IDLE - 1)
+      expect(listed()).toEqual([0, sent])
+      await after(1)
+      expect(listed()).toEqual([0, sent, sent + IDLE])
+    })
   })
 })

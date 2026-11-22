@@ -308,6 +308,17 @@ function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
   }
 }
 
+/** How long GitHub's response says to wait before retrying, or null when it gives no time */
+function retryAfterMs(res: Response): number | null {
+  const after = res.headers.get("retry-after")
+  const reset = res.headers.get("x-ratelimit-reset")
+  if (after) return Number(after) * 1000
+  if (res.headers.get("x-ratelimit-remaining") === "0" && reset) {
+    return Number(reset) * 1000 - Date.now()
+  }
+  return null
+}
+
 /** Create a GitHub REST API client using the supplied tokens */
 export function createGitHubClient(
   tokens: Tokens,
@@ -371,7 +382,13 @@ export function createGitHubClient(
         })
         if (res.status === 304) return null
         if (!res.ok) {
-          throw new Error(`GitHub ${res.status} listing notifications: ${await res.text()}`)
+          const error = new Error(
+            `GitHub ${res.status} listing notifications: ${await res.text()}`,
+          )
+          const wait = retryAfterMs(res)
+          throw wait === null
+            ? error
+            : Object.assign(error, { rateLimit: { retryAfterMs: wait } })
         }
         first ??= res
         threads.push(...z.array(Notification).parse(await res.json()))

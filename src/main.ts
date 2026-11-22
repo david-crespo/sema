@@ -1,6 +1,7 @@
 // Process entry point for sema.
 // Loads config and the GitHub tokens, opens the local SQLite store, starts the
-// HTTP server bound to 127.0.0.1, and logs the active write mode on startup.
+// HTTP server bound to 127.0.0.1, and logs the active write mode and sync
+// intervals on startup.
 
 import { serve } from "@hono/node-server"
 import { match } from "ts-pattern"
@@ -10,7 +11,7 @@ import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { loadConfig } from "./config.ts"
 import { createGitHubClient, resolveTokens } from "./github.ts"
-import { Inbox } from "./inbox.ts"
+import { Inbox, POLL_MS } from "./inbox.ts"
 import { createApp } from "./server.ts"
 import { Store } from "./store.ts"
 
@@ -31,6 +32,7 @@ async function main() {
     mode: config.mode,
     skipRepos: config.skipRepos,
     filtersPath: config.filtersPath,
+    idleSyncMs: config.idleSyncSeconds * 1000,
   })
   const app = createApp({
     inbox,
@@ -56,6 +58,12 @@ async function main() {
   console.log(`  tokens: ${summary}`)
   console.log(`  state: ${config.stateDir}`)
   console.log(`  filters: ${config.filtersPath}`)
+  const idle = config.idleSyncSeconds
+    ? `, every ${config.idleSyncSeconds}s otherwise`
+    : ", none otherwise"
+  console.log(
+    `  sync: every ${POLL_MS / 1000}s while a page is open${idle} (at least GitHub's X-Poll-Interval apart)`,
+  )
   if (config.skipRepos.length) console.log(`  skipRepos: ${config.skipRepos.join(", ")}`)
   if (config.allowedHosts.length) {
     console.log(`  allowedHosts: ${config.allowedHosts.join(", ")}`)

@@ -211,6 +211,30 @@ describe("github client", () => {
     expect(caught!.message).not.toContain(secret)
   })
 
+  test("a rate-limited listing has the time GitHub says to retry after", async () => {
+    const reset = Math.ceil(Date.now() / 1000) + 600
+    const responses = [
+      new Response("slow down", { status: 429, headers: { "retry-after": "120" } }),
+      new Response("API rate limit exceeded", {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": `${reset}` },
+      }),
+      new Response("boom", { status: 502 }),
+    ]
+    const client = createGitHubClient(ONE_TOKEN, async () => responses.shift()!)
+    const retryAfterMs = () =>
+      client.listInbox(null).then(
+        () => "listed",
+        (e: Partial<RateLimited>) => e.rateLimit?.retryAfterMs,
+      )
+
+    expect(await retryAfterMs()).toBe(120_000)
+    const untilReset = await retryAfterMs()
+    expect(untilReset).toBeGreaterThan(590_000)
+    expect(untilReset).toBeLessThanOrEqual(601_000)
+    expect(await retryAfterMs()).toBeUndefined()
+  })
+
   test("normalizes timeline timestamps, requested_team, and rename payloads", async () => {
     const client = createGitHubClient(
       ONE_TOKEN,
