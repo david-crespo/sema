@@ -3,17 +3,8 @@
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
-import { isRecord, WRITE_MODES, type WriteMode } from "./types.ts"
-
-export interface Config {
-  port: number
-  stateDir: string
-  mode: WriteMode
-  skipRepos: string[]
-  allowedHosts: string[]
-  filtersPath: string
-  configPath: string
-}
+import { z } from "zod"
+import { errorCode, WRITE_MODES } from "./types.ts"
 
 export const DEFAULT_PORT = 7440
 
@@ -28,120 +19,95 @@ function expandHome(p: string): string {
   return p
 }
 
-function parseMode(raw: unknown, source: string): WriteMode {
-  if (typeof raw === "string" && (WRITE_MODES as readonly string[]).includes(raw)) {
-    return raw as WriteMode
-  }
-  throw new Error(`${source}: mode must be one of ${WRITE_MODES.join(", ")}`)
+const absolute = (p: string) => resolve(expandHome(p))
+
+const PORT_ERROR = "port must be an integer between 0 and 65535"
+const Port = z.preprocess(
+  (v) => (typeof v === "string" ? Number(v) : v),
+  z.int(PORT_ERROR).min(0, PORT_ERROR).max(65535, PORT_ERROR),
+)
+
+const Mode = z.enum(WRITE_MODES, `mode must be one of ${WRITE_MODES.join(", ")}`)
+
+function path(field: string) {
+  const error = `${field} must be a non-empty string`
+  return z.string(error).trim().min(1, error).transform(absolute)
 }
 
-function parsePort(raw: unknown, source: string): number {
-  const n = typeof raw === "string" ? Number(raw) : raw
-  if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 65535) {
-    throw new Error(`${source}: port must be an integer between 0 and 65535`)
-  }
-  return n
+function strings(field: string) {
+  const error = `${field} must be an array of non-empty strings`
+  return z.array(z.string(error).trim().min(1, error), error)
 }
 
-function parseStringArray(raw: unknown, source: string, field: string): string[] {
-  if (
-    !Array.isArray(raw) ||
-    !raw.every((item) => typeof item === "string" && item.trim().length > 0)
-  ) {
-    throw new Error(`${source}: ${field} must be an array of non-empty strings`)
-  }
-  return raw.map((item) => item.trim())
+const ConfigFile = z.strictObject(
+  {
+    port: Port.optional(),
+    stateDir: path("stateDir").optional(),
+    mode: Mode.optional(),
+    skipRepos: strings("skipRepos").optional(),
+    allowedHosts: strings("allowedHosts").optional(),
+    filtersPath: path("filtersPath").optional(),
+  },
+  {
+    error: (issue) =>
+      issue.code === "unrecognized_keys"
+        ? `unknown config field "${issue.keys[0]}"`
+        : "config must be a JSON object",
+  },
+)
+
+function parse<T>(schema: z.ZodType<T>, value: unknown, source: string): T {
+  const result = schema.safeParse(value)
+  if (result.success) return result.data
+  throw new Error(`${source}: ${result.error.issues[0]?.message}`)
 }
 
-function parseCsvEnv(raw: string): string[] {
-  return raw
+function readConfigFile(configPath: string): unknown {
+  try {
+    return JSON.parse(readFileSync(configPath, "utf8"))
+  } catch (e) {
+    if (errorCode(e) === "ENOENT") return {}
+    throw e
+  }
+}
+
+const csv = (raw: string) =>
+  raw
     .split(",")
     .map((s) => s.trim())
     .filter((s) => s.length > 0)
-}
 
-const CONFIG_KEYS = new Set([
-  "port",
-  "stateDir",
-  "mode",
-  "skipRepos",
-  "allowedHosts",
-  "filtersPath",
-])
+export type Config = ReturnType<typeof loadConfig>
 
 /** Load configuration from an optional JSON file plus SEMA_* environment variables */
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const envStateDir = env.SEMA_STATE_DIR?.trim()
-  const initialStateDir = envStateDir
-    ? resolve(expandHome(envStateDir))
-    : defaultStateDir(env)
   const configPath = env.SEMA_CONFIG?.trim()
-    ? resolve(expandHome(env.SEMA_CONFIG.trim()))
-    : join(initialStateDir, "config.json")
-
-  let fileData: Record<string, unknown> = {}
-  try {
-    const text = readFileSync(configPath, "utf8")
-    const parsed: unknown = JSON.parse(text)
-    if (!isRecord(parsed)) throw new Error(`${configPath}: config must be a JSON object`)
-    for (const key of Object.keys(parsed)) {
-      if (!CONFIG_KEYS.has(key)) {
-        throw new Error(`${configPath}: unknown config field "${key}"`)
-      }
-    }
-    fileData = parsed
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e
+    ? absolute(env.SEMA_CONFIG.trim())
+    : join(envStateDir ? absolute(envStateDir) : defaultStateDir(env), "config.json")
+  const file = parse(ConfigFile, readConfigFile(configPath), configPath)
+  const fromEnv = <T>(name: string, schema: z.ZodType<T>) => {
+    const raw = env[name]?.trim()
+    return raw ? parse(schema, raw, name) : undefined
   }
 
-  let stateDir = initialStateDir
-  if (!envStateDir && fileData.stateDir !== undefined) {
-    if (typeof fileData.stateDir !== "string" || !fileData.stateDir.trim()) {
-      throw new Error(`${configPath}: stateDir must be a non-empty string`)
-    }
-    stateDir = resolve(expandHome(fileData.stateDir.trim()))
-  }
-
-  let port = DEFAULT_PORT
-  if (fileData.port !== undefined) port = parsePort(fileData.port, configPath)
-  if (env.SEMA_PORT?.trim()) port = parsePort(env.SEMA_PORT.trim(), "SEMA_PORT")
-
-  let mode: WriteMode = "simulate"
-  if (fileData.mode !== undefined) mode = parseMode(fileData.mode, configPath)
-  if (env.SEMA_MODE?.trim()) mode = parseMode(env.SEMA_MODE.trim(), "SEMA_MODE")
-
-  let skipRepos: string[] = []
-  if (fileData.skipRepos !== undefined) {
-    skipRepos = parseStringArray(fileData.skipRepos, configPath, "skipRepos")
-  }
-  if (env.SEMA_SKIP_REPOS !== undefined) skipRepos = parseCsvEnv(env.SEMA_SKIP_REPOS)
-
-  let allowedHosts: string[] = []
-  if (fileData.allowedHosts !== undefined) {
-    allowedHosts = parseStringArray(fileData.allowedHosts, configPath, "allowedHosts")
-  }
-  if (env.SEMA_ALLOWED_HOSTS !== undefined) {
-    allowedHosts = parseCsvEnv(env.SEMA_ALLOWED_HOSTS)
-  }
-
-  let filtersPath = join(stateDir, "filters.json")
-  if (fileData.filtersPath !== undefined) {
-    if (typeof fileData.filtersPath !== "string" || !fileData.filtersPath.trim()) {
-      throw new Error(`${configPath}: filtersPath must be a non-empty string`)
-    }
-    filtersPath = resolve(expandHome(fileData.filtersPath.trim()))
-  }
-  if (env.SEMA_FILTERS_PATH?.trim()) {
-    filtersPath = resolve(expandHome(env.SEMA_FILTERS_PATH.trim()))
-  }
-
+  const stateDir = envStateDir
+    ? absolute(envStateDir)
+    : (file.stateDir ?? defaultStateDir(env))
   return {
-    port,
+    port: fromEnv("SEMA_PORT", Port) ?? file.port ?? DEFAULT_PORT,
     stateDir,
-    mode,
-    skipRepos,
-    allowedHosts,
-    filtersPath,
+    mode: fromEnv("SEMA_MODE", Mode) ?? file.mode ?? "simulate",
+    skipRepos:
+      env.SEMA_SKIP_REPOS === undefined ? (file.skipRepos ?? []) : csv(env.SEMA_SKIP_REPOS),
+    allowedHosts:
+      env.SEMA_ALLOWED_HOSTS === undefined
+        ? (file.allowedHosts ?? [])
+        : csv(env.SEMA_ALLOWED_HOSTS),
+    filtersPath:
+      fromEnv("SEMA_FILTERS_PATH", z.string().transform(absolute)) ??
+      file.filtersPath ??
+      join(stateDir, "filters.json"),
     configPath,
   }
 }

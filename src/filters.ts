@@ -2,36 +2,96 @@
 // filters.json file and evaluated on read without modifying the journal.
 
 import { readFile } from "node:fs/promises"
-import { ADDRESSED_REASONS, isRecord, type FilterMatch } from "./types.ts"
+import { z } from "zod"
+import {
+  ADDRESSED_REASONS,
+  errorCode,
+  errorMessage,
+  isRecord,
+  type FilterMatch,
+} from "./types.ts"
 
 export const FILTERS_FILE = "filters.json"
 
-/** A single rule from filters.json */
-export interface FilterRule {
-  id: string
-  name: string
-  /** Optional repository full name ("owner/repo") or list of repo names */
-  repo?: string | string[]
-  /** When true, do not filter threads where the user is addressed, unless
-   *  every new item is a push event */
-  skipIfAddressed?: boolean
-  /** Match thread author login (case-insensitive; any login matches) */
-  authors?: string[]
-  /** Per-item rule: match individual timeline items by actor login
-   *  (case-insensitive). Marks matching items with hiddenBy: rule.id and
-   *  filters the thread only when at least one new item exists and every
-   *  new item matches. */
-  itemActors?: string[]
-  /** Match thread title (word-boundary, case-insensitive; any term matches) */
-  title?: string[]
-  /** Match message text anywhere: title, opening body when never cleared,
-   *  and every new item's body and file path */
-  body?: string[]
-  /** Exclude when thread title matches any term */
-  excludeTitle?: string[]
-  /** Exclude when message text anywhere matches any term */
-  excludeBody?: string[]
-}
+const hasText = (s: string) => s.trim().length > 0
+const TERMS_ERROR = "must be an array of non-empty strings"
+const terms = z.array(z.string(TERMS_ERROR).min(1, TERMS_ERROR), TERMS_ERROR).optional()
+const REPO_ERROR = "must be a non-empty string or non-empty array of strings"
+
+/** A single rule from filters.json. Schema messages are completed with the
+ *  rule's label by `issueText`. */
+const Rule = z
+  .strictObject(
+    {
+      id: z
+        .string("must be a non-empty string")
+        .refine(hasText, "must be a non-empty string"),
+      name: z
+        .string("must be a non-empty string")
+        .refine(hasText, "must be a non-empty string"),
+      /** Repository full name ("owner/repo") or list of repo names */
+      repo: z
+        .union(
+          [
+            z.string().refine(hasText, REPO_ERROR),
+            z.array(z.string().refine(hasText, REPO_ERROR)).min(1, REPO_ERROR),
+          ],
+          REPO_ERROR,
+        )
+        .nullish(),
+      /** When true, do not filter threads where the user is addressed, unless
+       *  every new item is a push event */
+      skipIfAddressed: z.boolean("must be a boolean").optional(),
+      /** Match thread author login (case-insensitive; any login matches) */
+      authors: terms,
+      /** Per-item rule: match individual timeline items by actor login
+       *  (case-insensitive). Marks matching items with hiddenBy: rule.id and
+       *  filters the thread only when at least one new item exists and every
+       *  new item matches. */
+      itemActors: terms,
+      /** Match thread title (word-boundary, case-insensitive; any term matches) */
+      title: terms,
+      /** Match message text anywhere: title, opening body when never cleared,
+       *  and every new item's body and file path */
+      body: terms,
+      /** Exclude when thread title matches any term */
+      excludeTitle: terms,
+      /** Exclude when message text anywhere matches any term */
+      excludeBody: terms,
+    },
+    {
+      error: (issue) =>
+        issue.code === "unrecognized_keys"
+          ? `unknown field "${issue.keys[0]}"`
+          : "isn't an object",
+    },
+  )
+  .refine(
+    (r) =>
+      r.repo != null ||
+      [r.authors, r.itemActors, r.title, r.body].some((list) => !!list?.length),
+    "needs at least one matcher (repo, authors, itemActors, title, or body)",
+  )
+
+const FiltersFile = z.strictObject(
+  {
+    rules: z.array(Rule, `"rules" must be an array`).superRefine((rules, ctx) => {
+      const seen = new Set<string>()
+      for (const { id } of rules) {
+        if (seen.has(id)) ctx.addIssue(`duplicate rule id "${id}"`)
+        seen.add(id)
+      }
+    }),
+  },
+  {
+    error: (issue) =>
+      issue.code === "unrecognized_keys"
+        ? `unknown top-level field "${issue.keys[0]}"`
+        : `${FILTERS_FILE} isn't an object`,
+  },
+)
+
+export type FilterRule = z.infer<typeof Rule>
 
 export interface CompiledRule {
   rule: FilterRule
@@ -79,19 +139,6 @@ export interface FilterEvaluation {
 const PUSH_EVENTS = new Set(["committed", "head_ref_force_pushed"])
 const isPush = (item: FilterItem) => PUSH_EVENTS.has(item.event)
 
-const RULE_KEYS = new Set([
-  "id",
-  "name",
-  "repo",
-  "skipIfAddressed",
-  "authors",
-  "itemActors",
-  "title",
-  "body",
-  "excludeTitle",
-  "excludeBody",
-])
-
 /** Compile a plain search term into a case-insensitive regex with word
  *  boundaries on sides that begin or end with a word character */
 export function compileTerm(term: string): RegExp {
@@ -101,95 +148,35 @@ export function compileTerm(term: string): RegExp {
   return new RegExp(`${start}${escaped}${end}`, "i")
 }
 
-function stringList(value: unknown, label: string, field: string): string[] | undefined {
-  if (value === undefined) return undefined
-  if (!Array.isArray(value) || !value.every((v) => typeof v === "string" && v.length > 0))
-    throw new Error(`${label}.${field} must be an array of non-empty strings`)
-  return value as string[]
+/** An issue's message, led by the rule it is about: `rule "id"` when the rule
+ *  has an ID, otherwise its index */
+function issueText(issue: z.core.$ZodIssue, data: unknown): string {
+  const [, index, field] = issue.path
+  if (typeof index !== "number") return issue.message
+  const rules = isRecord(data) && Array.isArray(data.rules) ? data.rules : []
+  const raw: unknown = rules[index]
+  const label =
+    isRecord(raw) && typeof raw.id === "string" && hasText(raw.id)
+      ? `rule "${raw.id}"`
+      : `rules[${index}]`
+  return field === undefined
+    ? `${label}: ${issue.message}`
+    : `${label}.${String(field)} ${issue.message}`
 }
 
 /** Parse and validate the text of a filters.json file */
 export function parseFiltersFile(text: string): FilterRule[] {
   const data: unknown = JSON.parse(text)
-  if (!isRecord(data)) throw new Error(`${FILTERS_FILE} isn't an object`)
-  for (const key of Object.keys(data)) {
-    if (key !== "rules") throw new Error(`unknown top-level field "${key}"`)
-  }
-  if (!Array.isArray(data.rules)) throw new Error(`"rules" must be an array`)
-
-  const seenIds = new Set<string>()
-  return data.rules.map((raw, idx): FilterRule => {
-    const label = `rules[${idx}]`
-    if (!isRecord(raw)) throw new Error(`${label} isn't an object`)
-    for (const key of Object.keys(raw)) {
-      if (!RULE_KEYS.has(key)) throw new Error(`${label}: unknown field "${key}"`)
-    }
-    if (typeof raw.id !== "string" || !raw.id.trim())
-      throw new Error(`${label}.id must be a non-empty string`)
-    if (seenIds.has(raw.id)) throw new Error(`duplicate rule id "${raw.id}"`)
-    seenIds.add(raw.id)
-    if (typeof raw.name !== "string" || !raw.name.trim())
-      throw new Error(`rule "${raw.id}": name must be a non-empty string`)
-
-    let repo: string | string[] | undefined
-    if (raw.repo !== undefined && raw.repo !== null) {
-      if (typeof raw.repo === "string") {
-        if (!raw.repo.trim()) throw new Error(`rule "${raw.id}": repo must be non-empty`)
-        repo = raw.repo
-      } else if (
-        Array.isArray(raw.repo) &&
-        raw.repo.length > 0 &&
-        raw.repo.every((r) => typeof r === "string" && r.trim().length > 0)
-      ) {
-        repo = raw.repo as string[]
-      } else {
-        throw new Error(
-          `rule "${raw.id}": repo must be a non-empty string or non-empty array of strings`,
-        )
-      }
-    }
-
-    if (raw.skipIfAddressed !== undefined && typeof raw.skipIfAddressed !== "boolean")
-      throw new Error(`rule "${raw.id}": skipIfAddressed must be a boolean`)
-
-    const ruleLabel = `rule "${raw.id}"`
-    const authors = stringList(raw.authors, ruleLabel, "authors")
-    const itemActors = stringList(raw.itemActors, ruleLabel, "itemActors")
-    const title = stringList(raw.title, ruleLabel, "title")
-    const body = stringList(raw.body, ruleLabel, "body")
-    const excludeTitle = stringList(raw.excludeTitle, ruleLabel, "excludeTitle")
-    const excludeBody = stringList(raw.excludeBody, ruleLabel, "excludeBody")
-
-    const hasMatcher =
-      repo !== undefined ||
-      (authors?.length ?? 0) > 0 ||
-      (itemActors?.length ?? 0) > 0 ||
-      (title?.length ?? 0) > 0 ||
-      (body?.length ?? 0) > 0
-    if (!hasMatcher)
-      throw new Error(
-        `rule "${raw.id}": needs at least one matcher (repo, authors, itemActors, title, or body)`,
-      )
-
-    return {
-      id: raw.id,
-      name: raw.name,
-      ...(repo !== undefined && { repo }),
-      ...(raw.skipIfAddressed !== undefined && { skipIfAddressed: raw.skipIfAddressed }),
-      ...(authors?.length && { authors }),
-      ...(itemActors?.length && { itemActors }),
-      ...(title?.length && { title }),
-      ...(body?.length && { body }),
-      ...(excludeTitle?.length && { excludeTitle }),
-      ...(excludeBody?.length && { excludeBody }),
-    }
-  })
+  const result = FiltersFile.safeParse(data)
+  if (result.success) return result.data.rules
+  const [issue] = result.error.issues
+  throw new Error(issue ? issueText(issue, data) : `${FILTERS_FILE} is invalid`)
 }
 
 export function compileRules(rules: readonly FilterRule[]): CompiledRule[] {
   return rules.map((rule) => {
     const repoList =
-      rule.repo === undefined ? null : Array.isArray(rule.repo) ? rule.repo : [rule.repo]
+      rule.repo == null ? null : Array.isArray(rule.repo) ? rule.repo : [rule.repo]
     return {
       rule,
       repos: repoList ? new Set(repoList.map((r) => r.toLowerCase())) : null,
@@ -217,8 +204,8 @@ export async function readFiltersFile(filePath: string): Promise<LoadedFilters> 
     text = await readFile(filePath, "utf8")
   } catch (e) {
     fileCache.delete(filePath)
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { rules: [], error: null }
-    return { rules: [], error: `${FILTERS_FILE}: ${(e as Error).message}` }
+    if (errorCode(e) === "ENOENT") return { rules: [], error: null }
+    return { rules: [], error: `${FILTERS_FILE}: ${errorMessage(e)}` }
   }
   const cached = fileCache.get(filePath)
   if (cached && cached.text === text) return cached.loaded
@@ -226,7 +213,7 @@ export async function readFiltersFile(filePath: string): Promise<LoadedFilters> 
   try {
     loaded = { rules: compileRules(parseFiltersFile(text)), error: null }
   } catch (e) {
-    loaded = { rules: [], error: `${FILTERS_FILE}: ${(e as Error).message}` }
+    loaded = { rules: [], error: `${FILTERS_FILE}: ${errorMessage(e)}` }
   }
   fileCache.set(filePath, { text, loaded })
   return loaded

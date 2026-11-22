@@ -321,6 +321,13 @@ export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v)
 }
 
+/** The `code` of a Node system error, such as "ENOENT" */
+export const errorCode = (e: unknown): unknown =>
+  e instanceof Error && "code" in e ? e.code : undefined
+
+export const errorMessage = (e: unknown): string =>
+  e instanceof Error ? e.message : String(e)
+
 /** Normalize an ISO-8601 timestamp to canonical UTC (YYYY-MM-DDTHH:mm:ss.sssZ)
  *  so lexicographical comparisons and SQLite ORDER BY match chronological order. */
 export function canonicalIso(raw: string | null | undefined): string | null {

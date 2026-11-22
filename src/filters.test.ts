@@ -356,6 +356,12 @@ describe("parseFiltersFile and readFiltersFile", () => {
         '{"rules": [{"id": "a", "name": "A", "title": ["x"]}, {"id": "a", "name": "B", "title": ["y"]}]}',
       ),
     ).toThrow(/duplicate/)
+    expect(() =>
+      parseFiltersFile('{"rules": [{"id": "a", "name": "A", "title": ["x", ""]}]}'),
+    ).toThrow('rule "a".title must be an array of non-empty strings')
+    expect(() => parseFiltersFile('{"rules": [{"name": "A", "title": ["x"]}]}')).toThrow(
+      "rules[0].id must be a non-empty string",
+    )
   })
 
   test("absent file returns empty rules without error; invalid JSON returns error and empty rules", async () => {
