@@ -123,8 +123,8 @@ describe("Inbox", () => {
     return { inbox, store }
   }
 
-  afterEach(() => {
-    for (const i of openInboxes.splice(0)) i.close()
+  afterEach(async () => {
+    await Promise.all(openInboxes.splice(0).map((i) => i.close()))
     if (tmp) rmSync(tmp, { recursive: true, force: true })
     tmp = null
   })
@@ -307,14 +307,14 @@ describe("Inbox", () => {
     expect(t1?.items[0]?.hiddenBy).toEqual({ id: "bots", name: "bots", scope: "item" })
     expect(first.markSeen("1", ["commented:10"])).toBe(true)
     const fetchesBeforeRestart = state.timelineFetches
-    first.close()
+    await first.close()
 
     // Reopen on the same DB: seen state and timelines survive without refetching
     const { inbox: second } = makeInbox(client, { dbPath, filtersPath })
     const t2 = await second.thread("1")
     expect(t2?.items[0]?.seen).toBe(true)
     expect(state.timelineFetches).toBe(fetchesBeforeRestart)
-    second.close()
+    await second.close()
 
     // A human comment earlier than 25 bot comments is not crowded out by trimming
     const { state: floodState, client: floodClient } = makeFakeGitHub()
@@ -361,7 +361,7 @@ describe("Inbox", () => {
     await first.view()
     await first.idle()
     first.act(ids, "done")
-    first.close()
+    await first.close()
     const raw = new DatabaseSync(dbPath)
     raw.exec(`UPDATE journal SET send_at = 0, origin = 'live';
       UPDATE journal SET call = NULL WHERE thread_id = '2';
@@ -392,10 +392,10 @@ describe("Inbox", () => {
     await expect
       .poll(() => simStore.journalFor("1").map((e) => e.github))
       .toEqual(["simulated", "simulated"])
-    sim.close()
+    await sim.close()
     const { inbox: sim2 } = makeInbox(client, { dbPath, undoMs: 60_000 })
     sim2.act(["2"], "unsubscribe")
-    sim2.close()
+    await sim2.close()
     new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
 
     const { inbox: live, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
@@ -432,10 +432,10 @@ describe("Inbox", () => {
     const { inbox: first } = makeInbox(client, { dbPath })
     await first.view()
     await first.idle()
-    first.close()
+    await first.close()
     const { inbox: live } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
     live.act(["1"], "done")
-    live.close()
+    await live.close()
     new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
 
     const { inbox: sim, store: simStore } = makeInbox(client, { dbPath })
@@ -443,10 +443,73 @@ describe("Inbox", () => {
     expect(simStore.journalFor("1").map((e) => [e.origin, e.github])).toEqual([
       ["live", "waiting"],
     ])
-    sim.close()
+    await sim.close()
 
     const { store } = makeInbox(client, { dbPath, mode: "live" })
     await expect.poll(() => store.journalFor("1")[0]?.github).toBe("sent")
+    expect(state.writes).toEqual(["done 1"])
+  })
+
+  test("a live send interrupted by a crash is never sent again", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const { state, client } = makeFakeGitHub()
+    const { inbox: first } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
+    await first.view()
+    await first.idle()
+    first.act(["1"], "done")
+    first.act(["2"], "unsubscribe")
+    await first.close()
+    // The process died after claiming both threads' first calls
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`UPDATE journal SET send_at = 0;
+      UPDATE journal SET github = 'sending' WHERE call IN ('done', 'unsubscribe') AND id IN
+        (SELECT min(id) FROM journal GROUP BY thread_id)`)
+    raw.close()
+
+    const { inbox, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(state.writes).toEqual([])
+    expect(store.journalFor("1").map((e) => e.github)).toEqual(["unknown"])
+    // The done paired with an unsubscribe of unknown outcome is not sent either
+    expect(store.journalFor("2").map((e) => [e.github, e.error])).toEqual([
+      ["unknown", null],
+      ["failed", "Not sent: the unsubscribe before it is unknown"],
+    ])
+
+    // Undoing the unsubscribe that may have reached GitHub restores the subscription
+    inbox.undo(store.journalFor("2").map((e) => e.id))
+    await expect.poll(() => state.writes).toEqual(["subscribe 2"])
+  })
+
+  test("close waits for an in-flight write and records its outcome", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const { state, client } = makeFakeGitHub()
+    let release = () => {}
+    const gate = new Promise<void>((r) => (release = r))
+    const github: GitHubClient = {
+      ...client,
+      async write(op, id) {
+        state.writes.push(`${op} ${id}`)
+        await gate
+      },
+    }
+    const { inbox } = makeInbox(github, { dbPath, mode: "live", undoMs: 0 })
+    await inbox.view()
+    await inbox.idle()
+    inbox.act(["1"], "done")
+    await expect.poll(() => state.writes).toEqual(["done 1"])
+
+    let closed = false
+    const closing = inbox.close().then(() => (closed = true))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(closed).toBe(false)
+    release()
+    await closing
+
+    const { store } = makeInbox(client, { dbPath, mode: "live" })
+    expect(store.journalFor("1").map((e) => e.github)).toEqual(["sent"])
     expect(state.writes).toEqual(["done 1"])
   })
 })

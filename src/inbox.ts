@@ -203,7 +203,7 @@ export class Inbox {
   #lastAsked = 0
   #error: string | null = null
   #sendTimer: ReturnType<typeof setTimeout> | undefined
-  #sending = false
+  #sending: Promise<void> | null = null
   #closed = false
   #boot = `${Date.now()}`
   #me: Promise<{ login: string; teams: string[] }> | null = null
@@ -627,12 +627,14 @@ export class Inbox {
   }
 
   act(threadIds: string[], act: UserAct): number | null {
+    if (this.#closed) throw new Error("Inbox is closed")
     const batch = this.#store.act(threadIds, act, this.#sendOptions())
     if (batch !== null) this.#didWrite()
     return batch
   }
 
   undo(ids: number[] | null = null): string[] | null {
+    if (this.#closed) throw new Error("Inbox is closed")
     const threads = this.#store.undo(ids, this.#sendOptions())
     if (threads) this.#didWrite()
     return threads
@@ -656,7 +658,15 @@ export class Inbox {
     if (this.#closed) return
     const at = this.#store.nextSendAt(this.mode)
     if (at === null) return
-    this.#sendTimer = setTimeout(() => void this.#sendDue(), Math.max(0, at - Date.now()))
+    this.#sendTimer = setTimeout(
+      () => {
+        this.#sending ??= this.#sendDue().finally(() => {
+          this.#sending = null
+          this.#scheduleSends()
+        })
+      },
+      Math.max(0, at - Date.now()),
+    )
   }
 
   /** Send a claimed entry, or simulate it in simulate mode */
@@ -673,24 +683,17 @@ export class Inbox {
   }
 
   async #sendDue() {
-    if (this.#sending) return
-    this.#sending = true
-    try {
-      for (const e of this.#store.due(this.mode)) {
-        if (!this.#store.claim(e)) continue
-        let outcome: "sent" | "simulated" | { error: string }
-        try {
-          outcome = await this.#deliver(e)
-        } catch (err) {
-          outcome = { error: (err as Error).message }
-        }
-        if (this.#closed) return
-        this.#store.finish(e, outcome)
-        this.#changed()
+    for (const e of this.#store.due(this.mode)) {
+      if (this.#closed) return
+      if (!this.#store.claim(e)) continue
+      let outcome: "sent" | "simulated" | { error: string }
+      try {
+        outcome = await this.#deliver(e)
+      } catch (err) {
+        outcome = { error: (err as Error).message }
       }
-    } finally {
-      this.#sending = false
-      this.#scheduleSends()
+      this.#store.finish(e, outcome)
+      this.#changed()
     }
   }
 
@@ -701,12 +704,15 @@ export class Inbox {
     }
   }
 
-  close() {
+  /** Stop syncing and sending, wait for an in-flight send to be recorded,
+   *  and close the store. */
+  async close() {
     if (this.#closed) return
     this.#closed = true
     clearTimeout(this.#syncTimer)
     clearTimeout(this.#sendTimer)
     for (const wake of this.#waiters) wake()
+    await this.#sending
     this.#store.close()
   }
 }

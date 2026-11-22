@@ -118,7 +118,8 @@ const UNDO_TAIL = 500
 const NEWEST_NOTE =
   "(SELECT id FROM notifications WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1)"
 
-const GONE: readonly GithubState[] = ["sending", "sent"]
+/** Calls that reached GitHub or may have */
+const GONE: readonly GithubState[] = ["sending", "sent", "unknown"]
 
 export interface SendOptions {
   delayMs: number
@@ -218,12 +219,27 @@ function channelOf(e: JournalEntry, byId: Map<number, JournalEntry>): Channel {
 
 export class Store {
   #db: DatabaseSync
+  #lock: DatabaseSync | null = null
   #path: string
   #timelines = new Map<string, { updatedAt: string; events: TimelineEvent[] }>()
 
   constructor(path: string) {
     this.#path = path
-    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true })
+    if (path !== ":memory:") {
+      mkdirSync(dirname(path), { recursive: true })
+      // Hold an exclusive lock on a sibling file for the life of this store, so
+      // only one process at a time can recover or send from this database.
+      // The OS releases it if the process dies.
+      this.#lock = new DatabaseSync(`${path}.lock`)
+      try {
+        this.#lock.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT")
+      } catch (e) {
+        this.#lock.close()
+        throw new Error(
+          `${path} is in use by another sema process (${(e as Error).message})`,
+        )
+      }
+    }
     this.#db = new DatabaseSync(path)
     this.#db.exec("PRAGMA foreign_keys = ON")
     this.#db.exec("PRAGMA journal_mode = WAL")
@@ -249,8 +265,11 @@ export class Store {
       })
     }
     this.#db.exec(`${TABLES} PRAGMA user_version = ${SCHEMA_VERSION};`)
-    // Recover calls interrupted mid-send on crash so they retry cleanly.
-    this.#db.exec("UPDATE journal SET github = 'waiting' WHERE github = 'sending'")
+    // A live send interrupted by a crash may or may not have reached GitHub,
+    // so it is never sent again. An interrupted simulation can simply rerun.
+    this.#db
+      .exec(`UPDATE journal SET github = 'unknown' WHERE github = 'sending' AND origin = 'live';
+      UPDATE journal SET github = 'waiting' WHERE github = 'sending'`)
   }
 
   /** Create a point-in-time SQLite backup next to the database file */
@@ -951,15 +970,28 @@ export class Store {
   }
 
   /** Transition a waiting entry to `sending`. A `done` whose thread has since
-   *  received a newer sighting is marked `stale` instead and returns false. */
+   *  received a newer sighting is marked `stale` instead, and an entry after a
+   *  call in its batch whose outcome is unknown is marked `failed`; both
+   *  return false. */
   claim(e: JournalEntry): boolean {
     const db = this.#db
     const { id } = db.prepare(`SELECT ${NEWEST_NOTE} AS id`).get(e.threadId)!
-    const github: GithubState =
-      e.call === "done" && Number(id) !== e.notificationId ? "stale" : "sending"
+    const blocker = db
+      .prepare(
+        `SELECT call, github FROM journal
+         WHERE batch = ? AND thread_id = ? AND id < ? AND github = 'unknown'`,
+      )
+      .get(e.batch, e.threadId, e.id)
+    const [github, error]: [GithubState, string | null] = blocker
+      ? ["failed", `Not sent: the ${blocker.call} before it is ${blocker.github}`]
+      : e.call === "done" && Number(id) !== e.notificationId
+        ? ["stale", null]
+        : ["sending", null]
     const { changes } = db
-      .prepare("UPDATE journal SET github = ? WHERE id = ? AND github = 'waiting'")
-      .run(github, e.id)
+      .prepare(
+        "UPDATE journal SET github = ?, error = ? WHERE id = ? AND github = 'waiting'",
+      )
+      .run(github, error, e.id)
     return github === "sending" && Number(changes) > 0
   }
 
@@ -982,5 +1014,6 @@ export class Store {
 
   close() {
     this.#db.close()
+    this.#lock?.close()
   }
 }

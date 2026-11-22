@@ -128,7 +128,7 @@ describe("HTTP server", () => {
   }
 
   afterEach(async () => {
-    inbox?.close()
+    await inbox?.close()
     inbox = null
     if (server) {
       await new Promise<void>((r) => server!.close(() => r()))

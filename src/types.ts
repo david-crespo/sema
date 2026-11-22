@@ -44,13 +44,15 @@ export type Act = UserAct | "undo"
 export type Call = "done" | "unsubscribe" | "subscribe"
 
 /** Delivery state for a journal entry's GitHub call. `simulated` is a call
- *  completed locally without any GitHub delivery; `sent` is a confirmed one. */
+ *  completed locally without any GitHub delivery; `sent` is a confirmed one;
+ *  `unknown` is a live send interrupted before its outcome was recorded. */
 export type GithubState =
   | "none"
   | "waiting"
   | "sending"
   | "sent"
   | "simulated"
+  | "unknown"
   | "failed"
   | "superseded"
   | "stale"

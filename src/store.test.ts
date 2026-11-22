@@ -214,18 +214,29 @@ describe("Store", () => {
     expect(store.journalFor("s-1")[0]?.github).toBe("stale")
   })
 
-  test("startup recovers interrupted sending entries back to waiting and backup creates a snapshot", () => {
+  test("startup marks interrupted live sends unknown, even undone ones, and never resends them", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
 
     const s1 = new Store(dbPath)
-    const n = makeNotification({ id: "r-1" })
-    s1.record(n, makeSighting(n), LIVE)
-    s1.act(["r-1"], "done", LIVE)
-    const [entry] = s1.due("live")
-    expect(s1.claim(entry!)).toBe(true)
-    expect(s1.journalFor("r-1")[0]?.github).toBe("sending")
+    for (const id of ["r-1", "r-2", "r-3"]) {
+      const n = makeNotification({ id })
+      s1.record(n, makeSighting(n), LIVE)
+    }
+    s1.act(["r-1", "r-2"], "done", LIVE)
+    s1.act(["r-3"], "done", { delayMs: 0, origin: "simulate" })
+    for (const e of [...s1.due("live"), ...s1.due("simulate")])
+      expect(s1.claim(e)).toBe(true)
+    // r-2 is undone while its request is in flight
+    s1.undo(
+      s1.journalFor("r-2").map((e) => e.id),
+      LIVE,
+    )
     s1.backup("test")
+
+    // A second store on the same file is refused before it can recover anything
+    expect(() => new Store(dbPath)).toThrow(/locked/)
+    expect(s1.journalFor("r-1")[0]?.github).toBe("sending")
     s1.close()
 
     const backups = readdirSync(tmp).filter((f) => f.startsWith("sema.db.pre-test-"))
@@ -233,8 +244,13 @@ describe("Store", () => {
     expect(existsSync(join(tmp, backups[0]!))).toBe(true)
 
     const s2 = makeStore(dbPath)
-    expect(s2.journalFor("r-1")[0]?.github).toBe("waiting")
-    expect(s2.due("live")).toHaveLength(1)
+    expect(["r-1", "r-2", "r-3"].map((id) => s2.journalFor(id)[0]?.github)).toEqual([
+      "unknown",
+      "unknown",
+      "waiting",
+    ])
+    expect(s2.due("live")).toEqual([])
+    expect(s2.due("simulate").map((e) => e.threadId)).toEqual(["r-3"])
 
     const raw = new DatabaseSync(dbPath, { readOnly: true })
     const { user_version } = raw.prepare("PRAGMA user_version").get() as {

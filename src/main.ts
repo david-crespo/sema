@@ -60,9 +60,12 @@ async function main() {
     if (shuttingDown) return
     shuttingDown = true
     console.log(`sema received ${signal}, shutting down`)
-    inbox.close()
-    server.close(() => process.exit(0))
-    setTimeout(() => process.exit(0), 2000).unref()
+    // Exit once any in-flight GitHub request is recorded. If that takes too
+    // long, exit anyway: the next startup records the send as unknown.
+    setTimeout(() => process.exit(0), 30_000).unref()
+    void Promise.all([inbox.close(), new Promise((r) => server.close(r))]).finally(() =>
+      process.exit(0),
+    )
   }
 
   process.on("SIGINT", () => shutdown("SIGINT"))
