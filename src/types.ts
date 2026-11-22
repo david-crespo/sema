@@ -273,6 +273,16 @@ export interface ThreadContent extends ThreadRow {
   items: ThreadItem[]
 }
 
+/** A GitHub call that failed or whose outcome is unknown, listed until a later
+ *  action on the thread replaces it */
+export interface SendFailure {
+  threadId: string
+  title: string
+  call: Call | null
+  github: "failed" | "unknown"
+  error: string | null
+}
+
 /** Response payload for GET /api/inbox */
 export interface InboxView {
   boot: string
@@ -283,6 +293,7 @@ export interface InboxView {
   syncedAt: string | null
   error: string | null
   filterError: string | null
+  failures: SendFailure[]
 }
 
 export function isRecord(v: unknown): v is Record<string, unknown> {

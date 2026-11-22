@@ -45,6 +45,10 @@ export interface Listing {
 
 export type RateLimited = Error & { rateLimit: { retryAfterMs: number | null } }
 
+/** A failed request. `rateLimit` is set when GitHub asked for a retry later,
+ *  and `unknownOutcome` when no response came back, so a write may have landed. */
+export type RequestError = Error & Partial<RateLimited> & { unknownOutcome?: boolean }
+
 export interface GitHubClient {
   listInbox(since: string | null): Promise<Listing | null>
   getSubject(url: string): Promise<Subject | null>
@@ -210,6 +214,10 @@ export function createGitHubClient(
       ...init,
       headers,
       ...(method !== "GET" && { redirect: "manual" }),
+    }).catch((e: Error) => {
+      throw Object.assign(new Error(`GitHub request failed: ${e.message}`), {
+        unknownOutcome: true,
+      })
     })
   }
 

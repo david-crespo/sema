@@ -4,7 +4,7 @@
 // send queue according to the configured write mode.
 
 import { evaluateFilters, readFiltersFile, type LoadedFilters } from "./filters.ts"
-import type { GitHubClient, Subject } from "./github.ts"
+import type { GitHubClient, RequestError, Subject } from "./github.ts"
 import { Store, type FetchedSighting, type SendOptions } from "./store.ts"
 import {
   canonicalIso,
@@ -32,6 +32,7 @@ import {
 } from "./types.ts"
 
 export const UNDO_MS = 4000
+const RATE_LIMIT_MS = 60_000
 const OPEN_MS = 90_000
 const WAIT_MS = 25_000
 const SIMULATED_MS = 50
@@ -309,6 +310,7 @@ export class Inbox {
       syncedAt: this.#store.meta("synced_at"),
       error: this.#error,
       filterError: loaded.error,
+      failures: this.#store.failures(),
     }
   }
 
@@ -711,13 +713,22 @@ export class Inbox {
     for (const e of this.#store.due(this.mode)) {
       if (this.#closed) return
       if (!this.#store.claim(e)) continue
-      let outcome: "sent" | "simulated" | { error: string }
       try {
-        outcome = await this.#deliver(e)
+        this.#store.finish(e, await this.#deliver(e))
       } catch (err) {
-        outcome = { error: (err as Error).message }
+        const { message, rateLimit, unknownOutcome } = err as RequestError
+        if (rateLimit) {
+          // Retry when GitHub says to, holding back the rest of the queue
+          const wait = Math.max(rateLimit.retryAfterMs ?? RATE_LIMIT_MS, 1000)
+          this.#store.retry(e, Date.now() + wait, message)
+          this.#changed()
+          return
+        }
+        this.#store.finish(e, {
+          github: unknownOutcome ? "unknown" : "failed",
+          error: message,
+        })
       }
-      this.#store.finish(e, outcome)
       this.#changed()
     }
   }

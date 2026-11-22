@@ -32,6 +32,8 @@ Each journal entry records the mode it was created in. A process only delivers e
 
 A `live` process syncs with GitHub before each round of sends. A `done` for a thread with activity newer than the user saw is dropped, and a failed sync postpones the sends until the next poll. Writes for a repo in `skipRepos` are never sent, including ones queued before the repo was added.
 
+A rate-limited call is retried when GitHub's `Retry-After` says to. Any other failure is listed at the top of the inbox and never retried automatically, and neither is a call that was in flight when the process stopped or got no response, since it may have reached GitHub. A call after a failed or unknown one in the same action (the `done` that follows an `unsubscribe`) is not sent.
+
 ### GitHub token
 
 - `SEMA_GITHUB_TOKEN`: token for GitHub API requests. Falls back to `gh auth token` when unset.

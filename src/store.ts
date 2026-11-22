@@ -20,6 +20,7 @@ import {
   type NotificationReason,
   type OpenWhat,
   type Origin,
+  type SendFailure,
   type ShownThread,
   type SightingSnapshot,
   type ThreadComment,
@@ -1009,15 +1010,15 @@ export class Store {
 
   /** Transition a waiting entry to `sending`. A `done` whose thread has since
    *  received a newer sighting is marked `stale` instead, and an entry after a
-   *  call in its batch whose outcome is unknown is marked `failed`; both
-   *  return false. */
+   *  call in its batch that failed or has an unknown outcome is marked
+   *  `failed`; both return false. */
   claim(e: JournalEntry): boolean {
     const db = this.#db
     const { id } = db.prepare(`SELECT ${NEWEST_NOTE} AS id`).get(e.threadId)!
     const blocker = db
       .prepare(
         `SELECT call, github FROM journal
-         WHERE batch = ? AND thread_id = ? AND id < ? AND github = 'unknown'`,
+         WHERE batch = ? AND thread_id = ? AND id < ? AND github IN ('failed', 'unknown')`,
       )
       .get(e.batch, e.threadId, e.id)
     const [github, error]: [GithubState, string | null] = blocker
@@ -1034,15 +1035,52 @@ export class Store {
   }
 
   /** Record a claimed entry's outcome and refresh derived thread state */
-  finish(e: JournalEntry, outcome: "sent" | "simulated" | { error: string }) {
+  finish(
+    e: JournalEntry,
+    outcome: "sent" | "simulated" | { github: "failed" | "unknown"; error: string },
+  ) {
     const [github, error] =
-      typeof outcome === "object" ? ["failed", outcome.error] : [outcome, null]
+      typeof outcome === "object" ? [outcome.github, outcome.error] : [outcome, null]
     this.#tx(() => {
       this.#db
         .prepare("UPDATE journal SET github = ?, sent_at = ?, error = ? WHERE id = ?")
         .run(github, new Date().toISOString(), error, e.id)
       this.#refresh(e.threadId)
     })
+  }
+
+  /** Return a claimed entry to waiting until `at` (ms), and hold back the
+   *  other waiting entries of its origin until then too */
+  retry(e: JournalEntry, at: number, error: string) {
+    this.#tx(() => {
+      this.#db
+        .prepare(
+          "UPDATE journal SET github = 'waiting', send_at = ?, error = ? WHERE id = ?",
+        )
+        .run(at, error, e.id)
+      this.postpone(e.origin, at)
+      this.#refresh(e.threadId)
+    })
+  }
+
+  /** Calls that failed or have an unknown outcome, except those that a later
+   *  entry on the same thread and channel (an undo or a new action) replaced */
+  failures(): SendFailure[] {
+    const title = this.#db.prepare("SELECT title FROM threads WHERE id = ?")
+    return this.#entries("github IN ('failed', 'unknown')")
+      .filter((e) => {
+        const entries = this.#entries("thread_id = ?", e.threadId)
+        const byId = new Map(entries.map((x) => [x.id, x]))
+        const channel = channelOf(e, byId)
+        return !entries.some((x) => x.id > e.id && channelOf(x, byId) === channel)
+      })
+      .map((e) => ({
+        threadId: e.threadId,
+        title: title.get(e.threadId)!.title as string,
+        call: e.call,
+        github: e.github as SendFailure["github"],
+        error: e.error,
+      }))
   }
 
   /** All journal entries for a thread (oldest first), primarily for inspection and tests */

@@ -274,6 +274,13 @@ function renderList() {
   const errBanner = errMsg
     ? `<div class="banner-error"><span>${esc(errMsg)}</span><button type="button" class="btn" data-action="reload">Retry</button></div>`
     : ""
+  const failureBanners = (view?.failures ?? [])
+    .map((f) => {
+      const what = f.github === "unknown" ? "Outcome unknown" : "Failed"
+      const text = `${what}: ${f.call ?? "call"} on ${f.title}${f.error ? ` (${f.error})` : ""}`
+      return `<div class="banner-error"><span>${esc(text)}</span></div>`
+    })
+    .join("")
 
   const checkSvg = `<svg class="swipe-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">${ICONS.check}</svg>`
   const bellSlashSvg = `<svg class="swipe-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">${ICONS["bell-slash"]}</svg>`
@@ -324,7 +331,7 @@ function renderList() {
       .join("")}</div>`
   }
 
-  root.innerHTML = header + errBanner + body
+  root.innerHTML = header + errBanner + failureBanners + body
 }
 
 function hasMessageBody(e) {

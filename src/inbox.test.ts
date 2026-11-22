@@ -577,6 +577,91 @@ describe("Inbox", () => {
     expect(state.writes).toEqual([])
   })
 
+  test("a rate-limited send is retried after Retry-After", async () => {
+    const { state, client } = makeFakeGitHub()
+    const github: GitHubClient = {
+      ...client,
+      async write(op, id) {
+        state.writes.push(`${op} ${id}`)
+        if (state.writes.length === 1) {
+          throw Object.assign(new Error("GitHub 429 for done 1"), {
+            rateLimit: { retryAfterMs: 50 },
+          })
+        }
+      },
+    }
+    const { inbox, store } = makeInbox(github, { mode: "live", undoMs: 0 })
+    await inbox.view()
+    await inbox.idle()
+    inbox.act(shown("1"), "done")
+    await expect.poll(() => state.writes).toEqual(["done 1"])
+    // Retries are at least a second apart
+    expect(store.journalFor("1")[0]).toMatchObject({
+      github: "waiting",
+      error: "GitHub 429 for done 1",
+    })
+    await expect
+      .poll(() => store.journalFor("1")[0]?.github, { timeout: 3000 })
+      .toBe("sent")
+    expect(state.writes).toEqual(["done 1", "done 1"])
+  })
+
+  test("a failed send is shown and not retried, and a failed unsubscribe stops its done", async () => {
+    const { state, client } = makeFakeGitHub()
+    const github: GitHubClient = {
+      ...client,
+      async write(op, id) {
+        state.writes.push(`${op} ${id}`)
+        throw new Error(`GitHub 422 for ${op} ${id}: nope`)
+      },
+    }
+    const { inbox, store } = makeInbox(github, { mode: "live", undoMs: 0 })
+    await inbox.view()
+    await inbox.idle()
+    inbox.act(shown("1"), "unsubscribe")
+    await expect.poll(() => store.journalFor("1")[1]?.github).toBe("failed")
+    await new Promise((r) => setTimeout(r, 30))
+    expect(state.writes).toEqual(["unsubscribe 1"])
+    expect((await inbox.view()).failures).toEqual([
+      {
+        threadId: "1",
+        title: "Thread 1",
+        call: "unsubscribe",
+        github: "failed",
+        error: "GitHub 422 for unsubscribe 1: nope",
+      },
+      {
+        threadId: "1",
+        title: "Thread 1",
+        call: "done",
+        github: "failed",
+        error: "Not sent: the unsubscribe before it is failed",
+      },
+    ])
+
+    // Undoing the batch takes its failures off the list
+    inbox.undo(store.journalFor("1")[0]!.batch)
+    expect((await inbox.view()).failures).toEqual([])
+  })
+
+  test("a request that fails without a response has an unknown outcome", async () => {
+    const { state, client } = makeFakeGitHub()
+    const transport = createGitHubClient("tok", async () => {
+      state.writes.push("request")
+      throw new TypeError("fetch failed")
+    })
+    const { inbox, store } = makeInbox(
+      { ...client, write: transport.write },
+      { mode: "live", undoMs: 0 },
+    )
+    await inbox.view()
+    await inbox.idle()
+    inbox.act(shown("1"), "done")
+    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("unknown")
+    await new Promise((r) => setTimeout(r, 30))
+    expect(state.writes).toEqual(["request"])
+  })
+
   test("close waits for an in-flight write and records its outcome", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
     const dbPath = join(tmp, "sema.db")
