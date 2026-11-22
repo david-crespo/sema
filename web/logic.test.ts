@@ -168,6 +168,39 @@ describe("timeline", () => {
     ])
   })
 
+  test("lists units newest first, each at the time of its newest item, with each unit's own order oldest first", () => {
+    const at = (minute: number) => ({ at: `2026-11-20T10:0${minute}:00.000Z` })
+    const units = timeline([
+      item({ key: "c1", ...at(1) }),
+      rc(1, 10, undefined, at(2)),
+      rc(2, 10, undefined, at(2)),
+      rc(3, 10, undefined, at(2)),
+      review(10, { body: "Notes", ...at(2) }),
+      item({ key: "c2", ...at(3) }),
+      rc(4, 20, 1, at(4)),
+      review(20, at(4)),
+      item({ key: "c3", ...at(5) }),
+    ])
+    expect(shape(units)).toEqual([
+      ["c3"],
+      ["review_comment:1", "review_comment:4"],
+      ["c2"],
+      ["reviewed:10", ["review_comment:2"], ["review_comment:3"]],
+      ["c1"],
+    ])
+  })
+
+  test("units at the same time keep the list's order", () => {
+    const at = (minute: number) => ({ at: `2026-11-20T10:0${minute}:00.000Z` })
+    const units = timeline([
+      item({ key: "c1", ...at(1) }),
+      item({ key: "c2", ...at(2) }),
+      item({ key: "c3", ...at(2) }),
+      item({ key: "c4", ...at(3) }),
+    ])
+    expect(shape(units)).toEqual([["c4"], ["c2"], ["c3"], ["c1"]])
+  })
+
   test("a reply whose root isn't in the list starts a standalone thread", () => {
     const units = timeline([item({ key: "c1" }), rc(2, 20, 1), review(20), rc(3, 30, 2)])
     expect(shape(units)).toEqual([["c1"], ["review_comment:2", "review_comment:3"]])

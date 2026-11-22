@@ -558,7 +558,7 @@ test.describe("review threads", () => {
     await expect(thread(page, "Renamed it")).toContainText("src/cache.ts:12")
     await expect(page.getByText("Rename to cache")).toBeHidden()
     await expect(page.getByText("Ship it?")).toBeHidden()
-    await expectOrder(page, ["One more thing", "src/cache.ts:12", "Renamed it"])
+    await expectOrder(page, ["src/cache.ts:12", "Renamed it", "One more thing"])
     await page.getByRole("button", { name: /1 earlier comment/i }).click()
     await expect(thread(page, "Renamed it")).toContainText("Rename to cache")
   })
@@ -583,7 +583,7 @@ test.describe("review threads", () => {
 
     await expect(thread(page, "Renamed it")).toContainText("src/cache.ts:12")
     await expect(page.getByText("Rename to cache")).toBeHidden()
-    await expectOrder(page, ["Status update 22", "src/cache.ts:12", "Renamed it"])
+    await expectOrder(page, ["src/cache.ts:12", "Renamed it", "Status update 22"])
     await page.getByRole("button", { name: /1 earlier comment/i }).click()
     await expect(thread(page, "Renamed it")).toContainText("Rename to cache")
   })
@@ -641,14 +641,14 @@ test.describe("review threads", () => {
     await page.goto(sema.url)
     await openThread(page, "Add caching")
 
-    // The thread sits at the time of its newest reply
+    // The thread sits at the time of its newest reply, its comments oldest first
     await expectOrder(page, [
-      "First comment",
-      "Some notes",
-      "Second comment",
+      "Third comment",
       "Rename to cache",
       "Renamed it",
-      "Third comment",
+      "Second comment",
+      "Some notes",
+      "First comment",
     ])
   })
 })

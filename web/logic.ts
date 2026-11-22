@@ -149,11 +149,12 @@ function entry(item: ThreadItem): TimelineEntry {
   return { item, card, collapsed, tracked: !collapsed && Boolean(item.key) }
 }
 
-/** Group time-ordered items into units. A review comment joins the thread of
- *  its earliest ancestor in the list. A thread stays under the review of its
- *  first comment while every comment in it belongs to that review. A review
- *  with no body or verdict and no thread under it is left out when some of its
- *  comments are in the list, since their threads show them elsewhere. */
+/** Group time-ordered items into units, newest first, with units at the same
+ *  time in list order. A review comment joins the thread of its earliest
+ *  ancestor in the list. A thread stays under the review of its first comment
+ *  while every comment in it belongs to that review. A review with no body or
+ *  verdict and no thread under it is left out when some of its comments are in
+ *  the list, since their threads show them elsewhere. */
 export function timeline(items: ThreadItem[]): TimelineUnit[] {
   const index = new Map(items.map((e, i) => [e.key, i]))
   const threads = new Map<number, number[]>()
@@ -195,7 +196,10 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
     const last = Math.max(i, ...own.map((t) => t.at(-1)!))
     units.push([last, { kind: "item", entry: entry(e), threads: own.map(thread) }])
   }
-  return units.sort((a, b) => a[0] - b[0]).map(([, u]) => u)
+  const at = (i: number) => items[i]!.at ?? ""
+  return units
+    .sort((a, b) => at(b[0]).localeCompare(at(a[0])) || a[0] - b[0])
+    .map(([, u]) => u)
 }
 
 /** Diff hunk lines without the @@ header, common indentation removed */
