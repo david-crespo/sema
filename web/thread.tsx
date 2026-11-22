@@ -1,7 +1,7 @@
 // The thread view: header, opening post, and the activity since the user's
 // last visit, with seen tracking over the timeline.
 
-import type { AnchorHTMLAttributes } from "preact"
+import { Fragment, type AnchorHTMLAttributes } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { match } from "ts-pattern"
 import { api, checked, errorText, httpError } from "./api.ts"
@@ -14,6 +14,7 @@ import {
   oneLineDesc,
   reviewStateText,
   timeline,
+  type ReviewThread,
   type TimelineEntry,
 } from "./logic.ts"
 import { Icon, ModePill, Status } from "./parts.tsx"
@@ -169,9 +170,25 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
           ) : items.length ? (
             <>
               <p class="timeline-label">New activity</p>
-              {timeline(items).map((entry, i) => (
-                <Item key={entry.item.key || i} entry={entry} thread={id} />
-              ))}
+              {timeline(items).map((u, i) =>
+                match(u)
+                  .with({ kind: "item" }, (u) => (
+                    <Fragment key={u.entry.item.key || i}>
+                      <Item entry={u.entry} thread={id} />
+                      {u.threads.map((t) => (
+                        <CommentThread key={t.comments[0]!.item.key} t={t} thread={id} />
+                      ))}
+                    </Fragment>
+                  ))
+                  .with({ kind: "thread" }, (u) => (
+                    <CommentThread
+                      key={u.thread.comments[0]!.item.key}
+                      t={u.thread}
+                      thread={id}
+                    />
+                  ))
+                  .exhaustive(),
+              )}
             </>
           ) : comment ? (
             <LatestComment comment={comment} thread={id} />
@@ -253,8 +270,76 @@ function LatestComment({ comment, thread }: { comment: ThreadComment; thread: st
   )
 }
 
+const When = ({ at }: { at: string | null }) =>
+  at ? (
+    <time class="event-when" title={fullTime(at)}>
+      {ago(at)}
+    </time>
+  ) : null
+
+/** A review thread: its location and diff once, then its comments, with the
+ *  leading seen ones folded, or all of it on one line when nothing is new */
+function CommentThread({ t, thread }: { t: ReviewThread; thread: string }) {
+  const all = t.folded === t.comments.length
+  const [collapsed, setCollapsed] = useState(all)
+  const [unfolded, setUnfolded] = useState(all || !t.folded)
+  const root = t.comments[0]!.item
+  const last = t.comments.at(-1)!.item
+  const n = t.comments.length
+  return (
+    <article class={`event-card review-thread${collapsed ? " is-collapsed" : ""}`}>
+      <div class="event-card-head">
+        <button
+          type="button"
+          class="event-card-toggle"
+          aria-expanded={!collapsed}
+          onClick={() => setCollapsed(!collapsed)}
+        >
+          <span class="event-chevron" aria-hidden="true"></span>
+          <code class="file-ref">{`${root.path ?? "code"}${root.line ? `:${root.line}` : ""}`}</code>
+          {collapsed && (
+            <>
+              <span class="event-action">
+                {`${n} comment${n === 1 ? "" : "s"}, last ${last.who || "someone"}`}
+              </span>
+              <When at={last.at} />
+            </>
+          )}
+        </button>
+      </div>
+      <div class="event-card-content">
+        {root.diffHunk && (
+          <pre class="diff-hunk">
+            {hunkLines(root.diffHunk).map((l, i) => [
+              i > 0 && "\n",
+              <span class={l.cls}>{l.text}</span>,
+            ])}
+          </pre>
+        )}
+        <div class="thread-comments">
+          {!unfolded && (
+            <button type="button" class="body-more" onClick={() => setUnfolded(true)}>
+              {`${t.folded} earlier comment${t.folded === 1 ? "" : "s"}`}
+            </button>
+          )}
+          {t.comments.map(
+            (c, i) =>
+              (unfolded || i >= t.folded) && (
+                <Item
+                  key={c.item.key || i}
+                  entry={i < t.folded ? { ...c, collapsed: false } : c}
+                  thread={thread}
+                />
+              ),
+          )}
+        </div>
+      </div>
+    </article>
+  )
+}
+
 function Item({ entry, thread }: { entry: TimelineEntry; thread: string }) {
-  const { item: e, hunk } = entry
+  const { item: e } = entry
   const [collapsed, setCollapsed] = useState(entry.collapsed)
   const who = <span class="event-who">{e.who || "someone"}</span>
   const bot = e.hiddenBy && (
@@ -262,11 +347,7 @@ function Item({ entry, thread }: { entry: TimelineEntry; thread: string }) {
       bot
     </span>
   )
-  const when = e.at && (
-    <time class="event-when" title={fullTime(e.at)}>
-      {ago(e.at)}
-    </time>
-  )
+  const when = <When at={e.at} />
   const end = entry.tracked && (
     <span class="item-end" data-seen-key={e.key} aria-hidden="true" />
   )
@@ -286,7 +367,6 @@ function Item({ entry, thread }: { entry: TimelineEntry; thread: string }) {
       </div>
     )
   }
-  const file = `${e.path ?? "code"}${e.line ? `:${e.line}` : ""}`
   return (
     <article
       class={`event-card${flags}${collapsed ? " is-collapsed" : ""}`}
@@ -303,13 +383,7 @@ function Item({ entry, thread }: { entry: TimelineEntry; thread: string }) {
           {who}
           {bot}
           <span class="event-action">
-            {match(e.event)
-              .with("review_comment", () => [
-                "commented on ",
-                <code class="file-ref">{file}</code>,
-              ])
-              .with("reviewed", () => reviewStateText(e.state))
-              .otherwise(() => "commented")}
+            {e.event === "reviewed" ? reviewStateText(e.state) : "commented"}
           </span>
           {when}
         </button>
@@ -327,14 +401,6 @@ function Item({ entry, thread }: { entry: TimelineEntry; thread: string }) {
         )}
       </div>
       <div class="event-card-content">
-        {hunk && (
-          <pre class="diff-hunk">
-            {hunkLines(hunk).map((l, i) => [
-              i > 0 && "\n",
-              <span class={l.cls}>{l.text}</span>,
-            ])}
-          </pre>
-        )}
         <div {...markdown(e.bodyHtml, e.body)} />
       </div>
       {end}

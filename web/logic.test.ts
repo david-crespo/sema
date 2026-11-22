@@ -8,6 +8,8 @@ import {
   timeline,
   undoMessage,
   undoWindowMs,
+  type ReviewThread,
+  type TimelineUnit,
 } from "./logic.ts"
 import { SEEN_BATCH_MS, SEEN_RETRY_MS, SeenQueue } from "./seen.ts"
 import type { ThreadItem, ThreadRow } from "../src/types.ts"
@@ -26,25 +28,52 @@ const item = (over: Partial<ThreadItem>): ThreadItem => ({
   ...over,
 })
 
+/** A review by `who` with id `id` */
+const review = (id: number, over: Partial<ThreadItem> = {}) =>
+  item({ key: `reviewed:${id}`, event: "reviewed", body: "", state: "COMMENTED", ...over })
+
+/** A review comment with id `id` in review `rev`, replying to comment `to` */
+const rc = (id: number, rev: number | null, to?: number, over: Partial<ThreadItem> = {}) =>
+  item({
+    key: `review_comment:${id}`,
+    event: "review_comment",
+    ...(rev !== null && { review: `reviewed:${rev}` }),
+    ...(to !== undefined && { replyTo: `review_comment:${to}` }),
+    ...over,
+  })
+
+/** Each unit as a nested list of keys: an item and its threads, or a thread */
+const shape = (units: TimelineUnit[]) =>
+  units.map((u) => {
+    const keys = (t: ReviewThread) => t.comments.map((c) => c.item.key)
+    return u.kind === "item" ? [u.entry.item.key, ...u.threads.map(keys)] : keys(u.thread)
+  })
+
 describe("timeline", () => {
   test("shows items with a message as cards and the rest as lines", () => {
-    const entries = timeline([
+    const units = timeline([
       item({ key: "a" }),
       item({ key: "b", event: "reviewed", body: " ", bodyHtml: "" }),
       item({ key: "c", event: "merged", body: null }),
     ])
-    expect(entries.map((e) => e.card)).toEqual([true, false, false])
+    expect(units.map((u) => u.kind === "item" && u.entry.card)).toEqual([
+      true,
+      false,
+      false,
+    ])
   })
 
   test("collapses seen and filtered items and tracks only unseen ones with keys", () => {
     const rule = { id: "r", name: "bots" }
-    const entries = timeline([
+    const units = timeline([
       item({ key: "a" }),
       item({ key: "b", seen: true }),
       item({ key: "c", hiddenBy: rule }),
       item({ key: "" }),
     ])
-    expect(entries.map((e) => [e.collapsed, e.tracked])).toEqual([
+    expect(
+      units.map((u) => u.kind === "item" && [u.entry.collapsed, u.entry.tracked]),
+    ).toEqual([
       [false, true],
       [true, false],
       [true, false],
@@ -52,17 +81,121 @@ describe("timeline", () => {
     ])
   })
 
-  test("shows a diff hunk once for consecutive review comments on it", () => {
-    const rc = (key: string, diffHunk: string) =>
-      item({ key, event: "review_comment", diffHunk })
-    const entries = timeline([
-      rc("a", "@@ x"),
-      rc("b", "@@ x"),
-      rc("c", "@@ y"),
-      item({ key: "d", event: "merged" }),
-      rc("e", "@@ y"),
+  test("a review groups the threads it opened, each with its replies in time order", () => {
+    const units = timeline([
+      item({ key: "c1" }),
+      rc(1, 10),
+      rc(2, 10),
+      review(10, { state: "CHANGES_REQUESTED", body: "Some fixes" }),
+      rc(3, 10, 1),
+      item({ key: "c2" }),
     ])
-    expect(entries.map((e) => e.hunk)).toEqual(["@@ x", null, "@@ y", null, "@@ y"])
+    expect(shape(units)).toEqual([
+      ["c1"],
+      ["reviewed:10", ["review_comment:1", "review_comment:3"], ["review_comment:2"]],
+      ["c2"],
+    ])
+  })
+
+  test("a reply to a reply lands in the thread of the root", () => {
+    const units = timeline([rc(1, 10), rc(2, 20, 1), rc(3, 30, 2)])
+    expect(shape(units)).toEqual([
+      ["review_comment:1", "review_comment:2", "review_comment:3"],
+    ])
+  })
+
+  test("a thread with a reply from outside its review stands alone at the time of that reply", () => {
+    const units = timeline([
+      rc(1, 10),
+      rc(2, 10),
+      review(10, { body: "Two notes" }),
+      item({ key: "c1" }),
+      review(20),
+      rc(3, 20, 1),
+      item({ key: "c2" }),
+    ])
+    expect(shape(units)).toEqual([
+      ["reviewed:10", ["review_comment:2"]],
+      ["c1"],
+      ["review_comment:1", "review_comment:3"],
+      ["c2"],
+    ])
+  })
+
+  test("a review whose threads all moved out keeps its own line", () => {
+    const units = timeline([rc(1, 10), review(10), review(20), rc(2, 20, 1)])
+    expect(shape(units)).toEqual([
+      ["reviewed:10"],
+      ["review_comment:1", "review_comment:2"],
+    ])
+  })
+
+  test("a review with a body and no threads is one item", () => {
+    const units = timeline([review(10, { body: "Looks good" }), item({ key: "c1" })])
+    expect(shape(units)).toEqual([["reviewed:10"], ["c1"]])
+  })
+
+  test("a review of only replies, with no body, has no line of its own", () => {
+    const units = timeline([
+      rc(1, 10),
+      review(10),
+      review(20),
+      rc(2, 20, 1),
+      review(30, { state: "APPROVED" }),
+      rc(3, 30, 1),
+    ])
+    // An approval sent with a reply still shows, since its state is news
+    expect(shape(units)).toEqual([
+      ["reviewed:10"],
+      ["reviewed:30"],
+      ["review_comment:1", "review_comment:2", "review_comment:3"],
+    ])
+  })
+
+  test("a reply whose root isn't in the list starts a standalone thread", () => {
+    const units = timeline([item({ key: "c1" }), rc(2, 20, 1), review(20), rc(3, 30, 2)])
+    expect(shape(units)).toEqual([["c1"], ["review_comment:2", "review_comment:3"]])
+  })
+
+  test("review comments without review or reply keys each stand alone, in time order", () => {
+    const units = timeline([
+      rc(1, null),
+      item({ key: "reviewed:10", event: "reviewed", body: "" }),
+      rc(2, null),
+      item({ key: "c1" }),
+    ])
+    expect(shape(units)).toEqual([
+      ["review_comment:1"],
+      ["reviewed:10"],
+      ["review_comment:2"],
+      ["c1"],
+    ])
+  })
+
+  test("folds a thread's leading seen comments, or the whole thread when all are seen", () => {
+    const rule = { id: "r", name: "bots" }
+    const threads = timeline([
+      rc(1, null, undefined, { seen: true }),
+      rc(2, null, 1, { hiddenBy: rule }),
+      rc(3, null, 1),
+      rc(4, null, 1, { seen: true }),
+      rc(5, null, undefined, { seen: true }),
+      rc(6, null, 5, { seen: true }),
+      rc(7, null),
+      rc(8, null, 7),
+    ]).map((u) => u.kind === "thread" && u.thread)
+    expect(threads.map((t) => t && [t.comments.length, t.folded])).toEqual([
+      [4, 2],
+      [2, 2],
+      [2, 0],
+    ])
+    // Folded comments are not tracked; an unseen one after them is
+    expect(threads[0] && threads[0].comments.map((c) => c.tracked)).toEqual([
+      false,
+      false,
+      true,
+      false,
+    ])
   })
 
   test("hunk lines drop the header and the common indent", () => {

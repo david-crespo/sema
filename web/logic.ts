@@ -124,24 +124,79 @@ export interface TimelineEntry {
   /** Shown as a card with its message, rather than a single line */
   card: boolean
   collapsed: boolean
-  /** Diff hunk to show above a review comment, left out when the previous
-   *  comment showed the same one */
-  hunk: string | null
   /** Whether the page reports the item as seen once it has been on screen */
   tracked: boolean
 }
 
-export function timeline(items: ThreadItem[]): TimelineEntry[] {
-  let prevHunk: string | null = null
-  return items.map((item) => {
-    const card = MESSAGE_EVENTS.has(item.event) && hasText(item.bodyHtml, item.body)
-    const review = card && item.event === "review_comment"
-    const hunk =
-      review && item.diffHunk && item.diffHunk !== prevHunk ? item.diffHunk : null
-    prevHunk = review ? item.diffHunk || null : null
-    const collapsed = item.seen || Boolean(item.hiddenBy)
-    return { item, card, collapsed, hunk, tracked: !collapsed && Boolean(item.key) }
-  })
+/** A review comment and its replies, oldest first */
+export interface ReviewThread {
+  comments: TimelineEntry[]
+  /** How many leading comments are seen or hidden and fold under one line.
+   *  When that is all of them, the whole thread shows as one line. */
+  folded: number
+}
+
+/** What the timeline lists, each at the time of its newest item: an item with
+ *  the review threads it opened (none for anything but a review), or a review
+ *  thread on its own */
+export type TimelineUnit =
+  | { kind: "item"; entry: TimelineEntry; threads: ReviewThread[] }
+  | { kind: "thread"; thread: ReviewThread }
+
+function entry(item: ThreadItem): TimelineEntry {
+  const card = MESSAGE_EVENTS.has(item.event) && hasText(item.bodyHtml, item.body)
+  const collapsed = item.seen || Boolean(item.hiddenBy)
+  return { item, card, collapsed, tracked: !collapsed && Boolean(item.key) }
+}
+
+/** Group time-ordered items into units. A review comment joins the thread of
+ *  its earliest ancestor in the list. A thread stays under the review of its
+ *  first comment while every comment in it belongs to that review. A review
+ *  with no body or verdict whose comments are all replies is left out. */
+export function timeline(items: ThreadItem[]): TimelineUnit[] {
+  const index = new Map(items.map((e, i) => [e.key, i]))
+  const threads = new Map<number, number[]>()
+  for (const [i, e] of items.entries()) {
+    if (e.event !== "review_comment") continue
+    let root = i
+    for (let p = index.get(e.replyTo ?? ""); p !== undefined && p < root;) {
+      root = p
+      p = index.get(items[p]!.replyTo ?? "")
+    }
+    threads.set(root, [...(threads.get(root) ?? []), i])
+  }
+
+  const thread = (comments: number[]): ReviewThread => {
+    const entries = comments.map((i) => entry(items[i]!))
+    const open = entries.findIndex((c) => !c.collapsed)
+    return { comments: entries, folded: open < 0 ? entries.length : open }
+  }
+  const hosted = new Map<string, number[][]>()
+  const units: [number, TimelineUnit][] = []
+  for (const comments of threads.values()) {
+    const review = items[comments[0]!]!.review
+    if (review && index.has(review) && comments.every((i) => items[i]!.review === review)) {
+      hosted.set(review, [...(hosted.get(review) ?? []), comments])
+    } else {
+      units.push([comments.at(-1)!, { kind: "thread", thread: thread(comments) }])
+    }
+  }
+  for (const [i, e] of items.entries()) {
+    if (e.event === "review_comment") continue
+    const own = hosted.get(e.key) ?? []
+    const comments = items.filter((c) => c.review === e.key)
+    const replyOnly =
+      e.event === "reviewed" &&
+      !own.length &&
+      !hasText(e.bodyHtml, e.body) &&
+      reviewStateText(e.state) === "reviewed" &&
+      comments.length > 0 &&
+      comments.every((c) => c.replyTo)
+    if (replyOnly) continue
+    const last = Math.max(i, ...own.map((t) => t.at(-1)!))
+    units.push([last, { kind: "item", entry: entry(e), threads: own.map(thread) }])
+  }
+  return units.sort((a, b) => a[0] - b[0]).map(([, u]) => u)
 }
 
 /** Diff hunk lines without the @@ header, common indentation removed */

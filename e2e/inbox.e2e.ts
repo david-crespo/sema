@@ -11,6 +11,8 @@ import {
   openThread,
   pauseLiveUpdates,
   putThread,
+  reply,
+  review,
   row,
   tabCount,
   test,
@@ -23,6 +25,20 @@ const timeline = (page: Page) => page.locator(".timeline")
 /** A timeline item (a one-line event or a comment card) containing `text` */
 const item = (page: Page, text: string | RegExp) =>
   timeline(page).locator(".event-line, .event-card").filter({ hasText: text })
+
+/** A review thread containing `text`, with its location, diff, and comments */
+const thread = (page: Page, text: string | RegExp) =>
+  timeline(page).locator(".review-thread").filter({ hasText: text })
+
+/** Expect the timeline to show `texts` in this order */
+async function expectOrder(page: Page, texts: string[]) {
+  const all = await timeline(page).innerText()
+  const at = texts.map((t) => all.indexOf(t))
+  expect(
+    at.every((i, n) => i >= 0 && (n === 0 || i > at[n - 1]!)),
+    `${texts} in order`,
+  ).toBe(true)
+}
 
 /** A promise for the page hearing that thread `id` left the inbox */
 const heardGone = (page: Page, id: string) =>
@@ -195,8 +211,9 @@ test.describe("reading a thread", () => {
     await expect(item(page, /handle empty files/i)).toContainText("alice")
     await expect(item(page, /force-pushed/i)).toContainText("alice")
     await expect(item(page, /requested changes/i)).toContainText("A few things to fix")
-    await expect(item(page, "Off by one here")).toContainText("src/parse.ts:42")
-    await expect(item(page, "Off by one here")).toContainText("let i = 0")
+    // The location and diff belong to the comment's thread, not its own card
+    await expect(thread(page, "Off by one here")).toContainText("src/parse.ts:42")
+    await expect(thread(page, "Off by one here")).toContainText("let i = 0")
     await expect(item(page, /approved/i)).toContainText("carol")
     await expect(item(page, /merged/i)).toContainText("carol")
   })
@@ -328,6 +345,156 @@ test.describe("reading a thread", () => {
     }
     await expect(page.getByText("Build 1 passed")).toBeHidden()
     await expect(page.getByText("Build 6 passed")).toBeHidden()
+  })
+})
+
+test.describe("review threads", () => {
+  const rename = {
+    path: "src/cache.ts",
+    line: 12,
+    code: "let c = {}",
+    body: "Rename to cache",
+  }
+  const tests = { path: "src/cache.test.ts", line: 3, code: "test()", body: "Needs a test" }
+
+  test("a review with two threads shows each thread's location once, with its comments beneath", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const [first, second, verdict] = review("bob", 30, {
+      state: "CHANGES_REQUESTED",
+      body: "Two things",
+      comments: [rename, tests],
+    })
+    putThread(github, {
+      id: "pr",
+      title: "Add caching",
+      events: [first!, second!, verdict!, ...reply(first!, "alice", "Renamed it", 10)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Add caching")
+
+    await expect(item(page, /requested changes/i)).toContainText("Two things")
+    await expect(thread(page, "Rename to cache")).toContainText("src/cache.ts:12")
+    await expect(thread(page, "Rename to cache")).toContainText("let c = {}")
+    await expect(thread(page, "Rename to cache")).toContainText("Renamed it")
+    await expect(thread(page, "Needs a test")).toContainText("src/cache.test.ts:3")
+    await expect(page.getByText("src/cache.ts:12")).toHaveCount(1)
+    await expect(page.getByText("let c = {}")).toHaveCount(1)
+  })
+
+  test("a reply-only review adds no line of its own", async ({ page, github, start }) => {
+    const [root, verdict] = review("bob", 30, { comments: [rename] })
+    putThread(github, {
+      id: "pr",
+      title: "Add caching",
+      events: [root!, verdict!, ...reply(root!, "alice", "Renamed it", 10)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Add caching")
+
+    await expect(thread(page, "Rename to cache")).toContainText("Renamed it")
+    // bob's review shows, since it opened the thread; alice's reply review doesn't
+    await expect(item(page, /reviewed/)).toHaveCount(1)
+    await expect(item(page, /reviewed/)).toContainText("bob")
+  })
+
+  test("a new reply to a thread read before shows under it with the new activity, earlier comments folded", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const [root, verdict] = review("bob", 60, { body: "One note", comments: [rename] })
+    putThread(github, {
+      id: "pr",
+      title: "Add caching",
+      events: [root!, verdict!, comment("carol", "Ship it?", 50)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Add caching")
+    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(3)
+    await page.getByRole("button", { name: /inbox/i }).click()
+
+    addEvents(github, "pr", [
+      comment("dave", "One more thing", 3),
+      ...reply(root!, "alice", "Renamed it", 2),
+    ])
+    await sema.sync()
+    await openThread(page, "Add caching")
+
+    await expect(thread(page, "Renamed it")).toContainText("src/cache.ts:12")
+    await expect(page.getByText("Rename to cache")).toBeHidden()
+    await expect(page.getByText("Ship it?")).toBeHidden()
+    await expectOrder(page, ["One more thing", "src/cache.ts:12", "Renamed it"])
+    await page.getByRole("button", { name: /1 earlier comment/i }).click()
+    await expect(thread(page, "Renamed it")).toContainText("Rename to cache")
+  })
+
+  test("a thread with nothing new is one folded line that opens", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const [root, verdict] = review("bob", 60, { comments: [rename] })
+    putThread(github, {
+      id: "pr",
+      title: "Add caching",
+      events: [root!, verdict!, ...reply(root!, "alice", "Renamed it", 50)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Add caching")
+    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(3)
+    await page.getByRole("button", { name: /inbox/i }).click()
+
+    addEvents(github, "pr", [comment("dave", "One more thing", 3)])
+    await sema.sync()
+    await openThread(page, "Add caching")
+
+    const line = page.getByRole("button", { name: /src\/cache\.ts:12/ })
+    await expect(line).toHaveAttribute("aria-expanded", "false")
+    await expect(line).toContainText(/2 comments, last alice/)
+    await expect(page.getByText("Rename to cache")).toBeHidden()
+    await line.click()
+    await expect(page.getByText("Rename to cache")).toBeVisible()
+    await expect(page.getByText("Renamed it")).toBeVisible()
+  })
+
+  test("ordinary comments stay in time order around the threads", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const [root, verdict] = review("bob", 40, { body: "Some notes", comments: [rename] })
+    putThread(github, {
+      id: "pr",
+      title: "Add caching",
+      events: [
+        comment("carol", "First comment", 50),
+        root!,
+        verdict!,
+        comment("carol", "Second comment", 30),
+        ...reply(root!, "alice", "Renamed it", 20),
+        comment("carol", "Third comment", 10),
+      ],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Add caching")
+
+    // The thread sits at the time of its newest reply
+    await expectOrder(page, [
+      "First comment",
+      "Some notes",
+      "Second comment",
+      "Rename to cache",
+      "Renamed it",
+      "Third comment",
+    ])
   })
 })
 

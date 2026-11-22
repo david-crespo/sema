@@ -104,7 +104,7 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
     }
   }
   const events = spec.events ?? []
-  github.state.timelines[`${repo}#${number}`] = events
+  setEvents(github, `${repo}#${number}`, events)
   const notification = {
     id,
     reason: spec.reason ?? "subscribed",
@@ -117,6 +117,14 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
   return { repo, number }
 }
 
+/** Serve a PR's review comments from the review comments endpoint, as
+ *  GitHub does, and its other events from the timeline */
+function setEvents(github: FakeGitHub, key: string, events: TimelineEvent[]) {
+  const inline = (e: TimelineEvent) => e.event === "review_comment"
+  github.state.timelines[key] = events.filter((e) => !inline(e))
+  github.state.reviewComments[key] = events.filter(inline)
+}
+
 /** Add events to a thread on the fake GitHub, with a new notification for
  *  them, without syncing */
 export function addEvents(
@@ -127,7 +135,12 @@ export function addEvents(
 ) {
   const n = github.state.inbox.find((t) => t.id === id)!
   const key = `${n.repo}#${n.subject.url!.split("/").pop()}`
-  github.state.timelines[key] = [...(github.state.timelines[key] ?? []), ...events]
+  const { timelines, reviewComments } = github.state
+  setEvents(github, key, [
+    ...(timelines[key] ?? []),
+    ...(reviewComments[key] ?? []),
+    ...events,
+  ])
   const updatedAt = events.at(-1)?.at ?? new Date().toISOString()
   github.state.inbox = github.state.inbox.map((t) =>
     t.id === id ? { ...t, updatedAt, reason: reason ?? t.reason } : t,
@@ -154,6 +167,72 @@ export const event = (
   minutes = 5,
   extra: Partial<TimelineEvent> = {},
 ): TimelineEvent => ({ event, id: eventId++, who, at: minutesAgo(minutes), ...extra })
+
+/** A review by `who`, `minutes` ago, with inline comments that each open a
+ *  thread on a line of code */
+export function review(
+  who: string,
+  minutes: number,
+  opts: {
+    state?: string
+    body?: string
+    comments?: { path: string; line: number; code: string; body: string }[]
+  },
+): TimelineEvent[] {
+  const id = eventId++
+  const at = minutesAgo(minutes)
+  return [
+    ...(opts.comments ?? []).map((c) => ({
+      event: "review_comment",
+      id: eventId++,
+      who,
+      at,
+      body: c.body,
+      bodyHtml: html(c.body),
+      path: c.path,
+      line: c.line,
+      diffHunk: `@@ -1,2 +1,2 @@\n context\n+${c.code}`,
+      reviewId: id,
+    })),
+    {
+      event: "reviewed",
+      id,
+      who,
+      at,
+      state: opts.state ?? "COMMENTED",
+      body: opts.body ?? "",
+      bodyHtml: opts.body ? html(opts.body) : "",
+    },
+  ]
+}
+
+/** A reply by `who` in the thread of review comment `to`, `minutes` ago, and
+ *  the review GitHub creates for it */
+export function reply(
+  to: TimelineEvent,
+  who: string,
+  body: string,
+  minutes = 5,
+): TimelineEvent[] {
+  const id = eventId++
+  const at = minutesAgo(minutes)
+  return [
+    {
+      event: "review_comment",
+      id: eventId++,
+      who,
+      at,
+      body,
+      bodyHtml: html(body),
+      path: to.path,
+      line: to.line,
+      diffHunk: to.diffHunk,
+      reviewId: id,
+      inReplyTo: to.id,
+    },
+    { event: "reviewed", id, who, at, state: "COMMENTED", body: "", bodyHtml: "" },
+  ]
+}
 
 /** The inbox row for a thread, found by its title */
 export const row = (page: Page, title: string | RegExp) =>

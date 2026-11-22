@@ -797,6 +797,25 @@ body {
   background: var(--diff-del);
 }
 
+/* A review thread: its location (with, when folded, a summary on the next
+   line), its diff, and its comments beside a rule */
+#inbox-app .review-thread > .event-card-head .event-card-toggle {
+  flex-wrap: wrap;
+}
+
+.review-thread .file-ref {
+  max-width: calc(100% - 24px);
+}
+
+.thread-comments {
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+}
+
+.thread-comments > .event-card:last-child {
+  border-bottom: 0;
+}
+
 /* Markdown body */
 #inbox-app .markdown-body {
   background: transparent;
