@@ -80,6 +80,24 @@ describe("Store", () => {
     tmp = null
   })
 
+  test("undo restores every thread of a batch, however large", () => {
+    const store = makeStore()
+    const ids = Array.from({ length: 251 }, (_, i) => `b-${i}`)
+    for (const id of ids) {
+      const n = makeNotification({ id })
+      store.record(n, makeSighting(n), LIVE)
+    }
+    const { batch } = store.act(shown(...ids), "unsubscribe", {
+      delayMs: 5000,
+      origin: "live",
+    })
+    expect(store.inboxRows()).toEqual([])
+    const undone = store.undo(batch!, LIVE)
+    expect(undone.map((t) => t.outcome)).toEqual(ids.map(() => "undone"))
+    expect(store.inboxRows()).toHaveLength(251)
+    expect(store.due("live")).toEqual([])
+  })
+
   test("liveIds resolves nested reversals", () => {
     expect(
       liveIds([
@@ -110,8 +128,9 @@ describe("Store", () => {
     expect(store.threadData("1")?.inbox).toBe(false)
 
     // Undo before send supersedes waiting calls without queueing subscribe
-    const undone = store.undo(null, { delayMs: 5000, origin: "live" } as const)
-    expect(undone).toEqual(["1"])
+    const undone = store.undo(batch!, { delayMs: 5000, origin: "live" } as const)
+    expect(undone).toEqual([{ id: "1", outcome: "undone" }])
+    expect(store.undo(batch!, LIVE)).toEqual([{ id: "1", outcome: "nothing" }])
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
     expect(store.threadData("1")?.unsubscribed).toBe(false)
     expect(store.journalFor("1").map((e) => [e.what, e.call, e.github])).toEqual([
@@ -122,12 +141,12 @@ describe("Store", () => {
     ])
 
     // Unsubscribe again, simulate send completing, then undo -> queues subscribe
-    store.act(shown("1"), "unsubscribe", LIVE)
+    const again = store.act(shown("1"), "unsubscribe", LIVE).batch!
     for (const e of store.due("live")) {
       expect(store.claim(e)).toBe(true)
       store.finish(e, "sent")
     }
-    store.undo(null, LIVE)
+    expect(store.undo(again, LIVE)).toEqual([{ id: "1", outcome: "alreadySent" }])
     const tail = store.journalFor("1").slice(-2)
     expect(tail.map((e) => [e.what, e.call, e.github])).toEqual([
       ["undo", "subscribe", "waiting"],
@@ -172,10 +191,7 @@ describe("Store", () => {
     expect(store.journalFor("m-1").map((e) => [e.actor, e.what])).toEqual([
       ["merged", "done"],
     ])
-    store.undo(
-      store.journalFor("m-1").map((e) => e.id),
-      LIVE,
-    )
+    store.undo(store.journalFor("m-1")[0]!.batch, LIVE)
     const m2 = makeNotification({ id: "m-1", updatedAt: "2026-11-20T11:00:00.000Z" })
     store.record(m2, makeSighting(m2, { state: "merged", mergedOwn: true }), LIVE)
     expect(store.inboxRows().map((r) => r.id)).toEqual(["m-1"])
@@ -227,15 +243,13 @@ describe("Store", () => {
       const n = makeNotification({ id })
       s1.record(n, makeSighting(n), LIVE)
     }
-    s1.act(shown("r-1", "r-2"), "done", LIVE)
+    s1.act(shown("r-1"), "done", LIVE)
+    const { batch: r2 } = s1.act(shown("r-2"), "done", LIVE)
     s1.act(shown("r-3"), "done", { delayMs: 0, origin: "simulate" })
     for (const e of [...s1.due("live"), ...s1.due("simulate")])
       expect(s1.claim(e)).toBe(true)
     // r-2 is undone while its request is in flight
-    s1.undo(
-      s1.journalFor("r-2").map((e) => e.id),
-      LIVE,
-    )
+    s1.undo(r2!, LIVE)
     s1.backup("test")
 
     // A second store on the same file is refused before it can recover anything
@@ -323,10 +337,7 @@ describe("Store", () => {
     expect(s2.due("live")).toEqual([])
     // Undoing the migrated unsubscribe queues no subscribe
     const undoOpts = { delayMs: 0, origin: "live" } as const
-    s2.undo(
-      s2.journalFor("1").map((e) => e.id),
-      undoOpts,
-    )
+    s2.undo(s2.journalFor("1")[0]!.batch, undoOpts)
     expect(
       s2
         .journalFor("1")

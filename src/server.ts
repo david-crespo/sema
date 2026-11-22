@@ -234,9 +234,9 @@ export function createServer(options: ServerOptions): Server {
         sendText(res, 400, "Missing threads")
         return
       }
-      const { batch, stale } = inbox.act(shown, act as UserAct)
+      const { batch, stale, undoMs } = inbox.act(shown, act as UserAct)
       if (stale.length) sendJson(res, 409, { ok: false, stale })
-      else sendJson(res, 200, { ok: true, batch })
+      else sendJson(res, 200, { ok: true, batch, undoMs })
       return
     }
 
@@ -246,19 +246,12 @@ export function createServer(options: ServerOptions): Server {
         sendText(res, body.status, body.message)
         return
       }
-      let ids: number[] | null = null
-      if (body.value.ids !== undefined && body.value.ids !== null) {
-        if (
-          !Array.isArray(body.value.ids) ||
-          !body.value.ids.every((n) => typeof n === "number" && Number.isInteger(n))
-        ) {
-          sendText(res, 400, "ids must be an array of integers")
-          return
-        }
-        ids = body.value.ids
+      const { batch } = body.value
+      if (typeof batch !== "number" || !Number.isInteger(batch)) {
+        sendText(res, 400, "batch must be an integer")
+        return
       }
-      const threads = inbox.undo(ids)
-      sendJson(res, 200, { ok: true, threads: threads ?? [] })
+      sendJson(res, 200, { ok: true, threads: inbox.undo(batch) })
       return
     }
 

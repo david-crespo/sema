@@ -29,6 +29,7 @@ import {
   type ThreadSize,
   type ThreadState,
   type TimelineEvent,
+  type UndoOutcome,
   type UserAct,
 } from "./types.ts"
 
@@ -92,6 +93,7 @@ const TABLES = `
   );
   CREATE INDEX IF NOT EXISTS journal_thread ON journal (thread_id);
   CREATE INDEX IF NOT EXISTS journal_github ON journal (github);
+  CREATE INDEX IF NOT EXISTS journal_batch ON journal (batch);
   CREATE TABLE IF NOT EXISTS seen_items (
     thread_id TEXT NOT NULL REFERENCES threads (id),
     item_key TEXT NOT NULL,
@@ -115,12 +117,12 @@ const TABLES = `
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 `
 
-const UNDO_TAIL = 500
 const NEWEST_NOTE =
   "(SELECT id FROM notifications WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1)"
 
 /** Calls that reached GitHub or may have */
 const GONE: readonly GithubState[] = ["sending", "sent", "unknown"]
+const GONE_OR_SIMULATED: readonly GithubState[] = [...GONE, "simulated"]
 
 export interface SendOptions {
   delayMs: number
@@ -318,10 +320,6 @@ export class Store {
         sentAt: str(r.sent_at),
         error: str(r.error),
       }))
-  }
-
-  #tail(): JournalEntry[] {
-    return this.#entries("id > (SELECT coalesce(max(id), 0) FROM journal) - ?", UNDO_TAIL)
   }
 
   /** Recompute derived columns for one thread; if `added` is given, also
@@ -906,31 +904,45 @@ export class Store {
     })
   }
 
-  /** Reverse the specified live entry IDs, or when omitted, the user's most
-   *  recent non-undo batch. Returns affected thread IDs, or null if none. */
-  undo(ids: number[] | null, options: SendOptions): string[] | null {
+  /** Reverse the live entries of `batch` and say what that did per thread */
+  undo(batch: number, options: SendOptions): { id: string; outcome: UndoOutcome }[] {
     return this.#tx(() => {
-      const tail = this.#tail()
-      const live = liveIds(tail)
-      const batch = ids
-        ? null
-        : tail.findLast((e) => e.actor === "user" && e.what !== "undo" && live.has(e.id))
-            ?.batch
-      const targets = tail.filter(
-        (e) => live.has(e.id) && (ids ? ids.includes(e.id) : e.batch === batch),
-      )
-      if (!targets.length) return null
-      this.#append(
-        "user",
-        targets.map((e) => ({
-          threadId: e.threadId,
-          what: "undo" as const,
-          reverses: e.id,
-        })),
-        options,
-      )
-      return [...new Set(targets.map((e) => e.threadId))]
+      const threadIds = new Set(this.#entries("batch = ?", batch).map((e) => e.threadId))
+      const results = [...threadIds].map((id) => {
+        const entries = this.#entries("thread_id = ?", id)
+        const live = liveIds(entries)
+        const targets = entries.filter((e) => e.batch === batch && live.has(e.id))
+        const outcome: UndoOutcome = !targets.length
+          ? "nothing"
+          : targets.some((e) => GONE_OR_SIMULATED.includes(e.github))
+            ? "alreadySent"
+            : "undone"
+        return { id, outcome, targets }
+      })
+      const targets = results.flatMap((r) => r.targets)
+      if (targets.length) {
+        this.#append(
+          "user",
+          targets.map((e) => ({
+            threadId: e.threadId,
+            what: "undo" as const,
+            reverses: e.id,
+          })),
+          options,
+        )
+      }
+      return results.map(({ id, outcome }) => ({ id, outcome }))
     })
+  }
+
+  /** When the first of `batch`'s waiting calls is due, or null if none is */
+  sendAt(batch: number): number | null {
+    const { at } = this.#db
+      .prepare(
+        "SELECT min(send_at) AS at FROM journal WHERE batch = ? AND github = 'waiting'",
+      )
+      .get(batch)!
+    return at === null ? null : Number(at)
   }
 
   /** Record timeline item keys the user has seen in a thread (local only) */

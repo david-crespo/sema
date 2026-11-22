@@ -631,17 +631,25 @@ export class Inbox {
     }
   }
 
+  /** Record a user action. `undoMs` is how long it can be undone before a
+   *  call it queued may start to go out. */
   act(shown: ShownThread[], act: UserAct) {
     if (this.#closed) throw new Error("Inbox is closed")
-    const result = this.#store.act(shown, act, this.#sendOptions())
-    if (result.batch !== null) this.#didWrite()
-    return result
+    const { batch, stale } = this.#store.act(shown, act, this.#sendOptions())
+    if (batch === null) return { batch, stale, undoMs: 0 }
+    this.#didWrite()
+    const at = this.#store.sendAt(batch)
+    return {
+      batch,
+      stale,
+      undoMs: at === null ? this.#undoMs : Math.max(0, at - Date.now()),
+    }
   }
 
-  undo(ids: number[] | null = null): string[] | null {
+  undo(batch: number) {
     if (this.#closed) throw new Error("Inbox is closed")
-    const threads = this.#store.undo(ids, this.#sendOptions())
-    if (threads) this.#didWrite()
+    const threads = this.#store.undo(batch, this.#sendOptions())
+    this.#didWrite()
     return threads
   }
 

@@ -39,6 +39,7 @@ const TOAST_FLICK_MIN_X = 24
 const TOAST_FLICK_MIN_Y = 16
 const TOAST_FLICK_VY = 0.35
 const UNDO_BAR_MS = 5000
+const UNDO_MARGIN_MS = 300
 const SEEN_DWELL_MS = 1000
 const SEEN_BATCH_MS = 1500
 
@@ -61,7 +62,7 @@ const animatingOut = new Set()
 let listDrawPending = false
 let suppressClickUntil = 0
 
-let undoState = null // { text, canUndo, remainingMs }
+let undoState = null // { text, canUndo, remainingMs, batch, deadline }
 let undoTimer = null
 let undoTimerStarted = 0
 let undoMotionTimer = null
@@ -207,6 +208,8 @@ function hideUndoBar() {
 function startUndoTimer() {
   clearTimeout(undoTimer)
   undoTimer = null
+  // Pausing never extends an undo past the server's deadline
+  if (undoState?.canUndo) undoState.remainingMs = undoState.deadline - Date.now()
   if (!undoState || undoState.remainingMs <= 0) return
   undoTimerStarted = Date.now()
   const gen = undoGen
@@ -226,12 +229,12 @@ function pauseUndoTimer() {
   )
 }
 
-function showUndoBar(text, { canUndo = false, ms = UNDO_BAR_MS } = {}) {
+function showUndoBar(text, { canUndo = false, ms = UNDO_BAR_MS, batch = null } = {}) {
   clearTimeout(undoTimer)
   undoTimer = null
   undoGen++
   if (swipe?.kind === "toast") swipe = null
-  undoState = { text, canUndo, remainingMs: ms }
+  undoState = { text, canUndo, remainingMs: ms, batch, deadline: Date.now() + ms }
   ensureLayout()
   clearUndoMotion(app.querySelector("#undo-bar"))
   renderUndoBar()
@@ -837,9 +840,18 @@ async function commitAction(id, act, { fromThread = false } = {}) {
   } else {
     draw()
   }
-  showUndoBar(row ? `${past}: ${row.title}` : past, { canUndo: true, ms: UNDO_BAR_MS })
+  const text = row ? `${past}: ${row.title}` : past
+  showUndoBar(text, { ms: 0 })
+  const gen = undoGen
+  const started = Date.now()
   try {
-    await post("/act", { threads: [{ id, updatedAt }], act })
+    const res = await post("/act", { threads: [{ id, updatedAt }], act })
+    const { batch, undoMs } = await res.json()
+    if (undoGen !== gen) return
+    // Offer undo only until the server may start sending, less the round trip
+    // and the time an undo request takes to arrive
+    const ms = undoMs - (Date.now() - started) - UNDO_MARGIN_MS
+    showUndoBar(text, ms > 0 ? { canUndo: true, ms, batch } : {})
   } catch (e) {
     gone.delete(id)
     if (e.status !== 409) {
@@ -1159,14 +1171,28 @@ function finishSwipe(e, cancelled) {
 window.addEventListener("pointerup", (e) => finishSwipe(e, false))
 window.addEventListener("pointercancel", (e) => finishSwipe(e, true))
 
-async function undoLast() {
+function undoMessage(threads) {
+  if (threads.some((t) => t.outcome === "alreadySent")) {
+    const where = view?.mode === "simulate" ? "simulated" : "sent to GitHub"
+    return `Already ${where}, restored in sema only`
+  }
+  if (threads.every((t) => t.outcome === "nothing")) return "Nothing to undo"
+  return "Undone"
+}
+
+async function undoToast() {
+  const { batch, deadline } = undoState ?? {}
+  if (!batch || Date.now() >= deadline) {
+    hideUndoBar()
+    return
+  }
   showUndoBar("Undoing…", { canUndo: false, ms: 0 })
   try {
-    const res = await post("/undo", {})
+    const res = await post("/undo", { batch })
     const { threads } = await res.json()
-    for (const id of threads ?? []) gone.delete(id)
+    for (const t of threads) gone.delete(t.id)
     await load().catch(() => {})
-    showUndoBar("Undone", { canUndo: false, ms: 2500 })
+    showUndoBar(undoMessage(threads), { canUndo: false, ms: 2500 })
     draw()
   } catch (e) {
     showUndoBar(`Couldn't undo: ${e.message}`, { canUndo: false, ms: 5000 })
@@ -1300,7 +1326,7 @@ app.addEventListener("click", (e) => {
   } else if (action === "back") goToList(true)
   else if (action === "done") actOnThread("done")
   else if (action === "unsubscribe") actOnThread("unsubscribe")
-  else if (action === "undo") void undoLast()
+  else if (action === "undo") void undoToast()
   else if (action === "refresh") void triggerRefresh()
   else if (action === "reload") void load().catch(() => {})
   else if (action === "retry-thread") renderThread(true)

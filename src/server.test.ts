@@ -252,6 +252,9 @@ describe("HTTP server", () => {
     // Act (done) and undo
     const actRes = await act(T0)
     expect(actRes.status).toBe(200)
+    const { batch, undoMs } = (await actRes.json()) as { batch: number; undoMs: number }
+    expect(undoMs).toBeGreaterThan(0)
+    expect(undoMs).toBeLessThanOrEqual(50)
     expect(
       ((await (await fetch(`${base}/api/inbox`)).json()) as { rows: unknown[] }).rows,
     ).toEqual([])
@@ -259,10 +262,13 @@ describe("HTTP server", () => {
     const undoRes = await fetch(`${base}/api/undo`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ batch }),
     })
     expect(undoRes.status).toBe(200)
-    expect(await undoRes.json()).toEqual({ ok: true, threads: ["t1"] })
+    expect(await undoRes.json()).toEqual({
+      ok: true,
+      threads: [{ id: "t1", outcome: "undone" }],
+    })
     expect(
       (
         (await (await fetch(`${base}/api/inbox`)).json()) as { rows: { id: string }[] }

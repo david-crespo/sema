@@ -43,6 +43,11 @@ export interface ShownThread {
   updatedAt: string
 }
 
+/** What undoing a batch did for one of its threads: stopped its calls before
+ *  any was sent, restored only sema's state because a call had already gone
+ *  out (or been simulated), or found nothing left to undo */
+export type UndoOutcome = "undone" | "alreadySent" | "nothing"
+
 /** Journal action kinds */
 export type Act = UserAct | "undo"
 

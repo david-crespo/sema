@@ -214,13 +214,13 @@ describe("Inbox", () => {
     })
     await live.view()
     await live.idle()
-    live.act(shown("1"), "unsubscribe")
+    const { batch } = live.act(shown("1"), "unsubscribe")
     await expect
       .poll(() => liveStore.journalFor("1").every((e) => e.github === "sent"))
       .toBe(true)
     expect(state.writes).toEqual(["unsubscribe 1", "done 1"])
 
-    live.undo()
+    expect(live.undo(batch!)).toEqual([{ id: "1", outcome: "alreadySent" }])
     await expect.poll(() => liveStore.journalFor("1").at(-2)?.github).toBe("sent")
     expect(state.writes).toEqual(["unsubscribe 1", "done 1", "subscribe 1"])
   })
@@ -404,12 +404,7 @@ describe("Inbox", () => {
     const { inbox: live, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
     await new Promise((r) => setTimeout(r, 30))
     // Undoing the completed simulated unsubscribe must not send a real subscribe
-    live.undo(
-      store
-        .journalFor("1")
-        .filter((e) => e.batch === completed)
-        .map((e) => e.id),
-    )
+    live.undo(completed!)
     await new Promise((r) => setTimeout(r, 30))
     expect(state.writes).toEqual([])
     expect(store.journalFor("2").map((e) => [e.origin, e.github])).toEqual([
@@ -481,7 +476,7 @@ describe("Inbox", () => {
     ])
 
     // Undoing the unsubscribe that may have reached GitHub restores the subscription
-    inbox.undo(store.journalFor("2").map((e) => e.id))
+    inbox.undo(store.journalFor("2")[0]!.batch)
     await expect.poll(() => state.writes).toEqual(["subscribe 2"])
   })
 
@@ -495,11 +490,35 @@ describe("Inbox", () => {
     inbox.sync()
     await inbox.idle()
 
-    expect(inbox.act(shown("1", "2"), "done")).toEqual({ batch: null, stale: ["1"] })
+    expect(inbox.act(shown("1", "2"), "done")).toEqual({
+      batch: null,
+      stale: ["1"],
+      undoMs: 0,
+    })
     expect(store.journalFor("1")).toEqual([])
     expect(store.journalFor("2")).toEqual([])
     inbox.act([{ id: "1", updatedAt: T1 }], "done")
     await expect.poll(() => state.writes).toEqual(["done 1"])
+  })
+
+  test("undo reverses the batch it is given and reports each thread's outcome", async () => {
+    const { state, client } = makeFakeGitHub()
+    const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 60_000 })
+    await inbox.view()
+    await inbox.idle()
+    // Two devices act on different threads; the first one's undo comes last
+    const first = inbox.act(shown("1"), "done")
+    const second = inbox.act(shown("2"), "unsubscribe")
+    expect(first.undoMs).toBeGreaterThan(59_000)
+    expect(first.undoMs).toBeLessThanOrEqual(60_000)
+
+    expect(inbox.undo(first.batch!)).toEqual([{ id: "1", outcome: "undone" }])
+    expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["1"])
+    expect(store.journalFor("2").map((e) => e.github)).toEqual(["waiting", "waiting"])
+    expect(inbox.undo(first.batch!)).toEqual([{ id: "1", outcome: "nothing" }])
+    expect(inbox.undo(second.batch!)).toEqual([{ id: "2", outcome: "undone" }])
+    await new Promise((r) => setTimeout(r, 20))
+    expect(state.writes).toEqual([])
   })
 
   test("before sending, the sender syncs and drops a done that newer activity made stale", async () => {
