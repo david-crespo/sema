@@ -38,11 +38,15 @@ A `live` process syncs with GitHub before each round of sends. A `done` for a th
 
 A rate-limited call is retried when GitHub's `Retry-After` says to. Any other failure is listed at the top of the inbox and never retried automatically, and neither is a call that was in flight when the process stopped or got no response, since it may have reached GitHub. A call after a failed or unknown one in the same action (the `done` that follows an `unsubscribe`) is not sent.
 
-### GitHub token
+### GitHub tokens
 
-- `SEMA_GITHUB_TOKEN`: token for GitHub API requests. Falls back to `gh auth token` when unset.
+`sema` holds no token that can write to a repository. `npm start` loads environment variables from `.env` in the repo root if it exists.
 
-Tokens are never logged.
+- `SEMA_NOTIFICATIONS_TOKEN`: a classic personal access token whose only scope is `notifications` (the notification endpoints accept only classic tokens). It lists notifications, sends the three thread writes, and reads public repositories and anything else that has no read token.
+- `SEMA_READ_TOKEN_<OWNER>`: a fine-grained, read-only token for one owner's repositories, including private ones, with Issues, Pull requests, and Metadata set to read. `<OWNER>` is the owner's login in uppercase with every character that isn't a letter or digit replaced by an underscore, so `david-crespo` is `SEMA_READ_TOKEN_DAVID_CRESPO`. Set one for each owner with private repositories. GETs under `/repos/<owner>/` use it; nothing else does.
+- `SEMA_GITHUB_TOKEN`: a fallback for development. When `SEMA_NOTIFICATIONS_TOKEN` is unset, `sema` uses this token, or `gh auth token` when it is also unset, for every request and ignores read tokens.
+
+Tokens are never logged. The startup log shows which setup is in use and the owners that have read tokens.
 
 ## Layout
 

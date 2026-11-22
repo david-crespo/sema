@@ -1,9 +1,13 @@
 // GitHub REST API client and token resolution.
 //
-// The token comes from SEMA_GITHUB_TOKEN, falling back to `gh auth token`.
-// Tokens are never logged. Every request passes checkRequest just before the
-// authenticated fetch: reads may only go to the API origin, and the only
-// requests that change anything are the three notification-thread writes.
+// A GET under /repos/{owner}/ uses that owner's read-only token when there is
+// one. Every other request, including all writes and everything under
+// /notifications, uses the notifications token: SEMA_NOTIFICATIONS_TOKEN, or
+// without it SEMA_GITHUB_TOKEN or `gh auth token`. Tokens are never logged.
+// Every request passes checkRequest and checkToken just before the
+// authenticated fetch: reads may only go to the API origin, the only requests
+// that change anything are the three notification-thread writes, and a
+// request other than a GET carries only the notifications token.
 
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
@@ -55,6 +59,12 @@ export const RequestError = z.object({
   unknownOutcome: z.boolean().optional(),
 })
 
+/** The notifications token, and read-only tokens by lowercase repository owner */
+export interface Tokens {
+  notifications: string
+  read: ReadonlyMap<string, string>
+}
+
 export interface GitHubClient {
   listInbox(since: string | null): Promise<Listing | null>
   getSubject(url: string): Promise<Subject | null>
@@ -85,6 +95,13 @@ export function checkRequest(method: string, url: string, body: string | undefin
         SUBSCRIPTION_PATH.test(u.pathname) &&
         IGNORED_BODIES.includes(body!)))
   if (!allowed) throw new Error(`Refusing GitHub write ${method} ${u.pathname}`)
+}
+
+/** Throw unless the request is a GET or the token is the notifications token */
+export function checkToken(method: string, token: string, tokens: Tokens) {
+  if (method !== "GET" && token !== tokens.notifications) {
+    throw new Error(`Refusing a read token on a ${method} request`)
+  }
 }
 
 /** Method, URL, and body for one notification-thread write */
@@ -185,10 +202,32 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
   }
 }
 
-/** Resolve the GitHub token from SEMA_GITHUB_TOKEN or `gh auth token` */
-export async function resolveToken(env: NodeJS.ProcessEnv = process.env): Promise<string> {
+/** Read SEMA_NOTIFICATIONS_TOKEN and every SEMA_READ_TOKEN_{OWNER}, where
+ *  OWNER is the login in uppercase with each hyphen replaced by an underscore,
+ *  or without SEMA_NOTIFICATIONS_TOKEN use SEMA_GITHUB_TOKEN or `gh auth token`
+ *  for every request. `summary` describes the setup for the startup log. */
+export async function resolveTokens(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ tokens: Tokens; summary: string }> {
+  const notifications = env.SEMA_NOTIFICATIONS_TOKEN?.trim()
+  if (notifications) {
+    const read = new Map(
+      Object.entries(env).flatMap(([name, value]): [string, string][] => {
+        const owner = name.match(/^SEMA_READ_TOKEN_(.+)$/)?.[1]
+        const token = value?.trim()
+        return owner && token ? [[owner.toLowerCase().replaceAll("_", "-"), token]] : []
+      }),
+    )
+    const owners = [...read.keys()].join(", ") || "no owners"
+    return {
+      tokens: { notifications, read },
+      summary: `SEMA_NOTIFICATIONS_TOKEN, read tokens for ${owners}`,
+    }
+  }
   let token = env.SEMA_GITHUB_TOKEN?.trim() || ""
+  let source = "SEMA_GITHUB_TOKEN"
   if (!token) {
+    source = "`gh auth token`"
     try {
       const { stdout } = await execFileAsync("gh", ["auth", "token"], {
         encoding: "utf8",
@@ -198,15 +237,26 @@ export async function resolveToken(env: NodeJS.ProcessEnv = process.env): Promis
   }
   if (!token) {
     throw new Error(
-      "No GitHub token found: set SEMA_GITHUB_TOKEN or sign in with `gh auth login`",
+      "No GitHub token found: set SEMA_NOTIFICATIONS_TOKEN or SEMA_GITHUB_TOKEN, or sign in with `gh auth login`",
     )
   }
-  return token
+  return {
+    tokens: { notifications: token, read: new Map() },
+    summary: `warning: SEMA_NOTIFICATIONS_TOKEN is unset; using ${source} for every request, though it may be able to write to repositories`,
+  }
 }
 
-/** Create a GitHub REST API client using the supplied token */
+/** Token for a request: the owner's read token for a GET under
+ *  /repos/{owner}/ when there is one, otherwise the notifications token */
+function tokenFor(tokens: Tokens, method: string, url: string): string {
+  const owner = new URL(url).pathname.match(/^\/repos\/([^/]+)\//)?.[1]
+  const read = method === "GET" && owner ? tokens.read.get(owner.toLowerCase()) : undefined
+  return read ?? tokens.notifications
+}
+
+/** Create a GitHub REST API client using the supplied tokens */
 export function createGitHubClient(
-  token: string,
+  tokens: Tokens,
   fetchImpl: typeof fetch = fetch,
 ): GitHubClient {
   const ghFetch = async (
@@ -215,6 +265,8 @@ export function createGitHubClient(
   ): Promise<Response> => {
     const method = init.method ?? "GET"
     checkRequest(method, url, init.body)
+    const token = tokenFor(tokens, method, url)
+    checkToken(method, token, tokens)
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${token}`)
     headers.set("x-github-api-version", "2022-11-28")

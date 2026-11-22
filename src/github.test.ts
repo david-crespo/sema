@@ -1,16 +1,44 @@
 import { describe, expect, test } from "vitest"
 import {
   checkRequest,
+  checkToken,
   createGitHubClient,
-  resolveToken,
+  resolveTokens,
   type RateLimited,
+  type Tokens,
 } from "./github.ts"
 import type { Call } from "./types.ts"
+
+const ONE_TOKEN: Tokens = { notifications: "tok", read: new Map() }
+
+const NOTIFICATIONS = "ghp_notifications_secret"
+const OXIDE = "github_pat_oxide_secret"
+const DAVID = "github_pat_david_secret"
+const TOKENS: Tokens = {
+  notifications: NOTIFICATIONS,
+  read: new Map([
+    ["oxidecomputer", OXIDE],
+    ["david-crespo", DAVID],
+  ]),
+}
+const SECRETS = [NOTIFICATIONS, OXIDE, DAVID]
+
+/** Client whose fetch records the method, path, and token of every request */
+function tokenClient(tokens: Tokens, respond = (_url: string) => new Response("{}")) {
+  const sent: string[] = []
+  const client = createGitHubClient(tokens, async (input, init) => {
+    const url = new URL(String(input))
+    const auth = new Headers(init?.headers).get("authorization")
+    sent.push(`${init?.method ?? "GET"} ${url.pathname}${url.search} ${auth}`)
+    return respond(url.href)
+  })
+  return { client, sent }
+}
 
 /** Client whose fetch records every request and answers 204 */
 function recordingClient(status = 204, headers: Record<string, string> = {}) {
   const sent: { method: string; url: string; body: unknown; redirect: unknown }[] = []
-  const client = createGitHubClient("tok", async (input, init) => {
+  const client = createGitHubClient(ONE_TOKEN, async (input, init) => {
     sent.push({
       method: init?.method ?? "GET",
       url: String(input),
@@ -25,7 +53,7 @@ function recordingClient(status = 204, headers: Record<string, string> = {}) {
 describe("github client", () => {
   test("sends the token with every request", async () => {
     const seen: { url: string; auth: string | null; method: string }[] = []
-    const client = createGitHubClient("tok", async (input, init) => {
+    const client = createGitHubClient(ONE_TOKEN, async (input, init) => {
       const url = String(input)
       const headers = new Headers(init?.headers)
       seen.push({
@@ -62,7 +90,7 @@ describe("github client", () => {
 
   test("handles 304 Not Modified and pagination on listInbox", async () => {
     let calls = 0
-    const client = createGitHubClient("tok", async (input, init) => {
+    const client = createGitHubClient(ONE_TOKEN, async (input, init) => {
       calls++
       const url = String(input)
       const headers = new Headers(init?.headers)
@@ -132,7 +160,7 @@ describe("github client", () => {
   test("attaches rateLimit metadata on 429 and never leaks token in errors", async () => {
     const secret = "ghp_super_secret_token_value"
     const client = createGitHubClient(
-      secret,
+      { notifications: secret, read: new Map() },
       async () =>
         new Response("rate limit exceeded", {
           status: 429,
@@ -153,7 +181,7 @@ describe("github client", () => {
 
   test("normalizes timeline timestamps, requested_team, and rename payloads", async () => {
     const client = createGitHubClient(
-      "tok",
+      ONE_TOKEN,
       async () =>
         new Response(
           JSON.stringify([
@@ -198,10 +226,6 @@ describe("github client", () => {
         rename: { from: "Old", to: "New" },
       },
     ])
-  })
-
-  test("resolveToken reads SEMA_GITHUB_TOKEN without invoking gh", async () => {
-    expect(await resolveToken({ SEMA_GITHUB_TOKEN: " tok-main " })).toBe("tok-main")
   })
 
   test("writes send exactly the three notification requests without following redirects", async () => {
@@ -343,7 +367,7 @@ describe("github client", () => {
     expect(sent).toEqual([])
 
     const pages: string[] = []
-    const paging = createGitHubClient("tok", async (input) => {
+    const paging = createGitHubClient(ONE_TOKEN, async (input) => {
       pages.push(String(input))
       return new Response("[]", {
         status: 200,
@@ -354,5 +378,97 @@ describe("github client", () => {
     await expect(paging.listInbox(null)).rejects.toThrow()
     expect(pages.every((u) => u.startsWith("https://api.github.com/"))).toBe(true)
     expect(pages).toHaveLength(2)
+  })
+})
+
+describe("tokens", () => {
+  test("writes use the notifications token, also for a thread in a repo with a read token", async () => {
+    const { client, sent } = tokenClient(TOKENS)
+    await client.getSubject("https://api.github.com/repos/oxidecomputer/omicron/issues/1")
+    await client.write("done", "42")
+    await client.write("unsubscribe", "42")
+    await client.write("subscribe", "42")
+    expect(sent).toEqual([
+      `GET /repos/oxidecomputer/omicron/issues/1 Bearer ${OXIDE}`,
+      `DELETE /notifications/threads/42 Bearer ${NOTIFICATIONS}`,
+      `PUT /notifications/threads/42/subscription Bearer ${NOTIFICATIONS}`,
+      `PUT /notifications/threads/42/subscription Bearer ${NOTIFICATIONS}`,
+    ])
+  })
+
+  test("checkToken refuses every read token on every request but a GET", () => {
+    for (const token of TOKENS.read.values()) {
+      expect(() => checkToken("GET", token, TOKENS)).not.toThrow()
+      for (const method of ["DELETE", "PUT", "POST", "PATCH", "get", ""]) {
+        expect(() => checkToken(method, token, TOKENS), method).toThrow(/read token/)
+        try {
+          checkToken(method, token, TOKENS)
+        } catch (e) {
+          for (const secret of SECRETS) expect(String(e)).not.toContain(secret)
+        }
+      }
+    }
+    expect(() => checkToken("PUT", NOTIFICATIONS, TOKENS)).not.toThrow()
+    expect(() => checkToken("DELETE", "some-other-token", TOKENS)).toThrow(/read token/)
+  })
+
+  test("GETs under /repos/{owner}/ use the owner's read token, others the notifications token", async () => {
+    const { client, sent } = tokenClient(TOKENS, (url) =>
+      url.includes("/notifications") ? new Response("[]") : new Response("{}"),
+    )
+    await client.getSubject("https://api.github.com/repos/OxideComputer/omicron/issues/1")
+    await client.getSubject("https://api.github.com/repos/David-Crespo/sema/pulls/2")
+    await client.getSubject("https://api.github.com/repos/rust-lang/rust/issues/3")
+    await client.getSubject("https://api.github.com/repos/oxidecomputer-x/r/issues/4")
+    await client.listInbox(null)
+    expect(sent).toEqual([
+      `GET /repos/OxideComputer/omicron/issues/1 Bearer ${OXIDE}`,
+      `GET /repos/David-Crespo/sema/pulls/2 Bearer ${DAVID}`,
+      `GET /repos/rust-lang/rust/issues/3 Bearer ${NOTIFICATIONS}`,
+      `GET /repos/oxidecomputer-x/r/issues/4 Bearer ${NOTIFICATIONS}`,
+      `GET /notifications?all=true&is_done=false&per_page=50 Bearer ${NOTIFICATIONS}`,
+    ])
+  })
+
+  test("later pages of a repo listing keep the owner's read token", async () => {
+    const next =
+      "https://api.github.com/repos/oxidecomputer/omicron/issues/1/timeline?page=2"
+    const { client, sent } = tokenClient(TOKENS, (url) =>
+      url === next
+        ? new Response("[]")
+        : new Response("[]", { headers: { link: `<${next}>; rel="next"` } }),
+    )
+    await client.getTimeline("oxidecomputer/omicron", 1)
+    expect(sent).toEqual([
+      `GET /repos/oxidecomputer/omicron/issues/1/timeline?per_page=100 Bearer ${OXIDE}`,
+      `GET /repos/oxidecomputer/omicron/issues/1/timeline?page=2 Bearer ${OXIDE}`,
+    ])
+  })
+
+  test("resolveTokens reads every SEMA_READ_TOKEN_{OWNER} with the suffix rule", async () => {
+    const { tokens, summary } = await resolveTokens({
+      SEMA_NOTIFICATIONS_TOKEN: ` ${NOTIFICATIONS} `,
+      SEMA_READ_TOKEN_OXIDECOMPUTER: OXIDE,
+      SEMA_READ_TOKEN_DAVID_CRESPO: ` ${DAVID}\n`,
+      SEMA_READ_TOKEN_EMPTY: " ",
+      SEMA_GITHUB_TOKEN: "unused-fallback-secret",
+    })
+    expect(tokens).toEqual(TOKENS)
+    expect(summary).toBe(
+      "SEMA_NOTIFICATIONS_TOKEN, read tokens for oxidecomputer, david-crespo",
+    )
+    for (const secret of SECRETS) expect(summary).not.toContain(secret)
+  })
+
+  test("resolveTokens falls back to SEMA_GITHUB_TOKEN for every request", async () => {
+    const { tokens, summary } = await resolveTokens({
+      SEMA_GITHUB_TOKEN: " fallback-secret ",
+      SEMA_READ_TOKEN_OXIDECOMPUTER: OXIDE,
+    })
+    expect(tokens).toEqual({ notifications: "fallback-secret", read: new Map() })
+    expect(summary).toMatch(/^warning: .*SEMA_GITHUB_TOKEN for every request/)
+    for (const secret of [...SECRETS, "fallback-secret"]) {
+      expect(summary).not.toContain(secret)
+    }
   })
 })

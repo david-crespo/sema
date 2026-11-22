@@ -6,8 +6,8 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "start": "node src/main.ts",
-    "dev": "export NODE_ENV=development; vite build web && { vite build web --watch & node --watch src/main.ts; }",
+    "start": "node --env-file-if-exists=.env src/main.ts",
+    "dev": "export NODE_ENV=development; vite build web && { vite build web --watch & node --watch --env-file-if-exists=.env src/main.ts; }",
     "build": "vite build web",
     "fmt": "oxfmt --write .",
     "fmt:check": "oxfmt --check .",

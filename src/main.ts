@@ -1,5 +1,5 @@
 // Process entry point for sema.
-// Loads config and the GitHub token, opens the local SQLite store, starts the
+// Loads config and the GitHub tokens, opens the local SQLite store, starts the
 // HTTP server bound to 127.0.0.1, and logs the active write mode on startup.
 
 import { serve } from "@hono/node-server"
@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { loadConfig } from "./config.ts"
-import { createGitHubClient, resolveToken } from "./github.ts"
+import { createGitHubClient, resolveTokens } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { createApp } from "./server.ts"
 import { Store } from "./store.ts"
@@ -21,10 +21,10 @@ async function main() {
     throw new Error(`No page build in ${PAGE_DIR}: run npm run build first`)
   }
   const config = loadConfig()
-  const token = await resolveToken()
+  const { tokens, summary } = await resolveTokens()
   const dbPath = join(config.stateDir, "sema.db")
   const store = new Store(dbPath)
-  const github = createGitHubClient(token)
+  const github = createGitHubClient(tokens)
   const inbox = new Inbox({
     store,
     github,
@@ -53,6 +53,7 @@ async function main() {
 
   console.log(`sema listening on http://127.0.0.1:${actualPort}`)
   console.log(`  mode: ${modeNote}`)
+  console.log(`  tokens: ${summary}`)
   console.log(`  state: ${config.stateDir}`)
   console.log(`  filters: ${config.filtersPath}`)
   if (config.skipRepos.length) console.log(`  skipRepos: ${config.skipRepos.join(", ")}`)

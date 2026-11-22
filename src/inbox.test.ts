@@ -776,10 +776,13 @@ describe("Inbox", () => {
     const { state, client } = makeFakeGitHub()
     state.inbox = ids.map((id) => makeNotification(id))
     const sent: string[] = []
-    const transport = createGitHubClient("tok", async (input, init) => {
-      sent.push(`${init?.method} ${String(input)}`)
-      return new Response(null, { status: 204 })
-    })
+    const transport = createGitHubClient(
+      { notifications: "tok", read: new Map() },
+      async (input, init) => {
+        sent.push(`${init?.method} ${String(input)}`)
+        return new Response(null, { status: 204 })
+      },
+    )
 
     const { inbox: first } = makeInbox(client, { dbPath, undoMs: 60_000 })
     await first.view()
@@ -1067,10 +1070,13 @@ describe("Inbox", () => {
 
   test("a request that fails without a response has an unknown outcome", async () => {
     const { state, client } = makeFakeGitHub()
-    const transport = createGitHubClient("tok", async () => {
-      state.writes.push("request")
-      throw new TypeError("fetch failed")
-    })
+    const transport = createGitHubClient(
+      { notifications: "tok", read: new Map() },
+      async () => {
+        state.writes.push("request")
+        throw new TypeError("fetch failed")
+      },
+    )
     const { inbox, store } = makeInbox(
       { ...client, write: transport.write },
       { mode: "live", undoMs: 0 },
