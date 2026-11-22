@@ -19,6 +19,7 @@ import {
   type JournalEntry,
   type NotificationReason,
   type OpenWhat,
+  type Origin,
   type SightingSnapshot,
   type ThreadComment,
   type ThreadKind,
@@ -30,7 +31,7 @@ import {
   type UserAct,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
 const TABLES = `
   CREATE TABLE IF NOT EXISTS threads (
@@ -82,6 +83,7 @@ const TABLES = `
     notification_id INTEGER NOT NULL REFERENCES notifications (id),
     reverses INTEGER REFERENCES journal (id),
     call TEXT,
+    origin TEXT NOT NULL,
     github TEXT NOT NULL,
     send_at INTEGER,
     sent_at TEXT,
@@ -120,6 +122,7 @@ const GONE: readonly GithubState[] = ["sending", "sent"]
 
 export interface SendOptions {
   delayMs: number
+  origin: Origin
 }
 
 export interface FetchedSighting {
@@ -233,6 +236,18 @@ export class Store {
     if (version > 0 && version < SCHEMA_VERSION) {
       this.backup(`schema-${version}`)
     }
+    // Schema 1 had no origin. Every entry it holds came from the import or a
+    // simulate run, so none is live, and a `sent` there was only simulated.
+    if (version === 1) {
+      this.#tx(() => {
+        this.#db.exec(`
+          ALTER TABLE journal ADD COLUMN origin TEXT NOT NULL DEFAULT 'simulate';
+          UPDATE journal SET github = 'simulated' WHERE github = 'sent';
+          UPDATE journal SET github = 'none', call = NULL, send_at = NULL WHERE github = 'held';
+          PRAGMA user_version = ${SCHEMA_VERSION};`)
+        this.#refreshAll()
+      })
+    }
     this.#db.exec(`${TABLES} PRAGMA user_version = ${SCHEMA_VERSION};`)
     // Recover calls interrupted mid-send on crash so they retry cleanly.
     this.#db.exec("UPDATE journal SET github = 'waiting' WHERE github = 'sending'")
@@ -277,6 +292,7 @@ export class Store {
         notificationId: Number(r.notification_id),
         reverses: r.reverses === null ? null : Number(r.reverses),
         call: str(r.call) as Call | null,
+        origin: r.origin as Origin,
         github: r.github as GithubState,
         sendAt: r.send_at === null ? null : Number(r.send_at),
         sentAt: str(r.sent_at),
@@ -381,11 +397,13 @@ export class Store {
 
   /** Recompute derived state for every thread */
   recomputeAll() {
-    this.#tx(() => {
-      for (const row of this.#db.prepare("SELECT id FROM threads").all()) {
-        this.#refresh(row.id as string)
-      }
-    })
+    this.#tx(() => this.#refreshAll())
+  }
+
+  #refreshAll() {
+    for (const row of this.#db.prepare("SELECT id FROM threads").all()) {
+      this.#refresh(row.id as string)
+    }
   }
 
   #append(
@@ -395,8 +413,8 @@ export class Store {
   ): number {
     const batch = this.#nextBatch()
     const put = this.#db.prepare(
-      `INSERT INTO journal (batch, thread_id, at, actor, what, notification_id, reverses, github)
-       VALUES (?, ?, ?, ?, ?, ${NEWEST_NOTE}, ?, 'none')`,
+      `INSERT INTO journal (batch, thread_id, at, actor, what, notification_id, reverses, origin, github)
+       VALUES (?, ?, ?, ?, ?, ${NEWEST_NOTE}, ?, ?, 'none')`,
     )
     for (const e of entries) {
       const { lastInsertRowid } = put.run(
@@ -407,6 +425,7 @@ export class Store {
         e.what,
         e.threadId,
         e.reverses ?? null,
+        options.origin,
       )
       this.#refresh(e.threadId, { id: Number(lastInsertRowid), ...options })
     }
@@ -912,16 +931,22 @@ export class Store {
     })
   }
 
-  /** Entries waiting to go to GitHub whose delay has elapsed */
-  due(): JournalEntry[] {
-    return this.#entries("github = 'waiting' AND send_at <= ?", Date.now())
+  /** Waiting entries created with `origin` whose delay has elapsed */
+  due(origin: Origin): JournalEntry[] {
+    return this.#entries(
+      "github = 'waiting' AND origin = ? AND send_at <= ?",
+      origin,
+      Date.now(),
+    )
   }
 
-  /** Earliest pending send timestamp in ms, or null if none waiting */
-  nextSendAt(): number | null {
+  /** Earliest send timestamp in ms of waiting entries created with `origin` */
+  nextSendAt(origin: Origin): number | null {
     const { at } = this.#db
-      .prepare("SELECT min(send_at) AS at FROM journal WHERE github = 'waiting'")
-      .get()!
+      .prepare(
+        "SELECT min(send_at) AS at FROM journal WHERE github = 'waiting' AND origin = ?",
+      )
+      .get(origin)!
     return at === null ? null : Number(at)
   }
 
@@ -938,12 +963,14 @@ export class Store {
     return github === "sending" && Number(changes) > 0
   }
 
-  /** Mark a claimed entry sent or failed and refresh derived thread state */
-  finish(e: JournalEntry, error: string | null) {
+  /** Record a claimed entry's outcome and refresh derived thread state */
+  finish(e: JournalEntry, outcome: "sent" | "simulated" | { error: string }) {
+    const [github, error] =
+      typeof outcome === "object" ? ["failed", outcome.error] : [outcome, null]
     this.#tx(() => {
       this.#db
         .prepare("UPDATE journal SET github = ?, sent_at = ?, error = ? WHERE id = ?")
-        .run(error ? "failed" : "sent", new Date().toISOString(), error, e.id)
+        .run(github, new Date().toISOString(), error, e.id)
       this.#refresh(e.threadId)
     })
   }

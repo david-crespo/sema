@@ -1,5 +1,5 @@
 // One-time read-only importer from a legacy gh-notif SQLite database into a
-// fresh sema database (user_version = 1). Kept outside sema's runtime code path.
+// fresh sema database (at the current schema version). Kept outside sema's runtime code path.
 
 import { existsSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
@@ -34,6 +34,7 @@ const VALID_GITHUB = new Set<string>([
   "waiting",
   "sending",
   "sent",
+  "simulated",
   "failed",
   "superseded",
   "stale",
@@ -210,7 +211,8 @@ function normalizeGithub(
     if (!call) return { call: null, github: "none", sentAt: null }
     return {
       call,
-      github: "sent",
+      // sema never confirmed this delivery, so it counts as local only
+      github: "simulated",
       sentAt: canonicalIso(entry.sent_at) ?? entry.sent_at,
     }
   }
@@ -307,7 +309,7 @@ export function importFromLegacyDb(options: ImportOptions): ImportReport {
 
   const src = new DatabaseSync(sourcePath, { readOnly: true })
   try {
-    // Initialize fresh sema schema at user_version = 1 via Store.
+    // Initialize a fresh sema schema via Store.
     const initStore = new Store(destPath)
     initStore.close()
 
@@ -436,8 +438,8 @@ export function importFromLegacyDb(options: ImportOptions): ImportReport {
     const insertJournal = dst.prepare(
       `INSERT INTO journal (
          id, batch, thread_id, at, actor, what, notification_id,
-         reverses, call, github, send_at, sent_at, error
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         reverses, call, origin, github, send_at, sent_at, error
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?)`,
     )
     const insertTimeline = dst.prepare(
       `INSERT INTO timelines (thread_id, updated_at, fetched_at, events_json)

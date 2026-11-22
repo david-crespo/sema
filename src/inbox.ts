@@ -14,8 +14,8 @@ import {
   toThreadItem,
   trimThreadItems,
   type Actor,
-  type Call,
   type InboxView,
+  type JournalEntry,
   type NewsItem,
   type OpenWhat,
   type SightingSnapshot,
@@ -231,7 +231,7 @@ export class Inbox {
   }
 
   #sendOptions(): SendOptions {
-    return { delayMs: this.#undoMs }
+    return { delayMs: this.#undoMs, origin: this.mode }
   }
 
   #loadFilters(): Promise<LoadedFilters> {
@@ -654,35 +654,38 @@ export class Inbox {
   #scheduleSends() {
     clearTimeout(this.#sendTimer)
     if (this.#closed) return
-    const at = this.#store.nextSendAt()
+    const at = this.#store.nextSendAt(this.mode)
     if (at === null) return
     this.#sendTimer = setTimeout(() => void this.#sendDue(), Math.max(0, at - Date.now()))
   }
 
-  async #executeCall(call: Call, threadId: string): Promise<void> {
-    if (this.mode === "simulate") {
-      if (this.#simulatedMs > 0) {
-        await new Promise<void>((resolve) => setTimeout(resolve, this.#simulatedMs))
-      }
-      return
+  /** Send a claimed entry, or simulate it in simulate mode */
+  async #deliver(e: JournalEntry): Promise<"sent" | "simulated"> {
+    if (e.origin !== this.mode) throw new Error(`Entry ${e.id} is from ${e.origin} mode`)
+    if (this.mode === "live") {
+      await this.#github.write(e.call!, e.threadId)
+      return "sent"
     }
-    return this.#github.write(call, threadId)
+    if (this.#simulatedMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, this.#simulatedMs))
+    }
+    return "simulated"
   }
 
   async #sendDue() {
     if (this.#sending) return
     this.#sending = true
     try {
-      for (const e of this.#store.due()) {
+      for (const e of this.#store.due(this.mode)) {
         if (!this.#store.claim(e)) continue
-        let error: string | null = null
+        let outcome: "sent" | "simulated" | { error: string }
         try {
-          await this.#executeCall(e.call!, e.threadId)
+          outcome = await this.#deliver(e)
         } catch (err) {
-          error = (err as Error).message
+          outcome = { error: (err as Error).message }
         }
         if (this.#closed) return
-        this.#store.finish(e, error)
+        this.#store.finish(e, outcome)
         this.#changed()
       }
     } finally {

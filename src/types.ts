@@ -26,6 +26,10 @@ export const ADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReason
 export const WRITE_MODES = ["simulate", "live"] as const
 export type WriteMode = (typeof WRITE_MODES)[number]
 
+/** Where a journal entry came from: the write mode of the process that
+ *  created it, or the gh-notif import. Only `live` entries are ever sent. */
+export type Origin = WriteMode | "import"
+
 /** Who recorded a journal entry */
 export type Actor = "user" | "own" | "merged" | "rule"
 
@@ -39,12 +43,14 @@ export type Act = UserAct | "undo"
 /** Outbound GitHub API write calls */
 export type Call = "done" | "unsubscribe" | "subscribe"
 
-/** Delivery state for a journal entry's GitHub call */
+/** Delivery state for a journal entry's GitHub call. `simulated` is a call
+ *  completed locally without any GitHub delivery; `sent` is a confirmed one. */
 export type GithubState =
   | "none"
   | "waiting"
   | "sending"
   | "sent"
+  | "simulated"
   | "failed"
   | "superseded"
   | "stale"
@@ -100,6 +106,7 @@ export interface JournalEntry {
   notificationId: number
   reverses: number | null
   call: Call | null
+  origin: Origin
   github: GithubState
   sendAt: number | null
   sentAt: string | null

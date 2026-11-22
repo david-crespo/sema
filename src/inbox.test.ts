@@ -201,7 +201,7 @@ describe("Inbox", () => {
     await sim.idle()
     sim.act(["1"], "unsubscribe")
     await expect
-      .poll(() => simStore.journalFor("1").every((e) => e.github === "sent"))
+      .poll(() => simStore.journalFor("1").every((e) => e.github === "simulated"))
       .toBe(true)
     expect(state.writes).toEqual([])
 
@@ -363,7 +363,7 @@ describe("Inbox", () => {
     first.act(ids, "done")
     first.close()
     const raw = new DatabaseSync(dbPath)
-    raw.exec(`UPDATE journal SET send_at = 0;
+    raw.exec(`UPDATE journal SET send_at = 0, origin = 'live';
       UPDATE journal SET call = NULL WHERE thread_id = '2';
       UPDATE journal SET call = 'bogus' WHERE thread_id = '3'`)
     raw.close()
@@ -377,5 +377,76 @@ describe("Inbox", () => {
       .toEqual(["failed", "failed", "failed"])
     expect(sent).toEqual([])
     expect(state.writes).toEqual([])
+  })
+
+  test("entries created in simulate are never sent after a live restart", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const { state, client } = makeFakeGitHub()
+
+    // Thread 1: simulated unsubscribe that completed. Thread 2: one still pending.
+    const { inbox: sim, store: simStore } = makeInbox(client, { dbPath, undoMs: 0 })
+    await sim.view()
+    await sim.idle()
+    const completed = sim.act(["1"], "unsubscribe")!
+    await expect
+      .poll(() => simStore.journalFor("1").map((e) => e.github))
+      .toEqual(["simulated", "simulated"])
+    sim.close()
+    const { inbox: sim2 } = makeInbox(client, { dbPath, undoMs: 60_000 })
+    sim2.act(["2"], "unsubscribe")
+    sim2.close()
+    new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
+
+    const { inbox: live, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
+    await new Promise((r) => setTimeout(r, 30))
+    // Undoing the completed simulated unsubscribe must not send a real subscribe
+    live.undo(
+      store
+        .journalFor("1")
+        .filter((e) => e.batch === completed)
+        .map((e) => e.id),
+    )
+    await new Promise((r) => setTimeout(r, 30))
+    expect(state.writes).toEqual([])
+    expect(store.journalFor("2").map((e) => [e.origin, e.github])).toEqual([
+      ["simulate", "waiting"],
+      ["simulate", "waiting"],
+    ])
+    expect(store.journalFor("1").map((e) => [e.origin, e.call, e.github])).toEqual([
+      ["simulate", "unsubscribe", "simulated"],
+      ["simulate", "done", "simulated"],
+      ["live", null, "none"],
+      ["live", null, "none"],
+    ])
+
+    // A live action is sent
+    live.act(["2"], "done")
+    await expect.poll(() => state.writes).toEqual(["done 2"])
+  })
+
+  test("a live entry pending at a simulate restart is not consumed as simulated", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const { state, client } = makeFakeGitHub()
+    const { inbox: first } = makeInbox(client, { dbPath })
+    await first.view()
+    await first.idle()
+    first.close()
+    const { inbox: live } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
+    live.act(["1"], "done")
+    live.close()
+    new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
+
+    const { inbox: sim, store: simStore } = makeInbox(client, { dbPath })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(simStore.journalFor("1").map((e) => [e.origin, e.github])).toEqual([
+      ["live", "waiting"],
+    ])
+    sim.close()
+
+    const { store } = makeInbox(client, { dbPath, mode: "live" })
+    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("sent")
+    expect(state.writes).toEqual(["done 1"])
   })
 })

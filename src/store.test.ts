@@ -59,7 +59,7 @@ const makeSighting = (
   ...overrides,
 })
 
-const LIVE = { delayMs: 0 }
+const LIVE = { delayMs: 0, origin: "live" } as const
 
 describe("Store", () => {
   let tmp: string | null = null
@@ -96,14 +96,17 @@ describe("Store", () => {
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
 
     // Unsubscribe marks both unsubscribed and done as one batch
-    const batch = store.act(["1"], "unsubscribe", { delayMs: 5000 })
+    const batch = store.act(["1"], "unsubscribe", {
+      delayMs: 5000,
+      origin: "live",
+    } as const)
     expect(batch).not.toBeNull()
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2"])
     expect(store.threadData("1")?.unsubscribed).toBe(true)
     expect(store.threadData("1")?.inbox).toBe(false)
 
     // Undo before send supersedes waiting calls without queueing subscribe
-    const undone = store.undo(null, { delayMs: 5000 })
+    const undone = store.undo(null, { delayMs: 5000, origin: "live" } as const)
     expect(undone).toEqual(["1"])
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
     expect(store.threadData("1")?.unsubscribed).toBe(false)
@@ -116,9 +119,9 @@ describe("Store", () => {
 
     // Unsubscribe again, simulate send completing, then undo -> queues subscribe
     store.act(["1"], "unsubscribe", LIVE)
-    for (const e of store.due()) {
+    for (const e of store.due("live")) {
       expect(store.claim(e)).toBe(true)
-      store.finish(e, null)
+      store.finish(e, "sent")
     }
     store.undo(null, LIVE)
     const tail = store.journalFor("1").slice(-2)
@@ -201,7 +204,7 @@ describe("Store", () => {
     const n1 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T10:00:00.000Z" })
     store.record(n1, makeSighting(n1), LIVE)
     store.act(["s-1"], "done", LIVE)
-    const [entry] = store.due()
+    const [entry] = store.due("live")
     expect(entry).toBeDefined()
 
     const n2 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T11:00:00.000Z" })
@@ -219,7 +222,7 @@ describe("Store", () => {
     const n = makeNotification({ id: "r-1" })
     s1.record(n, makeSighting(n), LIVE)
     s1.act(["r-1"], "done", LIVE)
-    const [entry] = s1.due()
+    const [entry] = s1.due("live")
     expect(s1.claim(entry!)).toBe(true)
     expect(s1.journalFor("r-1")[0]?.github).toBe("sending")
     s1.backup("test")
@@ -231,7 +234,7 @@ describe("Store", () => {
 
     const s2 = makeStore(dbPath)
     expect(s2.journalFor("r-1")[0]?.github).toBe("waiting")
-    expect(s2.due()).toHaveLength(1)
+    expect(s2.due("live")).toHaveLength(1)
 
     const raw = new DatabaseSync(dbPath, { readOnly: true })
     const { user_version } = raw.prepare("PRAGMA user_version").get() as {
@@ -261,5 +264,55 @@ describe("Store", () => {
     expect(store.missingTimelines()).toEqual([])
     expect(store.timeline("t-1", "2026-11-20T10:00:00Z")).toHaveLength(1)
     expect(store.timeline("t-1", "2026-11-20T11:00:00Z")).toBeNull()
+  })
+
+  test("migrating from schema 1 backs up and marks every entry as not live", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    const s1 = new Store(dbPath)
+    for (const id of ["1", "2", "3"]) {
+      const n = makeNotification({ id })
+      s1.record(n, makeSighting(n), LIVE)
+    }
+    s1.act(["1"], "unsubscribe", LIVE)
+    s1.act(["2", "3"], "done", LIVE)
+    s1.close()
+    // Rewrite the file into its schema 1 shape: no origin column, simulated
+    // completions recorded as sent, and a held entry.
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`UPDATE journal SET github = 'sent' WHERE thread_id = '1';
+      UPDATE journal SET github = 'held', send_at = NULL WHERE thread_id = '3';
+      UPDATE threads SET subscribed = 0, done_through = updated_at WHERE id = '1';
+      ALTER TABLE journal DROP COLUMN origin;
+      PRAGMA user_version = 1`)
+    raw.close()
+
+    const s2 = makeStore(dbPath)
+    expect(
+      readdirSync(tmp).filter((f) => f.startsWith("sema.db.pre-schema-1-")),
+    ).toHaveLength(1)
+    const rows = ["1", "2", "3"].flatMap((id) =>
+      s2.journalFor(id).map((e) => [id, e.origin, e.call, e.github]),
+    )
+    expect(rows).toEqual([
+      ["1", "simulate", "unsubscribe", "simulated"],
+      ["1", "simulate", "done", "simulated"],
+      ["2", "simulate", "done", "waiting"],
+      ["3", "simulate", null, "none"],
+    ])
+    expect(s2.due("live")).toEqual([])
+    // Undoing the migrated unsubscribe queues no subscribe
+    const undoOpts = { delayMs: 0, origin: "live" } as const
+    s2.undo(
+      s2.journalFor("1").map((e) => e.id),
+      undoOpts,
+    )
+    expect(
+      s2
+        .journalFor("1")
+        .slice(2)
+        .map((e) => e.call),
+    ).toEqual([null, null])
+    expect(s2.due("live")).toEqual([])
   })
 })

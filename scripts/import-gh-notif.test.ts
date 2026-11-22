@@ -492,7 +492,7 @@ describe("importFromLegacyDb", () => {
       })
 
       // Held entries must have no pending call
-      expect(store.due()).toEqual([])
+      expect(store.due("live")).toEqual([])
       expect(store.seenKeys("t-follow-override")).toEqual(new Set(["commented:101"]))
       expect(store.timeline("t-follow-override", "2026-11-20T11:00:00.000Z")).toEqual([
         {
