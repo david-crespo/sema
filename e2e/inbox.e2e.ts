@@ -323,7 +323,7 @@ test.describe("reading a thread", () => {
     await expect(page.getByText("Can we cache the parse tree too?")).toBeVisible()
     await expect(item(page, "buildkite")).toHaveCount(6)
     for (const bot of await item(page, "buildkite").all()) {
-      await expect(bot).toContainText(/\bbot\b/)
+      await expect(bot.getByText("bot", { exact: true })).toBeVisible()
     }
     await expect(page.getByText("Build 1 passed")).toBeHidden()
     await expect(page.getByText("Build 6 passed")).toBeHidden()
