@@ -71,7 +71,20 @@ export interface ShownThread {
 /** What undoing a batch did for one of its threads: stopped its calls before
  *  any was sent, restored only sema's state because a call had already gone
  *  out (or been simulated), or found nothing left to undo */
-export type UndoOutcome = "undone" | "alreadySent" | "nothing"
+export const UndoOutcome = z.enum(["undone", "alreadySent", "nothing"])
+export type UndoOutcome = z.infer<typeof UndoOutcome>
+
+/** What POST /api/undo reports for each thread of the batch */
+export const UndoResult = z.object({ id: z.string(), outcome: UndoOutcome })
+export type UndoResult = z.infer<typeof UndoResult>
+
+/** Responses to POST /api/act and POST /api/undo */
+export const Acted = z.object({
+  ok: z.literal(true),
+  batch: z.number(),
+  undoMs: z.number(),
+})
+export const Undone = z.object({ ok: z.literal(true), threads: z.array(UndoResult) })
 
 /** Journal action kinds */
 export const Act = z.enum([...USER_ACTS, "undo"])
@@ -247,83 +260,90 @@ export interface SightingSnapshot {
 }
 
 /** A filter rule match attached to an inbox thread or hidden timeline item */
-export interface FilterMatch {
-  id: string
-  name: string
-  scope?: "thread" | "item" | "all_items"
-  reason?: string
-}
+export const FilterMatch = z.object({
+  id: z.string(),
+  name: z.string(),
+  scope: z.enum(["thread", "item", "all_items"]).optional(),
+  reason: z.string().optional(),
+})
+export type FilterMatch = z.infer<typeof FilterMatch>
 
 /** An inbox thread row returned by GET /api/inbox */
-export interface ThreadRow {
-  id: string
-  repo: string
-  kind: ThreadKind
-  number: number | null
-  title: string
-  url: string
-  reason: NotificationReason
-  updatedAt: string
-  state: ThreadState | null
-  author: string | null
-  labels: string[]
-  size: ThreadSize | null
-  unsubscribed: boolean
-  filteredBy: FilterMatch | null
-}
+export const ThreadRow = z.object({
+  id: z.string(),
+  repo: z.string(),
+  kind: z.string(),
+  number: z.number().nullable(),
+  title: z.string(),
+  url: z.string(),
+  reason: z.string(),
+  updatedAt: z.string(),
+  state: ThreadState.nullable(),
+  author: z.string().nullable(),
+  labels: z.array(z.string()),
+  size: ThreadSize.nullable(),
+  unsubscribed: z.boolean(),
+  filteredBy: FilterMatch.nullable(),
+})
+export type ThreadRow = z.infer<typeof ThreadRow>
 
 /** Explicit API shape for a timeline item returned by GET /api/thread */
-export interface ThreadItem {
-  key: string
-  event: string
-  who: string | null
-  at: string | null
-  body: string | null
-  bodyHtml: string | null
-  url: string | null
-  state?: string
-  requested?: string
-  path?: string
-  line?: number
-  diffHunk?: string
-  rename?: { from: string; to: string }
-  mentionsYou: boolean
-  seen: boolean
-  hiddenBy: FilterMatch | null
-}
+export const ThreadItem = TimelineEvent.pick({
+  event: true,
+  who: true,
+  at: true,
+  state: true,
+  requested: true,
+  path: true,
+  line: true,
+  diffHunk: true,
+  rename: true,
+}).extend({
+  key: z.string(),
+  body: z.string().nullable(),
+  bodyHtml: z.string().nullable(),
+  url: z.string().nullable(),
+  mentionsYou: z.boolean(),
+  seen: z.boolean(),
+  hiddenBy: FilterMatch.nullable(),
+})
+export type ThreadItem = z.infer<typeof ThreadItem>
 
 /** Full thread payload returned by GET /api/thread */
-export interface ThreadContent extends ThreadRow {
-  inbox: boolean
-  cleared: boolean
-  body: string | null
-  bodyHtml: string | null
-  comment: ThreadComment | null
-  items: ThreadItem[]
-}
+export const ThreadContent = ThreadRow.extend({
+  inbox: z.boolean(),
+  cleared: z.boolean(),
+  body: z.string().nullable(),
+  bodyHtml: z.string().nullable(),
+  comment: ThreadComment.nullable(),
+  items: z.array(ThreadItem),
+})
+export type ThreadContent = z.infer<typeof ThreadContent>
 
 /** A GitHub call that failed or whose outcome is unknown, listed until a later
  *  action on the thread replaces it */
-export interface SendFailure {
-  threadId: string
-  title: string
-  call: Call | null
-  github: "failed" | "unknown"
-  error: string | null
-}
+export const SendFailure = z.object({
+  threadId: z.string(),
+  title: z.string(),
+  call: Call.nullable(),
+  github: GithubState.extract(["failed", "unknown"]),
+  error: z.string().nullable(),
+})
+export type SendFailure = z.infer<typeof SendFailure>
 
 /** Response payload for GET /api/inbox */
-export interface InboxView {
-  boot: string
-  version: number
-  mode: WriteMode
-  rows: ThreadRow[]
-  syncing: boolean
-  syncedAt: string | null
-  error: string | null
-  filterError: string | null
-  failures: SendFailure[]
-}
+export const InboxView = z.object({
+  boot: z.string(),
+  version: z.number(),
+  mode: z.enum(WRITE_MODES),
+  rows: z.array(ThreadRow),
+  syncing: z.boolean(),
+  syncedAt: z.string().nullable(),
+  error: z.string().nullable(),
+  filterError: z.string().nullable(),
+  failures: z.array(SendFailure),
+})
+export type InboxView = z.infer<typeof InboxView>
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v)

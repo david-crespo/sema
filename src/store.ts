@@ -18,6 +18,7 @@ import {
   DIRECT_REASONS,
   GithubState,
   Origin,
+  SendFailure,
   ThreadComment,
   ThreadSize,
   ThreadState,
@@ -28,13 +29,13 @@ import {
   type JournalEntry,
   type NotificationReason,
   type OpenWhat,
-  type SendFailure,
   type ShownThread,
   type SightingSnapshot,
   type ThreadKind,
   type ThreadNotification,
   type ThreadRow,
   type UndoOutcome,
+  type UndoResult,
   type UserAct,
 } from "./types.ts"
 
@@ -205,7 +206,6 @@ const str = (v: Value): string | null => (v === null || v === undefined ? null :
 const json = <T>(schema: z.ZodType<T>, v: Value): T => schema.parse(JSON.parse(text(v)))
 const Labels = z.array(z.string())
 const Events = z.array(TimelineEvent)
-const Failed = GithubState.extract(["failed", "unknown"])
 
 /** Return IDs of entries not reversed by another live entry. Entries must be
  *  ordered ascending by ID so each entry's reversers appear after it. */
@@ -942,7 +942,7 @@ export class Store {
   }
 
   /** Reverse the live entries of `batch` and say what that did per thread */
-  undo(batch: number, options: SendOptions): { id: string; outcome: UndoOutcome }[] {
+  undo(batch: number, options: SendOptions): UndoResult[] {
     return this.#tx(() => {
       const threadIds = new Set(this.#entries("batch = ?", batch).map((e) => e.threadId))
       const results = [...threadIds].map((id) => {
@@ -1116,7 +1116,7 @@ export class Store {
         threadId: e.threadId,
         title: text(title.get(e.threadId)?.title),
         call: e.call,
-        github: Failed.parse(e.github),
+        github: SendFailure.shape.github.parse(e.github),
         error: e.error,
       }))
   }
