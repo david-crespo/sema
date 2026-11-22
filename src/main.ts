@@ -4,6 +4,7 @@
 
 import { serve } from "@hono/node-server"
 import { match } from "ts-pattern"
+import { existsSync } from "node:fs"
 import type { AddressInfo } from "node:net"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -13,9 +14,12 @@ import { Inbox } from "./inbox.ts"
 import { createApp } from "./server.ts"
 import { Store } from "./store.ts"
 
-const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+const PAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "dist")
 
 async function main() {
+  if (!existsSync(join(PAGE_DIR, "index.html"))) {
+    throw new Error(`No page build in ${PAGE_DIR}: run npm run build first`)
+  }
   const config = loadConfig()
   const token = await resolveToken()
   const dbPath = join(config.stateDir, "sema.db")
@@ -30,7 +34,7 @@ async function main() {
   })
   const app = createApp({
     inbox,
-    staticDir: join(ROOT_DIR, "static"),
+    staticDir: PAGE_DIR,
     allowedHosts: config.allowedHosts,
   })
 

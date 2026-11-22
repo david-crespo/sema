@@ -1,12 +1,16 @@
 # sema
 
-A standalone GitHub notifications inbox. Runs as a single Node process, serving a JSON API with [Hono](https://hono.dev) and validating its input with [zod](https://zod.dev).
+A standalone GitHub notifications inbox. Runs as a single Node process, serving a JSON API and a [Preact](https://preactjs.com) page.
 
 ## Quick start
 
 ```bash
+npm install
+npm run build
 npm start
 ```
+
+`npm run build` bundles the page from `web/` into `dist/`, which the server serves. Rebuild after changing anything under `web/` or `static/`.
 
 By default, `sema` binds to `127.0.0.1:7440`, stores state in `~/.local/state/sema/`, and runs in `simulate` mode (reads from GitHub, never sends writes).
 
@@ -50,11 +54,23 @@ Tokens are never logged.
 - `src/inbox.ts` — sync engine, automatic rules, delayed send queue, and thread content assembly
 - `src/server.ts` — Hono app: security checks, validated `/api/*` JSON routes, static file serving
 - `src/main.ts` — process entry point
-- `static/` — browser UI (`index.html`, `app.js`, `style.css`, `github-markdown.min.css`)
+- `web/` — the page: Preact components, gestures, seen tracking, and the typed API client; `web/logic.ts` has the parts that need no DOM
+- `static/` — stylesheets copied into the build (`style.css`, `github-markdown.min.css`)
 
 ## Development
 
 ```bash
 npm install
-npm run ci
+npm run dev   # rebuilds the page and restarts the server on changes
+npm run ci    # typecheck, lint, format check, tests, and build
 ```
+
+`npm run dev` builds the page in development mode, which also checks each API response against the server's zod schemas.
+
+### Dependencies
+
+- [Hono](https://hono.dev) with [`@hono/node-server`](https://github.com/honojs/node-server): HTTP routing and static files, plus the typed client the page uses
+- [zod](https://zod.dev) with [`@hono/zod-validator`](https://github.com/honojs/middleware/tree/main/packages/zod-validator): schemas for route input, `config.json`, `filters.json`, GitHub responses, and JSON stored in SQLite
+- [ts-pattern](https://github.com/gvergnaud/ts-pattern): exhaustive matching over unions
+- [Preact](https://preactjs.com) with [`@preact/signals`](https://github.com/preactjs/signals): the page
+- [Vite](https://vite.dev) (dev): bundles the page

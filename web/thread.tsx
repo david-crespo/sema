@@ -1,0 +1,343 @@
+// The thread view: header, opening post, and the activity since the user's
+// last visit, with seen tracking over the timeline.
+
+import type { AnchorHTMLAttributes } from "preact"
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { match } from "ts-pattern"
+import { api, checked, errorText, httpError } from "./api.ts"
+import {
+  ago,
+  fullTime,
+  hasText,
+  hunkLines,
+  kindInfo,
+  oneLineDesc,
+  reviewStateText,
+  timeline,
+  type TimelineEntry,
+} from "./logic.ts"
+import { Icon, ModePill, Status } from "./parts.tsx"
+import { watchSeen } from "./seen.ts"
+import {
+  backList,
+  commitAction,
+  findRow,
+  gone,
+  goToList,
+  load,
+  loadError,
+  nav,
+  noteOpen,
+  recordOpen,
+  seenQueue,
+  view,
+} from "./state.ts"
+import type { ThreadComment, ThreadContent, ThreadRow } from "../src/types.ts"
+
+export function ThreadView({ id }: { id: string }) {
+  const row = findRow(id)
+  // Load the activity again whenever the thread changes
+  const key = !view.value
+    ? "waiting"
+    : row
+      ? `${row.id}@${row.updatedAt}@${row.filteredBy?.id ?? ""}`
+      : `direct:${id}`
+  return <Thread key={key} id={id} row={row} />
+}
+
+async function fetchThread(id: string) {
+  const res = await api.thread.$get({ query: { id } }, { init: { cache: "no-store" } })
+  if (!res.ok) throw await httpError(res)
+  return checked((s) => s.ThreadContent, await res.json())
+}
+
+function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
+  // The thread's content, an error message, or null while it loads
+  const [content, setContent] = useState<ThreadContent | string | null>(null)
+  const [attempt, setAttempt] = useState(0)
+  const timelineRef = useRef<HTMLElement>(null)
+  const data = typeof content === "string" ? null : content
+
+  useEffect(() => {
+    nav.shown = null
+    if (!view.value) return
+    if (row) noteOpen(row.id)
+    let live = true
+    fetchThread(id).then(
+      (d) => {
+        if (!live) return
+        noteOpen(d.id)
+        nav.shown = { id: d.id, updatedAt: d.updatedAt }
+        setContent(d)
+      },
+      (e: unknown) => live && setContent(errorText(e)),
+    )
+    return () => {
+      live = false
+    }
+  }, [attempt])
+
+  useEffect(() => {
+    const el = timelineRef.current
+    if (data?.items.length && el) return watchSeen(el, data.id, seenQueue)
+  }, [data])
+
+  const header = (
+    <header class="topbar">
+      <button type="button" class="btn btn-back" onClick={() => goToList(true)}>
+        {backList(row) === "filtered" ? "← Filtered" : "← Inbox"}
+      </button>
+      <span class="topbar-spacer"></span>
+      <ModePill />
+    </header>
+  )
+  const thread = row ?? data
+  document.title = `${(data ?? row)?.title ?? "Loading…"} · Inbox`
+  const failed = typeof content === "string" && (
+    <Status
+      error
+      text={`Couldn't load thread: ${content}`}
+      retry={() => {
+        setContent(null)
+        setAttempt(attempt + 1)
+      }}
+    />
+  )
+  if (!view.value || !thread) {
+    const retry = () => void load().catch(() => {})
+    return (
+      <>
+        {header}
+        {!view.value && loadError.value ? (
+          <Status error text={loadError.value} retry={retry} />
+        ) : (
+          failed || <Status text="Loading thread…" />
+        )}
+      </>
+    )
+  }
+
+  const items = data?.items ?? []
+  const c = data?.comment
+  const comment = !items.length && c && hasText(c.bodyHtml, c.body) ? c : null
+  const hasBody = hasText(data?.bodyHtml, data?.body)
+  const solo = Boolean(data) && !items.length && !comment && hasBody
+  const canAct = row ? !gone.value.has(row.id) : Boolean(data?.inbox) && !gone.value.has(id)
+  const k = kindInfo(thread)
+  const act = (act: "done" | "unsubscribe") => () => void commitAction(id, act, true)
+
+  return (
+    <>
+      {header}
+      <section class={`thread-head${solo ? " is-solo" : ""}`}>
+        <div class="thread-meta">
+          <span class={`thread-kind state-${k.color}`}>
+            {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
+            {k.label}
+          </span>
+          <span>{thread.number ? `${thread.repo} #${thread.number}` : thread.repo}</span>
+          {thread.author && <span>{`by ${thread.author}`}</span>}
+          <time title={fullTime(thread.updatedAt)}>{ago(thread.updatedAt)}</time>
+          {thread.filteredBy && <span class="rule-badge">{thread.filteredBy.name}</span>}
+        </div>
+        <h1 class="thread-title">{thread.title}</h1>
+        <div class="thread-body" id="thread-body">
+          {data && hasBody && (
+            <BodyPreview html={data.bodyHtml} text={data.body} clamp={!solo} />
+          )}
+        </div>
+        <div class="thread-actions">
+          {canAct && (
+            <>
+              <button type="button" class="btn btn-primary" onClick={act("done")}>
+                Done
+              </button>
+              <button type="button" class="btn" onClick={act("unsubscribe")}>
+                Unsubscribe
+              </button>
+            </>
+          )}
+          <GithubLink class="btn btn-external" href={thread.url} thread={id}>
+            Open on GitHub ↗
+          </GithubLink>
+        </div>
+      </section>
+      <section class="timeline" id="thread-timeline" ref={timelineRef}>
+        {failed ||
+          (!data ? (
+            <Status text="Loading activity…" />
+          ) : items.length ? (
+            <>
+              <p class="timeline-label">New activity</p>
+              {timeline(items).map((entry, i) => (
+                <Item key={entry.item.key || i} entry={entry} thread={id} />
+              ))}
+            </>
+          ) : comment ? (
+            <LatestComment comment={comment} thread={id} />
+          ) : (
+            !solo && <Status text="No unseen activity." />
+          ))}
+      </section>
+    </>
+  )
+}
+
+/** A link to GitHub that records the open, including by middle click */
+function GithubLink({
+  thread,
+  item = null,
+  ...link
+}: AnchorHTMLAttributes<HTMLAnchorElement> & { thread: string; item?: string | null }) {
+  const record = (e: MouseEvent) => {
+    if (e.type === "click" || e.button === 1) recordOpen(thread, "github", item)
+  }
+  return (
+    <a {...link} target="_blank" rel="noreferrer" onClick={record} onAuxClick={record} />
+  )
+}
+
+/** Props for an element showing GitHub's rendered Markdown, or else the plain text */
+const markdown = (html: string | null | undefined, text: string | null | undefined) =>
+  html?.trim()
+    ? { class: "event-body markdown-body", dangerouslySetInnerHTML: { __html: html } }
+    : { class: "event-body markdown-body", children: <p>{text ?? ""}</p> }
+
+/** The opening post, clamped when activity follows unless it already fits */
+function BodyPreview(props: { html: string | null; text: string | null; clamp: boolean }) {
+  const [state, setState] = useState(props.clamp ? "clamped" : "full")
+  const body = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = body.current
+    if (state === "clamped" && el && el.scrollHeight <= el.clientHeight + 4)
+      setState("full")
+  }, [])
+  const open = state === "open"
+  return (
+    <div class={`body-preview${state === "clamped" ? " is-clamped" : ""}`}>
+      <div ref={body} {...markdown(props.html, props.text)} />
+      {state !== "full" && (
+        <button
+          type="button"
+          class="body-more"
+          aria-expanded={open}
+          onClick={() => setState(open ? "clamped" : "open")}
+        >
+          {open ? "Show less" : "Show more"}
+        </button>
+      )}
+    </div>
+  )
+}
+
+function LatestComment({ comment, thread }: { comment: ThreadComment; thread: string }) {
+  return (
+    <>
+      <p class="timeline-label">Latest comment</p>
+      <article class="event-card">
+        <div class="event-card-head">
+          <span class="event-who">{comment.author || "someone"}</span>
+          <span>
+            {comment.url ? (
+              <GithubLink href={comment.url} thread={thread}>
+                commented
+              </GithubLink>
+            ) : (
+              "commented"
+            )}
+          </span>
+        </div>
+        <div {...markdown(comment.bodyHtml, comment.body)} />
+      </article>
+    </>
+  )
+}
+
+function Item({ entry, thread }: { entry: TimelineEntry; thread: string }) {
+  const { item: e, hunk } = entry
+  const [collapsed, setCollapsed] = useState(entry.collapsed)
+  const who = <span class="event-who">{e.who || "someone"}</span>
+  const bot = e.hiddenBy && (
+    <span class="bot-label" title={e.hiddenBy.name || undefined}>
+      bot
+    </span>
+  )
+  const when = e.at && (
+    <time class="event-when" title={fullTime(e.at)}>
+      {ago(e.at)}
+    </time>
+  )
+  const end = entry.tracked && (
+    <span class="item-end" data-seen-key={e.key} aria-hidden="true" />
+  )
+  const flags = `${e.seen ? " is-seen" : ""}${e.hiddenBy ? " is-bot" : ""}`
+  const key = e.key || undefined
+
+  if (!entry.card) {
+    return (
+      <div class={`event-line${flags}`} data-item-key={key}>
+        <span class="event-desc">
+          {who}
+          {bot}
+          {oneLineDesc(e)}
+        </span>
+        {when}
+        {end}
+      </div>
+    )
+  }
+  const file = `${e.path ?? "code"}${e.line ? `:${e.line}` : ""}`
+  return (
+    <article
+      class={`event-card${flags}${collapsed ? " is-collapsed" : ""}`}
+      data-item-key={key}
+    >
+      <div class="event-card-head">
+        <button
+          type="button"
+          class="event-card-toggle"
+          aria-expanded={!collapsed}
+          onClick={() => setCollapsed(!collapsed)}
+        >
+          <span class="event-chevron" aria-hidden="true"></span>
+          {who}
+          {bot}
+          <span class="event-action">
+            {match(e.event)
+              .with("review_comment", () => [
+                "commented on ",
+                <code class="file-ref">{file}</code>,
+              ])
+              .with("reviewed", () => reviewStateText(e.state))
+              .otherwise(() => "commented")}
+          </span>
+          {when}
+        </button>
+        {e.url && (
+          <GithubLink
+            class="event-ext"
+            href={e.url}
+            thread={thread}
+            item={key}
+            title="Open on GitHub"
+            aria-label="Open on GitHub"
+          >
+            ↗
+          </GithubLink>
+        )}
+      </div>
+      <div class="event-card-content">
+        {hunk && (
+          <pre class="diff-hunk">
+            {hunkLines(hunk).map((l, i) => [
+              i > 0 && "\n",
+              <span class={l.cls}>{l.text}</span>,
+            ])}
+          </pre>
+        )}
+        <div {...markdown(e.bodyHtml, e.body)} />
+      </div>
+      {end}
+    </article>
+  )
+}

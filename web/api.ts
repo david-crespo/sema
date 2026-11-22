@@ -1,0 +1,43 @@
+// Typed client for sema's JSON API. Development builds also check each
+// response against the server's schemas; production builds leave them out.
+
+import { hc } from "hono/client"
+import type { ZodType } from "zod"
+import type { AppType } from "../src/server.ts"
+
+type Schemas = typeof import("../src/types.ts")
+
+export const api = hc<AppType>(location.origin).api
+
+// Production builds drop this branch, so the schemas and zod stay out of them
+// oxlint-disable-next-line no-restricted-imports
+const schemas = import.meta.env.DEV ? await import("../src/types.ts") : null
+
+/** `data`, after checking it against a server schema in development builds */
+export function checked<T>(pick: (s: Schemas) => ZodType, data: T): T {
+  if (schemas) pick(schemas).parse(data)
+  return data
+}
+
+export class HttpError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+/** An error with the server's message for a failed response */
+export const httpError = async (res: Response) =>
+  new HttpError(res.status, (await res.text()) || `HTTP ${res.status}`)
+
+export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+let writes: Promise<unknown> = Promise.resolve()
+
+/** Run writes one at a time, in the order the page makes them */
+export function serial<T>(send: () => Promise<T>): Promise<T> {
+  const res = writes.then(send)
+  writes = res.catch(() => {})
+  return res
+}

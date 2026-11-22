@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "ignorePatterns": ["static/github-markdown.min.css"],
+  "ignorePatterns": ["static/github-markdown.min.css", "dist"],
   "overrides": [
     {
       "files": ["src/types.ts"],
@@ -68,6 +68,23 @@
               {
                 "group": ["./main.ts"],
                 "message": "src/server.ts sits below main.ts"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["web/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["../src/*"],
+                "allowTypeImports": true,
+                "message": "The page imports only types from src/, so server code stays out of the bundle"
               }
             ]
           }

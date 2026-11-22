@@ -1,0 +1,221 @@
+// Page state and the actions that change it: the inbox view from the
+// long-poll, the route, threads acted on, and navigation between views.
+
+import { signal } from "@preact/signals"
+import { checked, errorText, api, httpError, serial, HttpError } from "./api.ts"
+import { parseHash, sameRoute, undoMessage, undoWindowMs, type ListMode } from "./logic.ts"
+import { SeenQueue } from "./seen.ts"
+import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
+import type { InboxView, OpenWhat, ThreadRow, UserAct } from "../src/types.ts"
+
+export const view = signal<InboxView | null>(null)
+export const loadError = signal("")
+/** Threads acted on that the server may still list */
+export const gone = signal<ReadonlySet<string>>(new Set())
+export const route = signal(parseHash(location.hash))
+
+interface Nav {
+  /** The list the user last viewed */
+  lastList: ListMode
+  /** Whether the current thread was opened from a list */
+  fromList: boolean
+  scrollY: Record<ListMode, number>
+  /** Scroll position to restore after the next render */
+  pendingScroll: number | null
+  /** The thread whose view was last recorded */
+  loggedOpen: string | null
+  /** The thread content on screen, which an act from the thread refers to */
+  shown: { id: string; updatedAt: string } | null
+}
+export const nav: Nav = {
+  lastList: route.value.kind === "filtered" ? "filtered" : "inbox",
+  fromList: false,
+  scrollY: { inbox: 0, filtered: 0 },
+  pendingScroll: null,
+  loggedOpen: null,
+  shown: null,
+}
+
+export const findRow = (id: string) => view.value?.rows.find((r) => r.id === id) ?? null
+
+function setGone(id: string, on: boolean) {
+  const next = new Set(gone.value)
+  if (on) next.add(id)
+  else next.delete(id)
+  gone.value = next
+}
+
+/** The list a thread view returns to */
+export const backList = (row: ThreadRow | null): ListMode =>
+  nav.fromList ? nav.lastList : row?.filteredBy ? "filtered" : "inbox"
+
+export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
+  const res = await api.seen.$post({ json: { thread, items } }, { init: { keepalive } })
+  return res.status
+})
+
+export function recordOpen(thread: string, what: OpenWhat, item: string | null = null) {
+  const body = item ? { thread, what, item } : { thread, what }
+  // A beacon survives the page unloading for a GitHub link
+  if (what === "github" && navigator.sendBeacon) {
+    const blob = new Blob([JSON.stringify(body)], { type: "application/json" })
+    try {
+      if (navigator.sendBeacon(api.opened.$url(), blob)) return
+    } catch {}
+  }
+  void api.opened.$post({ json: body }, { init: { keepalive: true } }).catch(() => {})
+}
+
+/** Record a thread view once per visit */
+export function noteOpen(id: string) {
+  if (nav.loggedOpen === id) return
+  nav.loggedOpen = id
+  recordOpen(id, "thread")
+}
+
+function saveListScroll() {
+  const kind = route.value.kind
+  if (kind !== "thread") nav.scrollY[kind] = scrollY
+}
+
+export function onRouteChange() {
+  const next = parseHash(location.hash)
+  if (sameRoute(next, route.value)) return
+  nav.loggedOpen = null
+  if (toast.value && !toast.value.canUndo) hideToast()
+  saveListScroll()
+  if (next.kind !== "thread") nav.lastList = next.kind
+  nav.pendingScroll = next.kind === "thread" ? 0 : nav.scrollY[next.kind]
+  route.value = next
+}
+
+const listUrl = (mode: ListMode) =>
+  location.pathname + location.search + (mode === "filtered" ? "#filtered" : "")
+
+/** Switch lists from a tab, keeping the history entry */
+export function openList(mode: ListMode) {
+  if (mode === route.value.kind) return
+  saveListScroll()
+  history.pushState(null, "", listUrl(mode))
+  onRouteChange()
+}
+
+/** Note the list position before a row link opens its thread */
+export function leaveList() {
+  saveListScroll()
+  if (route.value.kind !== "thread") nav.lastList = route.value.kind
+  nav.fromList = true
+}
+
+export function goToList(useHistoryBack: boolean, target?: ListMode) {
+  nav.loggedOpen = null
+  if (useHistoryBack && nav.fromList) {
+    nav.fromList = false
+    history.back()
+    return
+  }
+  const r = route.value
+  const mode = target ?? backList(r.kind === "thread" ? findRow(r.id) : null)
+  nav.fromList = false
+  nav.lastList = mode
+  history.replaceState(null, "", listUrl(mode))
+  nav.pendingScroll = nav.scrollY[mode]
+  route.value = { kind: mode }
+}
+
+function apply(next: InboxView) {
+  const v = view.value
+  if (v && next.boot === v.boot && next.version < v.version) return
+  view.value = next
+  loadError.value = ""
+  const ids = new Set(next.rows.map((r) => r.id))
+  if ([...gone.value].some((id) => !ids.has(id))) {
+    gone.value = new Set([...gone.value].filter((id) => ids.has(id)))
+  }
+}
+
+export async function load(since: number | null = null) {
+  const query = since === null ? {} : { since: String(since) }
+  const res = await api.inbox.$get({ query }, { init: { cache: "no-store" } })
+  if (!res.ok) throw await httpError(res)
+  apply(checked((s) => s.InboxView, await res.json()))
+}
+
+/** Long-poll the inbox for as long as the page is open */
+export async function watch() {
+  for (;;) {
+    try {
+      await load(view.value ? view.value.version : null)
+    } catch (e) {
+      loadError.value = `Can't reach inbox: ${errorText(e)}`
+      await new Promise((r) => setTimeout(r, 2000))
+    }
+  }
+}
+
+export async function refresh() {
+  try {
+    const res = await serial(() => api.refresh.$post())
+    if (!res.ok) throw await httpError(res)
+  } catch (e) {
+    showToast(`Couldn't refresh: ${errorText(e)}`, { ms: 4000 })
+  }
+}
+
+const ACT_LABELS: Record<UserAct, { past: string; verb: string }> = {
+  done: { past: "Marked done", verb: "mark done" },
+  unsubscribe: { past: "Unsubscribed", verb: "unsubscribe" },
+}
+
+export async function commitAction(id: string, act: UserAct, fromThread: boolean) {
+  const row = findRow(id)
+  const shown = fromThread && nav.shown?.id === id ? nav.shown : row
+  if (!shown) return
+  const { past, verb } = ACT_LABELS[act]
+  setGone(id, true)
+  if (fromThread) goToList(false, backList(row))
+  const text = row ? `${past}: ${row.title}` : past
+  showToast(text, { ms: 0 })
+  const g = toastGen()
+  const started = Date.now()
+  try {
+    const res = await serial(() =>
+      api.act.$post({ json: { threads: [{ id, updatedAt: shown.updatedAt }], act } }),
+    )
+    if (!res.ok) throw await httpError(res)
+    const { batch, undoMs } = checked((s) => s.Acted, await res.json())
+    if (toastGen() !== g) return
+    const ms = undoWindowMs(undoMs, Date.now() - started)
+    showToast(text, ms > 0 ? { canUndo: true, ms, batch } : {})
+  } catch (e) {
+    setGone(id, false)
+    if (!(e instanceof HttpError && e.status === 409)) {
+      showToast(`Couldn't ${verb}: ${errorText(e)}`, { ms: 5000 })
+      return
+    }
+    // The thread changed since it was shown: show it again instead of acting
+    await load().catch(() => {})
+    if (fromThread) {
+      history.replaceState(null, "", `#thread/${encodeURIComponent(id)}`)
+      onRouteChange()
+    }
+    showToast(`New activity, not changed: ${row?.title ?? "thread"}`, { ms: 5000 })
+  }
+}
+
+export async function undo() {
+  const t = toast.value
+  if (!t?.batch || Date.now() >= t.deadline) return hideToast()
+  const { batch } = t
+  showToast("Undoing…", { ms: 0 })
+  try {
+    const res = await serial(() => api.undo.$post({ json: { batch } }))
+    if (!res.ok) throw await httpError(res)
+    const { threads } = checked((s) => s.Undone, await res.json())
+    for (const thread of threads) setGone(thread.id, false)
+    await load().catch(() => {})
+    showToast(undoMessage(threads, view.value?.mode), { ms: 2500 })
+  } catch (e) {
+    showToast(`Couldn't undo: ${errorText(e)}`, { ms: 5000 })
+  }
+}

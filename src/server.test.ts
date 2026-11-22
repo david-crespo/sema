@@ -1,8 +1,9 @@
 import { serve, type ServerType } from "@hono/node-server"
 import { request as httpRequest } from "node:http"
 import type { AddressInfo } from "node:net"
-import { dirname, resolve } from "node:path"
-import { fileURLToPath } from "node:url"
+import { mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { afterEach, describe, expect, test } from "vitest"
 import type { GitHubClient, Listing, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
@@ -10,7 +11,12 @@ import { createApp, normalizeHost } from "./server.ts"
 import { Store } from "./store.ts"
 import type { ThreadNotification, TimelineEvent } from "./types.ts"
 
-const STATIC_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "static")
+// A stand-in for the built page
+const STATIC_DIR = mkdtempSync(join(tmpdir(), "sema-page-"))
+writeFileSync(join(STATIC_DIR, "index.html"), '<main id="inbox-app"></main>')
+for (const css of ["style.css", "github-markdown.min.css"]) {
+  writeFileSync(join(STATIC_DIR, css), "body {}")
+}
 const T0 = "2026-11-20T10:00:00.000Z"
 
 function makeClient(): GitHubClient {
