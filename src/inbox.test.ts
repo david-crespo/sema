@@ -11,7 +11,12 @@ import {
 } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
-import type { ThreadNotification, TimelineEvent, WriteMode } from "./types.ts"
+import type {
+  ThreadContent,
+  ThreadNotification,
+  TimelineEvent,
+  WriteMode,
+} from "./types.ts"
 
 const PR_URL = "https://api.github.com/repos/o/r/pulls/7"
 const COMMENT_URL = "https://api.github.com/repos/o/r/issues/comments/99"
@@ -456,6 +461,41 @@ describe("Inbox", () => {
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["o"])
       expect(state.writes).toEqual(["done o"])
     })
+  })
+
+  test("keeps the stored detail when the subject and comment are gone", async () => {
+    const { state, client } = makeFakeGitHub()
+    state.inbox = [makeNotification("g", T0)]
+    const { inbox } = makeInbox(client)
+    await inbox.view()
+    await inbox.idle()
+    const before = await inbox.thread("g")
+    expect(before).toMatchObject({
+      state: "open",
+      labels: ["api"],
+      body: "Opening **markdown**",
+    })
+    expect(before!.comment?.body).toBe("Latest comment")
+
+    // getSubject returns null for a 404 or 410
+    state.subjects = {}
+    state.inbox = [makeNotification("g", T1)]
+    inbox.sync()
+    await inbox.idle()
+
+    const after = await inbox.thread("g")
+    expect(after!.updatedAt).toBe(T1)
+    const detail = ({
+      url,
+      state,
+      author,
+      labels,
+      size,
+      body,
+      bodyHtml,
+      comment,
+    }: ThreadContent) => ({ url, state, author, labels, size, body, bodyHtml, comment })
+    expect(detail(after!)).toEqual(detail(before!))
   })
 
   describe("merged-PR sweep acts only on a fresh observation", () => {

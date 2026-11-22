@@ -9,6 +9,7 @@ import {
   Store,
   type FetchedSighting,
   type SendOptions,
+  type StoredThread,
   type TimelineTarget,
 } from "./store.ts"
 import {
@@ -168,10 +169,12 @@ function normalizeState(s: Subject | null, kind: string): ThreadState | null {
   return null
 }
 
-/** Fetch a notification's subject and optional latest comment from GitHub */
+/** Fetch a notification's subject and optional latest comment from GitHub.
+ *  When either is gone (404 or 410), its detail is the `stored` thread's. */
 export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
+  stored: StoredThread | null = null,
 ): Promise<Omit<FetchedSighting, "snapshot" | "own" | "mergedOwn" | "events">> {
   const { subject, repo } = n
   const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
@@ -193,19 +196,34 @@ export async function fetchThreadSubject(
       }
     : null
 
+  const detail =
+    s || !stored
+      ? {
+          url: s?.html_url ?? `https://github.com/${repo}`,
+          state: normalizeState(s, subject.kind),
+          author: subjectLogin(s),
+          labels: s?.labels?.map((l) => l.name) ?? [],
+          size,
+          body: s?.body ?? null,
+          bodyHtml: s?.body_html ?? null,
+        }
+      : {
+          url: stored.url,
+          state: stored.state,
+          author: stored.author,
+          labels: stored.labels,
+          size: stored.size,
+          body: stored.body,
+          bodyHtml: stored.bodyHtml,
+        }
+
   return {
     repo,
     kind: subject.kind,
     number,
-    url: s?.html_url ?? `https://github.com/${repo}`,
     title: subject.title,
-    state: normalizeState(s, subject.kind),
-    author: subjectLogin(s),
-    labels: s?.labels?.map((l) => l.name) ?? [],
-    size,
-    body: s?.body ?? null,
-    bodyHtml: s?.body_html ?? null,
-    comment,
+    ...detail,
+    comment: c || !commentUrl || !stored ? comment : stored.comment,
   }
 }
 
@@ -464,7 +482,7 @@ export class Inbox {
       await pool(changed, 8, async (n) => {
         fetchedIds.add(n.id)
         try {
-          const subject = await fetchThreadSubject(this.#github, n)
+          const subject = await fetchThreadSubject(this.#github, n, db.threadData(n.id))
           const { news, own, mergedOwn, events } = await this.#judge({
             id: n.id,
             repo: subject.repo,
