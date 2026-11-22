@@ -1,0 +1,961 @@
+// SQLite store (node:sqlite) for sema.
+//
+// Notifications are kept per (thread_id, updated_at) sighting with a compact
+// input snapshot, and every user or rule action is appended to the journal so
+// any action can be reversed via liveIds. Thread state (inbox membership,
+// cleared_through, unsubscribed, and GitHub sync progress) is derived from
+// notifications and journal entries by #refresh.
+
+import { mkdirSync } from "node:fs"
+import { dirname } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import {
+  ADDRESSED_REASONS,
+  canonicalIso,
+  type Act,
+  type Actor,
+  type Call,
+  type GithubState,
+  type JournalEntry,
+  type NotificationReason,
+  type OpenWhat,
+  type SightingSnapshot,
+  type ThreadComment,
+  type ThreadKind,
+  type ThreadNotification,
+  type ThreadRow,
+  type ThreadSize,
+  type ThreadState,
+  type TimelineEvent,
+  type UserAct,
+} from "./types.ts"
+
+export const SCHEMA_VERSION = 1
+
+const TABLES = `
+  CREATE TABLE IF NOT EXISTS threads (
+    id TEXT PRIMARY KEY,
+    subject_api_url TEXT,
+    repo TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    number INTEGER,
+    url TEXT NOT NULL,
+    title TEXT NOT NULL,
+    state TEXT,
+    author TEXT,
+    labels_json TEXT NOT NULL,
+    size_json TEXT,
+    body TEXT,
+    body_html TEXT,
+    comment_json TEXT,
+    first_seen TEXT NOT NULL,
+    -- Derived from notifications + journal by Store.#refresh
+    latest INTEGER,
+    updated_at TEXT,
+    inbox INTEGER NOT NULL DEFAULT 0,
+    unsubscribed INTEGER NOT NULL DEFAULT 0,
+    cleared_through TEXT,
+    cleared_by TEXT,
+    subscribed INTEGER,
+    done_through TEXT
+  );
+  CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads (id),
+    updated_at TEXT NOT NULL,
+    seen_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    -- 1 when everything since the thread's previous notification was only the
+    -- user's own activity; 0 when someone else acted; null when not judged
+    own INTEGER,
+    UNIQUE (thread_id, updated_at)
+  );
+  CREATE INDEX IF NOT EXISTS notifications_thread ON notifications (thread_id, updated_at);
+  CREATE TABLE IF NOT EXISTS journal (
+    id INTEGER PRIMARY KEY,
+    batch INTEGER NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES threads (id),
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    what TEXT NOT NULL,
+    notification_id INTEGER NOT NULL REFERENCES notifications (id),
+    reverses INTEGER REFERENCES journal (id),
+    call TEXT,
+    github TEXT NOT NULL,
+    send_at INTEGER,
+    sent_at TEXT,
+    error TEXT
+  );
+  CREATE INDEX IF NOT EXISTS journal_thread ON journal (thread_id);
+  CREATE INDEX IF NOT EXISTS journal_github ON journal (github);
+  CREATE TABLE IF NOT EXISTS seen_items (
+    thread_id TEXT NOT NULL REFERENCES threads (id),
+    item_key TEXT NOT NULL,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (thread_id, item_key)
+  );
+  CREATE TABLE IF NOT EXISTS opens (
+    id INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads (id),
+    at TEXT NOT NULL,
+    what TEXT NOT NULL,
+    item_key TEXT
+  );
+  CREATE INDEX IF NOT EXISTS opens_thread ON opens (thread_id);
+  CREATE TABLE IF NOT EXISTS timelines (
+    thread_id TEXT PRIMARY KEY REFERENCES threads (id),
+    updated_at TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    events_json TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+`
+
+const UNDO_TAIL = 500
+const NEWEST_NOTE =
+  "(SELECT id FROM notifications WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1)"
+
+const UNSENT: readonly GithubState[] = ["held", "waiting"]
+const GONE: readonly GithubState[] = ["sending", "sent"]
+
+export interface SendOptions {
+  paused: boolean
+  delayMs: number
+}
+
+export interface FetchedSighting {
+  repo: string
+  kind: ThreadKind
+  number: number | null
+  url: string
+  title: string
+  state: ThreadState | null
+  author: string | null
+  labels: string[]
+  size: ThreadSize | null
+  body: string | null
+  bodyHtml: string | null
+  comment: ThreadComment | null
+  snapshot: SightingSnapshot
+  own: boolean | null
+  mergedOwn?: boolean
+  events?: TimelineEvent[] | null
+}
+
+export interface StoredThread {
+  id: string
+  repo: string
+  kind: ThreadKind
+  number: number | null
+  url: string
+  title: string
+  reason: NotificationReason
+  updatedAt: string
+  newestUpdatedAt: string
+  state: ThreadState | null
+  author: string | null
+  labels: string[]
+  size: ThreadSize | null
+  inbox: boolean
+  unsubscribed: boolean
+  body: string | null
+  bodyHtml: string | null
+  comment: ThreadComment | null
+  clearedSince: string | null
+  clearedActor: Actor | null
+}
+
+export interface InboxFilterContext {
+  body: string
+  clearedSince: string | null
+  clearedActor: Actor | null
+  events: TimelineEvent[] | null
+}
+
+export interface TimelineTarget {
+  id: string
+  repo: string
+  kind: string
+  number: number
+  updatedAt: string
+}
+
+export interface MergedCandidate {
+  id: string
+  repo: string
+  kind: string
+  number: number
+  author: string | null
+  updatedAt: string
+}
+
+type Channel = "subscription" | "done"
+
+const json = <T>(text: unknown): T => JSON.parse(text as string) as T
+const str = (v: unknown) => (v ?? null) as string | null
+
+/** Return IDs of entries not reversed by another live entry. Entries must be
+ *  ordered ascending by ID so each entry's reversers appear after it. */
+export function liveIds(
+  entries: readonly { id: number; reverses: number | null }[],
+): Set<number> {
+  const live = new Set<number>()
+  const reversed = new Set<number>()
+  for (const e of entries.toReversed()) {
+    if (reversed.has(e.id)) continue
+    live.add(e.id)
+    if (e.reverses !== null) reversed.add(e.reverses)
+  }
+  return live
+}
+
+function channelOf(e: JournalEntry, byId: Map<number, JournalEntry>): Channel {
+  if (e.what === "undo") return channelOf(byId.get(e.reverses!)!, byId)
+  return e.what === "done" ? "done" : "subscription"
+}
+
+export class Store {
+  #db: DatabaseSync
+  #path: string
+  #timelines = new Map<string, { updatedAt: string; events: TimelineEvent[] }>()
+
+  constructor(path: string) {
+    this.#path = path
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true })
+    this.#db = new DatabaseSync(path)
+    this.#db.exec("PRAGMA foreign_keys = ON")
+    this.#db.exec("PRAGMA journal_mode = WAL")
+    const { user_version: version } = this.#db.prepare("PRAGMA user_version").get() as {
+      user_version: number
+    }
+    if (version > SCHEMA_VERSION) {
+      throw new Error(`${path} is from a newer sema (schema ${version})`)
+    }
+    if (version > 0 && version < SCHEMA_VERSION) {
+      this.backup(`schema-${version}`)
+    }
+    this.#db.exec(`${TABLES} PRAGMA user_version = ${SCHEMA_VERSION};`)
+    // Recover calls interrupted mid-send on crash so they retry cleanly.
+    this.#db.exec("UPDATE journal SET github = 'waiting' WHERE github = 'sending'")
+  }
+
+  /** Create a point-in-time SQLite backup next to the database file */
+  backup(change: string) {
+    if (this.#path === ":memory:") return
+    const time = new Date().toISOString().replace(/[:.]/g, "-")
+    this.#db.prepare("VACUUM INTO ?").run(`${this.#path}.pre-${change}-${time}`)
+  }
+
+  #tx<T>(f: () => T): T {
+    this.#db.exec("BEGIN")
+    try {
+      const result = f()
+      this.#db.exec("COMMIT")
+      return result
+    } catch (e) {
+      this.#db.exec("ROLLBACK")
+      throw e
+    }
+  }
+
+  #nextBatch(): number {
+    return Number(
+      this.#db.prepare("SELECT coalesce(max(id), 0) + 1 AS id FROM journal").get()!.id,
+    )
+  }
+
+  #entries(where: string, ...params: (string | number)[]): JournalEntry[] {
+    return this.#db
+      .prepare(`SELECT * FROM journal WHERE ${where} ORDER BY id`)
+      .all(...params)
+      .map((r) => ({
+        id: Number(r.id),
+        batch: Number(r.batch),
+        threadId: r.thread_id as string,
+        at: r.at as string,
+        actor: r.actor as Actor,
+        what: r.what as Act,
+        notificationId: Number(r.notification_id),
+        reverses: r.reverses === null ? null : Number(r.reverses),
+        call: str(r.call) as Call | null,
+        github: r.github as GithubState,
+        sendAt: r.send_at === null ? null : Number(r.send_at),
+        sentAt: str(r.sent_at),
+        error: str(r.error),
+      }))
+  }
+
+  #tail(): JournalEntry[] {
+    return this.#entries("id > (SELECT coalesce(max(id), 0) FROM journal) - ?", UNDO_TAIL)
+  }
+
+  /** Recompute derived columns for one thread; if `added` is given, also
+   *  compute its outbound GitHub call and supersede older unsent calls on the
+   *  same channel. */
+  #refresh(threadId: string, added?: { id: number } & SendOptions) {
+    const db = this.#db
+    const notes = db
+      .prepare(
+        "SELECT id, updated_at, own FROM notifications WHERE thread_id = ? ORDER BY updated_at",
+      )
+      .all(threadId)
+    if (!notes.length) return { unsubscribed: false, inbox: false, ownPending: false }
+
+    const updatedAtById = new Map(notes.map((n) => [Number(n.id), n.updated_at as string]))
+    const counting = notes.filter((n) => n.own !== 1)
+    const latest = counting.at(-1) ?? notes.at(-1)!
+
+    const entries = this.#entries("thread_id = ?", threadId)
+    const byId = new Map(entries.map((e) => [e.id, e]))
+    const live = liveIds(entries)
+
+    const done = entries.findLast((e) => live.has(e.id) && e.what === "done")
+    const clearedThrough = done ? updatedAtById.get(done.notificationId)! : null
+    const inbox =
+      counting.length > 0 && (latest.updated_at as string) > (clearedThrough ?? "")
+    const ownPending =
+      !inbox && (notes.at(-1)!.updated_at as string) > (clearedThrough ?? "")
+    const unsubscribed = entries.some((e) => live.has(e.id) && e.what === "unsubscribe")
+
+    const gone = entries.filter((e) => GONE.includes(e.github))
+    const subscription = gone.findLast(
+      (e) => e.call === "subscribe" || e.call === "unsubscribe",
+    )?.call
+    const doneThrough =
+      gone
+        .filter((e) => e.call === "done")
+        .map((e) => updatedAtById.get(e.notificationId)!)
+        .sort()
+        .at(-1) ?? null
+
+    if (added) {
+      const e = byId.get(added.id)!
+      const channel = channelOf(e, byId)
+      const { kind } = db.prepare("SELECT kind FROM threads WHERE id = ?").get(threadId)!
+      e.call =
+        channel === "subscription"
+          ? kind === "Release" || unsubscribed === (subscription === "unsubscribe")
+            ? null
+            : unsubscribed
+              ? "unsubscribe"
+              : "subscribe"
+          : !inbox && clearedThrough !== null && clearedThrough > (doneThrough ?? "")
+            ? "done"
+            : null
+      e.github = !e.call ? "none" : added.paused ? "held" : "waiting"
+      e.sendAt = e.call && !added.paused ? Date.now() + added.delayMs : null
+      db.prepare("UPDATE journal SET call = ?, github = ?, send_at = ? WHERE id = ?").run(
+        e.call,
+        e.github,
+        e.sendAt,
+        e.id,
+      )
+    }
+
+    const lastByChannel = new Map<Channel, number>()
+    for (const e of entries) lastByChannel.set(channelOf(e, byId), e.id)
+    const supersede = db.prepare("UPDATE journal SET github = 'superseded' WHERE id = ?")
+    for (const e of entries) {
+      if (UNSENT.includes(e.github) && e.id !== lastByChannel.get(channelOf(e, byId))) {
+        supersede.run(e.id)
+      }
+    }
+
+    db.prepare(
+      `UPDATE threads SET latest = ?, updated_at = ?, inbox = ?, unsubscribed = ?,
+         cleared_through = ?, cleared_by = ?, subscribed = ?, done_through = ?
+       WHERE id = ?`,
+    ).run(
+      Number(latest.id),
+      latest.updated_at as string,
+      inbox ? 1 : 0,
+      unsubscribed ? 1 : 0,
+      clearedThrough,
+      done?.actor ?? null,
+      subscription === undefined ? null : subscription === "subscribe" ? 1 : 0,
+      doneThrough,
+      threadId,
+    )
+
+    return { unsubscribed, inbox, ownPending }
+  }
+
+  /** Recompute derived state for every thread */
+  recomputeAll() {
+    this.#tx(() => {
+      for (const row of this.#db.prepare("SELECT id FROM threads").all()) {
+        this.#refresh(row.id as string)
+      }
+    })
+  }
+
+  #append(
+    actor: Actor,
+    entries: { threadId: string; what: Act; reverses?: number }[],
+    options: SendOptions,
+  ): number {
+    const batch = this.#nextBatch()
+    const put = this.#db.prepare(
+      `INSERT INTO journal (batch, thread_id, at, actor, what, notification_id, reverses, github)
+       VALUES (?, ?, ?, ?, ?, ${NEWEST_NOTE}, ?, 'none')`,
+    )
+    for (const e of entries) {
+      const { lastInsertRowid } = put.run(
+        batch,
+        e.threadId,
+        new Date().toISOString(),
+        actor,
+        e.what,
+        e.threadId,
+        e.reverses ?? null,
+      )
+      this.#refresh(e.threadId, { id: Number(lastInsertRowid), ...options })
+    }
+    return batch
+  }
+
+  meta(key: string): string | null {
+    const row = this.#db.prepare("SELECT value FROM meta WHERE key = ?").get(key)
+    return str(row?.value)
+  }
+
+  setMeta(key: string, value: string | null) {
+    this.#db
+      .prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+      .run(key, value)
+  }
+
+  /** Previous sighting timestamp strictly before `updatedAt`, or null for first sighting */
+  previousSeen(threadId: string, updatedAt: string): string | null {
+    const iso = canonicalIso(updatedAt) ?? updatedAt
+    const row = this.#db
+      .prepare(
+        "SELECT max(updated_at) AS at FROM notifications WHERE thread_id = ? AND updated_at < ?",
+      )
+      .get(threadId, iso)
+    return str(row?.at)
+  }
+
+  /** Whether a thread is currently unsubscribed locally */
+  isUnsubscribed(threadId: string): boolean {
+    const row = this.#db
+      .prepare("SELECT unsubscribed FROM threads WHERE id = ?")
+      .get(threadId)
+    return row?.unsubscribed === 1
+  }
+
+  /** Newest sighting timestamp per thread ID */
+  updatedAts(): Map<string, string> {
+    const rows = this.#db
+      .prepare(
+        "SELECT thread_id AS id, max(updated_at) AS updated_at FROM notifications GROUP BY thread_id",
+      )
+      .all()
+    return new Map(rows.map((r) => [r.id as string, r.updated_at as string]))
+  }
+
+  /** Record a fetched notification sighting, persist any timeline, and apply
+   *  automatic rules (merged PR by user, non-addressed activity on unsubscribed
+   *  thread, own-activity-only notification). */
+  record(n: ThreadNotification, fetched: FetchedSighting, options: SendOptions) {
+    const updatedAt = canonicalIso(n.updatedAt) ?? n.updatedAt
+    this.#tx(() => {
+      const now = new Date().toISOString()
+      this.#db
+        .prepare(
+          `INSERT INTO threads (
+             id, subject_api_url, repo, kind, number, url, title, state, author,
+             labels_json, size_json, body, body_html, comment_json, first_seen
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (id) DO UPDATE SET
+             subject_api_url = coalesce(excluded.subject_api_url, threads.subject_api_url),
+             url = excluded.url,
+             title = excluded.title,
+             state = excluded.state,
+             author = coalesce(excluded.author, threads.author),
+             labels_json = excluded.labels_json,
+             size_json = excluded.size_json,
+             body = excluded.body,
+             body_html = excluded.body_html,
+             comment_json = excluded.comment_json`,
+        )
+        .run(
+          n.id,
+          n.subject.url,
+          fetched.repo,
+          fetched.kind,
+          fetched.number,
+          fetched.url,
+          fetched.title,
+          fetched.state,
+          fetched.author,
+          JSON.stringify(fetched.labels),
+          fetched.size ? JSON.stringify(fetched.size) : null,
+          fetched.body,
+          fetched.bodyHtml,
+          fetched.comment ? JSON.stringify(fetched.comment) : null,
+          now,
+        )
+
+      if (fetched.events) this.saveTimeline(n.id, updatedAt, fetched.events)
+
+      const { changes } = this.#db
+        .prepare(
+          `INSERT INTO notifications (thread_id, updated_at, seen_at, reason, snapshot_json, own)
+           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+        )
+        .run(
+          n.id,
+          updatedAt,
+          now,
+          n.reason,
+          JSON.stringify(fetched.snapshot),
+          fetched.own === null ? null : Number(fetched.own),
+        )
+
+      const { unsubscribed, inbox, ownPending } = this.#refresh(n.id)
+      if (
+        changes &&
+        fetched.mergedOwn &&
+        (inbox || ownPending) &&
+        !this.#hasMergedDone(n.id)
+      ) {
+        this.#append("merged", [{ threadId: n.id, what: "done" }], options)
+      } else {
+        if (changes && inbox && unsubscribed && !ADDRESSED_REASONS.has(n.reason)) {
+          this.#append("rule", [{ threadId: n.id, what: "done" }], options)
+        }
+        if (changes && ownPending) {
+          this.#append("own", [{ threadId: n.id, what: "done" }], options)
+        }
+      }
+    })
+  }
+
+  #hasMergedDone(threadId: string): boolean {
+    return !!this.#db
+      .prepare(
+        "SELECT 1 FROM journal WHERE thread_id = ? AND actor = 'merged' AND what = 'done'",
+      )
+      .get(threadId)
+  }
+
+  /** Inbox PRs in merged state that the merged rule has not archived before */
+  inboxMergedPrs(): MergedCandidate[] {
+    return this.#db
+      .prepare(
+        `SELECT t.id, t.repo, t.kind, t.number, t.author,
+           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
+         FROM threads t
+         WHERE t.inbox = 1
+           AND t.kind = 'PullRequest'
+           AND t.number IS NOT NULL
+           AND t.state = 'merged'
+           AND NOT EXISTS (
+             SELECT 1 FROM journal j
+             WHERE j.thread_id = t.id AND j.actor = 'merged' AND j.what = 'done'
+           )
+         ORDER BY t.updated_at`,
+      )
+      .all()
+      .map((r) => ({
+        id: r.id as string,
+        repo: r.repo as string,
+        kind: r.kind as string,
+        number: Number(r.number),
+        author: str(r.author),
+        updatedAt: r.newest_at as string,
+      }))
+  }
+
+  /** Mark merged inbox PRs done as one batch by the merged rule; returns count */
+  markMerged(threadIds: string[], options: SendOptions): number {
+    return this.#tx(() => {
+      const check = this.#db.prepare(
+        `SELECT t.inbox FROM threads t
+         WHERE t.id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM journal j
+             WHERE j.thread_id = t.id AND j.actor = 'merged' AND j.what = 'done'
+           )`,
+      )
+      const todo = threadIds.filter((id) => check.get(id)?.inbox === 1)
+      if (todo.length) {
+        this.#append(
+          "merged",
+          todo.map((threadId) => ({ threadId, what: "done" as const })),
+          options,
+        )
+      }
+      return todo.length
+    })
+  }
+
+  /** Backfill subject_api_url from a listing if previously missing */
+  setListedUrls(listed: readonly ThreadNotification[]) {
+    const stmt = this.#db.prepare(
+      "UPDATE threads SET subject_api_url = coalesce(subject_api_url, ?) WHERE id = ?",
+    )
+    this.#tx(() => {
+      for (const n of listed) {
+        if (n.subject.url) stmt.run(n.subject.url, n.id)
+      }
+    })
+  }
+
+  /** Current inbox threads, newest activity first */
+  inboxRows(): ThreadRow[] {
+    return this.#db
+      .prepare(
+        `SELECT t.id, t.repo, t.kind, t.number, t.title, t.url, n.reason,
+           t.updated_at, t.state, t.author, t.labels_json, t.size_json,
+           t.unsubscribed
+         FROM threads t
+           JOIN notifications n ON n.id = t.latest
+         WHERE t.inbox = 1
+         ORDER BY t.updated_at DESC, t.id`,
+      )
+      .all()
+      .map((r) => ({
+        id: r.id as string,
+        repo: r.repo as string,
+        kind: r.kind as ThreadKind,
+        number: r.number === null ? null : Number(r.number),
+        title: r.title as string,
+        url: r.url as string,
+        reason: r.reason as NotificationReason,
+        updatedAt: r.updated_at as string,
+        state: str(r.state) as ThreadState | null,
+        author: str(r.author),
+        labels: json<string[]>(r.labels_json),
+        size: r.size_json ? json<ThreadSize>(r.size_json) : null,
+        unsubscribed: r.unsubscribed === 1,
+        filteredBy: null,
+      }))
+  }
+
+  /** Full stored data for one thread, including last user/own/merged clear time */
+  threadData(threadId: string): StoredThread | null {
+    const r = this.#db
+      .prepare(
+        `SELECT t.id, t.repo, t.kind, t.number, t.url, t.title, n.reason,
+           t.updated_at, t.state, t.author, t.labels_json, t.size_json,
+           t.inbox, t.unsubscribed, t.body, t.body_html, t.comment_json,
+           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
+         FROM threads t
+           JOIN notifications n ON n.id = t.latest
+         WHERE t.id = ?`,
+      )
+      .get(threadId)
+    if (!r) return null
+
+    const entries = this.#entries("thread_id = ?", threadId)
+    const live = liveIds(entries)
+    const done = entries.findLast(
+      (e) =>
+        e.what === "done" &&
+        live.has(e.id) &&
+        (e.actor === "user" || e.actor === "own" || e.actor === "merged"),
+    )
+    const clearedRow = done
+      ? this.#db
+          .prepare("SELECT updated_at FROM notifications WHERE id = ?")
+          .get(done.notificationId)
+      : null
+
+    return {
+      id: r.id as string,
+      repo: r.repo as string,
+      kind: r.kind as ThreadKind,
+      number: r.number === null ? null : Number(r.number),
+      url: r.url as string,
+      title: r.title as string,
+      reason: r.reason as NotificationReason,
+      updatedAt: r.updated_at as string,
+      newestUpdatedAt: r.newest_at as string,
+      state: str(r.state) as ThreadState | null,
+      author: str(r.author),
+      labels: json<string[]>(r.labels_json),
+      size: r.size_json ? json<ThreadSize>(r.size_json) : null,
+      inbox: r.inbox === 1,
+      unsubscribed: r.unsubscribed === 1,
+      body: str(r.body),
+      bodyHtml: str(r.body_html),
+      comment: r.comment_json ? json<ThreadComment>(r.comment_json) : null,
+      clearedSince: str(clearedRow?.updated_at),
+      clearedActor: done?.actor ?? null,
+    }
+  }
+
+  hasThread(threadId: string): boolean {
+    return !!this.#db.prepare("SELECT 1 FROM threads WHERE id = ?").get(threadId)
+  }
+
+  /** Persisted timeline events for `threadId` when fresh for `minUpdatedAt` */
+  timeline(threadId: string, minUpdatedAt: string): TimelineEvent[] | null {
+    const minIso = canonicalIso(minUpdatedAt) ?? minUpdatedAt
+    const cached = this.#timelines.get(threadId)
+    if (cached && cached.updatedAt >= minIso) return cached.events
+    const row = this.#db
+      .prepare("SELECT updated_at, events_json FROM timelines WHERE thread_id = ?")
+      .get(threadId)
+    if (!row) return null
+    const updatedAt = canonicalIso(row.updated_at as string) ?? (row.updated_at as string)
+    const events = json<TimelineEvent[]>(row.events_json)
+    this.#timelines.set(threadId, { updatedAt, events })
+    return updatedAt >= minIso ? events : null
+  }
+
+  /** Persist a thread's timeline snapshot for notifications through `updatedAt` */
+  saveTimeline(threadId: string, updatedAt: string, events: TimelineEvent[]) {
+    const iso = canonicalIso(updatedAt) ?? updatedAt
+    this.#db
+      .prepare(
+        `INSERT INTO timelines (thread_id, updated_at, fetched_at, events_json)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (thread_id) DO UPDATE SET
+           updated_at = excluded.updated_at,
+           fetched_at = excluded.fetched_at,
+           events_json = excluded.events_json
+         WHERE excluded.updated_at >= timelines.updated_at`,
+      )
+      .run(threadId, iso, new Date().toISOString(), JSON.stringify(events))
+    const cached = this.#timelines.get(threadId)
+    if (!cached || iso >= cached.updatedAt) {
+      this.#timelines.set(threadId, { updatedAt: iso, events })
+    }
+  }
+
+  /** Inbox issues and PRs whose persisted timeline is missing or stale */
+  missingTimelines(): TimelineTarget[] {
+    return this.#db
+      .prepare(
+        `SELECT t.id, t.repo, t.kind, t.number,
+           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
+         FROM threads t
+           LEFT JOIN timelines tl ON tl.thread_id = t.id
+         WHERE t.inbox = 1
+           AND t.number IS NOT NULL
+           AND t.kind IN ('Issue', 'PullRequest')
+           AND (tl.updated_at IS NULL
+             OR tl.updated_at < (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id))
+         ORDER BY t.updated_at DESC, t.id`,
+      )
+      .all()
+      .map((r) => ({
+        id: r.id as string,
+        repo: r.repo as string,
+        kind: r.kind as string,
+        number: Number(r.number),
+        updatedAt: r.newest_at as string,
+      }))
+  }
+
+  /** Opening body, clear state, and fresh timeline for every inbox thread */
+  inboxFilterData(): Map<string, InboxFilterContext> {
+    const db = this.#db
+    const threads = db
+      .prepare(
+        `SELECT t.id, coalesce(t.body, '') AS body,
+           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at,
+           tl.updated_at AS tl_updated_at
+         FROM threads t
+           LEFT JOIN timelines tl ON tl.thread_id = t.id
+         WHERE t.inbox = 1`,
+      )
+      .all()
+
+    const journalRows = db
+      .prepare(
+        `SELECT j.id, j.thread_id, j.actor, j.what, j.reverses, n.updated_at AS note_at
+         FROM journal j
+           JOIN threads t ON t.id = j.thread_id
+           JOIN notifications n ON n.id = j.notification_id
+         WHERE t.inbox = 1
+           AND EXISTS (SELECT 1 FROM journal d WHERE d.thread_id = t.id AND d.what = 'done')
+         ORDER BY j.thread_id, j.id`,
+      )
+      .all()
+
+    const byThread = new Map<
+      string,
+      { id: number; actor: Actor; what: Act; reverses: number | null; noteAt: string }[]
+    >()
+    for (const r of journalRows) {
+      const tid = r.thread_id as string
+      let list = byThread.get(tid)
+      if (!list) byThread.set(tid, (list = []))
+      list.push({
+        id: Number(r.id),
+        actor: r.actor as Actor,
+        what: r.what as Act,
+        reverses: r.reverses === null ? null : Number(r.reverses),
+        noteAt: r.note_at as string,
+      })
+    }
+
+    const clearedByThread = new Map<string, { since: string; actor: Actor }>()
+    for (const [tid, entries] of byThread) {
+      const live = liveIds(entries)
+      const done = entries.findLast(
+        (e) =>
+          e.what === "done" &&
+          live.has(e.id) &&
+          (e.actor === "user" || e.actor === "own" || e.actor === "merged"),
+      )
+      if (done) clearedByThread.set(tid, { since: done.noteAt, actor: done.actor })
+    }
+
+    const getEventsJson = db.prepare(
+      "SELECT events_json FROM timelines WHERE thread_id = ?",
+    )
+    const out = new Map<string, InboxFilterContext>()
+    for (const r of threads) {
+      const id = r.id as string
+      const newestAt = r.newest_at as string
+      const tlUpdatedAt = str(r.tl_updated_at)
+      let events: TimelineEvent[] | null = null
+      if (tlUpdatedAt && tlUpdatedAt >= newestAt) {
+        const cached = this.#timelines.get(id)
+        if (cached && cached.updatedAt === tlUpdatedAt) {
+          events = cached.events
+        } else {
+          const raw = getEventsJson.get(id)
+          if (raw) {
+            events = json<TimelineEvent[]>(raw.events_json)
+            this.#timelines.set(id, { updatedAt: tlUpdatedAt, events })
+          }
+        }
+      }
+      const cleared = clearedByThread.get(id)
+      out.set(id, {
+        body: r.body as string,
+        clearedSince: cleared?.since ?? null,
+        clearedActor: cleared?.actor ?? null,
+        events,
+      })
+    }
+    return out
+  }
+
+  /** Record a user action (`done` or `unsubscribe`, which also marks `done`)
+   *  on one or more threads as a single undoable batch. */
+  act(threadIds: string[], act: UserAct, options: SendOptions): number | null {
+    return this.#tx(() => {
+      const entries = threadIds.flatMap((threadId) => {
+        if (!this.hasThread(threadId)) return []
+        const acts: Act[] = act === "unsubscribe" ? ["unsubscribe", "done"] : ["done"]
+        return acts.map((what) => ({ threadId, what }))
+      })
+      return entries.length ? this.#append("user", entries, options) : null
+    })
+  }
+
+  /** Reverse the specified live entry IDs, or when omitted, the user's most
+   *  recent non-undo batch. Returns affected thread IDs, or null if none. */
+  undo(ids: number[] | null, options: SendOptions): string[] | null {
+    return this.#tx(() => {
+      const tail = this.#tail()
+      const live = liveIds(tail)
+      const batch = ids
+        ? null
+        : tail.findLast((e) => e.actor === "user" && e.what !== "undo" && live.has(e.id))
+            ?.batch
+      const targets = tail.filter(
+        (e) => live.has(e.id) && (ids ? ids.includes(e.id) : e.batch === batch),
+      )
+      if (!targets.length) return null
+      this.#append(
+        "user",
+        targets.map((e) => ({
+          threadId: e.threadId,
+          what: "undo" as const,
+          reverses: e.id,
+        })),
+        options,
+      )
+      return [...new Set(targets.map((e) => e.threadId))]
+    })
+  }
+
+  /** Record timeline item keys the user has seen in a thread (local only) */
+  markSeen(threadId: string, keys: string[]): boolean {
+    return this.#tx(() => {
+      if (!this.hasThread(threadId)) return false
+      if (!keys.length) return true
+      const now = new Date().toISOString()
+      const put = this.#db.prepare(
+        `INSERT INTO seen_items (thread_id, item_key, seen_at)
+         VALUES (?, ?, ?) ON CONFLICT (thread_id, item_key) DO NOTHING`,
+      )
+      for (const key of keys) put.run(threadId, key, now)
+      return true
+    })
+  }
+
+  /** Seen timeline item keys for a thread */
+  seenKeys(threadId: string): Set<string> {
+    const rows = this.#db
+      .prepare("SELECT item_key FROM seen_items WHERE thread_id = ?")
+      .all(threadId)
+    return new Set(rows.map((r) => r.item_key as string))
+  }
+
+  /** Record that the user opened a thread or followed a GitHub link (local only) */
+  recordOpen(threadId: string, what: OpenWhat, itemKey: string | null = null): boolean {
+    return this.#tx(() => {
+      if (!this.hasThread(threadId)) return false
+      this.#db
+        .prepare("INSERT INTO opens (thread_id, at, what, item_key) VALUES (?, ?, ?, ?)")
+        .run(threadId, new Date().toISOString(), what, itemKey)
+      return true
+    })
+  }
+
+  /** Entries waiting to go to GitHub whose delay has elapsed */
+  due(): JournalEntry[] {
+    return this.#entries("github = 'waiting' AND send_at <= ?", Date.now())
+  }
+
+  /** Earliest pending send timestamp in ms, or null if none waiting */
+  nextSendAt(): number | null {
+    const { at } = this.#db
+      .prepare("SELECT min(send_at) AS at FROM journal WHERE github = 'waiting'")
+      .get()!
+    return at === null ? null : Number(at)
+  }
+
+  /** Transition a waiting entry to `sending`. A `done` whose thread has since
+   *  received a newer sighting is marked `stale` instead and returns false. */
+  claim(e: JournalEntry): boolean {
+    const db = this.#db
+    const { id } = db.prepare(`SELECT ${NEWEST_NOTE} AS id`).get(e.threadId)!
+    const github: GithubState =
+      e.call === "done" && Number(id) !== e.notificationId ? "stale" : "sending"
+    const { changes } = db
+      .prepare("UPDATE journal SET github = ? WHERE id = ? AND github = 'waiting'")
+      .run(github, e.id)
+    return github === "sending" && Number(changes) > 0
+  }
+
+  /** Mark a claimed entry sent or failed and refresh derived thread state */
+  finish(e: JournalEntry, error: string | null) {
+    this.#tx(() => {
+      this.#db
+        .prepare("UPDATE journal SET github = ?, sent_at = ?, error = ? WHERE id = ?")
+        .run(error ? "failed" : "sent", new Date().toISOString(), error, e.id)
+      this.#refresh(e.threadId)
+    })
+  }
+
+  /** All journal entries for a thread (oldest first), primarily for inspection and tests */
+  journalFor(threadId: string): JournalEntry[] {
+    return this.#entries("thread_id = ?", threadId)
+  }
+
+  close() {
+    this.#db.close()
+  }
+}

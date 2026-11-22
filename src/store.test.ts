@@ -1,0 +1,275 @@
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { afterEach, describe, expect, test } from "vitest"
+import { SCHEMA_VERSION, Store, liveIds, type FetchedSighting } from "./store.ts"
+import type { ThreadNotification } from "./types.ts"
+
+const makeNotification = (
+  overrides: Partial<ThreadNotification> = {},
+): ThreadNotification => ({
+  id: "100",
+  reason: "subscribed",
+  unread: true,
+  updatedAt: "2026-11-20T10:00:00.000Z",
+  repo: "acme/core",
+  subject: {
+    title: "Fix widget",
+    kind: "PullRequest",
+    url: "https://api.github.com/repos/acme/core/pulls/42",
+    latestCommentUrl: null,
+  },
+  ...overrides,
+})
+
+const makeSighting = (
+  n: ThreadNotification,
+  overrides: Partial<FetchedSighting> = {},
+): FetchedSighting => ({
+  repo: n.repo,
+  kind: n.subject.kind,
+  number: 42,
+  url: "https://github.com/acme/core/pull/42",
+  title: n.subject.title,
+  state: "open",
+  author: "bob",
+  labels: ["bug"],
+  size: { additions: 10, deletions: 2, files: 1 },
+  body: "Opening body",
+  bodyHtml: "<p>Opening body</p>",
+  comment: null,
+  snapshot: {
+    v: 1,
+    repo: n.repo,
+    kind: n.subject.kind,
+    number: 42,
+    title: n.subject.title,
+    body: "Opening body",
+    comment: null,
+    state: "open",
+    author: "bob",
+    labels: ["bug"],
+    size: { additions: 10, deletions: 2, files: 1 },
+    reason: n.reason,
+    unsubscribed: false,
+    items: [],
+  },
+  own: false,
+  ...overrides,
+})
+
+const LIVE = { paused: false, delayMs: 0 }
+const HELD = { paused: true, delayMs: 4000 }
+
+describe("Store", () => {
+  let tmp: string | null = null
+  const openStores: Store[] = []
+  const makeStore = (path = ":memory:") => {
+    const s = new Store(path)
+    openStores.push(s)
+    return s
+  }
+
+  afterEach(() => {
+    for (const s of openStores.splice(0)) s.close()
+    if (tmp) rmSync(tmp, { recursive: true, force: true })
+    tmp = null
+  })
+
+  test("liveIds resolves nested reversals", () => {
+    expect(
+      liveIds([
+        { id: 1, reverses: null },
+        { id: 2, reverses: 1 },
+        { id: 3, reverses: 2 },
+      ]),
+    ).toEqual(new Set([1, 3]))
+  })
+
+  test("records sightings, returns only inbox rows, and handles done/unsubscribe/undo", () => {
+    const store = makeStore()
+    const n1 = makeNotification({ id: "1", updatedAt: "2026-11-20T10:00:00.000Z" })
+    const n2 = makeNotification({ id: "2", updatedAt: "2026-11-20T11:00:00.000Z" })
+    store.record(n1, makeSighting(n1), LIVE)
+    store.record(n2, makeSighting(n2), LIVE)
+
+    expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
+
+    // Unsubscribe marks both unsubscribed and done as one batch
+    const batch = store.act(["1"], "unsubscribe", { paused: false, delayMs: 5000 })
+    expect(batch).not.toBeNull()
+    expect(store.inboxRows().map((r) => r.id)).toEqual(["2"])
+    expect(store.threadData("1")?.unsubscribed).toBe(true)
+    expect(store.threadData("1")?.inbox).toBe(false)
+
+    // Undo before send supersedes waiting calls without queueing subscribe
+    const undone = store.undo(null, { paused: false, delayMs: 5000 })
+    expect(undone).toEqual(["1"])
+    expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
+    expect(store.threadData("1")?.unsubscribed).toBe(false)
+    expect(store.journalFor("1").map((e) => [e.what, e.call, e.github])).toEqual([
+      ["unsubscribe", "unsubscribe", "superseded"],
+      ["done", "done", "superseded"],
+      ["undo", null, "none"],
+      ["undo", null, "none"],
+    ])
+
+    // Unsubscribe again, simulate send completing, then undo -> queues subscribe
+    store.act(["1"], "unsubscribe", LIVE)
+    for (const e of store.due()) {
+      expect(store.claim(e)).toBe(true)
+      store.finish(e, null)
+    }
+    store.undo(null, LIVE)
+    const tail = store.journalFor("1").slice(-2)
+    expect(tail.map((e) => [e.what, e.call, e.github])).toEqual([
+      ["undo", "subscribe", "waiting"],
+      ["undo", null, "none"],
+    ])
+  })
+
+  test("Release threads never queue subscription calls", () => {
+    const store = makeStore()
+    const rel = makeNotification({
+      id: "rel-1",
+      subject: {
+        title: "v1.0.0",
+        kind: "Release",
+        url: "https://api.github.com/repos/acme/core/releases/1",
+        latestCommentUrl: null,
+      },
+    })
+    store.record(rel, makeSighting(rel, { kind: "Release", number: null }), LIVE)
+    store.act(["rel-1"], "unsubscribe", LIVE)
+    expect(store.journalFor("rel-1").map((e) => [e.what, e.call, e.github])).toEqual([
+      ["unsubscribe", null, "none"],
+      ["done", "done", "waiting"],
+    ])
+  })
+
+  test("hold mode records held calls and keeps them out of due()", () => {
+    const store = makeStore()
+    const n = makeNotification({ id: "1" })
+    store.record(n, makeSighting(n), HELD)
+    store.act(["1"], "done", HELD)
+    expect(store.due()).toEqual([])
+    expect(store.journalFor("1")[0]?.github).toBe("held")
+  })
+
+  test("automatic rules: own-only, merged-by-user, and unsubscribed non-addressed", () => {
+    const store = makeStore()
+
+    // 1. Own-only activity stays out of inbox and records own:done
+    const ownN = makeNotification({ id: "own-1" })
+    store.record(ownN, makeSighting(ownN, { own: true }), LIVE)
+    expect(store.inboxRows()).toEqual([])
+    expect(store.journalFor("own-1").map((e) => [e.actor, e.what, e.call])).toEqual([
+      ["own", "done", "done"],
+    ])
+
+    // 2. Merged PR by user records merged:done once (even if later undone)
+    const m1 = makeNotification({ id: "m-1", updatedAt: "2026-11-20T10:00:00.000Z" })
+    store.record(m1, makeSighting(m1, { state: "merged", mergedOwn: true }), LIVE)
+    expect(store.inboxRows()).toEqual([])
+    expect(store.journalFor("m-1").map((e) => [e.actor, e.what])).toEqual([
+      ["merged", "done"],
+    ])
+    store.undo(
+      store.journalFor("m-1").map((e) => e.id),
+      LIVE,
+    )
+    const m2 = makeNotification({ id: "m-1", updatedAt: "2026-11-20T11:00:00.000Z" })
+    store.record(m2, makeSighting(m2, { state: "merged", mergedOwn: true }), LIVE)
+    expect(store.inboxRows().map((r) => r.id)).toEqual(["m-1"])
+
+    // 3. Unsubscribed thread ignores later non-addressed activity, resurfaces on mention
+    const u1 = makeNotification({ id: "u-1", updatedAt: "2026-11-20T10:00:00.000Z" })
+    store.record(u1, makeSighting(u1), LIVE)
+    store.act(["u-1"], "unsubscribe", LIVE)
+    const u2 = makeNotification({
+      id: "u-1",
+      reason: "subscribed",
+      updatedAt: "2026-11-20T11:00:00.000Z",
+    })
+    store.record(u2, makeSighting(u2), LIVE)
+    expect(store.threadData("u-1")?.inbox).toBe(false)
+    expect(store.journalFor("u-1").at(-1)?.actor).toBe("rule")
+
+    const u3 = makeNotification({
+      id: "u-1",
+      reason: "mention",
+      updatedAt: "2026-11-20T12:00:00.000Z",
+    })
+    store.record(u3, makeSighting(u3), LIVE)
+    expect(store.threadData("u-1")?.inbox).toBe(true)
+    expect(store.threadData("u-1")?.clearedSince).toBe("2026-11-20T10:00:00.000Z")
+  })
+
+  test("claim marks stale done instead of sending when newer sighting arrived", () => {
+    const store = makeStore()
+    const n1 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T10:00:00.000Z" })
+    store.record(n1, makeSighting(n1), LIVE)
+    store.act(["s-1"], "done", LIVE)
+    const [entry] = store.due()
+    expect(entry).toBeDefined()
+
+    const n2 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T11:00:00.000Z" })
+    store.record(n2, makeSighting(n2), LIVE)
+
+    expect(store.claim(entry!)).toBe(false)
+    expect(store.journalFor("s-1")[0]?.github).toBe("stale")
+  })
+
+  test("startup recovers interrupted sending entries back to waiting and backup creates a snapshot", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+
+    const s1 = new Store(dbPath)
+    const n = makeNotification({ id: "r-1" })
+    s1.record(n, makeSighting(n), LIVE)
+    s1.act(["r-1"], "done", LIVE)
+    const [entry] = s1.due()
+    expect(s1.claim(entry!)).toBe(true)
+    expect(s1.journalFor("r-1")[0]?.github).toBe("sending")
+    s1.backup("test")
+    s1.close()
+
+    const backups = readdirSync(tmp).filter((f) => f.startsWith("sema.db.pre-test-"))
+    expect(backups).toHaveLength(1)
+    expect(existsSync(join(tmp, backups[0]!))).toBe(true)
+
+    const s2 = makeStore(dbPath)
+    expect(s2.journalFor("r-1")[0]?.github).toBe("waiting")
+    expect(s2.due()).toHaveLength(1)
+
+    const raw = new DatabaseSync(dbPath, { readOnly: true })
+    const { user_version } = raw.prepare("PRAGMA user_version").get() as {
+      user_version: number
+    }
+    raw.close()
+    expect(user_version).toBe(SCHEMA_VERSION)
+  })
+
+  test("persists seen_items, opens, and timelines with staleness invalidation", () => {
+    const store = makeStore()
+    const n = makeNotification({ id: "t-1", updatedAt: "2026-11-20T10:00:00.000Z" })
+    store.record(n, makeSighting(n), LIVE)
+
+    expect(store.markSeen("missing", ["k1"])).toBe(false)
+    expect(store.markSeen("t-1", ["commented:1", "commented:2"])).toBe(true)
+    expect(store.seenKeys("t-1")).toEqual(new Set(["commented:1", "commented:2"]))
+
+    expect(store.recordOpen("missing", "thread")).toBe(false)
+    expect(store.recordOpen("t-1", "thread")).toBe(true)
+    expect(store.recordOpen("t-1", "github", "commented:1")).toBe(true)
+
+    expect(store.missingTimelines().map((t) => t.id)).toEqual(["t-1"])
+    store.saveTimeline("t-1", "2026-11-20T10:00:00Z", [
+      { event: "commented", id: 1, who: "bob", at: "2026-11-20T10:00:00Z", body: "hi" },
+    ])
+    expect(store.missingTimelines()).toEqual([])
+    expect(store.timeline("t-1", "2026-11-20T10:00:00Z")).toHaveLength(1)
+    expect(store.timeline("t-1", "2026-11-20T11:00:00Z")).toBeNull()
+  })
+})
