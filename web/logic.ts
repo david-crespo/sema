@@ -44,6 +44,25 @@ export function ago(iso: string | null): string {
   return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" })
 }
 
+/** How long ago within the last day, and after that the local date and
+ *  time, like "Nov 19, 2:30pm" (with the year when it isn't this one) */
+export function when(iso: string | null): string {
+  if (!iso) return ""
+  const date = new Date(iso)
+  if (Date.now() - date.getTime() < 24 * 60 * 60_000) return ago(iso)
+  const sameYear = date.getFullYear() === new Date().getFullYear()
+  const day = date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(!sameYear && { year: "numeric" }),
+  })
+  const time = date
+    .toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+    .replace(/\s+/g, "")
+    .toLowerCase()
+  return `${day}, ${time}`
+}
+
 export function fullTime(iso: string | null): string {
   if (!iso) return ""
   return new Date(iso).toLocaleString(undefined, {

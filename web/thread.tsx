@@ -6,7 +6,6 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { match } from "ts-pattern"
 import { api, checked, errorText, httpError } from "./api.ts"
 import {
-  ago,
   fullTime,
   hasText,
   hunkLines,
@@ -16,6 +15,7 @@ import {
   timeline,
   type ReviewThread,
   type TimelineEntry,
+  when,
 } from "./logic.ts"
 import { Icon, ModePill, Status } from "./parts.tsx"
 import { watchSeen } from "./seen.ts"
@@ -159,7 +159,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
           </span>
           <span>{thread.number ? `${thread.repo} #${thread.number}` : thread.repo}</span>
           {thread.author && <span>{`by ${thread.author}`}</span>}
-          <time title={fullTime(thread.updatedAt)}>{ago(thread.updatedAt)}</time>
+          <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
           {thread.filteredBy && <span class="rule-badge">{thread.filteredBy.name}</span>}
         </div>
         <h1 class="thread-title">{thread.title}</h1>
@@ -294,7 +294,7 @@ function LatestComment({ comment, thread }: { comment: ThreadComment; thread: st
 const When = ({ at }: { at: string | null }) =>
   at ? (
     <time class="event-when" title={fullTime(at)}>
-      {ago(at)}
+      {when(at)}
     </time>
   ) : null
 

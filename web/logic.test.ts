@@ -6,6 +6,7 @@ import {
   pausedMs,
   resumeMs,
   timeline,
+  when,
   undoMessage,
   undoWindowMs,
   type ReviewThread,
@@ -356,5 +357,23 @@ describe("seen queue", () => {
     await vi.advanceTimersByTimeAsync(SEEN_RETRY_MS)
     expect(calls).toBe(2)
     expect(queue.pending.size).toBe(0)
+  })
+})
+
+describe("when", () => {
+  afterEach(() => vi.useRealTimers())
+
+  test("is relative within a day, then a local date and time", () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 10, 22, 16, 0))
+    expect(when(new Date(2026, 10, 22, 15, 30).toISOString())).toBe("30m")
+    expect(when(new Date(2026, 10, 21, 17, 0).toISOString())).toBe("23h")
+    expect(when(new Date(2026, 10, 19, 14, 30).toISOString())).toMatch(
+      /^Nov 19, (2:30pm|14:30)$/,
+    )
+    expect(when(new Date(2025, 2, 3, 9, 5).toISOString())).toMatch(
+      /^Mar 3, 2025, (9:05am|0?9:05)$/,
+    )
+    expect(when(null)).toBe("")
   })
 })
