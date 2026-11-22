@@ -1,7 +1,9 @@
 // One-time read-only importer from a legacy gh-notif SQLite database into a
 // fresh sema database (at the current schema version). Kept outside sema's runtime code path.
+// It imports into a temporary database next to the destination, verifies it,
+// and only then moves it into place, keeping any previous destination as a backup.
 
-import { existsSync, rmSync } from "node:fs"
+import { existsSync, renameSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -132,6 +134,8 @@ export interface InvariantMismatch {
 }
 
 export interface ImportReport {
+  /** Whether every check passed, so the import replaced the destination */
+  ok: boolean
   sourcePath: string
   destPath: string
   threads: {
@@ -175,11 +179,7 @@ export interface ImportReport {
   }
 }
 
-function mapActor(raw: string): Actor {
-  if (raw === "classifier") return "rule"
-  if (VALID_ACTORS.has(raw)) return raw as Actor
-  return "rule"
-}
+const mapActor = (raw: string): Actor => (raw === "classifier" ? "rule" : (raw as Actor))
 
 function validCall(raw: string | null): Call | null {
   return raw && VALID_CALLS.has(raw) ? (raw as Call) : null
@@ -297,21 +297,70 @@ export function importFromLegacyDb(options: ImportOptions): ImportReport {
   if (sourcePath === destPath) {
     throw new Error("Source and destination paths must differ")
   }
-  if (existsSync(destPath)) {
-    if (!options.force) {
-      throw new Error(`Destination already exists: ${destPath} (pass --force to overwrite)`)
-    }
-    rmSync(destPath, { force: true })
-    rmSync(`${destPath}-wal`, { force: true })
-    rmSync(`${destPath}-shm`, { force: true })
+  if (existsSync(destPath) && !options.force) {
+    throw new Error(`Destination already exists: ${destPath} (pass --force to overwrite)`)
   }
 
+  // Hold sema's lock on the destination, so sema can't have it open or start
+  // while the import runs.
+  const lock = new DatabaseSync(`${destPath}.lock`)
+  try {
+    lock.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT")
+  } catch {
+    lock.close()
+    throw new Error(`Destination is in use: stop sema first (${destPath})`)
+  }
+  const time = new Date().toISOString().replace(/[:.]/g, "-")
+  const tempPath = `${destPath}.import-${time}`
+  try {
+    const report = importInto(sourcePath, tempPath, skipSet)
+    report.destPath = destPath
+    if (report.ok) {
+      toOneFile(tempPath)
+      if (existsSync(destPath)) {
+        try {
+          toOneFile(destPath)
+        } catch {
+          throw new Error(`Destination is in use: close it first (${destPath})`)
+        }
+        renameSync(destPath, `${destPath}.pre-import-${time}`)
+      }
+      renameSync(tempPath, destPath)
+    }
+    return report
+  } finally {
+    lock.close()
+    // After a replacement, only the temporary database's lock file is left.
+    for (const suffix of ["", "-wal", "-shm", ".lock"])
+      rmSync(`${tempPath}${suffix}`, { force: true })
+  }
+}
+
+/** Take a database out of WAL mode so that it is a single file. SQLite
+ *  refuses this while another connection has the database open. */
+function toOneFile(path: string) {
+  const db = new DatabaseSync(path)
+  try {
+    db.exec("PRAGMA journal_mode = DELETE")
+  } finally {
+    db.close()
+  }
+}
+
+/** Import `sourcePath` into a new sema database at `destPath` and verify it */
+function importInto(
+  sourcePath: string,
+  destPath: string,
+  skipSet: ReadonlySet<string>,
+): ImportReport {
   const src = new DatabaseSync(sourcePath, { readOnly: true })
   try {
     // Initialize a fresh sema schema via Store.
     const initStore = new Store(destPath)
     initStore.close()
 
+    // Read every source table in one transaction, so from one snapshot.
+    src.exec("BEGIN")
     const allThreads = src
       .prepare(
         "SELECT id, url, repo, kind, number, first_seen, stance, archived_through FROM threads ORDER BY id",
@@ -376,8 +425,10 @@ export function importFromLegacyDb(options: ImportOptions): ImportReport {
         "SELECT key, value FROM meta WHERE key IN ('last_modified', 'synced_at') ORDER BY key",
       )
       .all() as Array<{ key: string; value: string }>
+    src.exec("COMMIT")
 
     const report: ImportReport = {
+      ok: false,
       sourcePath,
       destPath,
       threads: {
@@ -577,6 +628,15 @@ export function importFromLegacyDb(options: ImportOptions): ImportReport {
       for (const e of allJournal) {
         if (!keptIds.has(e.thread_id)) continue
         const threadEmitted = emittedByThread.get(e.thread_id) ?? []
+        const key = `${e.actor}:${e.what}`
+        const untranslatable = () => {
+          report.journal.untranslatable[key] = (report.journal.untranslatable[key] ?? 0) + 1
+        }
+
+        if (e.actor !== "classifier" && !VALID_ACTORS.has(e.actor)) {
+          untranslatable()
+          continue
+        }
 
         if (e.what === "read") {
           report.journal.droppedRead++
@@ -646,8 +706,7 @@ export function importFromLegacyDb(options: ImportOptions): ImportReport {
           continue
         }
 
-        const key = `${e.actor}:${e.what}`
-        report.journal.untranslatable[key] = (report.journal.untranslatable[key] ?? 0) + 1
+        untranslatable()
       }
 
       // 3. Timelines, seen_items, opens, and sync meta
@@ -788,6 +847,14 @@ export function importFromLegacyDb(options: ImportOptions): ImportReport {
       verify.close()
     }
 
+    const { invariant } = report
+    report.ok =
+      invariant.mismatches.length === 0 &&
+      invariant.pendingCalls === 0 &&
+      invariant.legacyValues === 0 &&
+      invariant.seenItemsMatch &&
+      invariant.opensMatch &&
+      Object.keys(report.journal.untranslatable).length === 0
     return report
   } finally {
     src.close()
@@ -834,14 +901,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const options = parseArgs(process.argv.slice(2))
   const report = importFromLegacyDb(options)
   console.log(JSON.stringify(report, null, 2))
-  const ok =
-    report.invariant.mismatches.length === 0 &&
-    report.invariant.pendingCalls === 0 &&
-    report.invariant.legacyValues === 0 &&
-    report.invariant.seenItemsMatch &&
-    report.invariant.opensMatch
-  if (!ok) {
-    console.error("Import invariant check failed!")
+  if (!report.ok) {
+    console.error(`Import verification failed: ${report.destPath} is unchanged`)
     process.exit(1)
   }
 }

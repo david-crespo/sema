@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -508,5 +508,99 @@ describe("importFromLegacyDb", () => {
     } finally {
       store.close()
     }
+  })
+
+  describe("--force", () => {
+    // A legacy source and an existing sema destination marked "old"
+    const setup = () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-import-"))
+      const sourcePath = join(tmp, "legacy.db")
+      const destPath = join(tmp, "sema.db")
+      buildLegacyDb(sourcePath)
+      const store = new Store(destPath)
+      store.setMeta("marker", "old")
+      store.close()
+      const marker = (path: string) => {
+        const db = new DatabaseSync(path)
+        try {
+          return (
+            db.prepare("SELECT value FROM meta WHERE key = 'marker'").get()?.value ?? null
+          )
+        } finally {
+          db.close()
+        }
+      }
+      const files = () => readdirSync(tmp!).toSorted()
+      return { tmp: tmp!, sourcePath, destPath, marker, files }
+    }
+
+    test("replaces the destination after verifying, keeping a backup", () => {
+      const { sourcePath, destPath, marker, files } = setup()
+      const report = importFromLegacyDb({ sourcePath, destPath, force: true })
+
+      expect(report.ok).toBe(true)
+      expect(marker(destPath)).toBeNull()
+      const backups = files().filter((f) => f.startsWith("sema.db.pre-import-"))
+      expect(backups).toHaveLength(1)
+      expect(marker(join(tmp!, backups[0]!))).toBe("old")
+      expect(files()).toEqual(["legacy.db", "sema.db", "sema.db.lock", backups[0]!])
+    })
+
+    test("leaves the destination alone when the source lacks a table", () => {
+      const { sourcePath, destPath, marker, files } = setup()
+      const db = new DatabaseSync(sourcePath)
+      db.exec("DROP TABLE opens")
+      db.close()
+
+      expect(() => importFromLegacyDb({ sourcePath, destPath, force: true })).toThrow(
+        /no such table: opens/,
+      )
+      expect(marker(destPath)).toBe("old")
+      expect(files()).toEqual(["legacy.db", "sema.db", "sema.db.lock"])
+    })
+
+    test("fails verification on an unknown legacy action and leaves the destination alone", () => {
+      const { sourcePath, destPath, marker, files } = setup()
+      const db = new DatabaseSync(sourcePath)
+      db.prepare(
+        `INSERT INTO journal (id, batch, thread_id, at, actor, what, notification_id, github)
+         VALUES (13, 13, 't-classifier-done', '2026-11-20T12:05:00Z', 'user', 'snooze', 4, 'none')`,
+      ).run()
+      db.close()
+
+      const report = importFromLegacyDb({ sourcePath, destPath, force: true })
+      expect(marker(destPath)).toBe("old")
+      expect(report.ok).toBe(false)
+      expect(report.journal.untranslatable).toEqual({ "user:snooze": 1 })
+      expect(files()).toEqual(["legacy.db", "sema.db", "sema.db.lock"])
+    })
+
+    test("refuses a destination that sema has open", () => {
+      const { sourcePath, destPath, marker } = setup()
+      const store = new Store(destPath)
+      try {
+        expect(() => importFromLegacyDb({ sourcePath, destPath, force: true })).toThrow(
+          /stop sema first/,
+        )
+      } finally {
+        store.close()
+      }
+      expect(marker(destPath)).toBe("old")
+    })
+
+    test("refuses a destination that is open", () => {
+      const { sourcePath, destPath, marker } = setup()
+      const open = new DatabaseSync(destPath)
+      try {
+        open.exec("PRAGMA journal_mode = WAL")
+        open.prepare("SELECT 1 FROM meta").get()
+        expect(() => importFromLegacyDb({ sourcePath, destPath, force: true })).toThrow(
+          /in use/,
+        )
+      } finally {
+        open.close()
+      }
+      expect(marker(destPath)).toBe("old")
+    })
   })
 })
