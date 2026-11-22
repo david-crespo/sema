@@ -458,6 +458,61 @@ describe("Inbox", () => {
     })
   })
 
+  describe("merged-PR sweep acts only on a fresh observation", () => {
+    const merge: TimelineEvent = { event: "merged", id: 900, who: "me", at: T0 }
+    const reply: TimelineEvent = {
+      event: "commented",
+      id: 901,
+      who: "bob",
+      at: T1,
+      body: "one more thing",
+    }
+
+    // Thread "p" is a merged PR first seen while its timeline fails, so the
+    // per-sighting merge rule can't judge it. A stored timeline then ends at
+    // the user's merge. The next sync is a 304 or relists the same notification,
+    // and GitHub's timeline now has these events.
+    const cases = [
+      { name: "a 304 listing", unchanged: true, github: [merge], cleared: false },
+      {
+        name: "a newer reply on GitHub",
+        unchanged: false,
+        github: [merge, reply],
+        cleared: false,
+      },
+      {
+        name: "only the user's merge on GitHub",
+        unchanged: false,
+        github: [merge],
+        cleared: true,
+      },
+    ]
+
+    test.each(cases)("$name", async ({ unchanged, github, cleared }) => {
+      const { state, client } = makeFakeGitHub()
+      const n = makeNotification("p", T0, "comment")
+      state.inbox = [{ ...n, subject: { ...n.subject, latestCommentUrl: null } }]
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed", merged: true }
+      state.timelineError = new Error("GitHub 403: rate limit")
+      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+      await inbox.view()
+      await inbox.idle()
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["p"])
+
+      state.timelineError = null
+      store.saveTimeline("p", T0, [merge])
+      state.timelines["o/r#7"] = github
+      state.unchanged = unchanged
+      inbox.sync()
+      await inbox.idle()
+      await expect.poll(() => store.nextSendAt("live")).toBeNull()
+
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["p"])
+      expect(state.writes).toEqual(cleared ? ["done p"] : [])
+      expect(store.journalFor("p").map((e) => e.actor)).toEqual(cleared ? ["merged"] : [])
+    })
+  })
+
   describe("unsubscribed rule clears only quiet activity it judged", () => {
     const at = (minute: number) =>
       `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`

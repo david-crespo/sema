@@ -187,15 +187,6 @@ export interface TimelineTarget {
   updatedAt: string
 }
 
-export interface MergedCandidate {
-  id: string
-  repo: string
-  kind: string
-  number: number
-  author: string | null
-  updatedAt: string
-}
-
 type Channel = "subscription" | "done"
 
 const json = <T>(text: unknown): T => JSON.parse(text as string) as T
@@ -587,10 +578,10 @@ export class Store {
   }
 
   /** Inbox PRs in merged state that the merged rule has not archived before */
-  inboxMergedPrs(): MergedCandidate[] {
+  inboxMergedPrs(): TimelineTarget[] {
     return this.#db
       .prepare(
-        `SELECT t.id, t.repo, t.kind, t.number, t.author,
+        `SELECT t.id, t.repo, t.kind, t.number,
            (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
          FROM threads t
          WHERE t.inbox = 1
@@ -609,27 +600,32 @@ export class Store {
         repo: r.repo as string,
         kind: r.kind as string,
         number: Number(r.number),
-        author: str(r.author),
         updatedAt: r.newest_at as string,
       }))
   }
 
-  /** Mark merged inbox PRs done as one batch by the merged rule; returns count */
-  markMerged(threadIds: string[], options: SendOptions): number {
+  /** Mark merged inbox PRs done as one batch by the merged rule, each only
+   *  while `updatedAt` is still its newest sighting; returns count */
+  markMerged(threads: { id: string; updatedAt: string }[], options: SendOptions): number {
     return this.#tx(() => {
       const check = this.#db.prepare(
-        `SELECT t.inbox FROM threads t
+        `SELECT t.inbox,
+           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
+         FROM threads t
          WHERE t.id = ?
            AND NOT EXISTS (
              SELECT 1 FROM journal j
              WHERE j.thread_id = t.id AND j.actor = 'merged' AND j.what = 'done'
            )`,
       )
-      const todo = threadIds.filter((id) => check.get(id)?.inbox === 1)
+      const todo = threads.filter((t) => {
+        const row = check.get(t.id)
+        return row?.inbox === 1 && row.newest_at === t.updatedAt
+      })
       if (todo.length) {
         this.#append(
           "merged",
-          todo.map((threadId) => ({ threadId, what: "done" as const })),
+          todo.map((t) => ({ threadId: t.id, what: "done" as const })),
           options,
         )
       }

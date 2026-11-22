@@ -507,27 +507,28 @@ export class Inbox {
       if (this.#closed) return false
       db.setListedUrls(threads)
       if (!failed.length) db.setMeta("last_modified", listing.lastModified)
-    }
 
-    // Check existing inbox PRs already in merged state that haven't been
-    // evaluated for the merged-by-user rule at their current updated_at.
-    const candidates = db
-      .inboxMergedPrs()
-      .filter(
-        (c) =>
-          !this.#skipRepos.has(c.repo.toLowerCase()) &&
-          !fetchedIds.has(c.id) &&
-          !this.#checkedMerged.has(`${c.id}@${c.updatedAt}`),
-      )
-    if (candidates.length) {
-      const me = await this.#who().catch(() => null)
+      // Retry the merge rule on merged inbox PRs it hasn't judged at their
+      // newest sighting, when this listing still has that notification, using
+      // a freshly fetched timeline.
+      const listed = new Map(threads.map((n) => [n.id, n]))
+      const candidates = db
+        .inboxMergedPrs()
+        .filter(
+          (c) =>
+            listed.get(c.id)?.updatedAt === c.updatedAt &&
+            !fetchedIds.has(c.id) &&
+            !this.#checkedMerged.has(`${c.id}@${c.updatedAt}`),
+        )
+      const me = candidates.length ? await this.#who().catch(() => null) : null
       if (me && !this.#closed) {
-        const done: string[] = []
+        const done: TimelineTarget[] = []
         await pool(candidates, 4, async (c) => {
-          const events = await this.#events(c).catch(() => null)
+          const latest = latestCommentOf(listed.get(c.id)!)
+          const events = await this.#fetchEvents(c, latest).catch(() => null)
           if (!events) return
           this.#checkedMerged.add(`${c.id}@${c.updatedAt}`)
-          if (mergedByOwn(events, c, me)) done.push(c.id)
+          if (mergedByOwn(events, c, me)) done.push(c)
         })
         if (!this.#closed && done.length) db.markMerged(done, this.#sendOptions())
       }
@@ -639,13 +640,13 @@ export class Inbox {
   }> {
     if (!isIssueOrPr(t)) return { news: [], own: null, mergedOwn: false }
     const previous = this.#store.previousSeen(t.id, t.updatedAt)
-    // The merged-PR sweep skips a sighting judged here, even when judging fails.
-    this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
     try {
       const [me, events] = await Promise.all([
         this.#who(),
         this.#fetchEvents({ ...t, number: t.number! }, t.latestCommentUrl),
       ])
+      // The merged-PR sweep retries only a sighting that couldn't be judged here.
+      this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
       return {
         news: newsOf(events, previous, me),
         own: onlyOwn(events, t, previous, me),
