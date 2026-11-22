@@ -189,6 +189,33 @@ export async function holdLiveUpdates(page: Page) {
   }
 }
 
+/** Between pause() and resume(), keep live updates waiting, as if the network
+ *  were slow, then deliver what the server has at resume() */
+export async function pauseLiveUpdates(page: Page) {
+  let paused: PromiseWithResolvers<void> | null = null
+  await page.route(
+    (url) => url.pathname === "/api/inbox" && url.searchParams.has("since"),
+    async (route) => {
+      let response = await route.fetch({ timeout: 0 }).catch(() => null)
+      const wait = paused
+      if (wait) {
+        await wait.promise
+        response = await route.fetch({ timeout: 0 }).catch(() => null)
+      }
+      if (response) await route.fulfill({ response }).catch(() => {})
+    },
+  )
+  return {
+    pause() {
+      paused = Promise.withResolvers()
+    },
+    resume() {
+      paused?.resolve()
+      paused = null
+    },
+  }
+}
+
 /** Journal entries for a thread as [what, actor] pairs */
 export const journal = (sema: Sema, id: string) =>
   sema.store.journalFor(id).map((e) => [e.what, e.actor])
