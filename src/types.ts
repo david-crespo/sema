@@ -23,6 +23,15 @@ export const ADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReason
   "team_mention",
 ])
 
+/** Notification reasons that never address the user: watching the repository,
+ *  the user's own state change, and the user's own workflow run. The
+ *  unsubscribed rule clears only these. */
+export const UNADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReason>([
+  "subscribed",
+  "state_change",
+  "ci_activity",
+])
+
 export const WRITE_MODES = ["simulate", "live"] as const
 export type WriteMode = (typeof WRITE_MODES)[number]
 

@@ -10,7 +10,7 @@ import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import {
-  ADDRESSED_REASONS,
+  UNADDRESSED_REASONS,
   canonicalIso,
   type Act,
   type Actor,
@@ -560,12 +560,18 @@ export class Store {
       // Rules judge only a new sighting that is the thread's newest, so the
       // done they append (bound to the newest sighting) covers what they judged.
       if (!changes || unresolved.at(-1) !== updatedAt) return
+      // The unsubscribed and own rules clear a sighting only when it is the
+      // thread's sole unresolved one, so they never clear an earlier sighting.
+      const sole = unresolved.length === 1
+      const items = fetched.snapshot.items
+      const quiet =
+        UNADDRESSED_REASONS.has(n.reason) && !!items && items.every((i) => !i.mentionsYou)
       const actor: Actor | null =
         fetched.mergedOwn && !this.#hasMergedDone(n.id)
           ? "merged"
-          : unsubscribed && !ADDRESSED_REASONS.has(n.reason)
+          : sole && unsubscribed && quiet
             ? "rule"
-            : unresolved.length === 1 && fetched.own
+            : sole && fetched.own
               ? "own"
               : null
       if (actor) this.#append(actor, [{ threadId: n.id, what: "done" }], options)

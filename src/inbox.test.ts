@@ -458,6 +458,104 @@ describe("Inbox", () => {
     })
   })
 
+  describe("unsubscribed rule clears only quiet activity it judged", () => {
+    const at = (minute: number) =>
+      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
+    const comment = (id: number, who: string, minute: number, body = "text") =>
+      ({ event: "commented", id, who, at: at(minute), body }) as TimelineEvent
+
+    // Each case mutes thread "m" (first seen at 10:00), then delivers these
+    // sightings in order. Each sighting adds its events to the timeline.
+    const cases: {
+      name: string
+      sightings: {
+        minute: number
+        reason: string
+        events?: TimelineEvent[]
+        timelineFails?: boolean
+      }[]
+      cleared: boolean
+    }[] = [
+      {
+        name: "quiet activity",
+        sightings: [{ minute: 10, reason: "subscribed", events: [comment(1, "bob", 10)] }],
+        cleared: true,
+      },
+      {
+        name: "a reason the rule doesn't know",
+        sightings: [{ minute: 10, reason: "new_reason", events: [comment(1, "bob", 10)] }],
+        cleared: false,
+      },
+      {
+        name: "quiet activity after an unresolved mention",
+        sightings: [
+          { minute: 10, reason: "mention", events: [comment(1, "bob", 10)] },
+          { minute: 20, reason: "subscribed", events: [comment(2, "carol", 20)] },
+        ],
+        cleared: false,
+      },
+      {
+        name: "an older quiet sighting arriving after a newer mention",
+        sightings: [
+          { minute: 20, reason: "mention", events: [comment(1, "bob", 10)] },
+          { minute: 10, reason: "subscribed", events: [comment(2, "carol", 20)] },
+        ],
+        cleared: false,
+      },
+      {
+        name: "quiet activity whose timeline fails",
+        sightings: [{ minute: 10, reason: "subscribed", timelineFails: true }],
+        cleared: false,
+      },
+      {
+        name: "a quiet reason on a comment that mentions the user",
+        sightings: [
+          { minute: 10, reason: "subscribed", events: [comment(1, "bob", 10, "@me look")] },
+        ],
+        cleared: false,
+      },
+    ]
+
+    test.each(cases)("$name", async ({ sightings, cleared }) => {
+      const { state, client } = makeFakeGitHub()
+      const sight = (minute: number, reason: string) => {
+        const n = makeNotification("m", at(minute), reason)
+        state.inbox = [{ ...n, subject: { ...n.subject, latestCommentUrl: null } }]
+      }
+      sight(0, "subscribed")
+      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+      const settle = async () => {
+        await inbox.idle()
+        await expect.poll(() => store.nextSendAt("live")).toBeNull()
+      }
+      await inbox.view()
+      await settle()
+      inbox.act([{ id: "m", updatedAt: at(0) }], "unsubscribe")
+      await settle()
+
+      for (const s of sightings) {
+        state.timelines["o/r#7"] = [
+          ...(state.timelines["o/r#7"] ?? []),
+          ...(s.events ?? []),
+        ]
+        state.timelineError = s.timelineFails ? new Error("GitHub 403: rate limit") : null
+        sight(s.minute, s.reason)
+        inbox.sync()
+        await settle()
+      }
+
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["m"])
+      expect(state.writes).toEqual([
+        "unsubscribe m",
+        "done m",
+        ...(cleared ? ["done m"] : []),
+      ])
+      expect(store.journalFor("m").filter((e) => e.actor === "rule")).toHaveLength(
+        cleared ? 1 : 0,
+      )
+    })
+  })
+
   test("evaluates filters.json on read, keeps human comments past bot floods, and preserves state across restarts", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
     const dbPath = join(tmp, "sema.db")
