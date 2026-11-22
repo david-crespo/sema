@@ -92,7 +92,7 @@
       }
     },
     {
-      "files": ["**/*.test.ts"],
+      "files": ["**/*.test.ts", "src/fake-github.ts"],
       "rules": {
         "typescript/consistent-type-assertions": "off"
       }

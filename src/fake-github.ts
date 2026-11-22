@@ -1,0 +1,89 @@
+// In-memory GitHub client for tests: a mutable `state` holds the notification
+// listing, subjects, and timelines that the client serves, and records writes.
+
+import type { GitHubClient, Listing, Subject } from "./github.ts"
+import type { ThreadNotification, TimelineEvent } from "./types.ts"
+
+export const PR_URL = "https://api.github.com/repos/o/r/pulls/7"
+export const COMMENT_URL = "https://api.github.com/repos/o/r/issues/comments/99"
+export const T0 = "2026-11-20T10:00:00.000Z"
+export const T1 = "2026-11-20T11:00:00.000Z"
+
+export const makeNotification = (
+  id: string,
+  updatedAt = T0,
+  reason = "subscribed",
+  repo = "o/r",
+): ThreadNotification => ({
+  id,
+  reason,
+  unread: true,
+  updatedAt,
+  repo,
+  subject: {
+    title: `Thread ${id}`,
+    kind: "PullRequest",
+    url: PR_URL,
+    latestCommentUrl: COMMENT_URL,
+  },
+})
+
+export function makeFakeGitHub() {
+  const state = {
+    inbox: [makeNotification("1"), makeNotification("2")] as ThreadNotification[],
+    unchanged: false,
+    subjects: {
+      [PR_URL]: {
+        html_url: "https://github.com/o/r/pull/7",
+        body: "Opening **markdown**",
+        body_html: "<p>Opening <strong>markdown</strong></p>",
+        user: { login: "alice" },
+        labels: [{ name: "api" }],
+        state: "open",
+        additions: 120,
+        deletions: 30,
+        changed_files: 4,
+      },
+      [COMMENT_URL]: {
+        html_url: "https://github.com/o/r/pull/7#c99",
+        body: "Latest comment",
+        body_html: "<p>Latest comment</p>",
+        user: { login: "bob" },
+      },
+    } as Record<string, Subject>,
+    timelines: {} as Record<string, TimelineEvent[]>,
+    reviewComments: [] as TimelineEvent[],
+    timelineFetches: 0,
+    timelineError: null as Error | null,
+    writes: [] as string[],
+  }
+
+  const client: GitHubClient = {
+    async listInbox(since: string | null): Promise<Listing | null> {
+      if (since && state.unchanged) return null
+      return { threads: state.inbox, lastModified: "etag-1", pollSeconds: 60 }
+    },
+    async getSubject(url: string) {
+      return state.subjects[url] ?? null
+    },
+    async getTimeline(repo: string, number: number) {
+      state.timelineFetches++
+      if (state.timelineError) throw state.timelineError
+      return state.timelines[`${repo}#${number}`] ?? []
+    },
+    async getReviewComments() {
+      return state.reviewComments
+    },
+    async viewer() {
+      return { login: "me", name: "Me Myself" }
+    },
+    async myTeams() {
+      return ["o/web"]
+    },
+    async write(op, id) {
+      state.writes.push(`${op} ${id}`)
+    },
+  }
+
+  return { state, client }
+}
