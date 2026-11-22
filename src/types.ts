@@ -23,9 +23,20 @@ export const ADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReason
   "team_mention",
 ])
 
+/** Notification reasons where someone else addressed the user. The own rule
+ *  keeps a thread whose reason just became one of these, since the cause
+ *  (such as a mention added to the description) may not be in the timeline. */
+export const DIRECT_REASONS: ReadonlySet<string> = new Set<NotificationReason>([
+  "mention",
+  "team_mention",
+  "review_requested",
+  "assign",
+])
+
 /** Notification reasons that never address the user: watching the repository,
  *  the user's own state change, and the user's own workflow run. The
- *  unsubscribed rule clears only these. */
+ *  unsubscribed rule clears only these. `author` and `comment` are left out
+ *  because other people's activity on those threads is still relevant. */
 export const UNADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReason>([
   "subscribed",
   "state_change",

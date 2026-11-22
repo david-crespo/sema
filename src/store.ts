@@ -10,6 +10,7 @@ import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import {
+  DIRECT_REASONS,
   UNADDRESSED_REASONS,
   canonicalIso,
   type Act,
@@ -533,6 +534,17 @@ export class Store {
 
       if (fetched.events) this.saveTimeline(n.id, updatedAt, fetched.events)
 
+      const previous = this.#db
+        .prepare(
+          `SELECT reason FROM notifications WHERE thread_id = ? AND updated_at < ?
+           ORDER BY updated_at DESC LIMIT 1`,
+        )
+        .get(n.id, updatedAt)
+      // GitHub repeats a direct-address reason on later notifications, so only
+      // a change to one means a new address, which may have no timeline event
+      const addressed =
+        !!previous && previous.reason !== n.reason && DIRECT_REASONS.has(n.reason)
+
       const { changes } = this.#db
         .prepare(
           `INSERT INTO notifications (thread_id, updated_at, seen_at, reason, snapshot_json, own)
@@ -562,7 +574,7 @@ export class Store {
           ? "merged"
           : sole && unsubscribed && quiet
             ? "rule"
-            : sole && fetched.own
+            : sole && fetched.own && !addressed
               ? "own"
               : null
       if (actor) this.#append(actor, [{ threadId: n.id, what: "done" }], options)

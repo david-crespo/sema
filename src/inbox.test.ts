@@ -284,6 +284,52 @@ describe("Inbox", () => {
     expect(store.journalFor("merged")[0]?.actor).toBe("merged")
   })
 
+  test("the own rule keeps a thread whose reason just became a direct address", async () => {
+    const { state, client } = makeFakeGitHub()
+    state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
+    const sighting = (updatedAt: string, reason: string) => {
+      const n = makeNotification("1", updatedAt, reason)
+      return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
+    }
+    const comment = (id: number, at: string): TimelineEvent => ({
+      event: "commented",
+      id,
+      who: "me",
+      at,
+      body: "self note",
+    })
+    const T2 = "2026-11-20T12:00:00.000Z"
+    const { inbox, store } = makeInbox(client)
+    const sync = async (updatedAt: string, reason: string, id: number) => {
+      state.inbox = [sighting(updatedAt, reason)]
+      state.timelines["o/r#7"] = [
+        ...(state.timelines["o/r#7"] ?? []),
+        comment(id, updatedAt),
+      ]
+      // view() starts a sync of its own, so wait for that one first
+      await inbox.idle()
+      await inbox.sync(true)
+      await inbox.idle()
+      return (await inbox.view()).rows.map((r) => r.id)
+    }
+    state.timelines["o/r#7"] = []
+
+    // Only own activity, so the first sighting is cleared
+    expect(await sync(T0, "author", 1)).toEqual([])
+    // Still only own activity in the timeline, but the reason became a
+    // mention: something outside the timeline addressed the user
+    expect(await sync(T1, "mention", 2)).toEqual(["1"])
+    // The next sighting repeats the reason. The earlier sighting is still
+    // unresolved, so the thread stays.
+    const r3 = await sync(T2, "mention", 3)
+    console.log(
+      JSON.stringify(store.journalFor("1")),
+      JSON.stringify((await inbox.view()).rows),
+    )
+    expect(r3).toEqual(["1"])
+    expect(store.journalFor("1").map((e) => e.actor)).toEqual(["own"])
+  })
+
   describe("own-activity and merge rules clear only on complete evidence", () => {
     const at = (minute: number) =>
       `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
