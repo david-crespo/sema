@@ -150,12 +150,20 @@ export async function load(since: number | null = null) {
 
 /** Long-poll the inbox for as long as the page is open */
 export async function watch() {
+  // A reload or navigation cuts the open request off, which is not an error
+  let leaving = false
+  addEventListener("beforeunload", () => (leaving = true))
+  addEventListener("pagehide", () => (leaving = true))
+  addEventListener("pageshow", () => (leaving = false))
+  let failures = 0
   for (;;) {
     try {
       await load(view.value ? view.value.version : null)
+      failures = 0
     } catch (e) {
-      loadError.value = `Can't reach inbox: ${errorText(e)}`
-      await new Promise((r) => setTimeout(r, 2000))
+      // A single failure is retried quietly: it is usually a network blip
+      if (++failures > 1 && !leaving) loadError.value = `Can't reach inbox: ${errorText(e)}`
+      await new Promise((r) => setTimeout(r, failures > 1 ? 2000 : 500))
     }
   }
 }
