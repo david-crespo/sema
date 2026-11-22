@@ -1,0 +1,77 @@
+// Process entry point for sema.
+// Loads config and GitHub tokens, opens the local SQLite store, starts the
+// HTTP server bound to 127.0.0.1, and logs the active write mode on startup.
+
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import { loadConfig } from "./config.ts"
+import { createGitHubClient, resolveTokens } from "./github.ts"
+import { Inbox } from "./inbox.ts"
+import { createServer } from "./server.ts"
+import { Store } from "./store.ts"
+
+const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+
+async function main() {
+  const config = loadConfig()
+  const tokens = await resolveTokens()
+  const dbPath = join(config.stateDir, "sema.db")
+  const store = new Store(dbPath)
+  const github = createGitHubClient(tokens)
+  const inbox = new Inbox({
+    store,
+    github,
+    mode: config.mode,
+    skipRepos: config.skipRepos,
+    filtersPath: config.filtersPath,
+  })
+  const server = createServer({
+    inbox,
+    staticDir: join(ROOT_DIR, "static"),
+    allowedHosts: config.allowedHosts,
+  })
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen)
+    server.listen(config.port, "127.0.0.1", () => {
+      server.off("error", rejectListen)
+      resolveListen()
+    })
+  })
+
+  const addr = server.address()
+  const actualPort = typeof addr === "object" && addr ? addr.port : config.port
+  const modeNote =
+    config.mode === "live"
+      ? "live (GitHub writes ENABLED)"
+      : config.mode === "hold"
+        ? "hold (writes held locally, never sent)"
+        : "simulate (writes simulated locally, no GitHub writes)"
+
+  console.log(`sema listening on http://127.0.0.1:${actualPort}`)
+  console.log(`  mode: ${modeNote}`)
+  console.log(`  state: ${config.stateDir}`)
+  console.log(`  filters: ${config.filtersPath}`)
+  if (config.skipRepos.length) console.log(`  skipRepos: ${config.skipRepos.join(", ")}`)
+  if (config.allowedHosts.length) {
+    console.log(`  allowedHosts: ${config.allowedHosts.join(", ")}`)
+  }
+
+  let shuttingDown = false
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return
+    shuttingDown = true
+    console.log(`sema received ${signal}, shutting down`)
+    inbox.close()
+    server.close(() => process.exit(0))
+    setTimeout(() => process.exit(0), 2000).unref()
+  }
+
+  process.on("SIGINT", () => shutdown("SIGINT"))
+  process.on("SIGTERM", () => shutdown("SIGTERM"))
+}
+
+main().catch((err: unknown) => {
+  console.error(err instanceof Error ? err.message : err)
+  process.exit(1)
+})
