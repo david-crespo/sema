@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "ignorePatterns": ["static/github-markdown.min.css", "dist"],
+  "ignorePatterns": ["web/github-markdown.min.css", "dist"],
   "overrides": [
     {
       "files": ["src/types.ts"],

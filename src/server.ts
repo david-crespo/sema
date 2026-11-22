@@ -200,8 +200,13 @@ export function createApp(options: ServerOptions) {
     .use(
       serveStatic({
         root: options.staticDir,
+        // The build puts content hashes in the names of the files in assets/
         onFound: (_, c) => {
-          c.header("cache-control", "no-cache")
+          const hashed = c.req.path.startsWith("/assets/")
+          c.header(
+            "cache-control",
+            hashed ? "public, max-age=31536000, immutable" : "no-cache",
+          )
         },
       }),
     )

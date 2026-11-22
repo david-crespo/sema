@@ -1,13 +1,9 @@
-// Builds the page into dist/, with the files in static/ copied alongside.
+// Builds the page into dist/: the script and stylesheets under assets/ with
+// content hashes in their names, and the files in web/public/ copied as-is.
 
 import { defineConfig } from "vite"
 
 export default defineConfig({
-  publicDir: "../static",
   oxc: { jsx: { runtime: "automatic", importSource: "preact" } },
-  build: {
-    outDir: "../dist",
-    emptyOutDir: true,
-    rolldownOptions: { output: { entryFileNames: "app.js", chunkFileNames: "[name].js" } },
-  },
+  build: { outDir: "../dist", emptyOutDir: true },
 })

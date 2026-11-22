@@ -10,7 +10,7 @@ npm run build
 npm start
 ```
 
-`npm run build` bundles the page from `web/` into `dist/`, which the server serves. Rebuild after changing anything under `web/` or `static/`.
+`npm run build` bundles the page from `web/` into `dist/`, which the server serves. The script and stylesheet go in `dist/assets/` with content hashes in their names, so the server lets browsers cache them for a year without checking back. The page itself is never cached, since the server puts the current inbox in it. Rebuild after changing anything under `web/`.
 
 By default, `sema` binds to `127.0.0.1:7440`, stores state in `~/.local/state/sema/`, and runs in `simulate` mode (reads from GitHub, never sends writes).
 
@@ -67,8 +67,8 @@ Tokens are never logged. The startup log shows which setup is in use and the own
 - `src/inbox.ts` — sync engine, automatic rules, delayed send queue, and thread content assembly
 - `src/server.ts` — Hono app: security checks, validated `/api/*` JSON routes, static file serving
 - `src/main.ts` — process entry point
-- `web/` — the page: Preact components, gestures, seen tracking, and the typed API client; `web/logic.ts` has the parts that need no DOM
-- `static/` — stylesheets copied into the build (`style.css`, `github-markdown.min.css`)
+- `web/` — the page: Preact components, gestures, seen tracking, the typed API client, and the stylesheets (`style.css`, `github-markdown.min.css`); `web/logic.ts` has the parts that need no DOM
+- `web/public/` — files copied into the build as they are (the license for `github-markdown.min.css`)
 
 ## Development
 

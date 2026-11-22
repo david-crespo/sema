@@ -4,7 +4,7 @@
   "ignorePatterns": [
     ".claude",
     "dist",
-    "static/github-markdown.min.css",
-    "static/github-markdown-css.LICENSE"
+    "web/github-markdown.min.css",
+    "web/public/github-markdown-css.LICENSE"
   ]
 }

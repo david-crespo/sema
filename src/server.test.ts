@@ -1,7 +1,7 @@
 import { serve, type ServerType } from "@hono/node-server"
 import { request as httpRequest } from "node:http"
 import type { AddressInfo } from "node:net"
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, test } from "vitest"
@@ -20,6 +20,8 @@ writeFileSync(
 for (const css of ["style.css", "github-markdown.min.css"]) {
   writeFileSync(join(STATIC_DIR, css), "body {}")
 }
+mkdirSync(join(STATIC_DIR, "assets"))
+writeFileSync(join(STATIC_DIR, "assets", "index-B1x2Y3z4.js"), "console.log(1)")
 const T0 = "2026-11-20T10:00:00.000Z"
 
 /** The inbox view in a page, as the page reads it */
@@ -377,6 +379,12 @@ describe("HTTP server", () => {
     expect(css.headers.get("cache-control")).toBe("no-cache")
     expect(css.headers.get("x-content-type-options")).toBe("nosniff")
     expect(css.headers.get("content-security-policy")).toBeNull()
+    const js = await fetch(`${base}/assets/index-B1x2Y3z4.js`, { method: "HEAD" })
+    expect(js.status).toBe(200)
+    expect(js.headers.get("cache-control")).toBe("public, max-age=31536000, immutable")
     expect((await fetch(`${base}/nope`)).status).toBe(404)
+    expect((await fetch(`${base}/assets/nope.js`)).headers.get("cache-control")).toBe(
+      "no-store",
+    )
   })
 })
