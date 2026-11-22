@@ -1,12 +1,15 @@
 // GitHub REST API client and token resolution.
 //
 // The token comes from SEMA_GITHUB_TOKEN, falling back to `gh auth token`.
-// Tokens are never logged.
+// Tokens are never logged. Every request passes checkRequest just before the
+// authenticated fetch: reads may only go to the API origin, and the only
+// requests that change anything are the three notification-thread writes.
 
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import {
   canonicalIso,
+  type Call,
   type ReviewState,
   type ThreadKind,
   type ThreadNotification,
@@ -49,9 +52,41 @@ export interface GitHubClient {
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
   viewer(): Promise<string>
   myTeams(): Promise<string[]>
-  markDone(id: string): Promise<void>
-  unsubscribe(id: string): Promise<void>
-  subscribe(id: string): Promise<void>
+  write(op: Call, threadId: string): Promise<void>
+}
+
+const DONE_PATH = /^\/notifications\/threads\/[0-9]+$/
+const SUBSCRIPTION_PATH = /^\/notifications\/threads\/[0-9]+\/subscription$/
+const IGNORED_BODIES = ['{"ignored":true}', '{"ignored":false}']
+
+/** Throw unless the request is a GET to the API origin or one of the three
+ *  notification-thread writes, with no query, fragment, or other body. */
+export function checkRequest(method: string, url: string, body: string | undefined) {
+  const u = new URL(url)
+  if (u.origin !== API || u.username || u.password) {
+    throw new Error(`Refusing request outside ${API}`)
+  }
+  if (method === "GET" && body === undefined) return
+  const exact = url === `${API}${u.pathname}`
+  const allowed =
+    exact &&
+    ((method === "DELETE" && DONE_PATH.test(u.pathname) && body === undefined) ||
+      (method === "PUT" &&
+        SUBSCRIPTION_PATH.test(u.pathname) &&
+        IGNORED_BODIES.includes(body!)))
+  if (!allowed) throw new Error(`Refusing GitHub write ${method} ${u.pathname}`)
+}
+
+/** Method, URL, and body for one notification-thread write */
+function writeRequest(op: Call, threadId: string) {
+  if (!/^[0-9]+$/.test(threadId)) throw new Error("Refusing write: bad thread ID")
+  const thread = `${API}/notifications/threads/${threadId}`
+  if (op === "done") return { method: "DELETE", url: thread, body: undefined }
+  if (op === "unsubscribe" || op === "subscribe") {
+    const body = JSON.stringify({ ignored: op === "unsubscribe" })
+    return { method: "PUT", url: `${thread}/subscription`, body }
+  }
+  throw new Error(`Refusing write: unknown operation ${String(op)}`)
 }
 
 interface RawNotification {
@@ -158,7 +193,12 @@ export function createGitHubClient(
   token: string,
   fetchImpl: typeof fetch = fetch,
 ): GitHubClient {
-  const ghFetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
+  const ghFetch = async (
+    url: string,
+    init: RequestInit & { body?: string } = {},
+  ): Promise<Response> => {
+    const method = init.method ?? "GET"
+    checkRequest(method, url, init.body)
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${token}`)
     headers.set("x-github-api-version", "2022-11-28")
@@ -166,7 +206,11 @@ export function createGitHubClient(
     if (init.body !== undefined && !headers.has("content-type")) {
       headers.set("content-type", "application/json")
     }
-    return fetchImpl(url, { ...init, headers })
+    return fetchImpl(url, {
+      ...init,
+      headers,
+      ...(method !== "GET" && { redirect: "manual" }),
+    })
   }
 
   async function getAll<T>(first: string): Promise<T[]> {
@@ -183,15 +227,16 @@ export function createGitHubClient(
     return items
   }
 
-  async function write(method: string, path: string, body?: unknown): Promise<void> {
-    const res = await ghFetch(`${API}${path}`, {
+  async function write(op: Call, threadId: string): Promise<void> {
+    const { method, url, body } = writeRequest(op, threadId)
+    const res = await ghFetch(url, {
       method,
       headers: { accept: "application/vnd.github+json" },
-      ...(body !== undefined && { body: JSON.stringify(body) }),
+      ...(body !== undefined && { body }),
     })
     if (res.ok) return
     const text = await res.text()
-    const error = new Error(`GitHub ${res.status} for ${method} ${path}: ${text}`)
+    const error = new Error(`GitHub ${res.status} for ${op} ${threadId}: ${text}`)
     const after = res.headers.get("retry-after")
     const reset = res.headers.get("x-ratelimit-reset")
     if (after) {
@@ -276,10 +321,6 @@ export function createGitHubClient(
       return raw.map((t) => `${t.organization.login}/${t.slug}`)
     },
 
-    markDone: (id: string) => write("DELETE", `/notifications/threads/${id}`),
-    unsubscribe: (id: string) =>
-      write("PUT", `/notifications/threads/${id}/subscription`, { ignored: true }),
-    subscribe: (id: string) =>
-      write("PUT", `/notifications/threads/${id}/subscription`, { ignored: false }),
+    write,
   }
 }

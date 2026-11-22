@@ -63,9 +63,7 @@ function makeClient(): GitHubClient {
     async myTeams() {
       return []
     },
-    async markDone() {},
-    async unsubscribe() {},
-    async subscribe() {},
+    async write() {},
   }
 }
 

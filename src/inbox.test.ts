@@ -1,8 +1,14 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, test } from "vitest"
-import type { GitHubClient, Listing, Subject } from "./github.ts"
+import {
+  createGitHubClient,
+  type GitHubClient,
+  type Listing,
+  type Subject,
+} from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
 import type { ThreadNotification, TimelineEvent, WriteMode } from "./types.ts"
@@ -81,14 +87,8 @@ function makeFakeGitHub() {
     async myTeams() {
       return ["o/web"]
     },
-    async markDone(id: string) {
-      state.writes.push(`done ${id}`)
-    },
-    async unsubscribe(id: string) {
-      state.writes.push(`unsubscribe ${id}`)
-    },
-    async subscribe(id: string) {
-      state.writes.push(`subscribe ${id}`)
+    async write(op, id) {
+      state.writes.push(`${op} ${id}`)
     },
   }
 
@@ -343,5 +343,39 @@ describe("Inbox", () => {
     await floodInbox.idle()
     const ft = await floodInbox.thread("flood")
     expect(ft?.items.some((e) => e.who === "alice")).toBe(true)
+  })
+
+  test("a bad thread ID or call in the journal fails without reaching GitHub", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const ids = ["1/../../../user", "2", "3"]
+    const { state, client } = makeFakeGitHub()
+    state.inbox = ids.map((id) => makeNotification(id))
+    const sent: string[] = []
+    const transport = createGitHubClient("tok", async (input, init) => {
+      sent.push(`${init?.method} ${String(input)}`)
+      return new Response(null, { status: 204 })
+    })
+
+    const { inbox: first } = makeInbox(client, { dbPath, undoMs: 60_000 })
+    await first.view()
+    await first.idle()
+    first.act(ids, "done")
+    first.close()
+    const raw = new DatabaseSync(dbPath)
+    raw.exec(`UPDATE journal SET send_at = 0;
+      UPDATE journal SET call = NULL WHERE thread_id = '2';
+      UPDATE journal SET call = 'bogus' WHERE thread_id = '3'`)
+    raw.close()
+
+    const { store } = makeInbox(
+      { ...client, write: transport.write },
+      { dbPath, mode: "live" },
+    )
+    await expect
+      .poll(() => ids.map((id) => store.journalFor(id).at(-1)?.github))
+      .toEqual(["failed", "failed", "failed"])
+    expect(sent).toEqual([])
+    expect(state.writes).toEqual([])
   })
 })

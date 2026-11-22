@@ -1,5 +1,26 @@
 import { describe, expect, test } from "vitest"
-import { createGitHubClient, resolveToken, type RateLimited } from "./github.ts"
+import {
+  checkRequest,
+  createGitHubClient,
+  resolveToken,
+  type RateLimited,
+} from "./github.ts"
+import type { Call } from "./types.ts"
+
+/** Client whose fetch records every request and answers 204 */
+function recordingClient(status = 204, headers: Record<string, string> = {}) {
+  const sent: { method: string; url: string; body: unknown; redirect: unknown }[] = []
+  const client = createGitHubClient("tok", async (input, init) => {
+    sent.push({
+      method: init?.method ?? "GET",
+      url: String(input),
+      body: init?.body,
+      redirect: init?.redirect,
+    })
+    return new Response(status === 204 ? null : "{}", { status, headers })
+  })
+  return { client, sent }
+}
 
 describe("github client", () => {
   test("sends the token with every request", async () => {
@@ -26,9 +47,9 @@ describe("github client", () => {
 
     await client.listInbox(null)
     await client.viewer()
-    await client.markDone("42")
-    await client.unsubscribe("42")
-    await client.subscribe("42")
+    await client.write("done", "42")
+    await client.write("unsubscribe", "42")
+    await client.write("subscribe", "42")
 
     expect(seen.map((s) => [s.method, new URL(s.url).pathname, s.auth])).toEqual([
       ["GET", "/notifications", "Bearer tok"],
@@ -121,7 +142,7 @@ describe("github client", () => {
 
     let caught: RateLimited | null = null
     try {
-      await client.markDone("99")
+      await client.write("done", "99")
     } catch (e) {
       caught = e as RateLimited
     }
@@ -181,5 +202,157 @@ describe("github client", () => {
 
   test("resolveToken reads SEMA_GITHUB_TOKEN without invoking gh", async () => {
     expect(await resolveToken({ SEMA_GITHUB_TOKEN: " tok-main " })).toBe("tok-main")
+  })
+
+  test("writes send exactly the three notification requests without following redirects", async () => {
+    const { client, sent } = recordingClient()
+    await client.write("done", "42")
+    await client.write("unsubscribe", "42")
+    await client.write("subscribe", "42")
+    expect(sent).toEqual([
+      {
+        method: "DELETE",
+        url: "https://api.github.com/notifications/threads/42",
+        body: undefined,
+        redirect: "manual",
+      },
+      {
+        method: "PUT",
+        url: "https://api.github.com/notifications/threads/42/subscription",
+        body: '{"ignored":true}',
+        redirect: "manual",
+      },
+      {
+        method: "PUT",
+        url: "https://api.github.com/notifications/threads/42/subscription",
+        body: '{"ignored":false}',
+        redirect: "manual",
+      },
+    ])
+  })
+
+  test("write refuses thread IDs that are not ASCII digits and unknown operations", async () => {
+    const { client, sent } = recordingClient()
+    const badIds = [
+      "",
+      "1/../../user",
+      "../repos/o/r",
+      "1?x=1",
+      "1#frag",
+      "1/subscription",
+      "%31",
+      "1%2F2",
+      " 1",
+      "1\n",
+      "\uFF11",
+      "https://evil.example/1",
+    ]
+    for (const id of badIds) {
+      await expect(client.write("done", id), id).rejects.toThrow(/thread ID/)
+    }
+    for (const op of [
+      null,
+      undefined,
+      "",
+      "subscribe ",
+      "delete",
+      "constructor",
+      "__proto__",
+    ]) {
+      await expect(client.write(op as unknown as Call, "1"), String(op)).rejects.toThrow(
+        /operation/,
+      )
+    }
+    expect(sent).toEqual([])
+  })
+
+  test("a redirect on a write is a failure, not a request elsewhere", async () => {
+    const { client, sent } = recordingClient(307, {
+      location: "https://api.github.com/repos/o/r",
+    })
+    await expect(client.write("done", "1")).rejects.toThrow(/307/)
+    expect(sent).toHaveLength(1)
+  })
+
+  test("checkRequest allows only GETs to the API origin and the three writes", () => {
+    const ok: [string, string, string | undefined][] = [
+      ["GET", "https://api.github.com/repos/o/r/pulls/1", undefined],
+      ["DELETE", "https://api.github.com/notifications/threads/1", undefined],
+      [
+        "PUT",
+        "https://api.github.com/notifications/threads/1/subscription",
+        '{"ignored":true}',
+      ],
+      [
+        "PUT",
+        "https://api.github.com/notifications/threads/1/subscription",
+        '{"ignored":false}',
+      ],
+    ]
+    for (const [method, url, body] of ok) {
+      expect(() => checkRequest(method, url, body), `${method} ${url}`).not.toThrow()
+    }
+    const bad: [string, string, string | undefined][] = [
+      ["GET", "https://evil.example/repos/o/r", undefined],
+      ["GET", "http://api.github.com/user", undefined],
+      ["GET", "https://api.github.com.evil.example/user", undefined],
+      ["GET", "https://user:pw@api.github.com/user", undefined],
+      ["GET", "https://api.github.com:8443/user", undefined],
+      ["DELETE", "https://evil.example/notifications/threads/1", undefined],
+      ["DELETE", "https://api.github.com/notifications/threads/1?x", undefined],
+      ["DELETE", "https://api.github.com/notifications/threads/1?", undefined],
+      ["DELETE", "https://api.github.com/notifications/threads/1#", undefined],
+      ["DELETE", "https://api.github.com/notifications/threads/1/", undefined],
+      ["DELETE", "https://api.github.com/notifications/threads/1/subscription", undefined],
+      [
+        "DELETE",
+        "https://api.github.com/notifications/threads/1/../../../repos/o/r",
+        undefined,
+      ],
+      ["DELETE", "https://api.github.com/notifications/threads/%31", undefined],
+      ["DELETE", "https://api.github.com/notifications/threads/1", "{}"],
+      ["DELETE", "https://api.github.com/repos/o/r", undefined],
+      ["PUT", "https://api.github.com/notifications/threads/1/subscription", undefined],
+      [
+        "PUT",
+        "https://api.github.com/notifications/threads/1/subscription",
+        '{"ignored": true}',
+      ],
+      [
+        "PUT",
+        "https://api.github.com/notifications/threads/1/subscription",
+        '{"ignored":1}',
+      ],
+      ["PUT", "https://api.github.com/notifications/threads/1", '{"ignored":true}'],
+      ["PUT", "https://api.github.com/repos/o/r/subscription", '{"ignored":true}'],
+      ["PATCH", "https://api.github.com/notifications/threads/1", undefined],
+      ["POST", "https://api.github.com/notifications/threads/1", undefined],
+      ["delete", "https://api.github.com/notifications/threads/1", undefined],
+      ["GET", "not a url", undefined],
+    ]
+    for (const [method, url, body] of bad) {
+      expect(() => checkRequest(method, url, body), `${method} ${url} ${body}`).toThrow()
+    }
+  })
+
+  test("authenticated GETs never leave the API origin", async () => {
+    const { client, sent } = recordingClient(200)
+    await expect(
+      client.getSubject("https://evil.example/repos/o/r/pulls/1"),
+    ).rejects.toThrow()
+    expect(sent).toEqual([])
+
+    const pages: string[] = []
+    const paging = createGitHubClient("tok", async (input) => {
+      pages.push(String(input))
+      return new Response("[]", {
+        status: 200,
+        headers: { link: '<https://evil.example/next>; rel="next"' },
+      })
+    })
+    await expect(paging.getTimeline("o/r", 1)).rejects.toThrow()
+    await expect(paging.listInbox(null)).rejects.toThrow()
+    expect(pages.every((u) => u.startsWith("https://api.github.com/"))).toBe(true)
+    expect(pages).toHaveLength(2)
   })
 })

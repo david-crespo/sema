@@ -666,9 +666,7 @@ export class Inbox {
       }
       return
     }
-    if (call === "done") return this.#github.markDone(threadId)
-    if (call === "unsubscribe") return this.#github.unsubscribe(threadId)
-    return this.#github.subscribe(threadId)
+    return this.#github.write(call, threadId)
   }
 
   async #sendDue() {
