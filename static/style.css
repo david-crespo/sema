@@ -3,6 +3,7 @@
   --page-bg: #ffffff;
   --surface: #f6f8fa;
   --hover: #f6f8fa;
+  --selected: #e4e8ec;
   --ink: #1f2328;
   --ink-strong: #1f2328;
   --muted: #59636e;
@@ -37,6 +38,7 @@
     --page-bg: #0d1117;
     --surface: #161b22;
     --hover: #161b22;
+    --selected: #2a313c;
     --ink: #d1d7e0;
     --ink-strong: #f0f6fc;
     --muted: #8b949e;
@@ -126,7 +128,8 @@ body {
   min-width: 0;
 }
 
-#inbox-app .view-tab {
+#inbox-app .view-tab,
+#inbox-app .view-tab:visited {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -147,7 +150,7 @@ body {
 }
 
 #inbox-app .view-tab.active {
-  background: var(--surface);
+  background: var(--selected);
   color: var(--ink-strong);
   font-weight: 600;
 }
@@ -247,7 +250,8 @@ body {
   min-height: 44px;
   border: 0;
   padding: 0 10px 0 2px;
-  margin-left: -4px;
+  /* A 44px tap target that takes 36px of the bar, the height of the list's controls */
+  margin: -4px 0;
   background: transparent;
   font-weight: 500;
 }
