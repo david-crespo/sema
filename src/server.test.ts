@@ -5,12 +5,17 @@ import { gunzipSync } from "node:zlib"
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, describe, expect, test, vi } from "vitest"
 import type { GitHubClient, Listing, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { createApp, normalizeHost } from "./server.ts"
 import { Store } from "./store.ts"
-import type { InboxView, ThreadNotification, TimelineEvent } from "./types.ts"
+import type {
+  InboxView,
+  ThreadContent,
+  ThreadNotification,
+  TimelineEvent,
+} from "./types.ts"
 
 // A stand-in for the built page
 const STATIC_DIR = mkdtempSync(join(tmpdir(), "sema-page-"))
@@ -37,7 +42,15 @@ function pageView(html: string) {
   return { raw: block?.[1] ?? "", view: JSON.parse(block?.[1] ?? "null") as InboxView }
 }
 
-function makeClient(title = "Fix server"): GitHubClient {
+/** The thread content in a page, as the page reads it, or null when there is none */
+function pageThread(html: string) {
+  const raw = /<script type="application\/json" id="thread-content">(.*?)<\/script>/s.exec(
+    html,
+  )?.[1]
+  return raw === undefined ? null : { raw, content: JSON.parse(raw) as ThreadContent }
+}
+
+function makeClient(title = "Fix server", body?: string): GitHubClient {
   const notif: ThreadNotification = {
     id: "t1",
     reason: "mention",
@@ -53,8 +66,8 @@ function makeClient(title = "Fix server"): GitHubClient {
   }
   const subject: Subject = {
     html_url: "https://github.com/acme/core/pull/5",
-    body: "Body **md**",
-    body_html: "<p>Body <strong>md</strong></p>",
+    body: body ?? "Body **md**",
+    body_html: body ?? "<p>Body <strong>md</strong></p>",
     user: { login: "alice" },
     labels: [],
     state: "open",
@@ -141,11 +154,12 @@ describe("HTTP server", () => {
   let server: ServerType | null = null
   let inbox: Inbox | null = null
 
-  async function start(allowedHosts: string[] = [], title?: string) {
+  async function start(allowedHosts: string[] = [], title?: string, body?: string) {
     const store = new Store(":memory:")
+    const github = makeClient(title, body)
     inbox = new Inbox({
       store,
-      github: makeClient(title),
+      github,
       mode: "simulate",
       undoMs: 50,
       simulatedMs: 0,
@@ -154,7 +168,7 @@ describe("HTTP server", () => {
     const { port } = await new Promise<AddressInfo>((r) => {
       server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, r)
     })
-    return { port, store }
+    return { port, store, github }
   }
 
   afterEach(async () => {
@@ -364,6 +378,42 @@ describe("HTTP server", () => {
       expect(res.status, path).toBe(404)
       expect(res.headers.get("content-security-policy")).toBeNull()
     }
+  })
+
+  test("serves a thread's page with its stored content in it, escaped, and with no side effects", async () => {
+    const hostile = "</script><!-- <script>alert(1)</script> & \u2028\u2029 -->"
+    const { port, store, github } = await start([], hostile, hostile)
+    const base = `http://127.0.0.1:${port}`
+    await (await fetch(`${base}/api/inbox`)).text()
+    await inbox!.idle()
+    const effects = [
+      ...(["recordOpen", "markSeen", "saveTimeline"] as const).map((m) =>
+        vi.spyOn(store, m),
+      ),
+      ...(["getTimeline", "getReviewComments", "viewer", "myTeams"] as const).map((m) =>
+        vi.spyOn(github, m),
+      ),
+    ]
+
+    const html = await (await fetch(`${base}/thread/t1`)).text()
+    expect(pageView(html).view.rows.map((r) => r.id)).toEqual(["t1"])
+    const thread = pageThread(html)
+    expect(thread?.raw).not.toMatch(/[<>&\u2028\u2029]/)
+    expect(thread?.content).toMatchObject({
+      title: hostile,
+      body: hostile,
+      bodyHtml: hostile,
+    })
+    for (const path of ["/", "/filtered", "/thread/nope"]) {
+      expect(pageThread(await (await fetch(`${base}${path}`)).text()), path).toBeNull()
+    }
+    // A thread whose timeline isn't stored yet comes without its content
+    const stored = vi.spyOn(store, "timeline").mockReturnValue(null)
+    expect(pageThread(await (await fetch(`${base}/thread/t1`)).text())).toBeNull()
+    stored.mockRestore()
+    for (const spy of effects) expect(spy).not.toHaveBeenCalled()
+
+    expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=t1`)).json())
   })
 
   test("refuses bad input with 400 and a message, and sets cache headers", async () => {

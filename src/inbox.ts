@@ -269,6 +269,8 @@ export class Inbox {
   #closed = false
   #boot = `${Date.now()}`
   #me: Promise<Me> | null = null
+  /** What #me resolved to */
+  #viewer: Me | null = null
   #timelines = new Map<string, Promise<TimelineEvent[]>>()
   #checkedMerged = new Set<string>()
   #backfilling: Promise<void> | null = null
@@ -376,8 +378,10 @@ export class Inbox {
     }
   }
 
-  /** Fetch full thread content for the thread detail view in one call */
-  async thread(id: string): Promise<ThreadContent | null> {
+  /** Full thread content for the thread detail view in one call, or null for
+   *  an unknown thread. With `storedOnly`, the content comes from what is
+   *  already known, without asking GitHub, and is null when that isn't enough. */
+  async thread(id: string, { storedOnly = false } = {}): Promise<ThreadContent | null> {
     if (this.#closed) throw new Error("Inbox is closed")
     const t = this.#store.threadData(id)
     if (!t) return null
@@ -388,16 +392,21 @@ export class Inbox {
     let filteredBy = null
 
     if (isIssueOrPr(t)) {
-      const [me, events] = await Promise.all([
-        this.#who().catch(() => ({ login: "", teams: [] })),
-        this.#events({
-          id: t.id,
-          repo: t.repo,
-          kind: t.kind,
-          number: t.number!,
-          updatedAt: t.newestUpdatedAt,
-        }),
-      ])
+      const [me, events] = await Promise.all(
+        storedOnly
+          ? [this.#viewer, this.#store.timeline(t.id, t.newestUpdatedAt)]
+          : [
+              this.#who().catch(() => ({ login: "", teams: [] })),
+              this.#events({
+                id: t.id,
+                repo: t.repo,
+                kind: t.kind,
+                number: t.number!,
+                updatedAt: t.newestUpdatedAt,
+              }),
+            ],
+      )
+      if (!me || !events) return null
       const computed = newItems(events, t, t.clearedSince, t.clearedActor, me)
       cleared = computed.cleared
       const evalResult = loaded.rules.length
@@ -597,7 +606,10 @@ export class Inbox {
       this.#github.viewer(),
       this.#github.myTeams().catch(() => []),
     ])
-      .then(([user, teams]) => ({ ...user, teams }))
+      .then(([user, teams]) => {
+        this.#viewer = { ...user, teams }
+        return this.#viewer
+      })
       .catch((e: Error) => {
         this.#me = null
         throw e

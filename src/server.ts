@@ -58,13 +58,13 @@ const valid = <T extends keyof ValidationTargets, S extends z.ZodType>(
       return c.text(result.error.issues[0]?.message ?? "Bad request", 400)
   })
 
-/** JSON for a `<script type="application/json">` block, with each character
+/** A `<script type="application/json">` block of `value`, with each character
  *  that could end the block or start markup written as a `\uXXXX` escape */
-const scriptJson = (value: unknown) =>
-  JSON.stringify(value).replace(
+const dataBlock = (id: string, value: unknown) =>
+  `<script type="application/json" id="${id}">${JSON.stringify(value).replace(
     /[<>&\u2028\u2029]/g,
     (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  )
+  )}</script>`
 
 const nonEmpty = (message: string) => z.string({ error: message }).trim().min(1, message)
 
@@ -196,10 +196,14 @@ export function createApp(options: ServerOptions) {
     .on("GET", ["/", "/filtered", `/thread/:id{${THREAD_ID}}`], async (c) => {
       // Read on each request, so the page from the latest build is served
       const page = await readFile(join(options.staticDir, "index.html"), "utf8")
-      const view = `<script type="application/json" id="inbox-view">${scriptJson(await inbox.view())}</script>`
+      const view = dataBlock("inbox-view", await inbox.view())
+      // A thread's page has its content too, when it can be had without GitHub
+      const id = c.req.param("id")
+      const thread = id ? await inbox.thread(id, { storedOnly: true }) : null
+      const blocks = thread ? view + dataBlock("thread-content", thread) : view
       c.header("content-security-policy", PAGE_CSP)
       c.header("referrer-policy", "no-referrer")
-      return c.html(page.replace("</body>", `${view}</body>`))
+      return c.html(page.replace("</body>", `${blocks}</body>`))
     })
     .get("/index.html", (c) =>
       // The built page goes out only with the view in it, at the paths above

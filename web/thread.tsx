@@ -52,9 +52,28 @@ async function fetchThread(id: string) {
   return checked((s) => s.ThreadContent, await res.json())
 }
 
+/** The thread's content that the server put in the page, if it is there and
+ *  parses, taken out so that it is used once */
+function pageThread(id: string): ThreadContent | null {
+  const block = document.getElementById("thread-content")
+  block?.remove()
+  if (!block?.textContent) return null
+  try {
+    const content: ThreadContent = checked(
+      (s) => s.ThreadContent,
+      JSON.parse(block.textContent),
+    )
+    return content.id === id ? content : null
+  } catch {
+    return null
+  }
+}
+
 function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   // The thread's content, an error message, or null while it loads
-  const [content, setContent] = useState<ThreadContent | string | null>(null)
+  const [content, setContent] = useState<ThreadContent | string | null>(() =>
+    pageThread(id),
+  )
   const [attempt, setAttempt] = useState(0)
   const timelineRef = useRef<HTMLElement>(null)
   const data = typeof content === "string" ? null : content
@@ -64,7 +83,9 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
     if (!view.value) return
     if (row) noteOpen(row.id)
     let live = true
-    fetchThread(id).then(
+    // Content from the page is handled the same as fetched content
+    const loaded = data ? Promise.resolve(data) : fetchThread(id)
+    loaded.then(
       (d) => {
         if (!live) return
         noteOpen(d.id)

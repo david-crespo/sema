@@ -202,6 +202,34 @@ test.describe("moving around", () => {
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
   })
 
+  test("a thread's page shows its timeline as soon as it loads, with no wait for sema", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "a",
+      title: "Crash on save",
+      kind: "Issue",
+      events: [comment("bob", "Stack trace attached", 20)],
+    })
+    const sema = await start()
+    // Hold every request the page makes for data until the end
+    const end = Promise.withResolvers<void>()
+    await page.route(
+      (url) => url.pathname.startsWith("/api/"),
+      async (route) => {
+        if (route.request().method() === "GET") await end.promise
+        await route.continue().catch(() => {})
+      },
+    )
+
+    await page.goto(`${sema.url}thread/a`)
+    await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
+    await expect(page.getByText("Stack trace attached")).toBeVisible()
+    end.resolve()
+  })
+
   test("a link to a thread sema doesn't have says it can't be loaded", async ({
     page,
     start,
