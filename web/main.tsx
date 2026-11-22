@@ -46,7 +46,6 @@ if (root) {
   root.addEventListener("pointerdown", resetClickSuppression)
   render(<App />, root)
 }
-addEventListener("hashchange", onRouteChange)
 addEventListener("popstate", onRouteChange)
 addEventListener("pagehide", () => seenQueue.flush(true))
 void watch()

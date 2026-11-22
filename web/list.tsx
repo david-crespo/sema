@@ -16,11 +16,12 @@ import { ago, fullTime, kindInfo, partition, shortRepo, type ListMode } from "./
 import {
   commitAction,
   gone,
-  leaveList,
   load,
   loadError,
   openList,
+  openThread,
   refresh,
+  routePath,
   view,
 } from "./state.ts"
 import { Icon, ModePill, Status, SwipeIcon } from "./parts.tsx"
@@ -33,6 +34,10 @@ const SWIPE_THRESHOLD = 0.35
 
 /** Rows mid-swipe or animating out; the list holds still while any are */
 const busy = signal(0)
+
+/** Whether a click on a link is for the page, not for a new tab or window */
+const plainClick = (e: MouseEvent) =>
+  e.button === 0 && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
 
 export function ListView({ mode }: { mode: ListMode }) {
   const v = view.value
@@ -61,10 +66,10 @@ export function ListView({ mode }: { mode: ListMode }) {
   const tab = (m: ListMode, label: string) => (
     <a
       class={`view-tab${mode === m ? " active" : ""}`}
-      href={m === "filtered" ? "#filtered" : "./"}
+      href={routePath({ kind: m })}
       aria-current={mode === m ? "page" : undefined}
       onClick={(e) => {
-        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+        if (!plainClick(e)) return
         e.preventDefault()
         openList(m)
       }}
@@ -192,11 +197,12 @@ function Row({ row }: { row: ThreadRow }) {
       </div>
       <a
         class="thread-row"
-        href={`#thread/${encodeURIComponent(row.id)}`}
+        href={routePath({ kind: "thread", id: row.id })}
         onPointerDown={(e) => swipe(e, e.currentTarget, row.id)}
         onClick={(e) => {
-          if (swallowSwipeClick(e)) return
-          if (!(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) leaveList()
+          if (swallowSwipeClick(e) || !plainClick(e)) return
+          e.preventDefault()
+          openThread(row.id)
         }}
       >
         <span class="row-icon">

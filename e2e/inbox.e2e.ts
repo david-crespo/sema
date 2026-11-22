@@ -161,7 +161,7 @@ test.describe("the list", () => {
     await expect(row(page, /bump lodash/i)).toBeVisible()
 
     // A direct link to a filtered thread also goes back to Filtered
-    await page.goto(`${sema.url}#thread/dep`)
+    await page.goto(`${sema.url}thread/dep`)
     await page.reload()
     await page.getByRole("button", { name: /filtered/i }).click()
     await expect(row(page, /bump lodash/i)).toBeVisible()
@@ -183,17 +183,17 @@ test.describe("moving around", () => {
     putThread(github, { id: "b", title: "Add caching" })
     const sema = await start()
 
-    await page.goto(`${sema.url}#thread/a`)
+    await page.goto(`${sema.url}thread/a`)
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
     await expect(page.getByText("Stack trace attached")).toBeVisible()
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(row(page, "Add caching")).toBeVisible()
 
     await openThread(page, "Crash on save")
-    await expect(page).toHaveURL(/#thread\/a$/)
+    await expect(page).toHaveURL(/\/thread\/a$/)
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(row(page, "Crash on save")).toBeVisible()
-    await expect(page).not.toHaveURL(/#thread/)
+    await expect(page).not.toHaveURL(/\/thread/)
 
     await openThread(page, "Crash on save")
     await page.goBack()
@@ -209,9 +209,50 @@ test.describe("moving around", () => {
   }) => {
     allowErrors(/status of 404/)
     const sema = await start()
-    await page.goto(`${sema.url}#thread/nope`)
+    await page.goto(`${sema.url}thread/nope`)
     await expect(page.getByText(/couldn't load thread/i)).toBeVisible()
     await expect(page.getByRole("button", { name: /retry/i })).toBeVisible()
+  })
+
+  test("a link from before paths, to a thread or to Filtered, lands on that view at its new address", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "dep", title: "Bump lodash to 4.18" })
+    putThread(github, { id: "a", title: "Crash on save" })
+    const sema = await start({
+      filters: { rules: [{ id: "deps", name: "Dependency bumps", title: ["bump"] }] },
+    })
+
+    await page.goto(`${sema.url}#thread/a`)
+    await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
+    await expect(page).toHaveURL(`${sema.url}thread/a`)
+
+    await page.goto(`${sema.url}#filtered`)
+    await expect(row(page, /bump lodash/i)).toBeVisible()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    await expect(page).toHaveURL(`${sema.url}filtered`)
+  })
+
+  test("a row opened in a new tab shows its thread there and leaves the list as it was", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save" })
+    putThread(github, { id: "b", title: "Add caching" })
+    const sema = await start()
+    await page.goto(sema.url)
+
+    const opened = page.context().waitForEvent("page")
+    await row(page, "Crash on save").click({ modifiers: ["ControlOrMeta"] })
+    const tab = await opened
+    await expect(tab.getByRole("heading", { name: "Crash on save" })).toBeVisible()
+    await expect(tab).toHaveURL(`${sema.url}thread/a`)
+    await tab.close()
+    await expect(row(page, "Add caching")).toBeVisible()
+    await expect(page).toHaveURL(sema.url)
   })
 })
 

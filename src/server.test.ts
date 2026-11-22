@@ -332,6 +332,40 @@ describe("HTTP server", () => {
     expect(await head.text()).toBe("")
   })
 
+  test("serves the page at the inbox, Filtered, and thread paths, and nothing else", async () => {
+    const { port } = await start()
+    const base = `http://127.0.0.1:${port}`
+    await (await fetch(`${base}/api/inbox`)).text()
+    await inbox!.idle()
+
+    for (const path of ["/", "/filtered", "/thread/t1", "/thread/nope", "/filtered?x=1"]) {
+      const res = await fetch(`${base}${path}`)
+      expect(res.status, path).toBe(200)
+      expect(res.headers.get("cache-control")).toBe("no-store")
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff")
+      expect(res.headers.get("referrer-policy")).toBe("no-referrer")
+      expect(res.headers.get("content-security-policy")).toContain("script-src 'self'")
+      expect(pageView(await res.text()).view.rows.map((r) => r.id)).toEqual(["t1"])
+    }
+    for (const path of [
+      "/index.html",
+      "/%69ndex.html",
+      "/filtered/",
+      "/inbox",
+      "/thread",
+      "/thread/",
+      "/thread/t1/",
+      "/thread/t1/x",
+      "/thread/t.1",
+      "/thread/t%201",
+      "/threads/t1",
+    ]) {
+      const res = await fetch(`${base}${path}`)
+      expect(res.status, path).toBe(404)
+      expect(res.headers.get("content-security-policy")).toBeNull()
+    }
+  })
+
   test("refuses bad input with 400 and a message, and sets cache headers", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`

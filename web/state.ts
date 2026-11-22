@@ -2,8 +2,16 @@
 // long-poll, the route, threads acted on, and navigation between views.
 
 import { signal } from "@preact/signals"
+import { match } from "ts-pattern"
 import { checked, errorText, api, httpError, serial, HttpError } from "./api.ts"
-import { parseHash, sameRoute, undoMessage, undoWindowMs, type ListMode } from "./logic.ts"
+import {
+  parseHash,
+  sameRoute,
+  undoMessage,
+  undoWindowMs,
+  type ListMode,
+  type Route,
+} from "./logic.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
 import type { InboxView, OpenWhat, ThreadRow, UserAct } from "../src/types.ts"
@@ -13,7 +21,25 @@ export const loadError = signal("")
 /** Threads acted on that the server may still list, each with the
  *  `updatedAt` of the sighting acted on */
 export const gone = signal<ReadonlyMap<string, string>>(new Map())
-export const route = signal(parseHash(location.hash))
+
+/** The route at a path: `/thread/<id>`, `/filtered`, or else the inbox */
+function routeAt(path: string): Route {
+  const id = /^\/thread\/([^/]+)$/.exec(path)?.[1]
+  if (id) return { kind: "thread", id: decodeURIComponent(id) }
+  return { kind: path === "/filtered" ? "filtered" : "inbox" }
+}
+
+export const routePath = (r: Route) =>
+  match(r)
+    .with({ kind: "thread" }, ({ id }) => `/thread/${encodeURIComponent(id)}`)
+    .with({ kind: "filtered" }, () => "/filtered")
+    .with({ kind: "inbox" }, () => "/")
+    .exhaustive()
+
+// A hash route, `#thread/<id>` or `#filtered`, is replaced by its path
+const linked = parseHash(location.hash)
+if (linked.kind !== "inbox") history.replaceState(null, "", routePath(linked))
+export const route = signal(routeAt(location.pathname))
 
 interface Nav {
   /** The list the user last viewed */
@@ -82,7 +108,7 @@ function saveListScroll() {
 }
 
 export function onRouteChange() {
-  const next = parseHash(location.hash)
+  const next = routeAt(location.pathname)
   if (sameRoute(next, route.value)) return
   nav.loggedOpen = null
   if (toast.value && !toast.value.canUndo) hideToast()
@@ -92,22 +118,21 @@ export function onRouteChange() {
   route.value = next
 }
 
-const listUrl = (mode: ListMode) =>
-  location.pathname + location.search + (mode === "filtered" ? "#filtered" : "")
-
-/** Switch lists from a tab, keeping the history entry */
-export function openList(mode: ListMode) {
-  if (mode === route.value.kind) return
-  saveListScroll()
-  history.pushState(null, "", listUrl(mode))
+/** Show a route in a new history entry */
+function push(next: Route) {
+  history.pushState(null, "", routePath(next))
   onRouteChange()
 }
 
-/** Note the list position before a row link opens its thread */
-export function leaveList() {
-  saveListScroll()
-  if (route.value.kind !== "thread") nav.lastList = route.value.kind
+/** Switch lists from a tab, keeping the history entry */
+export function openList(mode: ListMode) {
+  if (mode !== route.value.kind) push({ kind: mode })
+}
+
+/** Open a thread from a row, so its back button returns to the list */
+export function openThread(id: string) {
   nav.fromList = true
+  push({ kind: "thread", id })
 }
 
 export function goToList(useHistoryBack: boolean, target?: ListMode) {
@@ -121,7 +146,7 @@ export function goToList(useHistoryBack: boolean, target?: ListMode) {
   const mode = target ?? backList(r.kind === "thread" ? findRow(r.id) : null)
   nav.fromList = false
   nav.lastList = mode
-  history.replaceState(null, "", listUrl(mode))
+  history.replaceState(null, "", routePath({ kind: mode }))
   nav.pendingScroll = nav.scrollY[mode]
   route.value = { kind: mode }
 }
@@ -221,7 +246,7 @@ export async function commitAction(id: string, act: UserAct, fromThread: boolean
     // The thread changed since it was shown: show it again instead of acting
     await load().catch(() => {})
     if (fromThread) {
-      history.replaceState(null, "", `#thread/${encodeURIComponent(id)}`)
+      history.replaceState(null, "", routePath({ kind: "thread", id }))
       onRouteChange()
     }
     showToast(`New activity, not changed: ${row?.title ?? "thread"}`, { ms: 5000 })

@@ -1,8 +1,8 @@
 // HTTP layer for sema: checks the Host header against an allowlist and
 // Sec-Fetch-Site on POSTs, validates each route's input, calls Inbox, and
-// serves the page, with the current inbox view in it, under a
-// Content-Security-Policy. Responses are compressed when the client accepts
-// it. The chained app's type is the page's typed API client.
+// serves the page at /, /filtered, and /thread/<id>, with the current inbox
+// view in it, under a Content-Security-Policy. Responses are compressed when
+// the client accepts it. The chained app's type is the page's typed API client.
 
 import { serveStatic } from "@hono/node-server/serve-static"
 import { zValidator } from "@hono/zod-validator"
@@ -17,6 +17,8 @@ import type { Inbox } from "./inbox.ts"
 import { OPEN_WHATS, USER_ACTS } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
+/** A thread id in a page path: GitHub's are digits, and the fake client's are words */
+const THREAD_ID = "[\\w-]+"
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
 const PAGE_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; media-src *; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
@@ -191,7 +193,7 @@ export function createApp(options: ServerOptions) {
           : c.text("Thread not found", 404)
       },
     )
-    .on("GET", ["/", "/index.html"], async (c) => {
+    .on("GET", ["/", "/filtered", `/thread/:id{${THREAD_ID}}`], async (c) => {
       // Read on each request, so the page from the latest build is served
       const page = await readFile(join(options.staticDir, "index.html"), "utf8")
       const view = `<script type="application/json" id="inbox-view">${scriptJson(await inbox.view())}</script>`
@@ -199,6 +201,10 @@ export function createApp(options: ServerOptions) {
       c.header("referrer-policy", "no-referrer")
       return c.html(page.replace("</body>", `${view}</body>`))
     })
+    .get("/index.html", (c) =>
+      // The built page goes out only with the view in it, at the paths above
+      c.notFound(),
+    )
     .use(
       serveStatic({
         root: options.staticDir,
