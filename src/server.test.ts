@@ -1,10 +1,12 @@
-import { request as httpRequest, type Server } from "node:http"
+import { serve, type ServerType } from "@hono/node-server"
+import { request as httpRequest } from "node:http"
+import type { AddressInfo } from "node:net"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, test } from "vitest"
 import type { GitHubClient, Listing, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
-import { createServer, normalizeHost } from "./server.ts"
+import { createApp, normalizeHost } from "./server.ts"
 import { Store } from "./store.ts"
 import type { ThreadNotification, TimelineEvent } from "./types.ts"
 
@@ -108,7 +110,7 @@ function rawRequest(
 }
 
 describe("HTTP server", () => {
-  let server: Server | null = null
+  let server: ServerType | null = null
   let inbox: Inbox | null = null
 
   async function start(allowedHosts: string[] = []) {
@@ -120,10 +122,10 @@ describe("HTTP server", () => {
       undoMs: 50,
       simulatedMs: 0,
     })
-    server = createServer({ inbox, staticDir: STATIC_DIR, allowedHosts })
-    await new Promise<void>((r) => server!.listen(0, "127.0.0.1", r))
-    const addr = server.address()
-    const port = typeof addr === "object" && addr ? addr.port : 0
+    const app = createApp({ inbox, staticDir: STATIC_DIR, allowedHosts })
+    const { port } = await new Promise<AddressInfo>((r) => {
+      server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, r)
+    })
     return { port, store }
   }
 
@@ -274,5 +276,64 @@ describe("HTTP server", () => {
         (await (await fetch(`${base}/api/inbox`)).json()) as { rows: { id: string }[] }
       ).rows.map((r) => r.id),
     ).toEqual(["t1"])
+  })
+
+  test("refuses bad input with 400 and a message, and sets cache headers", async () => {
+    const { port } = await start()
+    const base = `http://127.0.0.1:${port}`
+    const post = (path: string, body: string) =>
+      fetch(`${base}/api/${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      })
+    const refused = async (res: Promise<Response>) => {
+      const r = await res
+      return [r.status, await r.text()]
+    }
+
+    expect(await refused(fetch(`${base}/api/inbox?since=-1`))).toEqual([
+      400,
+      "Invalid since parameter",
+    ])
+    expect(await refused(fetch(`${base}/api/thread`))).toEqual([
+      400,
+      "Missing id parameter",
+    ])
+    expect(await refused(fetch(`${base}/api/thread?id=nope`))).toEqual([
+      404,
+      "Thread not found",
+    ])
+    expect(await refused(post("act", '{"act":"merge","threads":[]}'))).toEqual([
+      400,
+      "act must be one of done, unsubscribe",
+    ])
+    expect(await refused(post("act", '{"act":"done","threads":[]}'))).toEqual([
+      400,
+      "Missing threads",
+    ])
+    expect((await post("act", "{not json")).status).toBe(400)
+    expect(await refused(post("undo", '{"batch":1.5}'))).toEqual([
+      400,
+      "batch must be an integer",
+    ])
+    expect(await refused(post("seen", '{"thread":"t1","items":[""]}'))).toEqual([
+      400,
+      "items must be an array of non-empty strings",
+    ])
+    expect(await refused(post("opened", '{"thread":" ","what":"thread"}'))).toEqual([
+      400,
+      "Missing thread",
+    ])
+
+    const api = await fetch(`${base}/api/inbox`)
+    expect(api.headers.get("cache-control")).toBe("no-store")
+    expect(api.headers.get("x-content-type-options")).toBe("nosniff")
+    await api.text()
+    const css = await fetch(`${base}/style.css`, { method: "HEAD" })
+    expect(css.headers.get("cache-control")).toBe("no-cache")
+    expect(css.headers.get("x-content-type-options")).toBe("nosniff")
+    expect(css.headers.get("content-security-policy")).toBeNull()
+    expect((await fetch(`${base}/nope`)).status).toBe(404)
   })
 })

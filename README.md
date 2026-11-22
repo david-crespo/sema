@@ -1,6 +1,6 @@
 # sema
 
-A standalone GitHub notifications inbox. Runs as a single Node process with no build step and no runtime npm dependencies.
+A standalone GitHub notifications inbox. Runs as a single Node process, serving a JSON API with [Hono](https://hono.dev) and validating its input with [zod](https://zod.dev).
 
 ## Quick start
 
@@ -48,7 +48,7 @@ Tokens are never logged.
 - `src/store.ts` — SQLite store (`node:sqlite`), append-only journal, sighting snapshots, timelines, seen items, opens
 - `src/filters.ts` — `filters.json` parser, compiler, and read-time evaluator
 - `src/inbox.ts` — sync engine, automatic rules, delayed send queue, and thread content assembly
-- `src/server.ts` — `node:http` server, security checks, `/api/*` JSON routes, static file serving
+- `src/server.ts` — Hono app: security checks, validated `/api/*` JSON routes, static file serving
 - `src/main.ts` — process entry point
 - `static/` — browser UI (`index.html`, `app.js`, `style.css`, `github-markdown.min.css`)
 

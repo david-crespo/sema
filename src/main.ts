@@ -2,12 +2,14 @@
 // Loads config and the GitHub token, opens the local SQLite store, starts the
 // HTTP server bound to 127.0.0.1, and logs the active write mode on startup.
 
+import { serve } from "@hono/node-server"
+import type { AddressInfo } from "node:net"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { loadConfig } from "./config.ts"
 import { createGitHubClient, resolveToken } from "./github.ts"
 import { Inbox } from "./inbox.ts"
-import { createServer } from "./server.ts"
+import { createApp } from "./server.ts"
 import { Store } from "./store.ts"
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -25,22 +27,20 @@ async function main() {
     skipRepos: config.skipRepos,
     filtersPath: config.filtersPath,
   })
-  const server = createServer({
+  const app = createApp({
     inbox,
     staticDir: join(ROOT_DIR, "static"),
     allowedHosts: config.allowedHosts,
   })
 
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once("error", rejectListen)
-    server.listen(config.port, "127.0.0.1", () => {
-      server.off("error", rejectListen)
-      resolveListen()
-    })
-  })
-
-  const addr = server.address()
-  const actualPort = typeof addr === "object" && addr ? addr.port : config.port
+  const listening = Promise.withResolvers<AddressInfo>()
+  const server = serve(
+    { fetch: app.fetch, port: config.port, hostname: "127.0.0.1" },
+    listening.resolve,
+  )
+  server.once("error", listening.reject)
+  const actualPort = (await listening.promise).port
+  server.off("error", listening.reject)
   const modeNote =
     config.mode === "live"
       ? "live (GitHub writes ENABLED)"

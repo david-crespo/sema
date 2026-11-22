@@ -14,6 +14,12 @@
     "test": "vitest run",
     "ci": "npm run tsc && npm run lint && npm run fmt:check && npm test"
   },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@hono/zod-validator": "^0.9.1",
+    "hono": "^4.13.20",
+    "zod": "^4.6.7"
+  },
   "devDependencies": {
     "@types/node": "^26.6.6",
     "oxfmt": "^0.79.0",

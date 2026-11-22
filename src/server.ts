@@ -1,42 +1,21 @@
-// Local HTTP server for sema: enforces Host allowlist, Sec-Fetch-Site on POSTs,
-// and Content-Security-Policy on the HTML page, and serves /api/* JSON routes
-// plus static UI assets.
+// HTTP layer for sema: checks the Host header against an allowlist and
+// Sec-Fetch-Site on POSTs, validates each route's input, calls Inbox, and
+// serves the page with a Content-Security-Policy. The chained app's type is
+// the page's typed API client.
 
-import { readFile } from "node:fs/promises"
-import {
-  createServer as createHttpServer,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from "node:http"
-import { join } from "node:path"
+import { serveStatic } from "@hono/node-server/serve-static"
+import { zValidator } from "@hono/zod-validator"
+import { Hono, type ValidationTargets } from "hono"
+import { bodyLimit } from "hono/body-limit"
+import { HTTPException } from "hono/http-exception"
+import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
-import {
-  isRecord,
-  OPEN_WHATS,
-  USER_ACTS,
-  type OpenWhat,
-  type ShownThread,
-  type UserAct,
-} from "./types.ts"
+import { OPEN_WHATS, USER_ACTS } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
 const PAGE_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; media-src *; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
-
-const STATIC_FILES: Readonly<
-  Record<string, { file: string; type: string; html?: boolean }>
-> = {
-  "/": { file: "index.html", type: "text/html; charset=utf-8", html: true },
-  "/index.html": { file: "index.html", type: "text/html; charset=utf-8", html: true },
-  "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
-  "/style.css": { file: "style.css", type: "text/css; charset=utf-8" },
-  "/github-markdown.min.css": {
-    file: "github-markdown.min.css",
-    type: "text/css; charset=utf-8",
-  },
-}
 
 export interface ServerOptions {
   inbox: Inbox
@@ -63,265 +42,154 @@ export function normalizeHost(raw: string | undefined): string | null {
   return value.slice(0, colon)
 }
 
-function allowedHostSet(configured: readonly string[] = []): Set<string> {
-  const set = new Set<string>(LOCAL_HOSTS)
-  for (const raw of configured) {
+/** Validate one input target, answering 400 with the first issue's message */
+const valid = <T extends keyof ValidationTargets, S extends z.ZodType>(
+  target: T,
+  schema: S,
+) =>
+  zValidator(target, schema, (result, c) => {
+    if (!result.success)
+      return c.text(result.error.issues[0]?.message ?? "Bad request", 400)
+  })
+
+const nonEmpty = (message: string) => z.string({ error: message }).trim().min(1, message)
+
+const SINCE_ERROR = "Invalid since parameter"
+const InboxQuery = z.object({
+  since: z
+    .union([
+      z.literal("").transform(() => null),
+      z.coerce.number(SINCE_ERROR).int(SINCE_ERROR).min(0, SINCE_ERROR),
+    ])
+    .optional(),
+})
+
+const THREADS_ERROR = "threads must be an array of { id, updatedAt }"
+const ActBody = z.object({
+  act: z.enum(USER_ACTS, `act must be one of ${USER_ACTS.join(", ")}`),
+  // Each thread comes with the sighting (updatedAt) the page showed for it
+  threads: z
+    .array(
+      z.object(
+        {
+          id: z.string(THREADS_ERROR).trim().min(1, THREADS_ERROR),
+          updatedAt: z.string(THREADS_ERROR),
+        },
+        THREADS_ERROR,
+      ),
+      THREADS_ERROR,
+    )
+    .min(1, "Missing threads"),
+})
+
+const ThreadRef = { thread: nonEmpty("Missing thread") }
+const ITEMS_ERROR = "items must be an array of non-empty strings"
+
+export function createApp(options: ServerOptions) {
+  const { inbox } = options
+  const hosts = new Set(LOCAL_HOSTS)
+  for (const raw of options.allowedHosts ?? []) {
     const host = normalizeHost(raw)
-    if (host) set.add(host)
-  }
-  return set
-}
-
-function sendJson(res: ServerResponse, status: number, body: unknown) {
-  const data = JSON.stringify(body)
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-  })
-  res.end(data)
-}
-
-function sendText(res: ServerResponse, status: number, text: string) {
-  res.writeHead(status, {
-    "content-type": "text/plain; charset=utf-8",
-    "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-  })
-  res.end(text)
-}
-
-async function readJsonBody(
-  req: IncomingMessage,
-): Promise<
-  | { ok: true; value: Record<string, unknown> }
-  | { ok: false; status: number; message: string }
-> {
-  const chunks: Buffer[] = []
-  let total = 0
-  for await (const chunk of req) {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer)
-    total += buf.length
-    if (total > MAX_BODY_BYTES) {
-      return { ok: false, status: 413, message: "Request body too large" }
-    }
-    chunks.push(buf)
-  }
-  const text = Buffer.concat(chunks).toString("utf8").trim()
-  if (!text) return { ok: true, value: {} }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch {
-    return { ok: false, status: 400, message: "Invalid JSON body" }
-  }
-  if (!isRecord(parsed)) {
-    return { ok: false, status: 400, message: "JSON body must be an object" }
-  }
-  return { ok: true, value: parsed }
-}
-
-function checkSecFetchSite(req: IncomingMessage): boolean {
-  const raw = req.headers["sec-fetch-site"]
-  if (raw === undefined) return true
-  const value = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase()
-  return value === "same-origin" || value === "none"
-}
-
-export function createServer(options: ServerOptions): Server {
-  const { inbox, staticDir } = options
-  const hosts = allowedHostSet(options.allowedHosts)
-
-  const handle = async (req: IncomingMessage, res: ServerResponse) => {
-    const host = normalizeHost(req.headers.host)
-    if (!host || !hosts.has(host)) {
-      sendText(res, 403, "Forbidden host")
-      return
-    }
-
-    const method = req.method ?? "GET"
-    if (method !== "GET" && method !== "HEAD" && !checkSecFetchSite(req)) {
-      sendText(res, 403, "Forbidden cross-origin request")
-      return
-    }
-
-    let url: URL
-    try {
-      url = new URL(req.url ?? "/", "http://127.0.0.1")
-    } catch {
-      sendText(res, 400, "Invalid URL")
-      return
-    }
-    const { pathname } = url
-
-    // Static assets
-    if (method === "GET" || method === "HEAD") {
-      const asset = STATIC_FILES[pathname]
-      if (asset) {
-        try {
-          const content = await readFile(join(staticDir, asset.file))
-          res.writeHead(200, {
-            "content-type": asset.type,
-            "cache-control": "no-cache",
-            "x-content-type-options": "nosniff",
-            ...(asset.html && {
-              "content-security-policy": PAGE_CSP,
-              "referrer-policy": "no-referrer",
-            }),
-          })
-          res.end(method === "HEAD" ? undefined : content)
-        } catch {
-          sendText(res, 500, "Failed to read static asset")
-        }
-        return
-      }
-    }
-
-    // API routes
-    if (method === "GET" && pathname === "/api/inbox") {
-      const rawSince = url.searchParams.get("since")
-      let since: number | null = null
-      if (rawSince !== null && rawSince !== "") {
-        const parsed = Number(rawSince)
-        if (!Number.isInteger(parsed) || parsed < 0) {
-          sendText(res, 400, "Invalid since parameter")
-          return
-        }
-        since = parsed
-      }
-      const view = await inbox.view(since)
-      sendJson(res, 200, view)
-      return
-    }
-
-    if (method === "GET" && pathname === "/api/thread") {
-      const id = url.searchParams.get("id")?.trim()
-      if (!id) {
-        sendText(res, 400, "Missing id parameter")
-        return
-      }
-      const content = await inbox.thread(id)
-      if (!content) {
-        sendText(res, 404, "Thread not found")
-        return
-      }
-      sendJson(res, 200, content)
-      return
-    }
-
-    if (method === "POST" && pathname === "/api/act") {
-      const body = await readJsonBody(req)
-      if (!body.ok) {
-        sendText(res, body.status, body.message)
-        return
-      }
-      // Each thread comes with the sighting (updatedAt) the page showed for it
-      const { act, threads } = body.value
-      if (typeof act !== "string" || !(USER_ACTS as readonly string[]).includes(act)) {
-        sendText(res, 400, `act must be one of ${USER_ACTS.join(", ")}`)
-        return
-      }
-      const shown: ShownThread[] = []
-      for (const item of Array.isArray(threads) ? threads : []) {
-        const { id, updatedAt } = isRecord(item) ? item : {}
-        if (typeof id !== "string" || !id.trim() || typeof updatedAt !== "string") {
-          sendText(res, 400, "threads must be an array of { id, updatedAt }")
-          return
-        }
-        shown.push({ id: id.trim(), updatedAt })
-      }
-      if (!shown.length) {
-        sendText(res, 400, "Missing threads")
-        return
-      }
-      const { batch, stale, undoMs } = inbox.act(shown, act as UserAct)
-      if (stale.length) sendJson(res, 409, { ok: false, stale })
-      else sendJson(res, 200, { ok: true, batch, undoMs })
-      return
-    }
-
-    if (method === "POST" && pathname === "/api/undo") {
-      const body = await readJsonBody(req)
-      if (!body.ok) {
-        sendText(res, body.status, body.message)
-        return
-      }
-      const { batch } = body.value
-      if (typeof batch !== "number" || !Number.isInteger(batch)) {
-        sendText(res, 400, "batch must be an integer")
-        return
-      }
-      sendJson(res, 200, { ok: true, threads: inbox.undo(batch) })
-      return
-    }
-
-    if (method === "POST" && pathname === "/api/refresh") {
-      inbox.sync(true)
-      sendJson(res, 200, { ok: true })
-      return
-    }
-
-    if (method === "POST" && pathname === "/api/seen") {
-      const body = await readJsonBody(req)
-      if (!body.ok) {
-        sendText(res, body.status, body.message)
-        return
-      }
-      const { thread, items } = body.value
-      if (typeof thread !== "string" || !thread.trim()) {
-        sendText(res, 400, "Missing thread")
-        return
-      }
-      if (
-        !Array.isArray(items) ||
-        !items.every((k) => typeof k === "string" && k.length > 0)
-      ) {
-        sendText(res, 400, "items must be an array of non-empty strings")
-        return
-      }
-      if (!inbox.markSeen(thread.trim(), items)) {
-        sendText(res, 404, "Thread not found")
-        return
-      }
-      sendJson(res, 200, { ok: true })
-      return
-    }
-
-    if (method === "POST" && pathname === "/api/opened") {
-      const body = await readJsonBody(req)
-      if (!body.ok) {
-        sendText(res, body.status, body.message)
-        return
-      }
-      const { thread, what, item } = body.value
-      if (typeof thread !== "string" || !thread.trim()) {
-        sendText(res, 400, "Missing thread")
-        return
-      }
-      if (typeof what !== "string" || !(OPEN_WHATS as readonly string[]).includes(what)) {
-        sendText(res, 400, `what must be one of ${OPEN_WHATS.join(", ")}`)
-        return
-      }
-      if (item !== undefined && item !== null && typeof item !== "string") {
-        sendText(res, 400, "item must be a string")
-        return
-      }
-      if (!inbox.recordOpen(thread.trim(), what as OpenWhat, item ?? null)) {
-        sendText(res, 404, "Thread not found")
-        return
-      }
-      sendJson(res, 200, { ok: true })
-      return
-    }
-
-    sendText(res, 404, "Not found")
+    if (host) hosts.add(host)
   }
 
-  return createHttpServer((req, res) => {
-    void handle(req, res).catch((err: unknown) => {
-      const message = err instanceof Error ? err.message : "Internal server error"
-      if (!res.headersSent) sendText(res, 500, message)
-      else res.end()
+  return new Hono()
+    .onError((err, c) =>
+      c.text(err.message, err instanceof HTTPException ? err.status : 500),
+    )
+    .use(async (c, next) => {
+      c.header("x-content-type-options", "nosniff")
+      c.header("cache-control", "no-store")
+      const host = normalizeHost(c.req.header("host"))
+      if (!host || !hosts.has(host)) return c.text("Forbidden host", 403)
+      const site = c.req.header("sec-fetch-site")?.trim().toLowerCase()
+      const sameOrigin = site === undefined || site === "same-origin" || site === "none"
+      if (c.req.method !== "GET" && c.req.method !== "HEAD" && !sameOrigin) {
+        return c.text("Forbidden cross-origin request", 403)
+      }
+      await next()
     })
-  })
+    .use(
+      bodyLimit({
+        maxSize: MAX_BODY_BYTES,
+        onError: (c) => c.text("Request body too large", 413),
+      }),
+    )
+    .get("/api/inbox", valid("query", InboxQuery), async (c) => {
+      const { since } = c.req.valid("query")
+      return c.json(await inbox.view(since ?? null), 200)
+    })
+    .get(
+      "/api/thread",
+      valid("query", z.object({ id: nonEmpty("Missing id parameter") })),
+      async (c) => {
+        const content = await inbox.thread(c.req.valid("query").id)
+        return content ? c.json(content, 200) : c.text("Thread not found", 404)
+      },
+    )
+    .post("/api/act", valid("json", ActBody), (c) => {
+      const { threads, act } = c.req.valid("json")
+      const { batch, stale, undoMs } = inbox.act(threads, act)
+      return stale.length
+        ? c.json({ ok: false, stale }, 409)
+        : c.json({ ok: true, batch, undoMs }, 200)
+    })
+    .post(
+      "/api/undo",
+      valid("json", z.object({ batch: z.int("batch must be an integer") })),
+      (c) => c.json({ ok: true, threads: inbox.undo(c.req.valid("json").batch) }, 200),
+    )
+    .post("/api/refresh", (c) => {
+      void inbox.sync(true)
+      return c.json({ ok: true }, 200)
+    })
+    .post(
+      "/api/seen",
+      valid(
+        "json",
+        z.object({
+          ...ThreadRef,
+          items: z.array(z.string().min(1, ITEMS_ERROR), ITEMS_ERROR),
+        }),
+      ),
+      (c) => {
+        const { thread, items } = c.req.valid("json")
+        return inbox.markSeen(thread, items)
+          ? c.json({ ok: true }, 200)
+          : c.text("Thread not found", 404)
+      },
+    )
+    .post(
+      "/api/opened",
+      valid(
+        "json",
+        z.object({
+          ...ThreadRef,
+          what: z.enum(OPEN_WHATS, {
+            error: `what must be one of ${OPEN_WHATS.join(", ")}`,
+          }),
+          item: z.string("item must be a string").nullish(),
+        }),
+      ),
+      (c) => {
+        const { thread, what, item } = c.req.valid("json")
+        return inbox.recordOpen(thread, what, item ?? null)
+          ? c.json({ ok: true }, 200)
+          : c.text("Thread not found", 404)
+      },
+    )
+    .use(
+      serveStatic({
+        root: options.staticDir,
+        onFound: (path, c) => {
+          c.header("cache-control", "no-cache")
+          if (!path.endsWith(".html")) return
+          c.header("content-security-policy", PAGE_CSP)
+          c.header("referrer-policy", "no-referrer")
+        },
+      }),
+    )
+    .notFound((c) => c.text("Not found", 404))
 }
+
+export type AppType = ReturnType<typeof createApp>
