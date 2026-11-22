@@ -428,10 +428,38 @@ export function newsOf(
     }))
 }
 
+/** The items a thread view gets: the newest of `items` up to the cap, and every
+ *  other comment of each review thread a kept comment is in, from `items` or
+ *  else from `timeline` (the whole stored timeline's news, oldest first). The
+ *  added comments come as seen, since they are context for the kept ones. A
+ *  comment's thread is that of the oldest comment its reply links reach in
+ *  `timeline`. */
+export function threadViewItems(
+  items: ThreadItem[],
+  cleared: boolean,
+  timeline: NewsItem[],
+): ThreadItem[] {
+  const kept = trimThreadItems(items, cleared)
+  const known = new Map(items.map((e) => [e.key, e]))
+  const comments = timeline
+    .filter((e) => e.event === "review_comment")
+    .map((e) => known.get(itemKey(e)) ?? toThreadItem(e, true, null))
+  const root = new Map<string, string>()
+  for (const c of comments) root.set(c.key, root.get(c.replyTo ?? "") ?? c.key)
+  const roots = new Set(kept.flatMap((e) => root.get(e.key) ?? []))
+  const keys = new Set(kept.map((e) => e.key))
+  const added = comments
+    .filter((c) => roots.has(root.get(c.key)!) && !keys.has(c.key))
+    .map((c) => ({ ...c, seen: true }))
+  if (!added.length) return kept
+  const order = new Map(timeline.map((e, i) => [itemKey(e), i]))
+  return [...kept, ...added].sort((a, b) => order.get(a.key)! - order.get(b.key)!)
+}
+
 /** Trim rendered thread items after item-level filtering so hidden items cannot
  *  crowd out visible items. Keeps up to `limit` items, prioritizing unhidden
  *  items when the list exceeds the cap. */
-export function trimThreadItems(items: ThreadItem[], cleared: boolean): ThreadItem[] {
+function trimThreadItems(items: ThreadItem[], cleared: boolean): ThreadItem[] {
   const limit = cleared ? NEWS_MAX : NEWS_FIRST
   if (items.length <= limit) return items
   const visible = items.filter((e) => !e.hiddenBy)

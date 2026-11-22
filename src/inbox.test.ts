@@ -7,7 +7,7 @@ import { makeFakeGitHub, makeNotification, PR_URL, T0, T1 } from "./fake-github.
 import { createGitHubClient, type GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
-import type { ThreadContent, TimelineEvent, WriteMode } from "./types.ts"
+import type { SnapshotItem, ThreadContent, TimelineEvent, WriteMode } from "./types.ts"
 
 /** Threads as the page shows them at their first sighting */
 const shown = (...ids: string[]) => ids.map((id) => ({ id, updatedAt: T0 }))
@@ -136,6 +136,69 @@ describe("Inbox", () => {
       ["review_comment:5", "reviewed:50", undefined],
       ["reviewed:50", undefined, undefined],
       ["review_comment:6", "reviewed:60", "review_comment:5"],
+    ])
+  })
+
+  test("a thread view gets a review thread whole, while rules and snapshots see only the news", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const filtersPath = join(tmp, "filters.json")
+    writeFileSync(
+      filtersPath,
+      JSON.stringify({ rules: [{ id: "carol", name: "carol", itemActors: ["carol"] }] }),
+    )
+    const { state, client } = makeFakeGitHub()
+    const sighting = (updatedAt: string) => {
+      const n = makeNotification("1", updatedAt)
+      return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
+    }
+    state.inbox = [sighting(T0)]
+    const before = { who: "bob", at: "2026-11-20T09:00:00.000Z" }
+    state.timelines["o/r#7"] = [{ event: "reviewed", id: 50, ...before }]
+    state.reviewComments["o/r#7"] = [
+      { event: "review_comment", id: 5, ...before, reviewId: 50 },
+    ]
+    const { inbox } = makeInbox(client, { dbPath, filtersPath })
+    await inbox.view()
+    await inbox.idle()
+    inbox.act(shown("1"), "done")
+    await expect.poll(async () => (await inbox.view()).rows).toEqual([])
+
+    // carol replies in bob's thread after the user cleared it
+    const after = { who: "carol", at: "2026-11-20T10:30:00.000Z" }
+    state.timelines["o/r#7"].push({ event: "reviewed", id: 60, ...after })
+    state.reviewComments["o/r#7"].push({
+      event: "review_comment",
+      id: 6,
+      ...after,
+      reviewId: 60,
+      inReplyTo: 5,
+    })
+    state.inbox = [sighting(T1)]
+    inbox.sync()
+    await inbox.idle()
+
+    // The rule judges only carol's items, so it matches; bob's root comes as seen
+    const match = { id: "carol", name: "carol", scope: "all_items" }
+    expect((await inbox.view()).rows[0]?.filteredBy).toEqual(match)
+    const content = await inbox.thread("1")
+    expect(content!.filteredBy).toEqual(match)
+    expect(content!.items.map((e) => [e.key, e.seen, e.hiddenBy?.id ?? null])).toEqual([
+      ["review_comment:5", true, null],
+      ["reviewed:60", false, "carol"],
+      ["review_comment:6", false, "carol"],
+    ])
+    const raw = new DatabaseSync(dbPath, { readOnly: true })
+    const rows = raw
+      .prepare("SELECT snapshot_json FROM notifications ORDER BY updated_at")
+      .all()
+    raw.close()
+    const snapshotKeys = rows.map((r) =>
+      JSON.parse(String(r.snapshot_json)).items.map((e: SnapshotItem) => e.key),
+    )
+    expect(snapshotKeys).toEqual([
+      ["reviewed:50", "review_comment:5"],
+      ["reviewed:60", "review_comment:6"],
     ])
   })
 

@@ -18,9 +18,9 @@ import {
   errorMessage,
   itemKey,
   newsOf,
+  threadViewItems,
   toSnapshotItems,
   toThreadItem,
-  trimThreadItems,
   type Actor,
   type InboxView,
   type JournalEntry,
@@ -425,7 +425,7 @@ export class Inbox {
       const allItems = computed.items.map((e, i) =>
         toThreadItem(e, seen.has(itemKey(e)), evalResult.hiddenBy[i] ?? null),
       )
-      items = trimThreadItems(allItems, cleared)
+      items = threadViewItems(allItems, cleared, newsOf(events, null, me))
     } else if (loaded.rules.length) {
       filteredBy = evaluateFilters(loaded.rules, {
         repo: t.repo,

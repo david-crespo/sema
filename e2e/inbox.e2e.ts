@@ -551,6 +551,31 @@ test.describe("review threads", () => {
     await expect(thread(page, "Renamed it")).toContainText("Rename to cache")
   })
 
+  test("a new reply in a thread from before 20 other comments shows the thread's start, folded", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const [root, verdict] = review("bob", 120, { comments: [rename] })
+    const chatter = Array.from({ length: 22 }, (_, i) =>
+      comment("carol", `Status update ${i + 1}`, 100 - i),
+    )
+    putThread(github, {
+      id: "pr",
+      title: "Add caching",
+      events: [root!, verdict!, ...chatter, ...reply(root!, "alice", "Renamed it", 2)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Add caching")
+
+    await expect(thread(page, "Renamed it")).toContainText("src/cache.ts:12")
+    await expect(page.getByText("Rename to cache")).toBeHidden()
+    await expectOrder(page, ["Status update 22", "src/cache.ts:12", "Renamed it"])
+    await page.getByRole("button", { name: /1 earlier comment/i }).click()
+    await expect(thread(page, "Renamed it")).toContainText("Rename to cache")
+  })
+
   test("a thread with nothing new is one folded line that opens", async ({
     page,
     github,
