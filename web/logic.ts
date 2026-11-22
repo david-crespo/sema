@@ -152,7 +152,8 @@ function entry(item: ThreadItem): TimelineEntry {
 /** Group time-ordered items into units. A review comment joins the thread of
  *  its earliest ancestor in the list. A thread stays under the review of its
  *  first comment while every comment in it belongs to that review. A review
- *  with no body or verdict whose comments are all replies is left out. */
+ *  with no body or verdict and no thread under it is left out when some of its
+ *  comments are in the list, since their threads show them elsewhere. */
 export function timeline(items: ThreadItem[]): TimelineUnit[] {
   const index = new Map(items.map((e, i) => [e.key, i]))
   const threads = new Map<number, number[]>()
@@ -184,15 +185,13 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
   for (const [i, e] of items.entries()) {
     if (e.event === "review_comment") continue
     const own = hosted.get(e.key) ?? []
-    const comments = items.filter((c) => c.review === e.key)
-    const replyOnly =
+    const shownElsewhere =
       e.event === "reviewed" &&
       !own.length &&
       !hasText(e.bodyHtml, e.body) &&
       reviewStateText(e.state) === "reviewed" &&
-      comments.length > 0 &&
-      comments.every((c) => c.replyTo)
-    if (replyOnly) continue
+      items.some((c) => c.review === e.key)
+    if (shownElsewhere) continue
     const last = Math.max(i, ...own.map((t) => t.at(-1)!))
     units.push([last, { kind: "item", entry: entry(e), threads: own.map(thread) }])
   }

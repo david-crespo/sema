@@ -502,21 +502,33 @@ test.describe("review threads", () => {
     await expect(page.getByText("let c = {}")).toHaveCount(1)
   })
 
-  test("a reply-only review adds no line of its own", async ({ page, github, start }) => {
+  test("a review with nothing but its thread's comments adds no line of its own, while an approval does", async ({
+    page,
+    github,
+    start,
+  }) => {
     const [root, verdict] = review("bob", 30, { comments: [rename] })
+    const [approvalReply, approval] = reply(root!, "carol", "Looks right now", 5)
     putThread(github, {
       id: "pr",
       title: "Add caching",
-      events: [root!, verdict!, ...reply(root!, "alice", "Renamed it", 10)],
+      events: [
+        root!,
+        verdict!,
+        ...reply(root!, "alice", "Renamed it", 10),
+        approvalReply!,
+        { ...approval!, state: "APPROVED" },
+      ],
     })
     const sema = await start()
     await page.goto(sema.url)
     await openThread(page, "Add caching")
 
     await expect(thread(page, "Rename to cache")).toContainText("Renamed it")
-    // bob's review shows, since it opened the thread; alice's reply review doesn't
-    await expect(item(page, /reviewed/)).toHaveCount(1)
-    await expect(item(page, /reviewed/)).toContainText("bob")
+    await expect(thread(page, "Rename to cache")).toContainText("Looks right now")
+    // The thread shows bob's and alice's comments, so their reviews add nothing
+    await expect(item(page, /reviewed/)).toHaveCount(0)
+    await expect(item(page, /approved/)).toContainText("carol")
   })
 
   test("a new reply to a thread read before shows under it with the new activity, earlier comments folded", async ({
@@ -590,7 +602,8 @@ test.describe("review threads", () => {
     const sema = await start()
     await page.goto(sema.url)
     await openThread(page, "Add caching")
-    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(3)
+    // The two comments; neither review has a line to be seen
+    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(2)
     await page.getByRole("button", { name: /inbox/i }).click()
 
     addEvents(github, "pr", [comment("dave", "One more thing", 3)])

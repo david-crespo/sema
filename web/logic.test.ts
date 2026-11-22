@@ -122,11 +122,28 @@ describe("timeline", () => {
     ])
   })
 
-  test("a review whose threads all moved out keeps its own line", () => {
+  test("a review with no body or verdict whose threads all moved out has no line of its own", () => {
     const units = timeline([rc(1, 10), review(10), review(20), rc(2, 20, 1)])
+    expect(shape(units)).toEqual([["review_comment:1", "review_comment:2"]])
+  })
+
+  test("a review whose threads all moved out keeps its line for a body or a verdict, or when none of its comments are in the list", () => {
+    const units = timeline([
+      rc(1, 10),
+      review(10, { body: "One note" }),
+      rc(2, 20),
+      review(20, { state: "CHANGES_REQUESTED" }),
+      review(30),
+      review(40),
+      rc(3, 40, 1),
+      rc(4, 40, 2),
+    ])
     expect(shape(units)).toEqual([
       ["reviewed:10"],
-      ["review_comment:1", "review_comment:2"],
+      ["reviewed:20"],
+      ["reviewed:30"],
+      ["review_comment:1", "review_comment:3"],
+      ["review_comment:2", "review_comment:4"],
     ])
   })
 
@@ -146,7 +163,6 @@ describe("timeline", () => {
     ])
     // An approval sent with a reply still shows, since its state is news
     expect(shape(units)).toEqual([
-      ["reviewed:10"],
       ["reviewed:30"],
       ["review_comment:1", "review_comment:2", "review_comment:3"],
     ])
