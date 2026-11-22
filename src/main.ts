@@ -21,7 +21,7 @@ async function main() {
     throw new Error(`No page build in ${PAGE_DIR}: run npm run build first`)
   }
   const config = loadConfig()
-  const { tokens, summary } = await resolveTokens()
+  const { tokens, summary } = await resolveTokens(config.mode)
   const dbPath = join(config.stateDir, "sema.db")
   const store = new Store(dbPath)
   const github = createGitHubClient(tokens)

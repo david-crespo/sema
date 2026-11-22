@@ -18,6 +18,7 @@ import {
   type Call,
   type ThreadNotification,
   type TimelineEvent,
+  type WriteMode,
 } from "./types.ts"
 
 const execFileAsync = promisify(execFile)
@@ -205,9 +206,12 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
 /** Read SEMA_NOTIFICATIONS_TOKEN and every SEMA_READ_TOKEN_{OWNER}, where
  *  OWNER is the login in uppercase with each hyphen replaced by an underscore,
  *  or without SEMA_NOTIFICATIONS_TOKEN use SEMA_GITHUB_TOKEN or `gh auth token`
- *  for every request. `summary` describes the setup for the startup log. */
+ *  for every request. Live mode requires SEMA_NOTIFICATIONS_TOKEN and checks
+ *  its scopes. `summary` describes the setup for the startup log. */
 export async function resolveTokens(
+  mode: WriteMode,
   env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<{ tokens: Tokens; summary: string }> {
   const notifications = env.SEMA_NOTIFICATIONS_TOKEN?.trim()
   if (notifications) {
@@ -218,11 +222,15 @@ export async function resolveTokens(
         return owner && token ? [[owner.toLowerCase().replaceAll("_", "-"), token]] : []
       }),
     )
+    const tokens = { notifications, read }
+    if (mode === "live") await checkScopes(tokens, fetchImpl)
     const owners = [...read.keys()].join(", ") || "no owners"
-    return {
-      tokens: { notifications, read },
-      summary: `SEMA_NOTIFICATIONS_TOKEN, read tokens for ${owners}`,
-    }
+    return { tokens, summary: `SEMA_NOTIFICATIONS_TOKEN, read tokens for ${owners}` }
+  }
+  if (mode === "live") {
+    throw new Error(
+      "Refusing to start: live mode requires SEMA_NOTIFICATIONS_TOKEN, since the fallback token may be able to write to repositories",
+    )
   }
   let token = env.SEMA_GITHUB_TOKEN?.trim() || ""
   let source = "SEMA_GITHUB_TOKEN"
@@ -246,6 +254,26 @@ export async function resolveTokens(
   }
 }
 
+/** Throw unless the notifications token is a classic token whose only scope
+ *  is `notifications`, from the x-oauth-scopes header on one GET */
+async function checkScopes(tokens: Tokens, fetchImpl: typeof fetch) {
+  const res = await gitHubFetch(tokens, fetchImpl)(`${API}/user`, {
+    headers: { accept: "application/vnd.github+json" },
+  })
+  if (!res.ok) {
+    throw new Error(`GitHub ${res.status} checking token scopes: ${await res.text()}`)
+  }
+  const scopes = (res.headers.get("x-oauth-scopes") ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(", ")
+  if (scopes === "notifications") return
+  throw new Error(
+    `Refusing live mode: SEMA_NOTIFICATIONS_TOKEN has ${scopes ? `scopes ${scopes}` : "no classic scopes, as with a fine-grained token"}. It must be a classic token whose only scope is notifications, so that it cannot write to repositories.`,
+  )
+}
+
 /** Token for a request: the owner's read token for a GET under
  *  /repos/{owner}/ when there is one, otherwise the notifications token */
 function tokenFor(tokens: Tokens, method: string, url: string): string {
@@ -254,15 +282,9 @@ function tokenFor(tokens: Tokens, method: string, url: string): string {
   return read ?? tokens.notifications
 }
 
-/** Create a GitHub REST API client using the supplied tokens */
-export function createGitHubClient(
-  tokens: Tokens,
-  fetchImpl: typeof fetch = fetch,
-): GitHubClient {
-  const ghFetch = async (
-    url: string,
-    init: RequestInit & { body?: string } = {},
-  ): Promise<Response> => {
+/** Fetch with the token for each request, after checkRequest and checkToken */
+function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
+  return async (url: string, init: RequestInit & { body?: string } = {}) => {
     const method = init.method ?? "GET"
     checkRequest(method, url, init.body)
     const token = tokenFor(tokens, method, url)
@@ -284,6 +306,14 @@ export function createGitHubClient(
       })
     })
   }
+}
+
+/** Create a GitHub REST API client using the supplied tokens */
+export function createGitHubClient(
+  tokens: Tokens,
+  fetchImpl: typeof fetch = fetch,
+): GitHubClient {
+  const ghFetch = gitHubFetch(tokens, fetchImpl)
 
   async function getAll<T>(first: string, schema: z.ZodType<T>): Promise<T[]> {
     const items: T[] = []

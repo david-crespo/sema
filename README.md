@@ -46,6 +46,8 @@ A rate-limited call is retried when GitHub's `Retry-After` says to. Any other fa
 - `SEMA_READ_TOKEN_<OWNER>`: a fine-grained, read-only token for one owner's repositories, including private ones, with Issues, Pull requests, and Metadata set to read. `<OWNER>` is the owner's login in uppercase with every character that isn't a letter or digit replaced by an underscore, so `david-crespo` is `SEMA_READ_TOKEN_DAVID_CRESPO`. Set one for each owner with private repositories. GETs under `/repos/<owner>/` use it; nothing else does.
 - `SEMA_GITHUB_TOKEN`: a fallback for development. When `SEMA_NOTIFICATIONS_TOKEN` is unset, `sema` uses this token, or `gh auth token` when it is also unset, for every request and ignores read tokens.
 
+In `live` mode, `sema` refuses to start without `SEMA_NOTIFICATIONS_TOKEN`, with no fallback. At startup it makes one GET with that token and refuses to start unless GitHub's `x-oauth-scopes` response header is exactly `notifications`. Any other scope could let the token write to repositories, and a missing or empty header means a fine-grained token or a classic one with no scopes. In `simulate` mode the fallback is allowed, with a warning in the startup log.
+
 Tokens are never logged. The startup log shows which setup is in use and the owners that have read tokens.
 
 ## Layout

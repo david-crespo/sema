@@ -22,6 +22,38 @@ const TOKENS: Tokens = {
   ]),
 }
 const SECRETS = [NOTIFICATIONS, OXIDE, DAVID]
+const FALLBACK = "fallback-secret"
+const ENV = {
+  SEMA_NOTIFICATIONS_TOKEN: ` ${NOTIFICATIONS} `,
+  SEMA_READ_TOKEN_OXIDECOMPUTER: OXIDE,
+  SEMA_READ_TOKEN_DAVID_CRESPO: ` ${DAVID}\n`,
+  SEMA_READ_TOKEN_EMPTY: " ",
+  SEMA_GITHUB_TOKEN: FALLBACK,
+}
+const FALLBACK_ENV = {
+  SEMA_GITHUB_TOKEN: ` ${FALLBACK} `,
+  SEMA_READ_TOKEN_OXIDECOMPUTER: OXIDE,
+}
+
+/** The promise's error message, or "started" when it resolves */
+const refusal = (p: Promise<unknown>) => p.then(() => "started", String)
+
+const noFetch: typeof fetch = async () => {
+  throw new Error("unexpected request")
+}
+
+/** Fetch that answers 200 with the given x-oauth-scopes header, or none for null */
+function scopesFetch(scopes: string | null) {
+  const sent: string[] = []
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const auth = new Headers(init?.headers).get("authorization")
+    sent.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname} ${auth}`)
+    const headers = new Headers()
+    if (scopes !== null) headers.set("x-oauth-scopes", scopes)
+    return new Response('{"login":"alice"}', { headers })
+  }
+  return { fetchImpl, sent }
+}
 
 /** Client whose fetch records the method, path, and token of every request */
 function tokenClient(tokens: Tokens, respond = (_url: string) => new Response("{}")) {
@@ -446,13 +478,7 @@ describe("tokens", () => {
   })
 
   test("resolveTokens reads every SEMA_READ_TOKEN_{OWNER} with the suffix rule", async () => {
-    const { tokens, summary } = await resolveTokens({
-      SEMA_NOTIFICATIONS_TOKEN: ` ${NOTIFICATIONS} `,
-      SEMA_READ_TOKEN_OXIDECOMPUTER: OXIDE,
-      SEMA_READ_TOKEN_DAVID_CRESPO: ` ${DAVID}\n`,
-      SEMA_READ_TOKEN_EMPTY: " ",
-      SEMA_GITHUB_TOKEN: "unused-fallback-secret",
-    })
+    const { tokens, summary } = await resolveTokens("simulate", ENV, noFetch)
     expect(tokens).toEqual(TOKENS)
     expect(summary).toBe(
       "SEMA_NOTIFICATIONS_TOKEN, read tokens for oxidecomputer, david-crespo",
@@ -460,15 +486,36 @@ describe("tokens", () => {
     for (const secret of SECRETS) expect(summary).not.toContain(secret)
   })
 
-  test("resolveTokens falls back to SEMA_GITHUB_TOKEN for every request", async () => {
-    const { tokens, summary } = await resolveTokens({
-      SEMA_GITHUB_TOKEN: " fallback-secret ",
-      SEMA_READ_TOKEN_OXIDECOMPUTER: OXIDE,
-    })
-    expect(tokens).toEqual({ notifications: "fallback-secret", read: new Map() })
+  test("simulate mode falls back to SEMA_GITHUB_TOKEN for every request, with a warning", async () => {
+    const { tokens, summary } = await resolveTokens("simulate", FALLBACK_ENV, noFetch)
+    expect(tokens).toEqual({ notifications: FALLBACK, read: new Map() })
     expect(summary).toMatch(/^warning: .*SEMA_GITHUB_TOKEN for every request/)
-    for (const secret of [...SECRETS, "fallback-secret"]) {
-      expect(summary).not.toContain(secret)
+    for (const secret of [...SECRETS, FALLBACK]) expect(summary).not.toContain(secret)
+  })
+
+  test("live mode refuses to start without SEMA_NOTIFICATIONS_TOKEN", async () => {
+    const error = await refusal(resolveTokens("live", FALLBACK_ENV, noFetch))
+    expect(error).toMatch(/live mode requires SEMA_NOTIFICATIONS_TOKEN/)
+    for (const secret of [...SECRETS, FALLBACK]) expect(error).not.toContain(secret)
+  })
+
+  test("live mode refuses a notifications token with any scopes but exactly notifications", async () => {
+    for (const scopes of ["notifications, repo", "repo", "", null]) {
+      const { fetchImpl, sent } = scopesFetch(scopes)
+      const error = await refusal(resolveTokens("live", ENV, fetchImpl))
+      expect(error, String(scopes)).toMatch(/Refusing live mode/)
+      expect(error).toContain(scopes ? `scopes ${scopes}` : "no classic scopes")
+      expect(error).toMatch(/write to repositories/)
+      for (const secret of [...SECRETS, FALLBACK]) expect(error).not.toContain(secret)
+      expect(sent).toEqual([`GET /user Bearer ${NOTIFICATIONS}`])
     }
+  })
+
+  test("live mode starts with a notifications token whose only scope is notifications", async () => {
+    const { fetchImpl, sent } = scopesFetch("notifications")
+    const { tokens, summary } = await resolveTokens("live", ENV, fetchImpl)
+    expect(tokens).toEqual(TOKENS)
+    for (const secret of SECRETS) expect(summary).not.toContain(secret)
+    expect(sent).toEqual([`GET /user Bearer ${NOTIFICATIONS}`])
   })
 })
