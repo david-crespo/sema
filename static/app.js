@@ -42,6 +42,7 @@ const UNDO_BAR_MS = 5000
 const UNDO_MARGIN_MS = 300
 const SEEN_DWELL_MS = 1000
 const SEEN_BATCH_MS = 1500
+const SEEN_RETRY_MS = 10_000
 
 let view = null
 let loadError = ""
@@ -55,6 +56,8 @@ let loggedOpenThreadId = null
 let threadLoadSeq = 0
 let writes = Promise.resolve()
 let seenTracker = null
+const seenPending = new Map() // thread ID -> item keys the server hasn't acknowledged
+let seenFlushTimer = null
 let shownThread = null // { id, updatedAt } of the thread content on screen
 
 let swipe = null
@@ -485,19 +488,39 @@ function recordOpen(threadId, what, item = null) {
   postBeacon("/opened", body, what === "github")
 }
 
+function queueSeen(threadId, key) {
+  if (!seenPending.has(threadId)) seenPending.set(threadId, new Set())
+  seenPending.get(threadId).add(key)
+  seenFlushTimer ??= setTimeout(() => flushSeen(false), SEEN_BATCH_MS)
+}
+
+/** Send pending seen keys, keeping each until the server acknowledges it. A
+ *  4xx can never succeed, so only a server error or no response is retried. */
 function flushSeen(keepalive = false) {
-  if (!seenTracker || seenTracker.pending.size === 0) return
-  clearTimeout(seenTracker.flushTimer)
-  seenTracker.flushTimer = null
-  const items = [...seenTracker.pending]
-  seenTracker.pending.clear()
-  postBeacon("/seen", { thread: seenTracker.threadId, items }, keepalive)
+  clearTimeout(seenFlushTimer)
+  seenFlushTimer = null
+  for (const [thread, keys] of seenPending) {
+    const items = [...keys]
+    void fetch(apiUrl("/seen"), {
+      method: "POST",
+      keepalive,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ thread, items }),
+    })
+      .then((r) => {
+        if (r.status >= 500) throw new Error(`HTTP ${r.status}`)
+        for (const key of items) keys.delete(key)
+        if (!keys.size) seenPending.delete(thread)
+      })
+      .catch(() => {
+        seenFlushTimer ??= setTimeout(() => flushSeen(false), SEEN_RETRY_MS)
+      })
+  }
 }
 
 function stopSeenObserver({ flush = true } = {}) {
   if (!seenTracker) return
   if (flush) flushSeen(true)
-  clearTimeout(seenTracker.flushTimer)
   for (const timer of seenTracker.dwellTimers.values()) clearTimeout(timer)
   seenTracker.observer.disconnect()
   seenTracker = null
@@ -518,10 +541,7 @@ function scheduleSeenDwell(tracker, key, el) {
     tracker.marked.add(key)
     tracker.intersecting.delete(key)
     tracker.observer.unobserve(el)
-    tracker.pending.add(key)
-    if (!tracker.flushTimer) {
-      tracker.flushTimer = setTimeout(() => flushSeen(false), SEEN_BATCH_MS)
-    }
+    queueSeen(tracker.threadId, key)
   }, SEEN_DWELL_MS)
   tracker.dwellTimers.set(key, timer)
 }
@@ -539,8 +559,6 @@ function startSeenObserver(threadId) {
     intersecting: new Set(),
     dwellTimers: new Map(),
     marked: new Set(),
-    pending: new Set(),
-    flushTimer: null,
     observer: null,
   }
   const rootMargin = window.innerWidth < 700 ? "0px 0px -66px 0px" : "0px"
