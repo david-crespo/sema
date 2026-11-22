@@ -78,6 +78,54 @@ test.describe("the list", () => {
     await expect(page.getByText(/simulate/i)).toBeVisible()
   })
 
+  test("the list and its counts are there as soon as the page loads, with no wait for sema", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "dep", title: "Bump lodash to 4.18" })
+    putThread(github, { id: "a", title: "Crash on save" })
+    putThread(github, { id: "b", title: "Add caching" })
+    const sema = await start({
+      filters: { rules: [{ id: "deps", name: "Dependency bumps", title: ["bump"] }] },
+    })
+    // Note whether the page ever says it is loading
+    await page.addInitScript(() => {
+      new MutationObserver(() => {
+        if (document.body?.textContent?.includes("Loading inbox")) {
+          Object.assign(window, { saidLoading: true })
+        }
+      }).observe(document, { childList: true, subtree: true, characterData: true })
+    })
+    const updates = await pauseLiveUpdates(page)
+    updates.pause()
+    await page.goto(sema.url)
+
+    await expect(tabCount(page, "Inbox")).toHaveText("2")
+    await expect(tabCount(page, "Filtered")).toHaveText("1")
+    await expect(row(page, "Crash on save")).toBeVisible()
+    await expect(row(page, "Add caching")).toBeVisible()
+    expect(await page.evaluate(() => "saidLoading" in window)).toBe(false)
+    updates.resume()
+  })
+
+  test("a thread that arrives after a reload appears, and the count goes up", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save" })
+    const sema = await start()
+    await page.goto(sema.url)
+    await page.reload()
+    await expect(tabCount(page, "Inbox")).toHaveText("1")
+
+    putThread(github, { id: "b", title: "Add caching" })
+    await sema.sync()
+    await expect(row(page, "Add caching")).toBeVisible()
+    await expect(tabCount(page, "Inbox")).toHaveText("2")
+  })
+
   test("an empty inbox and an empty Filtered tab say so", async ({ page, start }) => {
     const sema = await start()
     await page.goto(sema.url)

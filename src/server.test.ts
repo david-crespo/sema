@@ -9,17 +9,28 @@ import type { GitHubClient, Listing, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { createApp, normalizeHost } from "./server.ts"
 import { Store } from "./store.ts"
-import type { ThreadNotification, TimelineEvent } from "./types.ts"
+import type { InboxView, ThreadNotification, TimelineEvent } from "./types.ts"
 
 // A stand-in for the built page
 const STATIC_DIR = mkdtempSync(join(tmpdir(), "sema-page-"))
-writeFileSync(join(STATIC_DIR, "index.html"), '<main id="inbox-app"></main>')
+writeFileSync(
+  join(STATIC_DIR, "index.html"),
+  '<!doctype html><html><head></head><body><main id="inbox-app"></main></body></html>',
+)
 for (const css of ["style.css", "github-markdown.min.css"]) {
   writeFileSync(join(STATIC_DIR, css), "body {}")
 }
 const T0 = "2026-11-20T10:00:00.000Z"
 
-function makeClient(): GitHubClient {
+/** The inbox view in a page, as the page reads it */
+function pageView(html: string) {
+  const block = /<script type="application\/json" id="inbox-view">(.*?)<\/script>/s.exec(
+    html,
+  )
+  return { raw: block?.[1] ?? "", view: JSON.parse(block?.[1] ?? "null") as InboxView }
+}
+
+function makeClient(title = "Fix server"): GitHubClient {
   const notif: ThreadNotification = {
     id: "t1",
     reason: "mention",
@@ -27,7 +38,7 @@ function makeClient(): GitHubClient {
     updatedAt: T0,
     repo: "acme/core",
     subject: {
-      title: "Fix server",
+      title,
       kind: "PullRequest",
       url: "https://api.github.com/repos/acme/core/pulls/5",
       latestCommentUrl: null,
@@ -119,11 +130,11 @@ describe("HTTP server", () => {
   let server: ServerType | null = null
   let inbox: Inbox | null = null
 
-  async function start(allowedHosts: string[] = []) {
+  async function start(allowedHosts: string[] = [], title?: string) {
     const store = new Store(":memory:")
     inbox = new Inbox({
       store,
-      github: makeClient(),
+      github: makeClient(title),
       mode: "simulate",
       undoMs: 50,
       simulatedMs: 0,
@@ -282,6 +293,32 @@ describe("HTTP server", () => {
         (await (await fetch(`${base}/api/inbox`)).json()) as { rows: { id: string }[] }
       ).rows.map((r) => r.id),
     ).toEqual(["t1"])
+  })
+
+  test("serves the page with the current inbox view in it, escaped and uncached", async () => {
+    const title = "</script><!-- <script>alert(1)</script> & \u2028\u2029 -->"
+    const { port } = await start([], title)
+    const base = `http://127.0.0.1:${port}`
+
+    // The page counts as asking for the inbox: it starts a sync and doesn't wait for it
+    const first = await fetch(`${base}/`)
+    expect(first.status).toBe(200)
+    expect(first.headers.get("cache-control")).toBe("no-store")
+    expect(first.headers.get("content-type")).toContain("text/html")
+    expect(first.headers.get("content-security-policy")).toContain("script-src 'self'")
+    const html = await first.text()
+    expect(html).toContain('<main id="inbox-app"></main>')
+    expect(pageView(html).view).toMatchObject({ syncing: true, rows: [] })
+    await inbox!.idle()
+
+    const { raw, view } = pageView(await (await fetch(`${base}/`)).text())
+    expect(view.rows.map((r) => r.title)).toEqual([title])
+    expect(raw).not.toMatch(/[<>&\u2028\u2029]/)
+    expect(view).toEqual(await (await fetch(`${base}/api/inbox`)).json())
+
+    const head = await fetch(`${base}/`, { method: "HEAD" })
+    expect(head.status).toBe(200)
+    expect(await head.text()).toBe("")
   })
 
   test("refuses bad input with 400 and a message, and sets cache headers", async () => {

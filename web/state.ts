@@ -141,6 +141,15 @@ function apply(next: InboxView) {
   if (kept.length < gone.value.size) gone.value = new Map(kept)
 }
 
+/** Show the inbox view the server put in the page, if it is there and parses */
+export function applyPageView() {
+  const text = document.getElementById("inbox-view")?.textContent
+  if (!text) return
+  try {
+    apply(checked((s) => s.InboxView, JSON.parse(text)))
+  } catch {}
+}
+
 export async function load(since: number | null = null) {
   const query = since === null ? {} : { since: String(since) }
   const res = await api.inbox.$get({ query }, { init: { cache: "no-store" } })
@@ -158,7 +167,8 @@ export async function watch() {
   let failures = 0
   for (;;) {
     try {
-      await load(view.value ? view.value.version : null)
+      // After a failure, the view comes back at once instead of at the next change
+      await load(view.value && !failures ? view.value.version : null)
       failures = 0
     } catch (e) {
       // A single failure is retried quietly: it is usually a network blip

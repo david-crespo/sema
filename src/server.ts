@@ -1,13 +1,16 @@
 // HTTP layer for sema: checks the Host header against an allowlist and
 // Sec-Fetch-Site on POSTs, validates each route's input, calls Inbox, and
-// serves the page with a Content-Security-Policy. The chained app's type is
-// the page's typed API client.
+// serves the page, with the current inbox view in it, under a
+// Content-Security-Policy. The chained app's type is the page's typed API
+// client.
 
 import { serveStatic } from "@hono/node-server/serve-static"
 import { zValidator } from "@hono/zod-validator"
 import { Hono, type ValidationTargets } from "hono"
 import { bodyLimit } from "hono/body-limit"
 import { HTTPException } from "hono/http-exception"
+import { readFile } from "node:fs/promises"
+import { join } from "node:path"
 import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
 import { OPEN_WHATS, USER_ACTS } from "./types.ts"
@@ -51,6 +54,14 @@ const valid = <T extends keyof ValidationTargets, S extends z.ZodType>(
     if (!result.success)
       return c.text(result.error.issues[0]?.message ?? "Bad request", 400)
   })
+
+/** JSON for a `<script type="application/json">` block, with each character
+ *  that could end the block or start markup written as a `\uXXXX` escape */
+const scriptJson = (value: unknown) =>
+  JSON.stringify(value).replace(
+    /[<>&\u2028\u2029]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  )
 
 const nonEmpty = (message: string) => z.string({ error: message }).trim().min(1, message)
 
@@ -178,14 +189,19 @@ export function createApp(options: ServerOptions) {
           : c.text("Thread not found", 404)
       },
     )
+    .on("GET", ["/", "/index.html"], async (c) => {
+      // Read on each request, so the page from the latest build is served
+      const page = await readFile(join(options.staticDir, "index.html"), "utf8")
+      const view = `<script type="application/json" id="inbox-view">${scriptJson(await inbox.view())}</script>`
+      c.header("content-security-policy", PAGE_CSP)
+      c.header("referrer-policy", "no-referrer")
+      return c.html(page.replace("</body>", `${view}</body>`))
+    })
     .use(
       serveStatic({
         root: options.staticDir,
-        onFound: (path, c) => {
+        onFound: (_, c) => {
           c.header("cache-control", "no-cache")
-          if (!path.endsWith(".html")) return
-          c.header("content-security-policy", PAGE_CSP)
-          c.header("referrer-policy", "no-referrer")
         },
       }),
     )

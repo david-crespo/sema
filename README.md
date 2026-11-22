@@ -30,7 +30,7 @@ By default, `sema` binds to `127.0.0.1:7440`, stores state in `~/.local/state/se
 
 ### Syncing
 
-`sema` syncs with GitHub in the background, so a page loads the stored inbox at once, even when it is a few minutes old. It syncs at startup, then every minute while a page is open and every `idleSyncSeconds` while none is. A page counts as open for 90 seconds after its last request for the inbox. When a page requests the inbox more than a poll interval (a minute, or GitHub's `X-Poll-Interval` if longer) after the last sync, `sema` syncs right away. The page shows the result when the sync finishes.
+`sema` syncs with GitHub in the background, so the page comes with the stored inbox in it and shows the list at once, even when it is a few minutes old. It syncs at startup, then every minute while a page is open and every `idleSyncSeconds` while none is. A page counts as open for 90 seconds after its last request for the inbox, including the request for the page itself. When a page requests the inbox more than a poll interval (a minute, or GitHub's `X-Poll-Interval` if longer) after the last sync, `sema` syncs right away. The page shows the result when the sync finishes.
 
 Scheduled syncs are never closer together than GitHub's `X-Poll-Interval`, even when `idleSyncSeconds` is shorter. A failed sync is shown at the top of the inbox. The next one runs at the usual interval, or at the time in GitHub's `Retry-After` or rate limit reset header if that is later. The Refresh button syncs at once. With `idleSyncSeconds` set to `0`, `sema` syncs only while a page is open.
 
