@@ -1,0 +1,694 @@
+// Scenarios at desktop size: threads of different kinds get activity on the
+// fake GitHub, the user reads and acts on them, and the page responds.
+
+import {
+  addEvents,
+  comment,
+  event,
+  expect,
+  holdLiveUpdates,
+  journal,
+  openThread,
+  putThread,
+  row,
+  tabCount,
+  test,
+  toast,
+} from "./fixtures.ts"
+import type { Page } from "@playwright/test"
+
+const timeline = (page: Page) => page.locator(".timeline")
+
+/** A timeline item (a one-line event or a comment card) containing `text` */
+const item = (page: Page, text: string | RegExp) =>
+  timeline(page).locator(".event-line, .event-card").filter({ hasText: text })
+
+/** A promise for the page hearing that thread `id` left the inbox */
+const heardGone = (page: Page, id: string) =>
+  page.waitForResponse(
+    async (r) =>
+      new URL(r.url()).pathname === "/api/inbox" &&
+      !(await r.json()).rows.some((t: { id: string }) => t.id === id),
+  )
+
+test.describe("the list", () => {
+  test("shows each thread's repo, number, and state, with counts on the tabs", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save", kind: "Issue", number: 12 })
+    putThread(github, { id: "b", title: "Old bug", kind: "Issue", state: "closed" })
+    putThread(github, { id: "c", title: "Add caching", state: "merged" })
+    putThread(github, {
+      id: "d",
+      title: "Try a new parser",
+      repo: "acme/parser",
+      state: "draft",
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+
+    await expect(tabCount(page, "Inbox")).toHaveText("4")
+    await expect(tabCount(page, "Filtered")).toHaveText("0")
+    await expect(row(page, "Crash on save")).toContainText("widgets")
+    await expect(row(page, "Crash on save")).toContainText("#12")
+    await expect(row(page, "Old bug")).toContainText(/closed/i)
+    await expect(row(page, "Add caching")).toContainText(/merged/i)
+    await expect(row(page, "Try a new parser")).toContainText("parser")
+    await expect(row(page, "Try a new parser")).toContainText(/draft/i)
+    // sema runs in simulate mode, and says so
+    await expect(page.getByText(/simulate/i)).toBeVisible()
+  })
+
+  test("an empty inbox and an empty Filtered tab say so", async ({ page, start }) => {
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(page.getByText(/inbox is clear/i)).toBeVisible()
+    await page.getByRole("link", { name: /filtered/i }).click()
+    await expect(page.getByText(/no filtered threads/i)).toBeVisible()
+  })
+
+  test("a thread matching a filter is under Filtered with the rule's name, and its back button returns there", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "dep", title: "Bump lodash to 4.18" })
+    putThread(github, { id: "work", title: "Add caching" })
+    const sema = await start({
+      filters: { rules: [{ id: "deps", name: "Dependency bumps", title: ["bump"] }] },
+    })
+    await page.goto(sema.url)
+
+    await expect(tabCount(page, "Inbox")).toHaveText("1")
+    await expect(tabCount(page, "Filtered")).toHaveText("1")
+    await expect(row(page, "Add caching")).toBeVisible()
+    await expect(row(page, /bump lodash/i)).toHaveCount(0)
+
+    await page.getByRole("link", { name: /filtered/i }).click()
+    await expect(row(page, /bump lodash/i)).toContainText("Dependency bumps")
+    await expect(row(page, "Add caching")).toHaveCount(0)
+
+    await openThread(page, "Bump lodash to 4.18")
+    await expect(page.getByText("Dependency bumps")).toBeVisible()
+    await page.getByRole("button", { name: /filtered/i }).click()
+    await expect(row(page, /bump lodash/i)).toBeVisible()
+
+    // A direct link to a filtered thread also goes back to Filtered
+    await page.goto(`${sema.url}#thread/dep`)
+    await page.reload()
+    await page.getByRole("button", { name: /filtered/i }).click()
+    await expect(row(page, /bump lodash/i)).toBeVisible()
+  })
+})
+
+test.describe("moving around", () => {
+  test("a thread opens from a direct link, from the list, and goes back with either back button", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "a",
+      title: "Crash on save",
+      kind: "Issue",
+      events: [comment("bob", "Stack trace attached", 20)],
+    })
+    putThread(github, { id: "b", title: "Add caching" })
+    const sema = await start()
+
+    await page.goto(`${sema.url}#thread/a`)
+    await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
+    await expect(page.getByText("Stack trace attached")).toBeVisible()
+    await page.getByRole("button", { name: /inbox/i }).click()
+    await expect(row(page, "Add caching")).toBeVisible()
+
+    await openThread(page, "Crash on save")
+    await expect(page).toHaveURL(/#thread\/a$/)
+    await page.getByRole("button", { name: /inbox/i }).click()
+    await expect(row(page, "Crash on save")).toBeVisible()
+    await expect(page).not.toHaveURL(/#thread/)
+
+    await openThread(page, "Crash on save")
+    await page.goBack()
+    await expect(row(page, "Crash on save")).toBeVisible()
+    await page.goForward()
+    await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
+  })
+
+  test("a link to a thread sema doesn't have says it can't be loaded", async ({
+    page,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/status of 404/)
+    const sema = await start()
+    await page.goto(`${sema.url}#thread/nope`)
+    await expect(page.getByText(/couldn't load thread/i)).toBeVisible()
+    await expect(page.getByRole("button", { name: /retry/i })).toBeVisible()
+  })
+})
+
+test.describe("reading a thread", () => {
+  test("a PR review with inline comments, pushes, and a merge shows each as new activity", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "pr",
+      title: "Speed up the parser",
+      state: "merged",
+      reason: "review_requested",
+      body: "Parses in one pass.",
+      events: [
+        event("review_requested", "alice", 60, { requested: "me" }),
+        event("committed", "alice", 50, {
+          sha: "abc1234",
+          body: "Handle empty files\n\nAlso tests",
+        }),
+        event("head_ref_force_pushed", "alice", 40),
+        event("reviewed", "bob", 30, {
+          state: "CHANGES_REQUESTED",
+          body: "A few things to fix",
+          bodyHtml: "<p>A few things to fix</p>",
+        }),
+        event("review_comment", "bob", 29, {
+          path: "src/parse.ts",
+          line: 42,
+          diffHunk: "@@ -40,3 +40,3 @@\n context\n-let i = 1\n+let i = 0",
+          body: "Off by one here",
+          bodyHtml: "<p>Off by one here</p>",
+        }),
+        event("reviewed", "carol", 10, { state: "APPROVED" }),
+        event("merged", "carol", 5),
+      ],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Speed up the parser")
+
+    await expect(page.getByText(/new activity/i)).toBeVisible()
+    await expect(item(page, /requested review from you/i)).toContainText("alice")
+    await expect(item(page, /handle empty files/i)).toContainText("alice")
+    await expect(item(page, /force-pushed/i)).toContainText("alice")
+    await expect(item(page, /requested changes/i)).toContainText("A few things to fix")
+    await expect(item(page, "Off by one here")).toContainText("src/parse.ts:42")
+    await expect(item(page, "Off by one here")).toContainText("let i = 0")
+    await expect(item(page, /approved/i)).toContainText("carol")
+    await expect(item(page, /merged/i)).toContainText("carol")
+  })
+
+  test("an issue closed and reopened shows the comments and both changes", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "iss",
+      title: "Crash on save",
+      kind: "Issue",
+      reason: "author",
+      events: [
+        comment("bob", "Fixed in main", 30),
+        event("closed", "bob", 29),
+        comment("carol", "Still happens on 2.1", 10),
+        event("reopened", "carol", 9),
+      ],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Crash on save")
+
+    await expect(item(page, "Fixed in main")).toContainText("bob")
+    await expect(item(page, /closed/i)).toContainText("bob")
+    await expect(item(page, "Still happens on 2.1")).toContainText("carol")
+    await expect(item(page, /reopened/i)).toContainText("carol")
+    // Comments can be folded with the caret and opened again
+    const toggle = page.getByRole("button", { name: /carol/ })
+    await toggle.click()
+    await expect(page.getByText("Still happens on 2.1")).toBeHidden()
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
+    await toggle.click()
+    await expect(page.getByText("Still happens on 2.1")).toBeVisible()
+  })
+
+  test("a long opening post is cut off until Show more; a short one, or one with no activity, is shown whole", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const long = Array.from({ length: 12 }, (_, i) => `Paragraph ${i + 1} of the plan.`)
+    putThread(github, {
+      id: "long",
+      title: "Plan for 2.0",
+      body: long.join("\n\n"),
+      events: [comment("bob", "Sounds good", 5)],
+    })
+    putThread(github, {
+      id: "short",
+      title: "Typo in docs",
+      body: "One line.",
+      events: [comment("bob", "Thanks", 5)],
+    })
+    putThread(github, { id: "solo", title: "Roadmap", body: long.join("\n\n") })
+    const sema = await start()
+    await page.goto(sema.url)
+
+    await openThread(page, "Plan for 2.0")
+    const post = page.locator(".body-preview")
+    const before = (await post.boundingBox())!.height
+    await page.getByRole("button", { name: /show more/i }).click()
+    await expect(page.getByRole("button", { name: /show less/i })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    )
+    expect((await post.boundingBox())!.height).toBeGreaterThan(before)
+    await page.getByRole("button", { name: /show less/i }).click()
+    await expect(page.getByRole("button", { name: /show more/i })).toBeVisible()
+
+    await page.goBack()
+    await openThread(page, "Typo in docs")
+    await expect(page.getByText("One line.")).toBeVisible()
+    await expect(page.getByRole("button", { name: /show more/i })).toHaveCount(0)
+
+    await page.goBack()
+    await openThread(page, "Roadmap")
+    await expect(page.getByText("Paragraph 12 of the plan.")).toBeInViewport()
+    await expect(page.getByRole("button", { name: /show more/i })).toHaveCount(0)
+  })
+
+  test("a release with no timeline shows its latest comment", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "rel",
+      title: "v2.0.0",
+      kind: "Release",
+      comment: { who: "dave", body: "Release notes look good" },
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "v2.0.0")
+    await expect(page.getByText(/latest comment/i)).toBeVisible()
+    await expect(page.getByText("Release notes look good")).toBeVisible()
+  })
+
+  test("a burst of bot comments is folded when a filter hides bots, and a thread with only bot activity is filtered", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const bots = (n: number) =>
+      Array.from({ length: n }, (_, i) =>
+        comment("buildkite", `Build ${i + 1} passed`, 20 - i),
+      )
+    putThread(github, {
+      id: "mixed",
+      title: "Add caching",
+      events: [comment("bob", "Can we cache the parse tree too?", 25), ...bots(6)],
+    })
+    putThread(github, { id: "noise", title: "Nightly build", events: bots(3) })
+    const sema = await start({
+      filters: { rules: [{ id: "bots", name: "CI bots", itemActors: ["buildkite"] }] },
+    })
+    await page.goto(sema.url)
+
+    await expect(tabCount(page, "Filtered")).toHaveText("1")
+    await expect(row(page, "Nightly build")).toHaveCount(0)
+    await openThread(page, "Add caching")
+    await expect(page.getByText("Can we cache the parse tree too?")).toBeVisible()
+    await expect(item(page, "buildkite")).toHaveCount(6)
+    for (const bot of await item(page, "buildkite").all()) {
+      await expect(bot).toContainText(/\bbot\b/)
+    }
+    await expect(page.getByText("Build 1 passed")).toBeHidden()
+    await expect(page.getByText("Build 6 passed")).toBeHidden()
+  })
+})
+
+test.describe("seen and new activity", () => {
+  test("items read on a first visit are folded when new activity arrives, and the new comment is open", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "s",
+      title: "Flaky test in CI",
+      kind: "Issue",
+      events: [comment("bob", "I can reproduce this on main", 20)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Flaky test in CI")
+    await expect.poll(() => sema.store.seenKeys("s").size).toBe(1)
+    await page.getByRole("button", { name: /inbox/i }).click()
+
+    addEvents(github, "s", [comment("carol", "Fixed by pinning the runner", 1)])
+    await sema.sync()
+    await openThread(page, "Flaky test in CI")
+
+    await expect(page.getByText(/new activity/i)).toBeVisible()
+    await expect(page.getByText("Fixed by pinning the runner")).toBeVisible()
+    await expect(page.getByText("I can reproduce this on main")).toBeHidden()
+    const seen = page.getByRole("button", { name: /bob/ })
+    await expect(seen).toHaveAttribute("aria-expanded", "false")
+    await seen.click()
+    await expect(page.getByText("I can reproduce this on main")).toBeVisible()
+  })
+
+  test("seen items are sent again after the server fails to record them", async ({
+    page,
+    github,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/status of 500/)
+    putThread(github, {
+      id: "s",
+      title: "Flaky test in CI",
+      events: [comment("bob", "I can reproduce this on main", 20)],
+    })
+    const sema = await start()
+    let failures = 0
+    await page.route("**/api/seen", (route) =>
+      failures++ ? route.continue() : route.fulfill({ status: 500, body: "disk full" }),
+    )
+    await page.clock.install()
+    await page.goto(sema.url)
+    await openThread(page, "Flaky test in CI")
+
+    await expect.poll(() => failures).toBe(1)
+    expect(sema.store.seenKeys("s").size).toBe(0)
+    await page.clock.fastForward("00:30")
+    await expect.poll(() => sema.store.seenKeys("s").size).toBe(1)
+  })
+
+  test("after Done, new activity brings the thread back showing only what's new", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "x",
+      title: "Crash on save",
+      kind: "Issue",
+      events: [comment("bob", "Stack trace attached", 30)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Crash on save")
+    const gone = heardGone(page, "x")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    await gone
+
+    addEvents(github, "x", [comment("carol", "Still happens on 2.1", 1)])
+    await sema.sync()
+    await openThread(page, "Crash on save")
+    await expect(page.getByText("Still happens on 2.1")).toBeVisible()
+    await expect(page.getByText("Stack trace attached")).toHaveCount(0)
+  })
+})
+
+test.describe("acting on threads", () => {
+  test("Done and Unsubscribe on several threads in a row each clear and record their own thread, and Undo restores only the last", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save", kind: "Issue" })
+    putThread(github, { id: "b", title: "Add caching" })
+    putThread(github, { id: "c", title: "Release checklist", kind: "Issue" })
+    putThread(github, { id: "d", title: "Unrelated thread" })
+    const sema = await start()
+    await page.goto(sema.url)
+
+    await openThread(page, "Crash on save")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    await expect(row(page, "Add caching")).toBeVisible()
+    await expect(toast(page)).toContainText(/done/i)
+    await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
+
+    await openThread(page, "Add caching")
+    await page.getByRole("button", { name: "Unsubscribe", exact: true }).click()
+    await expect(row(page, "Add caching")).toHaveCount(0)
+    await expect(toast(page)).toContainText(/unsubscribed/i)
+
+    await openThread(page, "Release checklist")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(row(page, "Release checklist")).toHaveCount(0)
+    await expect(tabCount(page, "Inbox")).toHaveText("1")
+
+    expect(journal(sema, "a")).toEqual([["done", "user"]])
+    expect(journal(sema, "b")).toEqual([
+      ["unsubscribe", "user"],
+      ["done", "user"],
+    ])
+    expect(journal(sema, "c")).toEqual([["done", "user"]])
+    expect(journal(sema, "d")).toEqual([])
+
+    await toast(page).getByRole("button", { name: /undo/i }).click()
+    await expect(toast(page)).toContainText(/undone/i)
+    await expect(row(page, "Release checklist")).toBeVisible()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    await expect(row(page, "Add caching")).toHaveCount(0)
+    expect(journal(sema, "c")).toEqual([
+      ["done", "user"],
+      ["undo", "user"],
+    ])
+  })
+
+  test("Undo is offered until just before the server's send deadline, and no later", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save" })
+    const sema = await start({ undoMs: 2000 })
+    await page.goto(sema.url)
+    await openThread(page, "Crash on save")
+
+    const acted = page.waitForResponse("**/api/act")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    const response = await acted
+    const sentAt = Date.now()
+    const { undoMs } = (await response.json()) as { undoMs: number }
+    await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
+    // Check every frame, so the time measured is when the button went away
+    await page.waitForFunction(
+      () =>
+        ![...document.querySelectorAll("button")].some(
+          (b) => /undo/i.test(b.textContent ?? "") && b.checkVisibility(),
+        ),
+      null,
+      { polling: "raf" },
+    )
+    const offeredMs = Date.now() - sentAt
+    expect(offeredMs).toBeLessThan(undoMs)
+    expect(offeredMs).toBeGreaterThan(undoMs - 1000)
+  })
+
+  test("Undo after the call already went out restores the thread in sema only", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save" })
+    const sema = await start({ undoMs: 1000 })
+    await page.clock.install()
+    await page.goto(sema.url)
+    await openThread(page, "Crash on save")
+
+    // The page's timers stall, as in a background tab, while sema sends
+    await page.clock.pauseAt(Date.now() + 1000)
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect.poll(() => sema.store.journalFor("a")[0]?.github).toBe("simulated")
+    await toast(page).getByRole("button", { name: /undo/i }).click()
+    await expect(toast(page)).toContainText(/restored in sema only/i)
+    await expect(row(page, "Crash on save")).toBeVisible()
+  })
+
+  test("acting on a thread that changed since it was shown doesn't go through, and shows the new activity", async ({
+    page,
+    github,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/status of 409/)
+    putThread(github, {
+      id: "s",
+      title: "Crash on save",
+      kind: "Issue",
+      events: [comment("bob", "Stack trace attached", 30)],
+    })
+    const sema = await start()
+    const hold = await holdLiveUpdates(page)
+    await page.goto(sema.url)
+    await openThread(page, "Crash on save")
+
+    hold()
+    addEvents(github, "s", [comment("carol", "It also loses the file name", 1)])
+    await sema.sync()
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+
+    await expect(toast(page)).toContainText(/new activity/i)
+    await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
+    await expect(page.getByText("It also loses the file name")).toBeVisible()
+    expect(journal(sema, "s")).toEqual([])
+
+    // Now that the user has seen it, Done goes through
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    expect(journal(sema, "s")).toEqual([["done", "user"]])
+  })
+
+  test("an unsubscribed thread stays out on quiet activity and comes back when I'm mentioned", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "u",
+      title: "Plugin API proposal",
+      events: [comment("bob", "Here is a proposal", 30)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Plugin API proposal")
+    const gone = heardGone(page, "u")
+    await page.getByRole("button", { name: "Unsubscribe", exact: true }).click()
+    await gone
+
+    addEvents(github, "u", [comment("dave", "Small typo fix", 3)], "subscribed")
+    await sema.sync()
+    expect(journal(sema, "u")).toContainEqual(["done", "rule"])
+    await expect(row(page, "Plugin API proposal")).toHaveCount(0)
+
+    addEvents(
+      github,
+      "u",
+      [comment("erin", "@me does this break your plugin?", 1)],
+      "mention",
+    )
+    await sema.sync()
+    await expect(row(page, "Plugin API proposal")).toBeVisible()
+  })
+})
+
+test.describe("sema's own rules and state", () => {
+  test("threads with only my own activity, or merged by me, never appear, until someone else replies", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "own",
+      title: "My refactor",
+      author: "me",
+      reason: "author",
+      events: [comment("me", "Note to self", 5)],
+    })
+    putThread(github, {
+      id: "merged",
+      title: "Fix the build",
+      state: "merged",
+      reason: "comment",
+      events: [comment("alice", "Ready", 20), event("merged", "me", 5)],
+    })
+    putThread(github, { id: "work", title: "Add caching" })
+    const sema = await start()
+    await page.goto(sema.url)
+
+    await expect(row(page, "Add caching")).toBeVisible()
+    await expect(tabCount(page, "Inbox")).toHaveText("1")
+    await expect(row(page, "My refactor")).toHaveCount(0)
+    await expect(row(page, "Fix the build")).toHaveCount(0)
+    expect(journal(sema, "own")).toEqual([["done", "own"]])
+    expect(journal(sema, "merged")).toEqual([["done", "merged"]])
+
+    addEvents(github, "own", [comment("bob", "Why this change?", 1)], "comment")
+    await sema.sync()
+    await expect(row(page, "My refactor")).toBeVisible()
+  })
+
+  test("new threads appear while the page is open, from a sync or the Refresh button", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save" })
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(tabCount(page, "Inbox")).toHaveText("1")
+
+    putThread(github, { id: "b", title: "Add caching", reason: "mention" })
+    await sema.sync()
+    await expect(row(page, "Add caching")).toBeVisible()
+    await expect(tabCount(page, "Inbox")).toHaveText("2")
+
+    putThread(github, { id: "c", title: "Release checklist", reason: "assign" })
+    await page.getByRole("button", { name: /refresh/i }).click()
+    await expect(row(page, "Release checklist")).toBeVisible()
+    await expect(tabCount(page, "Inbox")).toHaveText("3")
+  })
+
+  test("failed and unknown sends, and a failed sync, are listed at the top", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "f", title: "Crash on save" })
+    putThread(github, { id: "u", title: "Add caching" })
+    const sema = await start()
+    // Simulate mode never fails a send, so record the outcomes directly
+    for (const [id, github_, error] of [
+      ["f", "failed", "GitHub 422: nope"],
+      ["u", "unknown", "no response"],
+    ] as const) {
+      const n = github.state.inbox.find((t) => t.id === id)!
+      const options = { delayMs: 60_000, origin: "simulate" } as const
+      sema.store.act([{ id, updatedAt: n.updatedAt }], "done", options)
+      const [entry] = sema.store.journalFor(id)
+      sema.store.claim(entry!)
+      sema.store.finish(entry!, { github: github_, error })
+    }
+    await page.goto(sema.url)
+    await expect(page.getByText(/failed.*crash on save.*422/i)).toBeVisible()
+    await expect(page.getByText(/unknown.*add caching/i)).toBeVisible()
+
+    const listInbox = github.client.listInbox
+    github.client.listInbox = () =>
+      Promise.reject(new Error("GitHub 502 listing notifications"))
+    await page.getByRole("button", { name: /refresh/i }).click()
+    await expect(page.getByText(/GitHub 502/)).toBeVisible()
+    github.client.listInbox = listInbox
+    await page.getByRole("button", { name: /refresh/i }).click()
+    await expect(page.getByText(/GitHub 502/)).toBeHidden()
+  })
+
+  test("when sema can't be reached the page says so, and recovers when it's back", async ({
+    page,
+    github,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/status of 503/)
+    putThread(github, { id: "a", title: "Crash on save" })
+    const sema = await start()
+    let down = true
+    await page.route("**/api/inbox**", (route) =>
+      down ? route.fulfill({ status: 503, body: "restarting" }) : route.continue(),
+    )
+    await page.goto(sema.url)
+    await expect(page.getByText(/can't reach inbox/i)).toBeVisible()
+    down = false
+    await expect(row(page, "Crash on save")).toBeVisible()
+    await expect(page.getByText(/can't reach inbox/i)).toBeHidden()
+  })
+})

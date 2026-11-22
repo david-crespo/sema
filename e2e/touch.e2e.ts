@@ -1,0 +1,93 @@
+// Scenarios at phone size with touch input: swiping rows and the toast.
+
+import {
+  addEvents,
+  comment,
+  expect,
+  holdLiveUpdates,
+  journal,
+  putThread,
+  row,
+  swipe,
+  test,
+  toast,
+} from "./fixtures.ts"
+
+test.describe("swiping @touch", () => {
+  test("swiping a row right marks it done and left unsubscribes, each on the swiped thread, and the toast swipes away", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save", kind: "Issue" })
+    putThread(github, { id: "b", title: "Add caching" })
+    putThread(github, { id: "c", title: "Release checklist" })
+    const sema = await start()
+    await page.goto(sema.url)
+
+    await swipe(page, row(page, "Crash on save"), 250)
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    await expect(toast(page)).toContainText(/done/i)
+    expect(journal(sema, "a")).toEqual([["done", "user"]])
+
+    await swipe(page, row(page, "Add caching"), -250)
+    await expect(row(page, "Add caching")).toHaveCount(0)
+    await expect(toast(page)).toContainText(/unsubscribed/i)
+    expect(journal(sema, "b")).toEqual([
+      ["unsubscribe", "user"],
+      ["done", "user"],
+    ])
+    await expect(row(page, "Release checklist")).toBeVisible()
+    expect(journal(sema, "c")).toEqual([])
+
+    await swipe(page, toast(page), 150)
+    await expect(toast(page)).toBeHidden()
+    expect(journal(sema, "b")).toHaveLength(2)
+  })
+
+  test("a short swipe or a vertical drag on a row springs back and does nothing", async ({
+    page,
+    github,
+    start,
+  }) => {
+    for (const id of ["a", "b", "c"]) putThread(github, { id, title: `Thread ${id}` })
+    const sema = await start()
+    await page.goto(sema.url)
+    const target = row(page, "Thread b")
+    const { x } = (await target.boundingBox())!
+
+    await swipe(page, target, 10, 200)
+    await swipe(page, target, 40)
+    await expect.poll(async () => (await target.boundingBox())!.x).toBe(x)
+    await expect(toast(page)).toBeHidden()
+    for (const id of ["a", "b", "c"]) expect(journal(sema, id)).toEqual([])
+    await expect(page.getByRole("link", { name: /thread/i })).toHaveCount(3)
+  })
+
+  test("swiping a row that changed since the page showed it leaves it in the list", async ({
+    page,
+    github,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/status of 409/)
+    putThread(github, {
+      id: "s",
+      title: "Crash on save",
+      events: [comment("bob", "Stack trace attached", 30)],
+    })
+    const sema = await start()
+    const hold = await holdLiveUpdates(page)
+    await page.goto(sema.url)
+    await expect(row(page, "Crash on save")).toBeVisible()
+
+    hold()
+    addEvents(github, "s", [comment("carol", "It also loses the file name", 1)])
+    await sema.sync()
+    await swipe(page, row(page, "Crash on save"), 250)
+
+    await expect(toast(page)).toContainText(/new activity/i)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    expect(journal(sema, "s")).toEqual([])
+  })
+})
