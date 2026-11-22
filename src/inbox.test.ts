@@ -66,6 +66,7 @@ function makeFakeGitHub() {
     timelines: {} as Record<string, TimelineEvent[]>,
     reviewComments: [] as TimelineEvent[],
     timelineFetches: 0,
+    timelineError: null as Error | null,
     writes: [] as string[],
   }
 
@@ -79,13 +80,14 @@ function makeFakeGitHub() {
     },
     async getTimeline(repo: string, number: number) {
       state.timelineFetches++
+      if (state.timelineError) throw state.timelineError
       return state.timelines[`${repo}#${number}`] ?? []
     },
     async getReviewComments() {
       return state.reviewComments
     },
     async viewer() {
-      return "me"
+      return { login: "me", name: "Me Myself" }
     },
     async myTeams() {
       return ["o/web"]
@@ -241,8 +243,9 @@ describe("Inbox", () => {
       state: "closed",
       merged: true,
     }
+    const own = makeNotification("own", T0, "author")
     state.inbox = [
-      makeNotification("own", T0, "author"),
+      { ...own, subject: { ...own.subject, latestCommentUrl: null } },
       {
         ...makeNotification("merged", T0, "comment"),
         subject: {
@@ -274,6 +277,185 @@ describe("Inbox", () => {
     expect((await inbox.view()).rows).toEqual([])
     expect(store.journalFor("own")[0]?.actor).toBe("own")
     expect(store.journalFor("merged")[0]?.actor).toBe("merged")
+  })
+
+  describe("own-activity and merge rules clear only on complete evidence", () => {
+    const at = (minute: number) =>
+      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
+    const prUrl = (n: number) => `https://api.github.com/repos/o/r/pulls/${n}`
+    const commentUrl = (id: number) =>
+      `https://api.github.com/repos/o/r/issues/comments/${id}`
+    const comment = (id: number, who: string, minute: number): TimelineEvent => ({
+      event: "commented",
+      id,
+      who,
+      at: at(minute),
+      body: "text",
+    })
+    const merged: TimelineEvent = { event: "merged", id: 900, who: "me", at: at(10) }
+
+    // Each case is a PR first seen at 10:10 with this author, timeline, and
+    // latest comment (an issue comment ID that the comment API attributes to `commenter`).
+    const cases: {
+      name: string
+      author: string
+      state?: "merged"
+      events: TimelineEvent[]
+      latest?: { id: number; commenter: string }
+      cleared: boolean
+    }[] = [
+      { name: "own comment", author: "me", events: [comment(1, "me", 5)], cleared: true },
+      {
+        name: "own comment, latest comment found",
+        author: "me",
+        events: [comment(1, "me", 5)],
+        latest: { id: 1, commenter: "me" },
+        cleared: true,
+      },
+      {
+        name: "own push",
+        author: "me",
+        events: [
+          { event: "committed", sha: "def", who: "Me Myself", at: at(4) },
+          { event: "head_ref_force_pushed", who: "me", at: at(5) },
+        ],
+        cleared: true,
+      },
+      { name: "first sighting with no events", author: "me", events: [], cleared: false },
+      {
+        name: "latest comment missing from the timeline",
+        author: "me",
+        events: [comment(1, "me", 5)],
+        latest: { id: 2, commenter: "bob" },
+        cleared: false,
+      },
+      {
+        name: "undated event by someone else",
+        author: "me",
+        events: [comment(1, "me", 5), { ...comment(2, "bob", 0), at: null }],
+        cleared: false,
+      },
+      {
+        name: "commit by someone else on own PR",
+        author: "me",
+        events: [
+          comment(1, "me", 5),
+          { event: "committed", sha: "abc", who: "Alice Smith", at: at(6) },
+        ],
+        cleared: false,
+      },
+      {
+        name: "own merge",
+        author: "alice",
+        state: "merged",
+        events: [comment(1, "alice", 1), merged],
+        latest: { id: 1, commenter: "alice" },
+        cleared: true,
+      },
+      {
+        name: "someone else acts at the merge timestamp",
+        author: "alice",
+        state: "merged",
+        events: [comment(1, "alice", 1), merged, comment(2, "bob", 10)],
+        cleared: false,
+      },
+      {
+        name: "merge with the latest reply missing from the timeline",
+        author: "alice",
+        state: "merged",
+        events: [comment(1, "alice", 1), merged],
+        latest: { id: 3, commenter: "bob" },
+        cleared: false,
+      },
+    ]
+
+    test("clears exactly the threads with complete evidence and sends only their done", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = cases.map((c, i) => ({
+        ...makeNotification(`c${i}`, at(10), c.author === "me" ? "author" : "comment"),
+        subject: {
+          title: c.name,
+          kind: "PullRequest",
+          url: prUrl(100 + i),
+          latestCommentUrl: c.latest ? commentUrl(c.latest.id) : null,
+        },
+      }))
+      cases.forEach((c, i) => {
+        state.subjects[prUrl(100 + i)] = {
+          html_url: `https://github.com/o/r/pull/${100 + i}`,
+          user: { login: c.author },
+          state: c.state === "merged" ? "closed" : "open",
+          merged: c.state === "merged",
+        }
+        state.timelines[`o/r#${100 + i}`] = c.events
+        if (c.latest) {
+          state.subjects[commentUrl(c.latest.id)] = { user: { login: c.latest.commenter } }
+        }
+      })
+
+      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+      await inbox.view()
+      await inbox.idle()
+      await expect.poll(() => store.nextSendAt("live")).toBeNull()
+
+      const rows = new Set((await inbox.view()).rows.map((r) => r.id))
+      const result = cases.map((c, i) => [c.name, !rows.has(`c${i}`)])
+      expect(result).toEqual(cases.map((c) => [c.name, c.cleared]))
+      expect(state.writes.toSorted()).toEqual(
+        cases.flatMap((c, i) => (c.cleared ? [`done c${i}`] : [])).toSorted(),
+      )
+    })
+
+    test("a sighting judged after a timeline error stays and records no items", async () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [
+        {
+          ...makeNotification("e", at(10), "author"),
+          subject: { title: "e", kind: "PullRequest", url: PR_URL, latestCommentUrl: null },
+        },
+      ]
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
+      state.timelineError = new Error("GitHub 403: rate limit exceeded")
+
+      const { inbox, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 5 })
+      await inbox.view()
+      await inbox.idle()
+      await new Promise((r) => setTimeout(r, 30))
+
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["e"])
+      expect(state.writes).toEqual([])
+      expect(store.journalFor("e")).toEqual([])
+      const raw = new DatabaseSync(dbPath, { readOnly: true })
+      const row = raw.prepare("SELECT own, snapshot_json FROM notifications").get()!
+      raw.close()
+      expect(row.own).toBeNull()
+      expect(JSON.parse(row.snapshot_json as string).items).toBeNull()
+    })
+
+    test("undoing an own-activity done brings the thread back", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [
+        {
+          ...makeNotification("o", at(10), "author"),
+          subject: { title: "o", kind: "PullRequest", url: PR_URL, latestCommentUrl: null },
+        },
+      ]
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
+      state.timelines["o/r#7"] = [comment(1, "me", 5)]
+
+      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+      await inbox.view()
+      await inbox.idle()
+      await expect.poll(() => store.nextSendAt("live")).toBeNull()
+      expect((await inbox.view()).rows).toEqual([])
+      expect(state.writes).toEqual(["done o"])
+
+      inbox.undo(store.journalFor("o")[0]!.batch)
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["o"])
+      expect(state.writes).toEqual(["done o"])
+    })
   })
 
   test("evaluates filters.json on read, keeps human comments past bot floods, and preserves state across restarts", async () => {

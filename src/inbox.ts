@@ -5,7 +5,12 @@
 
 import { evaluateFilters, readFiltersFile, type LoadedFilters } from "./filters.ts"
 import type { GitHubClient, RequestError, Subject } from "./github.ts"
-import { Store, type FetchedSighting, type SendOptions } from "./store.ts"
+import {
+  Store,
+  type FetchedSighting,
+  type SendOptions,
+  type TimelineTarget,
+} from "./store.ts"
 import {
   canonicalIso,
   itemKey,
@@ -44,6 +49,10 @@ const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
 const subjectLogin = (s: Subject | null): string | null =>
   s?.user?.login ?? s?.author?.login ?? null
 
+/** The notification's latest comment URL, or null when it only points to the subject */
+const latestCommentOf = (n: ThreadNotification): string | null =>
+  n.subject.latestCommentUrl !== n.subject.url ? n.subject.latestCommentUrl : null
+
 async function pool<T>(
   items: T[],
   n: number,
@@ -72,39 +81,63 @@ export function mergedByUserAt(
   )
 }
 
-/** True when `login` merged the PR and nobody else acted after that merge */
-export function mergedByOwn(
-  events: readonly TimelineEvent[],
-  t: { kind: string; author: string | null },
-  login: string,
-): boolean {
-  const mergedAt = mergedByUserAt(events, t, login)
-  if (!mergedAt) return false
-  return events
-    .filter((e) => e.at && (canonicalIso(e.at) ?? e.at) > mergedAt)
-    .map((e) => (e.event === "committed" && t.author === login ? login : e.who))
-    .every((who) => who === login)
+export interface Me {
+  login: string
+  name: string | null
+  teams: string[]
 }
 
-/** True when every event between `previous` and `updatedAt` (including opening
- *  the thread when `previous` is null) was performed by `login` */
+/** Whether `me` performed `e`. A commit's `who` is its git author name, so a
+ *  commit is attributed by that name matching the login or profile name. */
+const byMe = (e: TimelineEvent, me: Me): boolean =>
+  e.who !== null && (e.who === me.login || (e.event === "committed" && e.who === me.name))
+
+const LATEST_EVENTS: Record<string, string> = {
+  "issues/comments": "commented",
+  "pulls/comments": "review_comment",
+  reviews: "reviewed",
+}
+
+/** Whether `events` include the comment or review that a notification's
+ *  latest_comment_url points to */
+export function hasLatestComment(events: readonly TimelineEvent[], url: string): boolean {
+  const m = url.match(/\/(issues\/comments|pulls\/comments|reviews)\/(\d+)$/)
+  const event = m ? LATEST_EVENTS[m[1]!] : undefined
+  return !!event && events.some((e) => e.event === event && e.id === Number(m![2]))
+}
+
+/** True when `me` merged the PR and nobody else acted at or after that merge.
+ *  An undated event by someone else may be later, so it also counts. */
+export function mergedByOwn(
+  events: readonly TimelineEvent[],
+  t: { kind: string },
+  me: Me,
+): boolean {
+  const mergedAt = mergedByUserAt(events, t, me.login)
+  if (!mergedAt) return false
+  return events.every(
+    (e) => byMe(e, me) || (e.at !== null && (canonicalIso(e.at) ?? e.at) < mergedAt),
+  )
+}
+
+/** True when the timeline shows `me` acting between `previous` and `updatedAt`
+ *  and nobody else: no other actor in that window, no undated event by someone
+ *  else, and, on a first sighting (`previous` null), `me` opened the thread. */
 export function onlyOwn(
   events: readonly TimelineEvent[],
   t: { author: string | null; updatedAt: string },
   previous: string | null,
-  login: string,
+  me: Me,
 ): boolean {
+  if (!previous && t.author !== me.login) return false
   const prevIso = canonicalIso(previous) ?? ""
   const upIso = canonicalIso(t.updatedAt) ?? t.updatedAt
-  const whos = events
-    .filter((e) => {
-      if (!e.at) return false
-      const at = canonicalIso(e.at) ?? e.at
-      return at > prevIso && at <= upIso
-    })
-    .map((e) => (e.event === "committed" && t.author === login ? login : e.who))
-  if (!previous) whos.push(t.author)
-  return whos.length > 0 && whos.every((who) => who === login)
+  const inWindow = events.filter((e) => {
+    if (!e.at) return true
+    const at = canonicalIso(e.at) ?? e.at
+    return at > prevIso && at <= upIso
+  })
+  return inWindow.some((e) => e.at && byMe(e, me)) && inWindow.every((e) => byMe(e, me))
 }
 
 function newItems(
@@ -143,8 +176,7 @@ export async function fetchThreadSubject(
   const { subject, repo } = n
   const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
   const s = subject.url ? await github.getSubject(subject.url) : null
-  const commentUrl =
-    subject.latestCommentUrl !== subject.url ? subject.latestCommentUrl : null
+  const commentUrl = latestCommentOf(n)
   const c = commentUrl ? await github.getSubject(commentUrl) : null
 
   const size: ThreadSize | null =
@@ -208,7 +240,7 @@ export class Inbox {
   #sending: Promise<void> | null = null
   #closed = false
   #boot = `${Date.now()}`
-  #me: Promise<{ login: string; teams: string[] }> | null = null
+  #me: Promise<Me> | null = null
   #timelines = new Map<string, Promise<TimelineEvent[]>>()
   #checkedMerged = new Set<string>()
   #backfilling: Promise<void> | null = null
@@ -420,14 +452,6 @@ export class Inbox {
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: Error[] = []
     const fetchedIds = new Set<string>()
-    let login: string | null | undefined
-    const getLogin = () =>
-      login !== undefined
-        ? Promise.resolve(login)
-        : this.#who().then(
-            (me) => (login = me.login),
-            () => (login = null),
-          )
 
     if (listing) {
       this.#pollMs = listing.pollSeconds * 1000
@@ -436,23 +460,20 @@ export class Inbox {
         : listing.threads
       const known = db.updatedAts()
       const changed = threads.filter((n) => known.get(n.id) !== n.updatedAt)
-      const who = await getLogin()
 
       await pool(changed, 8, async (n) => {
         fetchedIds.add(n.id)
         try {
           const subject = await fetchThreadSubject(this.#github, n)
-          const { news, own, mergedOwn, events } = await this.#judge(
-            {
-              id: n.id,
-              repo: subject.repo,
-              kind: subject.kind,
-              number: subject.number,
-              author: subject.author,
-              updatedAt: n.updatedAt,
-            },
-            who,
-          )
+          const { news, own, mergedOwn, events } = await this.#judge({
+            id: n.id,
+            repo: subject.repo,
+            kind: subject.kind,
+            number: subject.number,
+            author: subject.author,
+            updatedAt: n.updatedAt,
+            latestCommentUrl: latestCommentOf(n),
+          })
           const snapshot: SightingSnapshot = {
             v: 1,
             repo: subject.repo,
@@ -469,7 +490,7 @@ export class Inbox {
             size: subject.size,
             reason: n.reason,
             unsubscribed: db.isUnsubscribed(n.id),
-            items: toSnapshotItems(news ?? []),
+            items: news && toSnapshotItems(news),
           }
           if (!this.#closed) {
             db.record(
@@ -499,14 +520,14 @@ export class Inbox {
           !this.#checkedMerged.has(`${c.id}@${c.updatedAt}`),
       )
     if (candidates.length) {
-      const who = await getLogin()
-      if (who && !this.#closed) {
+      const me = await this.#who().catch(() => null)
+      if (me && !this.#closed) {
         const done: string[] = []
         await pool(candidates, 4, async (c) => {
           const events = await this.#events(c).catch(() => null)
           if (!events) return
           this.#checkedMerged.add(`${c.id}@${c.updatedAt}`)
-          if (mergedByOwn(events, c, who)) done.push(c.id)
+          if (mergedByOwn(events, c, me)) done.push(c.id)
         })
         if (!this.#closed && done.length) db.markMerged(done, this.#sendOptions())
       }
@@ -527,7 +548,7 @@ export class Inbox {
       this.#github.viewer(),
       this.#github.myTeams().catch(() => []),
     ])
-      .then(([login, teams]) => ({ login, teams }))
+      .then(([user, teams]) => ({ ...user, teams }))
       .catch((e: Error) => {
         this.#me = null
         throw e
@@ -554,78 +575,81 @@ export class Inbox {
     })
   }
 
-  #events(t: {
-    id: string
-    repo: string
-    kind: string
-    number: number
-    updatedAt: string
-  }): Promise<TimelineEvent[]> {
+  /** Fetch a thread's timeline and PR review comments from GitHub. With a
+   *  `latestCommentUrl`, rejects a timeline that doesn't include that comment
+   *  yet, since it is behind the notification. */
+  async #fetchEvents(
+    t: TimelineTarget,
+    latestCommentUrl: string | null = null,
+  ): Promise<TimelineEvent[]> {
+    const [timeline, reviewComments] = await Promise.all([
+      this.#github.getTimeline(t.repo, t.number),
+      t.kind === "PullRequest"
+        ? this.#github.getReviewComments(t.repo, t.number)
+        : Promise.resolve([]),
+    ])
+    const events = [...timeline, ...reviewComments]
+    if (latestCommentUrl && !hasLatestComment(events, latestCommentUrl)) {
+      throw new Error(`The timeline of ${t.repo}#${t.number} lacks its latest comment`)
+    }
+    return events
+  }
+
+  /** A thread's timeline for display: cached, stored, or fetched and stored */
+  #events(t: TimelineTarget): Promise<TimelineEvent[]> {
     const key = `${t.id}@${t.updatedAt}`
     let events = this.#timelines.get(key)
     if (!events) {
       const stored = this.#closed ? null : this.#store.timeline(t.id, t.updatedAt)
-      if (stored) {
-        events = Promise.resolve(stored)
-        this.#timelines.set(key, events)
-        return events
-      }
-      events = Promise.all([
-        this.#github.getTimeline(t.repo, t.number),
-        t.kind === "PullRequest"
-          ? this.#github.getReviewComments(t.repo, t.number)
-          : Promise.resolve([]),
-      ])
-        .then(([timeline, reviewComments]) => {
-          const all = [...timeline, ...reviewComments]
-          if (!this.#closed && this.#store.hasThread(t.id)) {
-            this.#store.saveTimeline(t.id, t.updatedAt, all)
-          }
-          return all
-        })
-        .catch((e: Error) => {
-          this.#timelines.delete(key)
-          throw e
-        })
+      events = stored
+        ? Promise.resolve(stored)
+        : this.#fetchEvents(t).then(
+            (all) => {
+              if (!this.#closed && this.#store.hasThread(t.id)) {
+                this.#store.saveTimeline(t.id, t.updatedAt, all)
+              }
+              return all
+            },
+            (e: Error) => {
+              this.#timelines.delete(key)
+              throw e
+            },
+          )
       this.#timelines.set(key, events)
     }
     return events
   }
 
-  async #judge(
-    t: {
-      id: string
-      repo: string
-      kind: string
-      number: number | null
-      author: string | null
-      updatedAt: string
-    },
-    login: string | null,
-  ): Promise<{
-    news?: NewsItem[] | null
+  /** Judge a new sighting for the automatic rules from a freshly fetched
+   *  timeline. When the timeline can't be fetched or is behind the
+   *  notification, `news` and `own` are null and `mergedOwn` is false. */
+  async #judge(t: {
+    id: string
+    repo: string
+    kind: string
+    number: number | null
+    author: string | null
+    updatedAt: string
+    latestCommentUrl: string | null
+  }): Promise<{
+    news: NewsItem[] | null
     own: boolean | null
     mergedOwn: boolean
     events?: TimelineEvent[] | null
   }> {
-    if (!isIssueOrPr(t)) return { own: null, mergedOwn: false }
+    if (!isIssueOrPr(t)) return { news: [], own: null, mergedOwn: false }
     const previous = this.#store.previousSeen(t.id, t.updatedAt)
+    // The merged-PR sweep skips a sighting judged here, even when judging fails.
+    this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
     try {
       const [me, events] = await Promise.all([
         this.#who(),
-        this.#events({
-          id: t.id,
-          repo: t.repo,
-          kind: t.kind,
-          number: t.number!,
-          updatedAt: t.updatedAt,
-        }),
+        this.#fetchEvents({ ...t, number: t.number! }, t.latestCommentUrl),
       ])
-      if (login) this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
       return {
         news: newsOf(events, previous, me),
-        own: onlyOwn(events, t, previous, me.login),
-        mergedOwn: mergedByOwn(events, t, me.login),
+        own: onlyOwn(events, t, previous, me),
+        mergedOwn: mergedByOwn(events, t, me),
         events,
       }
     } catch {

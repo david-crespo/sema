@@ -54,7 +54,7 @@ export interface GitHubClient {
   getSubject(url: string): Promise<Subject | null>
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
-  viewer(): Promise<string>
+  viewer(): Promise<{ login: string; name: string | null }>
   myTeams(): Promise<string[]>
   write(op: Call, threadId: string): Promise<void>
 }
@@ -314,12 +314,13 @@ export function createGitHubClient(
       return raw.map((e) => eventOf(e, repo, "review_comment"))
     },
 
-    async viewer(): Promise<string> {
+    async viewer() {
       const res = await ghFetch(`${API}/user`, {
         headers: { accept: "application/vnd.github+json" },
       })
       if (!res.ok) throw new Error(`GitHub ${res.status} for /user: ${await res.text()}`)
-      return ((await res.json()) as { login: string }).login
+      const user = (await res.json()) as { login: string; name?: string | null }
+      return { login: user.login, name: user.name ?? null }
     },
 
     async myTeams(): Promise<string[]> {

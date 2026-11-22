@@ -214,7 +214,8 @@ export interface SightingSnapshot {
   size: ThreadSize | null
   reason: NotificationReason
   unsubscribed: boolean
-  items: SnapshotItem[]
+  /** News since the previous sighting, or null when the timeline was unavailable */
+  items: SnapshotItem[] | null
 }
 
 /** A filter rule match attached to an inbox thread or hidden timeline item */

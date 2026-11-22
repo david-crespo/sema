@@ -58,7 +58,7 @@ function makeClient(): GitHubClient {
       return []
     },
     async viewer() {
-      return "me"
+      return { login: "me", name: "Me Myself" }
     },
     async myTeams() {
       return []

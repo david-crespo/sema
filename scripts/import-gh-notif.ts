@@ -252,21 +252,20 @@ function normalizeTimelineEvents(events: TimelineEvent[]): TimelineEvent[] {
   }))
 }
 
-/** Derive ah's thread state directly from legacy notifications + journal */
+/** Derive the thread state sema should have directly from legacy notifications
+ *  + journal: any sighting after the last live done is in the inbox. */
 function deriveLegacyState(
   notes: readonly LegacyNotificationRow[],
   entries: readonly LegacyJournalRow[],
 ): { inbox: boolean; archivedThrough: string | null; unsubscribed: boolean } {
   const sortedNotes = [...notes].sort((a, b) => a.updated_at.localeCompare(b.updated_at))
   const updatedAtById = new Map(sortedNotes.map((n) => [n.id, n.updated_at]))
-  const counting = sortedNotes.filter((n) => n.own !== 1)
-  const latest = counting.at(-1) ?? sortedNotes.at(-1)!
   const live = liveIds(entries)
   const lastLive = (whats: Set<string>) =>
     entries.findLast((e) => live.has(e.id) && whats.has(e.what))
   const done = lastLive(new Set(["done"]))
   const archivedThrough = done ? (updatedAtById.get(done.notification_id) ?? null) : null
-  const inbox = counting.length > 0 && latest.updated_at > (archivedThrough ?? "")
+  const inbox = sortedNotes.at(-1)!.updated_at > (archivedThrough ?? "")
   const stance = lastLive(LEGACY_STANCES)?.what ?? null
   return {
     inbox,

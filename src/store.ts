@@ -333,11 +333,9 @@ export class Store {
         "SELECT id, updated_at, own FROM notifications WHERE thread_id = ? ORDER BY updated_at",
       )
       .all(threadId)
-    if (!notes.length) return { unsubscribed: false, inbox: false, ownPending: false }
+    if (!notes.length) return { unsubscribed: false, unresolved: [] }
 
     const updatedAtById = new Map(notes.map((n) => [Number(n.id), n.updated_at as string]))
-    const counting = notes.filter((n) => n.own !== 1)
-    const latest = counting.at(-1) ?? notes.at(-1)!
 
     const entries = this.#entries("thread_id = ?", threadId)
     const byId = new Map(entries.map((e) => [e.id, e]))
@@ -345,10 +343,17 @@ export class Store {
 
     const done = entries.findLast((e) => live.has(e.id) && e.what === "done")
     const clearedThrough = done ? updatedAtById.get(done.notificationId)! : null
-    const inbox =
-      counting.length > 0 && (latest.updated_at as string) > (clearedThrough ?? "")
-    const ownPending =
-      !inbox && (notes.at(-1)!.updated_at as string) > (clearedThrough ?? "")
+    // Every sighting after the last live done is in the inbox, own activity
+    // included: the own rule's done is what clears it, so undoing that done
+    // brings the thread back.
+    const unresolved = notes.filter(
+      (n) => (n.updated_at as string) > (clearedThrough ?? ""),
+    )
+    const inbox = unresolved.length > 0
+    // The row shows the newest sighting caused by someone else, among the
+    // unresolved ones when the thread is in the inbox.
+    const shown = inbox ? unresolved : notes
+    const latest = shown.findLast((n) => n.own !== 1) ?? shown.at(-1)!
     const unsubscribed = entries.some((e) => live.has(e.id) && e.what === "unsubscribe")
 
     const gone = entries.filter((e) => GONE.includes(e.github))
@@ -411,7 +416,7 @@ export class Store {
       threadId,
     )
 
-    return { unsubscribed, inbox, ownPending }
+    return { unsubscribed, unresolved: unresolved.map((n) => n.updated_at as string) }
   }
 
   /** Recompute derived state for every thread */
@@ -551,22 +556,19 @@ export class Store {
           fetched.own === null ? null : Number(fetched.own),
         )
 
-      const { unsubscribed, inbox, ownPending } = this.#refresh(n.id)
-      if (
-        changes &&
-        fetched.mergedOwn &&
-        (inbox || ownPending) &&
-        !this.#hasMergedDone(n.id)
-      ) {
-        this.#append("merged", [{ threadId: n.id, what: "done" }], options)
-      } else {
-        if (changes && inbox && unsubscribed && !ADDRESSED_REASONS.has(n.reason)) {
-          this.#append("rule", [{ threadId: n.id, what: "done" }], options)
-        }
-        if (changes && ownPending) {
-          this.#append("own", [{ threadId: n.id, what: "done" }], options)
-        }
-      }
+      const { unsubscribed, unresolved } = this.#refresh(n.id)
+      // Rules judge only a new sighting that is the thread's newest, so the
+      // done they append (bound to the newest sighting) covers what they judged.
+      if (!changes || unresolved.at(-1) !== updatedAt) return
+      const actor: Actor | null =
+        fetched.mergedOwn && !this.#hasMergedDone(n.id)
+          ? "merged"
+          : unsubscribed && !ADDRESSED_REASONS.has(n.reason)
+            ? "rule"
+            : unresolved.length === 1 && fetched.own
+              ? "own"
+              : null
+      if (actor) this.#append(actor, [{ threadId: n.id, what: "done" }], options)
     })
   }
 
