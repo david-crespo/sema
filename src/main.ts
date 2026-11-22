@@ -44,9 +44,7 @@ async function main() {
   const modeNote =
     config.mode === "live"
       ? "live (GitHub writes ENABLED)"
-      : config.mode === "hold"
-        ? "hold (writes held locally, never sent)"
-        : "simulate (writes simulated locally, no GitHub writes)"
+      : "simulate (writes simulated locally, no GitHub writes)"
 
   console.log(`sema listening on http://127.0.0.1:${actualPort}`)
   console.log(`  mode: ${modeNote}`)

@@ -23,7 +23,7 @@ export const ADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReason
   "team_mention",
 ])
 
-export const WRITE_MODES = ["simulate", "hold", "live"] as const
+export const WRITE_MODES = ["simulate", "live"] as const
 export type WriteMode = (typeof WRITE_MODES)[number]
 
 /** Who recorded a journal entry */
@@ -42,7 +42,6 @@ export type Call = "done" | "unsubscribe" | "subscribe"
 /** Delivery state for a journal entry's GitHub call */
 export type GithubState =
   | "none"
-  | "held"
   | "waiting"
   | "sending"
   | "sent"

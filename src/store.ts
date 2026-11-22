@@ -116,11 +116,9 @@ const UNDO_TAIL = 500
 const NEWEST_NOTE =
   "(SELECT id FROM notifications WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1)"
 
-const UNSENT: readonly GithubState[] = ["held", "waiting"]
 const GONE: readonly GithubState[] = ["sending", "sent"]
 
 export interface SendOptions {
-  paused: boolean
   delayMs: number
 }
 
@@ -343,8 +341,8 @@ export class Store {
           : !inbox && clearedThrough !== null && clearedThrough > (doneThrough ?? "")
             ? "done"
             : null
-      e.github = !e.call ? "none" : added.paused ? "held" : "waiting"
-      e.sendAt = e.call && !added.paused ? Date.now() + added.delayMs : null
+      e.github = e.call ? "waiting" : "none"
+      e.sendAt = e.call ? Date.now() + added.delayMs : null
       db.prepare("UPDATE journal SET call = ?, github = ?, send_at = ? WHERE id = ?").run(
         e.call,
         e.github,
@@ -357,7 +355,7 @@ export class Store {
     for (const e of entries) lastByChannel.set(channelOf(e, byId), e.id)
     const supersede = db.prepare("UPDATE journal SET github = 'superseded' WHERE id = ?")
     for (const e of entries) {
-      if (UNSENT.includes(e.github) && e.id !== lastByChannel.get(channelOf(e, byId))) {
+      if (e.github === "waiting" && e.id !== lastByChannel.get(channelOf(e, byId))) {
         supersede.run(e.id)
       }
     }

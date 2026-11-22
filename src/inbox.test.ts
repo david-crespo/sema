@@ -222,17 +222,6 @@ describe("Inbox", () => {
     expect(state.writes).toEqual(["unsubscribe 1", "done 1", "subscribe 1"])
   })
 
-  test("hold mode never drains pending calls", async () => {
-    const { state, client } = makeFakeGitHub()
-    const { inbox, store } = makeInbox(client, { mode: "hold", undoMs: 5 })
-    await inbox.view()
-    await inbox.idle()
-    inbox.act(["1"], "done")
-    await new Promise((r) => setTimeout(r, 40))
-    expect(state.writes).toEqual([])
-    expect(store.journalFor("1")[0]?.github).toBe("held")
-  })
-
   test("automatic rules archive own-activity-only and user-merged PRs", async () => {
     const { state, client } = makeFakeGitHub()
     const pr2 = "https://api.github.com/repos/o/r/pulls/8"

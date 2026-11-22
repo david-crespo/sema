@@ -141,12 +141,7 @@ function iconSvg(name, color, title) {
 
 function modeBadgeHtml() {
   if (!view?.mode || view.mode === "live") return ""
-  const label = view.mode === "simulate" ? "Simulate" : "Hold"
-  const title =
-    view.mode === "simulate"
-      ? "Simulate mode (writes are simulated locally)"
-      : "Hold mode (writes are held locally)"
-  return `<span class="mode-pill" title="${esc(title)}">${esc(label)}</span>`
+  return `<span class="mode-pill" title="Simulate mode (writes are simulated locally)">Simulate</span>`
 }
 
 const rowFilter = (row) => row?.filteredBy ?? null

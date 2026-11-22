@@ -221,8 +221,8 @@ export class Inbox {
     this.#undoMs = options.undoMs ?? UNDO_MS
     this.#simulatedMs = options.simulatedMs ?? SIMULATED_MS
     this.#waitMs = options.waitMs ?? WAIT_MS
-    // Resume any pending sends recovered on startup unless holding writes.
-    if (this.mode !== "hold") this.#scheduleSends()
+    // Resume any pending sends recovered on startup.
+    this.#scheduleSends()
   }
 
   #changed() {
@@ -231,7 +231,7 @@ export class Inbox {
   }
 
   #sendOptions(): SendOptions {
-    return { paused: this.mode === "hold", delayMs: this.#undoMs }
+    return { delayMs: this.#undoMs }
   }
 
   #loadFilters(): Promise<LoadedFilters> {
@@ -653,7 +653,7 @@ export class Inbox {
 
   #scheduleSends() {
     clearTimeout(this.#sendTimer)
-    if (this.#closed || this.mode === "hold") return
+    if (this.#closed) return
     const at = this.#store.nextSendAt()
     if (at === null) return
     this.#sendTimer = setTimeout(() => void this.#sendDue(), Math.max(0, at - Date.now()))
@@ -666,14 +666,13 @@ export class Inbox {
       }
       return
     }
-    if (this.mode !== "live") return
     if (call === "done") return this.#github.markDone(threadId)
     if (call === "unsubscribe") return this.#github.unsubscribe(threadId)
     return this.#github.subscribe(threadId)
   }
 
   async #sendDue() {
-    if (this.#sending || this.mode === "hold") return
+    if (this.#sending) return
     this.#sending = true
     try {
       for (const e of this.#store.due()) {

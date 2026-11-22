@@ -59,8 +59,7 @@ const makeSighting = (
   ...overrides,
 })
 
-const LIVE = { paused: false, delayMs: 0 }
-const HELD = { paused: true, delayMs: 4000 }
+const LIVE = { delayMs: 0 }
 
 describe("Store", () => {
   let tmp: string | null = null
@@ -97,14 +96,14 @@ describe("Store", () => {
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
 
     // Unsubscribe marks both unsubscribed and done as one batch
-    const batch = store.act(["1"], "unsubscribe", { paused: false, delayMs: 5000 })
+    const batch = store.act(["1"], "unsubscribe", { delayMs: 5000 })
     expect(batch).not.toBeNull()
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2"])
     expect(store.threadData("1")?.unsubscribed).toBe(true)
     expect(store.threadData("1")?.inbox).toBe(false)
 
     // Undo before send supersedes waiting calls without queueing subscribe
-    const undone = store.undo(null, { paused: false, delayMs: 5000 })
+    const undone = store.undo(null, { delayMs: 5000 })
     expect(undone).toEqual(["1"])
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
     expect(store.threadData("1")?.unsubscribed).toBe(false)
@@ -146,15 +145,6 @@ describe("Store", () => {
       ["unsubscribe", null, "none"],
       ["done", "done", "waiting"],
     ])
-  })
-
-  test("hold mode records held calls and keeps them out of due()", () => {
-    const store = makeStore()
-    const n = makeNotification({ id: "1" })
-    store.record(n, makeSighting(n), HELD)
-    store.act(["1"], "done", HELD)
-    expect(store.due()).toEqual([])
-    expect(store.journalFor("1")[0]?.github).toBe("held")
   })
 
   test("automatic rules: own-only, merged-by-user, and unsubscribed non-addressed", () => {

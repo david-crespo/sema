@@ -32,7 +32,7 @@ describe("loadConfig", () => {
       cfgPath,
       JSON.stringify({
         port: 8080,
-        mode: "hold",
+        mode: "live",
         skipRepos: ["o/private"],
         allowedHosts: ["box.tailnet.ts.net"],
         filtersPath: join(tmp, "custom-filters.json"),
@@ -41,7 +41,7 @@ describe("loadConfig", () => {
 
     const fromFile = loadConfig({ SEMA_STATE_DIR: tmp })
     expect(fromFile.port).toBe(8080)
-    expect(fromFile.mode).toBe("hold")
+    expect(fromFile.mode).toBe("live")
     expect(fromFile.skipRepos).toEqual(["o/private"])
     expect(fromFile.allowedHosts).toEqual(["box.tailnet.ts.net"])
     expect(fromFile.filtersPath).toBe(join(tmp, "custom-filters.json"))
@@ -49,13 +49,13 @@ describe("loadConfig", () => {
     const overridden = loadConfig({
       SEMA_STATE_DIR: tmp,
       SEMA_PORT: "9090",
-      SEMA_MODE: "live",
+      SEMA_MODE: "simulate",
       SEMA_SKIP_REPOS: "a/b, c/d",
       SEMA_ALLOWED_HOSTS: "foo.local,bar.local",
       SEMA_FILTERS_PATH: join(tmp, "env-filters.json"),
     })
     expect(overridden.port).toBe(9090)
-    expect(overridden.mode).toBe("live")
+    expect(overridden.mode).toBe("simulate")
     expect(overridden.skipRepos).toEqual(["a/b", "c/d"])
     expect(overridden.allowedHosts).toEqual(["foo.local", "bar.local"])
     expect(overridden.filtersPath).toBe(join(tmp, "env-filters.json"))

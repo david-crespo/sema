@@ -31,7 +31,6 @@ const VALID_ACTORS = new Set<string>(["user", "own", "merged", "rule"])
 const VALID_ACTS = new Set<string>(["done", "unsubscribe", "undo"])
 const VALID_GITHUB = new Set<string>([
   "none",
-  "held",
   "waiting",
   "sending",
   "sent",
@@ -754,7 +753,7 @@ export function importFromLegacyDb(options: ImportOptions): ImportReport {
       report.invariant.pendingCalls = Number(
         verify
           .prepare(
-            "SELECT count(*) AS n FROM journal WHERE github IN ('waiting', 'sending', 'held')",
+            "SELECT count(*) AS n FROM journal WHERE github IN ('waiting', 'sending')",
           )
           .get()!.n,
       )

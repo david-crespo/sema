@@ -14,19 +14,18 @@ By default, `sema` binds to `127.0.0.1:7440`, stores state in `~/.local/state/se
 
 `sema` reads `$SEMA_CONFIG` (default: `<stateDir>/config.json`) if present, then overrides any field with environment variables:
 
-| Field (`config.json`) | Env var                                | Default                                            |
-| --------------------- | -------------------------------------- | -------------------------------------------------- |
-| `port`                | `SEMA_PORT`                            | `7440`                                             |
-| `stateDir`            | `SEMA_STATE_DIR`                       | `~/.local/state/sema`                              |
-| `mode`                | `SEMA_MODE`                            | `"simulate"` (`"simulate"`, `"hold"`, or `"live"`) |
-| `skipRepos`           | `SEMA_SKIP_REPOS` (comma-separated)    | `[]`                                               |
-| `allowedHosts`        | `SEMA_ALLOWED_HOSTS` (comma-separated) | `[]` (localhost names always allowed)              |
-| `filtersPath`         | `SEMA_FILTERS_PATH`                    | `<stateDir>/filters.json`                          |
+| Field (`config.json`) | Env var                                | Default                                 |
+| --------------------- | -------------------------------------- | --------------------------------------- |
+| `port`                | `SEMA_PORT`                            | `7440`                                  |
+| `stateDir`            | `SEMA_STATE_DIR`                       | `~/.local/state/sema`                   |
+| `mode`                | `SEMA_MODE`                            | `"simulate"` (`"simulate"` or `"live"`) |
+| `skipRepos`           | `SEMA_SKIP_REPOS` (comma-separated)    | `[]`                                    |
+| `allowedHosts`        | `SEMA_ALLOWED_HOSTS` (comma-separated) | `[]` (localhost names always allowed)   |
+| `filtersPath`         | `SEMA_FILTERS_PATH`                    | `<stateDir>/filters.json`               |
 
 ### Write modes
 
 - `simulate` (default): queues writes with the normal undo delay and simulates completion locally without calling GitHub.
-- `hold`: records writes in the local journal as `held` without sending them to GitHub.
 - `live`: sends `done`, `unsubscribe`, and `subscribe` calls to GitHub after the undo delay.
 
 ### GitHub tokens
