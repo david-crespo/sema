@@ -18,6 +18,7 @@
     "@hono/node-server": "^2.1.11",
     "@hono/zod-validator": "^0.9.1",
     "hono": "^4.13.20",
+    "ts-pattern": "^5.9.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {

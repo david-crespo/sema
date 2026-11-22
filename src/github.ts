@@ -7,6 +7,7 @@
 
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
+import { match } from "ts-pattern"
 import { z } from "zod"
 import {
   canonicalIso,
@@ -86,12 +87,15 @@ export function checkRequest(method: string, url: string, body: string | undefin
 function writeRequest(op: Call, threadId: string) {
   if (!/^[0-9]+$/.test(threadId)) throw new Error("Refusing write: bad thread ID")
   const thread = `${API}/notifications/threads/${threadId}`
-  if (op === "done") return { method: "DELETE", url: thread, body: undefined }
-  if (op === "unsubscribe" || op === "subscribe") {
-    const body = JSON.stringify({ ignored: op === "unsubscribe" })
-    return { method: "PUT", url: `${thread}/subscription`, body }
-  }
-  throw new Error(`Refusing write: unknown operation ${String(op)}`)
+  return match(op)
+    .with("done", () => ({ method: "DELETE", url: thread, body: undefined }))
+    .with("unsubscribe", "subscribe", (op) => {
+      const body = JSON.stringify({ ignored: op === "unsubscribe" })
+      return { method: "PUT", url: `${thread}/subscription`, body }
+    })
+    .exhaustive((op) => {
+      throw new Error(`Refusing write: unknown operation ${String(op)}`)
+    })
 }
 
 const Notification = z

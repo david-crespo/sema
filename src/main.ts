@@ -3,6 +3,7 @@
 // HTTP server bound to 127.0.0.1, and logs the active write mode on startup.
 
 import { serve } from "@hono/node-server"
+import { match } from "ts-pattern"
 import type { AddressInfo } from "node:net"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -41,10 +42,10 @@ async function main() {
   server.once("error", listening.reject)
   const actualPort = (await listening.promise).port
   server.off("error", listening.reject)
-  const modeNote =
-    config.mode === "live"
-      ? "live (GitHub writes ENABLED)"
-      : "simulate (writes simulated locally, no GitHub writes)"
+  const modeNote = match(config.mode)
+    .with("live", () => "live (GitHub writes ENABLED)")
+    .with("simulate", () => "simulate (writes simulated locally, no GitHub writes)")
+    .exhaustive()
 
   console.log(`sema listening on http://127.0.0.1:${actualPort}`)
   console.log(`  mode: ${modeNote}`)

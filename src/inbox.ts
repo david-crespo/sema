@@ -3,6 +3,7 @@
 // evaluates read-time filters, assembles thread content, and drains the delayed
 // send queue according to the configured write mode.
 
+import { match } from "ts-pattern"
 import { evaluateFilters, readFiltersFile, type LoadedFilters } from "./filters.ts"
 import type { GitHubClient, RequestError, Subject } from "./github.ts"
 import {
@@ -148,10 +149,10 @@ function newItems(
   clearedActor: Actor | null,
   me: { login: string; teams: string[] },
 ): { cleared: boolean; items: NewsItem[] } {
-  const since =
-    clearedActor === "merged"
-      ? (mergedByUserAt(events, t, me.login) ?? clearedSince)
-      : clearedSince
+  const since = match(clearedActor)
+    .with("merged", () => mergedByUserAt(events, t, me.login) ?? clearedSince)
+    .with("user", "own", "rule", null, () => clearedSince)
+    .exhaustive()
   const items = newsOf(events, since, me).filter((e) =>
     e.event === "committed" ? t.author !== me.login : e.who !== me.login,
   )
@@ -733,14 +734,18 @@ export class Inbox {
     const repo = this.#store.threadData(e.threadId)?.repo.toLowerCase()
     if (!repo || this.#skipRepos.has(repo))
       throw new Error(`Not sent: ${repo} is in skipRepos`)
-    if (this.mode === "live") {
-      await this.#github.write(e.call!, e.threadId)
-      return "sent"
-    }
-    if (this.#simulatedMs > 0) {
-      await new Promise<void>((resolve) => setTimeout(resolve, this.#simulatedMs))
-    }
-    return "simulated"
+    return match<WriteMode, Promise<"sent" | "simulated">>(this.mode)
+      .with("live", async () => {
+        await this.#github.write(e.call!, e.threadId)
+        return "sent"
+      })
+      .with("simulate", async () => {
+        if (this.#simulatedMs > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, this.#simulatedMs))
+        }
+        return "simulated"
+      })
+      .exhaustive()
   }
 
   async #sendDue() {

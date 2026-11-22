@@ -9,6 +9,7 @@
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite"
+import { match, P } from "ts-pattern"
 import { z } from "zod"
 import {
   Act,
@@ -222,9 +223,19 @@ export function liveIds(
 }
 
 function channelOf(e: JournalEntry, byId: Map<number, JournalEntry>): Channel {
-  if (e.what === "undo") return channelOf(byId.get(e.reverses!)!, byId)
-  return e.what === "done" ? "done" : "subscription"
+  return match<Act, Channel>(e.what)
+    .with("undo", () => channelOf(byId.get(e.reverses!)!, byId))
+    .with("done", () => "done")
+    .with("unsubscribe", () => "subscription")
+    .exhaustive()
 }
+
+/** Whether a live done by `actor` is where the user last cleared the thread */
+const clears = (actor: Actor): boolean =>
+  match(actor)
+    .with("user", "own", "merged", () => true)
+    .with("rule", () => false)
+    .exhaustive()
 
 export class Store {
   #db: DatabaseSync
@@ -371,16 +382,20 @@ export class Store {
       const e = byId.get(added.id)!
       const channel = channelOf(e, byId)
       const { kind } = db.prepare("SELECT kind FROM threads WHERE id = ?").get(threadId)!
-      e.call =
-        channel === "subscription"
-          ? kind === "Release" || unsubscribed === (subscription === "unsubscribe")
+      e.call = match<Channel, Call | null>(channel)
+        .with("subscription", () =>
+          kind === "Release" || unsubscribed === (subscription === "unsubscribe")
             ? null
             : unsubscribed
               ? "unsubscribe"
-              : "subscribe"
-          : !inbox && clearedThrough !== null && clearedThrough > (doneThrough ?? "")
+              : "subscribe",
+        )
+        .with("done", () =>
+          !inbox && clearedThrough !== null && clearedThrough > (doneThrough ?? "")
             ? "done"
-            : null
+            : null,
+        )
+        .exhaustive()
       e.github = e.call ? "waiting" : "none"
       e.sendAt = e.call ? Date.now() + added.delayMs : null
       db.prepare("UPDATE journal SET call = ?, github = ?, send_at = ? WHERE id = ?").run(
@@ -714,10 +729,7 @@ export class Store {
     const entries = this.#entries("thread_id = ?", threadId)
     const live = liveIds(entries)
     const done = entries.findLast(
-      (e) =>
-        e.what === "done" &&
-        live.has(e.id) &&
-        (e.actor === "user" || e.actor === "own" || e.actor === "merged"),
+      (e) => e.what === "done" && live.has(e.id) && clears(e.actor),
     )
     const clearedRow = done
       ? this.#db
@@ -860,10 +872,7 @@ export class Store {
     for (const [tid, entries] of byThread) {
       const live = liveIds(entries)
       const done = entries.findLast(
-        (e) =>
-          e.what === "done" &&
-          live.has(e.id) &&
-          (e.actor === "user" || e.actor === "own" || e.actor === "merged"),
+        (e) => e.what === "done" && live.has(e.id) && clears(e.actor),
       )
       if (done) clearedByThread.set(tid, { since: done.noteAt, actor: done.actor })
     }
@@ -920,7 +929,10 @@ export class Store {
         else stale.push(id)
       }
       if (stale.length) return { batch: null, stale }
-      const acts: Act[] = act === "unsubscribe" ? ["unsubscribe", "done"] : ["done"]
+      const acts = match<UserAct, Act[]>(act)
+        .with("unsubscribe", () => ["unsubscribe", "done"])
+        .with("done", () => ["done"])
+        .exhaustive()
       const entries = ids.flatMap((threadId) => acts.map((what) => ({ threadId, what })))
       return {
         batch: entries.length ? this.#append("user", entries, options) : null,
@@ -1063,8 +1075,10 @@ export class Store {
     e: JournalEntry,
     outcome: "sent" | "simulated" | { github: "failed" | "unknown"; error: string },
   ) {
-    const [github, error] =
-      typeof outcome === "object" ? [outcome.github, outcome.error] : [outcome, null]
+    const [github, error] = match<typeof outcome, [GithubState, string | null]>(outcome)
+      .with("sent", "simulated", (o) => [o, null])
+      .with({ github: P._ }, (o) => [o.github, o.error])
+      .exhaustive()
     this.#tx(() => {
       this.#db
         .prepare("UPDATE journal SET github = ?, sent_at = ?, error = ? WHERE id = ?")
