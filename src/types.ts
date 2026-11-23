@@ -241,15 +241,21 @@ export const RuleMatch = z.object({
 })
 export type RuleMatch = z.infer<typeof RuleMatch>
 
+/** How many of the new items a why keeps */
+const WHY_NEWS = 10
+
 /** Why an automatic rule marked a notification done, as its journal entry
- *  keeps it: the match, and what the rule looked at. `news` is the new items
- *  since the previous sighting, or null without a timeline. */
+ *  keeps it: the match, and what the rule looked at. `news` is the newest of
+ *  the new items since the previous sighting, at most WHY_NEWS of them, or
+ *  null without a timeline. `newsTotal` is how many there were, when some are
+ *  left out. */
 export const Why = RuleMatch.extend({
   reason: z.string(),
   title: z.string(),
   news: z
     .array(z.object({ who: z.string().nullable(), event: z.string(), at: z.string() }))
     .nullable(),
+  newsTotal: z.number().optional(),
 })
 export type Why = z.infer<typeof Why>
 
@@ -257,6 +263,7 @@ export const MERGED: RuleMatch = { rule: "merged", condition: "mergedByYou" }
 export const UNSUBSCRIBED: RuleMatch = { rule: "unsubscribed", condition: "unaddressed" }
 export const OWN: RuleMatch = { rule: "own", condition: "onlyYou" }
 
+/** The why for a done, from all the news the rule judged (oldest first) */
 export const whyOf = (
   match: RuleMatch,
   { reason, title }: { reason: string; title: string },
@@ -265,7 +272,9 @@ export const whyOf = (
   ...match,
   reason,
   title,
-  news: news && news.map((e) => ({ who: e.who, event: e.event, at: e.at })),
+  news:
+    news && news.slice(-WHY_NEWS).map((e) => ({ who: e.who, event: e.event, at: e.at })),
+  ...(news && news.length > WHY_NEWS && { newsTotal: news.length }),
 })
 
 /** An inbox thread row returned by GET /api/inbox */

@@ -928,6 +928,27 @@ describe("Inbox", () => {
       })
     })
 
+    test("a why keeps the ten newest items and their total, and the rule judges them all", async () => {
+      const bots = Array.from({ length: 30 }, (_, i) => comment(i + 1, "ci[bot]", i))
+      const all = setup([BOTS])
+      expect(await all.sight(29, bots)).toEqual([])
+      expect(all.store.journalFor("t")[0]!.why).toEqual({
+        rule: "bots",
+        name: "bots",
+        condition: "itemActors",
+        items: 30,
+        reason: "subscribed",
+        title: "Thread t",
+        news: bots.slice(-10).map((e) => ({ who: e.who, event: e.event, at: e.at })),
+        newsTotal: 30,
+      })
+
+      // Someone else's oldest item, which the why leaves out, still keeps the thread
+      const mixed = setup([BOTS])
+      expect(await mixed.sight(29, [comment(1, "bob", 0), ...bots.slice(1)])).toEqual(["t"])
+      expect(mixed.actors()).toEqual([])
+    })
+
     test("acts only on a thread's sole unresolved sighting", async () => {
       const { sight, actors, inbox } = setup([BOTS])
       expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
