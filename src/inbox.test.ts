@@ -1106,6 +1106,26 @@ describe("Inbox", () => {
     expect(state.writes).toEqual([])
   })
 
+  test("a write is not sent once the listing shows its thread in a skipped repo", async () => {
+    const { state, client } = makeFakeGitHub()
+    const { inbox, store } = makeInbox(client, {
+      mode: "live",
+      skipRepos: ["o/secret"],
+      undoMs: 30,
+    })
+    await inbox.view()
+    await inbox.idle()
+    inbox.act(shown("1"), "done")
+    // The same thread, at the same sighting, now listed under a skipped repo
+    state.inbox = [
+      makeNotification("1", T0, "subscribed", "o/secret"),
+      makeNotification("2"),
+    ]
+    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("failed")
+    expect(store.journalFor("1")[0]?.error).toBe("Not sent: o/secret is in skipRepos")
+    expect(state.writes).toEqual([])
+  })
+
   test("a rate-limited send is retried after Retry-After", async () => {
     const { state, client } = makeFakeGitHub()
     const github: GitHubClient = {

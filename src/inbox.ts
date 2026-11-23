@@ -524,6 +524,10 @@ export class Inbox {
 
     if (listing) {
       this.#pollMs = listing.pollSeconds * 1000
+      if (this.#closed) return false
+      // Every listed thread, including those in skipped repos, so that a call
+      // for a thread now listed in a skipped repo is not sent
+      db.setListedRepos(listing.threads)
       const threads = this.#skipRepos.size
         ? listing.threads.filter((n) => !this.#skipRepos.has(n.repo.toLowerCase()))
         : listing.threads

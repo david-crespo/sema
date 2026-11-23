@@ -219,6 +219,19 @@ describe("Store", () => {
     expect(store.threadData("u-1")?.clearedSince).toBe("2026-11-20T10:00:00.000Z")
   })
 
+  test("a new sighting under another repo name updates the thread's repo", () => {
+    const store = makeStore()
+    const n1 = makeNotification({ id: "1" })
+    store.record(n1, makeSighting(n1), LIVE)
+    const n2 = makeNotification({
+      id: "1",
+      repo: "acme/renamed",
+      updatedAt: "2026-11-20T11:00:00.000Z",
+    })
+    store.record(n2, makeSighting(n2), LIVE)
+    expect(store.threadData("1")?.repo).toBe("acme/renamed")
+  })
+
   test("claim marks stale done instead of sending when newer sighting arrived", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T10:00:00.000Z" })

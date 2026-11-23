@@ -527,6 +527,7 @@ export class Store {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (id) DO UPDATE SET
              subject_api_url = coalesce(excluded.subject_api_url, threads.subject_api_url),
+             repo = excluded.repo,
              url = excluded.url,
              title = excluded.title,
              state = excluded.state,
@@ -677,6 +678,14 @@ export class Store {
       for (const n of listed) {
         if (n.subject.url) stmt.run(n.subject.url, n.id)
       }
+    })
+  }
+
+  /** Set each known listed thread's repo to the name in the listing */
+  setListedRepos(listed: readonly ThreadNotification[]) {
+    const stmt = this.#db.prepare("UPDATE threads SET repo = ? WHERE id = ? AND repo != ?")
+    this.#tx(() => {
+      for (const n of listed) stmt.run(n.repo, n.id, n.repo)
     })
   }
 
