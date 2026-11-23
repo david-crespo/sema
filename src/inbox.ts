@@ -331,10 +331,12 @@ export class Inbox {
     this.#lastAsked = Date.now()
 
     const loaded = await this.#loadFilters()
+    const who = loaded.rules.length ? await this.#who().catch(() => NOBODY) : NOBODY
+    // Nothing below awaits, so the rows, contexts, and version are of one state
     const rows = this.#store.inboxRows()
 
     if (loaded.rules.length) {
-      const me = forDisplay(await this.#who().catch(() => NOBODY))
+      const me = forDisplay(who)
       const contexts = this.#store.inboxFilterData()
       for (const r of rows) {
         const ctx = contexts.get(r.id)

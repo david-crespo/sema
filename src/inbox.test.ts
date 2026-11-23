@@ -696,6 +696,43 @@ describe("Inbox", () => {
     })
   })
 
+  test("an inbox view has the rows of the version it reports, however long the viewer takes", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const filtersPath = join(tmp, "filters.json")
+    writeFileSync(
+      filtersPath,
+      JSON.stringify({ rules: [{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }] }),
+    )
+    const { client } = makeFakeGitHub()
+    const { inbox: first } = makeInbox(client, { dbPath })
+    await first.view()
+    await first.idle()
+    await first.close()
+
+    let release = () => {}
+    const gate = new Promise<void>((r) => (release = r))
+    let asked = false
+    const github: GitHubClient = {
+      ...client,
+      async viewer() {
+        asked = true
+        await gate
+        return client.viewer()
+      },
+    }
+    const { inbox } = makeInbox(github, { dbPath, filtersPath, undoMs: 60_000 })
+    const pending = inbox.view()
+    await expect.poll(() => asked).toBe(true)
+    await inbox.idle()
+    inbox.act(shown("1"), "done")
+    release()
+    const view = await pending
+    const after = await inbox.view()
+    expect(view.version).toBe(after.version)
+    expect(view.rows.map((r) => r.id)).toEqual(["2"])
+  })
+
   test("the unsubscribed rule clears nothing while the user's teams are unknown", async () => {
     const { state, client } = makeFakeGitHub()
     let teamsFail = true
