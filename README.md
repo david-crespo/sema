@@ -46,38 +46,44 @@ When a new notification arrives, `sema` may mark it done by itself, judging from
 - own: everything since the previous notification is your own activity.
 - filter: a rule in `filtersPath` matches (see below).
 
-When more than one applies, the first in this list marks the notification done. The unsubscribed, own, and filter rules act only when the notification is the thread's only one you haven't dealt with. A new mention, team mention, review request, or assignment is never cleared by the merged rule, the own rule, or a filter rule with `skipIfAddressed`. Team mentions are recognized by the notification's reason. Each rule's done is undoable and is sent in `live` mode like your own. A thread a rule marked done comes back with the next notification the rules don't clear, showing everything since you last cleared it yourself.
+When more than one applies, the first in this list marks the notification done. The unsubscribed, own, and filter rules act only when the notification is the thread's only one you haven't dealt with. A new mention, team mention, review request, or assignment is never cleared by the merged rule, the own rule, or a filter rule with `skipIfAddressed`. Team mentions are recognized by the notification's reason. A rule's done has no undo window: in `live` mode it is sent in the sync that decided it and recorded once GitHub accepts it. A thread a rule marked done comes back with the next notification the rules don't clear, showing everything since you last cleared it yourself.
 
-`filters.json` has a list of rules, and the first that matches marks the notification done. A rule that looks at new items (`itemActors`, `body`, `excludeBody`, or `skipIfAddressed`) needs the timeline. One that looks only at the repo, title, author, or reason can match without it. `sema` loads the file at startup and again when its modification time changes, checked at each sync. Each load also checks every thread in the inbox against the new rules, using the timeline stored for its newest notification and leaving any thread that has none, and logs how many threads it marked done. While the file can't be read or parsed, no filter rule acts and the inbox shows the error.
+`filters.json` has a list of rules, and the first that matches marks the notification done. A rule that looks at new items (`itemActors`, `body`, `excludeBody`, or `skipIfAddressed`) needs the timeline. One that looks only at the repo, title, author, or reason can match without it. `sema` loads the file at startup and again when its modification time changes, checked at each sync. Each sync also checks every thread in the inbox against the rules, using the timeline stored for its newest notification and leaving any thread that has none. While the file can't be read or parsed, no filter rule acts and the inbox shows the error.
 
-Each automatic done records why in its action (see Write modes): the rule, the condition and term that matched, and what it looked at. To see what the filters marked done, with what happened to each done's calls:
+Each automatic done records why in its action (see Write modes): the rule, the condition and term that matched, and what it looked at. To see what the filters marked done:
 
 ```sql
-SELECT a.at, a.why, t.repo, t.number, t.title, group_concat(c.kind || ' ' || c.state, ', ') AS calls
-FROM actions a JOIN threads t ON t.id = a.thread_id LEFT JOIN calls c ON c.action_id = a.id
-WHERE a.actor = 'filter' GROUP BY a.id ORDER BY a.at DESC LIMIT 50;
+SELECT a.at, a.why, t.repo, t.number, t.title
+FROM actions a JOIN threads t ON t.id = a.thread_id
+WHERE a.actor = 'filter' ORDER BY a.at DESC LIMIT 50;
 ```
 
 ### Write modes
 
-- `simulate` (default): queues writes with the normal undo delay and simulates completion locally without calling GitHub.
-- `live`: sends `done`, `unsubscribe`, and `subscribe` calls to GitHub after the undo delay.
+- `simulate` (default): records your actions after the undo delay and a rule's at once, without sending anything to GitHub.
+- `live`: sends the requests for your actions after the undo delay and for a rule's at once, and records each request GitHub accepts.
 
-Every decision, yours or a rule's, is a row in the `actions` table, which is never changed or deleted. An Unsubscribe is one action that also marks the thread done, and an Undo is a new action that reverses an earlier one. The GitHub requests an action needs are rows in `calls`, each owned by its action. A call starts `waiting` and its state only moves forward, so its fate is kept: `sent`, `simulated`, `failed`, `unknown`, or `throttled` once it was claimed for sending, or `cancelled` by an undo, `replaced` by a later action, `stale`, `blocked`, `refused`, or `expired` without being sent. The schema enforces these rules with constraints and triggers, and a simulate database refuses the states of a live send, and the reverse. After each action and each Retry, `sema` compares what you want for the thread (unsubscribed or not, and done through which notification) with what GitHub has been told, and adds a call only where they differ. In `simulate`, a simulated call counts as told, so a simulate database rehearses the calls `live` would send.
+Your Done or Unsubscribe is held in the server's memory for five seconds. Meanwhile the inbox leaves its threads out, on a reload or another device too. Undo during that time drops the action, with nothing sent or recorded. After it, Undo is refused as too late. Nothing undoes a request GitHub accepted, but a thread marked done comes back by itself with its next activity.
 
-Since a database opens only in the mode it was created in, switching to `live` starts with the live database and never sends a write queued or simulated in `simulate`.
+When the delay ends, a `live` process waits for any sync in progress, syncs, and sends for each thread whose newest notification is still the one you acted on. A thread with newer activity comes back with it. Done is one request. Unsubscribe is two: the subscription set to ignored, then the done (only the done for a release). Each request GitHub accepts is a row in the `actions` table, which is never changed or deleted. A request that fails or times out records nothing and stops that thread's other request. The thread comes back with the error shown at the top of the inbox until you act on the thread again or `sema` restarts. There is no Retry button: to try again, act on the thread again. A rule's done that fails leaves its thread in the inbox. The merged rule and the filters judge the inbox at every sync, so they try again at the next one.
 
-A `live` process syncs with GitHub before each round of sends. A `done` for a thread with activity newer than the user saw is dropped, and a failed sync postpones the sends until the next poll. Writes for a repo in `skipRepos` are never sent, including ones queued before the repo was added.
+Syncs and sends run one at a time. When GitHub throttles a request, nothing is sent or synced until the time GitHub gives. An action whose delay ends during the hold is sent after it. A rule's dones not yet sent are dropped, and the next sync decides again. At shutdown, `sema` finishes a request in flight and drops the actions it holds. If a request GitHub accepted was never recorded, as after a crash, the thread is in the inbox. Acting on it again sends a harmless repeat.
 
-A rate-limited call is retried when GitHub's `Retry-After` says to. Any other failure is listed at the top of the inbox and never retried automatically, and neither is a call that was in flight when the process stopped or got no response, since it may have reached GitHub. A call still waiting when the process stops, for its undo delay or a rate limit, expires: it is never sent and is listed with the failures, so you can retry it. A call that follows another that did not go out is `blocked` and not sent: the `done` that follows an `unsubscribe`, and the `subscribe` that an Undo queues while the `unsubscribe` is still in flight. A rate-limited call ends `throttled`, and a new call for the same action retries it, unless a later action's call already waits on that channel and so takes its place.
+These guard against a wrong write:
 
-A failure stays listed until a later action or a later call on its channel (the done, or the subscription) takes its place. One that did not go out also leaves the list once GitHub has been told what you want on that channel, so a `subscribe` blocked behind an `unsubscribe` that failed is not listed, since GitHub kept the subscription. Each listed call that did not go out has a Retry button. Retry adds new calls for the same action, compared against what GitHub has been told just as after an action, sent at once and checked like any other call when claimed. When there is nothing to send, Retry says so. A call whose outcome is unknown has no Retry, and `sema` refuses to send it again, since it may have reached GitHub.
+1. `sema` sends only two requests, to `api.github.com` with the notifications token: marking a thread done and setting its subscription to ignored. Read tokens are used only for GETs.
+2. Nothing is sent from a simulate database. A database opens only in the mode it was created in, so switching to `live` starts with the live database.
+3. A thread's requests are sent only while the notification acted on is still its newest, checked after a finished sync.
+4. An action is refused when the page showed an older notification than the current one.
+5. The automatic rules act only on complete evidence, and never on a notification that newly addresses you.
+
+Nothing is sent for a thread in a repo in `skipRepos`.
 
 ### GitHub tokens
 
 `sema` holds no token that can write to a repository. `npm start` loads environment variables from `.env` in the repo root if it exists.
 
-- `SEMA_NOTIFICATIONS_TOKEN`: a classic personal access token whose only scope is `notifications` (the notification endpoints accept only classic tokens). It lists notifications, sends the three thread writes, and reads public repositories and anything else that has no read token.
+- `SEMA_NOTIFICATIONS_TOKEN`: a classic personal access token whose only scope is `notifications` (the notification endpoints accept only classic tokens). It lists notifications, sends the two thread writes, and reads public repositories and anything else that has no read token.
 - `SEMA_READ_TOKEN_<OWNER>`: a fine-grained, read-only token for one owner's repositories, including private ones, with Issues, Pull requests, and Metadata set to read. `<OWNER>` is the owner's login in uppercase with every character that isn't a letter or digit replaced by an underscore, so `david-crespo` is `SEMA_READ_TOKEN_DAVID_CRESPO`. Set one for each owner with private repositories. GETs under `/repos/<owner>/` use it; nothing else does.
 - `SEMA_GITHUB_TOKEN`: a fallback for development. When `SEMA_NOTIFICATIONS_TOKEN` is unset, `sema` uses this token, or `gh auth token` when it is also unset, for every request and ignores read tokens.
 
@@ -93,16 +99,18 @@ Tokens are never logged. The startup log shows which setup is in use and the own
   `2026-11-22T19:52:03.412Z POST /api/act 200 4ms`
 - Syncs: how many notifications GitHub listed, how many were new, what the automatic rules marked done, and the duration. A sync that GitHub answers with 304 Not Modified has one short line. A failed sync has the error and goes to standard error.
   `2026-11-22T19:52:01.120Z sync 912ms: 47 listed, 3 new, rules marked 1 done (own 1)`
-- Actions: the actor (`user` or a rule), the kind, and the thread. A rule's sweep of the inbox has a single line with the count.
-  `2026-11-22T19:52:03.411Z action user done oxidecomputer/omicron#3211`
-- Calls: the kind, the thread, and the end state (`sent`, `simulated`, `failed`, `unknown`, `stale`, `blocked`, `throttled`, `refused`, `expired`, `cancelled`, or `replaced`), with the error when there is one. `failed` and `unknown` calls go to standard error.
-  `2026-11-22T19:52:07.630Z call done oxidecomputer/omicron#3211 sent`
+- Sends: each request to GitHub for an action, with its kind, the thread, and how it ended (`accepted`, `failed`, or `throttled`, with the error). `failed` and `throttled` go to standard error.
+  `2026-11-22T19:52:07.630Z request done oxidecomputer/omicron#3211 accepted`
+- Actions: each row added to `actions`, with the actor (`user` or a rule), the kind, and the thread.
+  `2026-11-22T19:52:07.631Z action user done oxidecomputer/omicron#3211`
+- Drops: your action on a thread that `sema` didn't send when its delay ended, and why: newer activity, a failed sync, or a repo in `skipRepos`.
+  `2026-11-22T19:52:07.402Z dropped user done oxidecomputer/omicron#3211: newer activity`
 - GitHub refusals: the method, URL, and full response body from GitHub, on standard error.
   `2026-11-22T19:52:07.629Z GitHub 404 for DELETE https://api.github.com/notifications/threads/123: {"message":"Not Found"}`
 - Startup and shutdown: the settings in use at startup (see GitHub tokens) and the signal that stopped `sema`.
   `2026-11-22T19:51:58.003Z sema listening on http://127.0.0.1:7440`
 
-The `actions` and `calls` tables in the database are the record of what was decided and sent (see Write modes). The log is for watching the process run.
+The `actions` table in the database is the record of what GitHub accepted (see Write modes). The log is for watching the process run.
 
 ## Layout
 
@@ -110,9 +118,9 @@ The `actions` and `calls` tables in the database are the record of what was deci
 - `src/log.ts` — the log function: a timestamp in front of each line
 - `src/config.ts` — JSON config and environment loader
 - `src/github.ts` — GitHub REST API client and token resolution
-- `src/store.ts` — SQLite store (`node:sqlite`): sightings, actions and their calls, derived thread state, timelines, seen items
+- `src/store.ts` — SQLite store (`node:sqlite`): sightings, actions, derived thread state, timelines, seen items
 - `src/filters.ts` — `filters.json` parser, compiler, and evaluator
-- `src/inbox.ts` — sync engine, automatic rules, delayed send queue, and thread content assembly
+- `src/inbox.ts` — sync engine, automatic rules, held actions and their sends, and thread content assembly
 - `src/server.ts` — Hono app: security checks, validated `/api/*` JSON routes, the page at each of its paths with the inbox view and a thread's content in it, static files, and compression
 - `src/main.ts` — process entry point
 - `web/` — the page: Preact components, gestures, seen tracking, the typed API client, and the stylesheets (`style.css`, `github-markdown.min.css`); `web/logic.ts` has the parts that need no DOM
