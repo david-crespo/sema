@@ -1156,9 +1156,13 @@ test.describe("sema's own rules and state", () => {
     github.client.write = async () => {
       throw new Error(long)
     }
-    /** How far the page is wider than the screen */
+    /** How far the page's content is wider than the page, which is the screen
+     *  less the space kept for a scrollbar */
     const overflow = () =>
-      page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
+      page.evaluate(() => {
+        const root = document.documentElement
+        return root.scrollWidth - root.getBoundingClientRect().width
+      })
 
     await page.goto(sema.url)
     await openThread(page, "Crash on save")

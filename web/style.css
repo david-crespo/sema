@@ -40,6 +40,12 @@
   }
 }
 
+/* The scrollbar's space is kept when a view is too short to scroll, so the
+   column doesn't move as a view loads or gives way to another */
+html {
+  scrollbar-gutter: stable;
+}
+
 html,
 body {
   height: auto;
