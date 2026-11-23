@@ -1,11 +1,13 @@
-// Thread content, and fetching it ahead of the thread view: for a row that is
-// hovered, pressed, focused, or highlighted, so that the view opens with its
-// activity in place.
+// A thread's content for its view: from the page the server sent, from a fetch
+// made ahead of the view, or fetched when the view opens. A fetch is made
+// ahead for a row that is hovered, pressed, focused, or highlighted, so that
+// the view opens with its activity in place.
 
-import { api, checked, httpError } from "./api.ts"
+import { useEffect, useRef, useState } from "preact/hooks"
+import { api, checked, errorText, httpError, pageData } from "./api.ts"
 import type { ThreadContent } from "../src/types.ts"
 
-export async function fetchThread(id: string) {
+async function fetchThread(id: string) {
   const res = await api.thread.$get({ query: { id } }, { init: { cache: "no-store" } })
   if (!res.ok) throw await httpError(res)
   return checked((s) => s.ThreadContent, await res.json())
@@ -55,12 +57,41 @@ export function fetchAhead(row: { id: string; updatedAt: string }): Promise<void
   )
 }
 
-/** The content fetched ahead for a thread, which may still be loading, or
- *  null when there is none for the thread as it is at `updatedAt`. A null
- *  `updatedAt` is a thread the inbox doesn't list, which any content is for.
- *  The content is taken out, so the thread's next opening fetches it again. */
-export function takeAhead(id: string, updatedAt: string | null): Ahead | null {
-  const a = ahead.get(id)
-  ahead.delete(id)
-  return current(a, updatedAt ?? a?.updatedAt ?? "") ? a : null
+/** The content of the thread `id` for its view, as `[content, reload]`.
+ *  `content` is the thread's content, an error message, or null while it
+ *  loads. `updatedAt` is where the inbox lists the thread, or null when it
+ *  doesn't. With `wait` set when the view mounts, nothing is fetched, and the
+ *  view has to mount again to load. */
+export function useThreadContent(id: string, updatedAt: string | null, wait: boolean) {
+  // A fetch made ahead that is still loading
+  const pending = useRef<Promise<ThreadContent> | null>(null)
+  const [content, setContent] = useState<ThreadContent | string | null>(() => {
+    const page = pageData<ThreadContent>("thread-content", (s) => s.ThreadContent)
+    if (page?.id === id) return page
+    // Content fetched ahead is taken out, so the thread's next opening fetches
+    // it again. For a thread the inbox doesn't list, content fetched for any
+    // `updatedAt` will do.
+    const a = ahead.get(id)
+    ahead.delete(id)
+    if (!current(a, updatedAt ?? a?.updatedAt ?? "")) return null
+    pending.current = a.loaded ? null : a.content
+    return a.loaded
+  })
+
+  useEffect(() => {
+    if (wait || content !== null) return
+    let current = true
+    // A fetch made ahead is used once. A retry fetches again.
+    const loading = pending.current?.catch(() => fetchThread(id)) ?? fetchThread(id)
+    pending.current = null
+    loading.then(
+      (d) => current && setContent(d),
+      (e: unknown) => current && setContent(errorText(e)),
+    )
+    return () => {
+      current = false
+    }
+  }, [content])
+
+  return [content, () => setContent(null)] as const
 }

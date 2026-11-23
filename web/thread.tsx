@@ -4,8 +4,7 @@
 
 import { Fragment } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
-import { errorText, pageData } from "./api.ts"
-import { fetchThread, takeAhead } from "./content.ts"
+import { useThreadContent } from "./content.ts"
 import {
   dayOf,
   doneBy,
@@ -47,33 +46,11 @@ export function ThreadView({ id }: { id: string }) {
 }
 
 function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
-  // A fetch made before the thread was opened that is still loading
-  const pending = useRef<Promise<ThreadContent> | null>(null)
-  // The thread's content, an error message, or null while it loads
-  const [content, setContent] = useState<ThreadContent | string | null>(() => {
-    const page = pageData<ThreadContent>("thread-content", (s) => s.ThreadContent)
-    if (page?.id === id) return page
-    const ahead = takeAhead(id, row?.updatedAt ?? null)
-    pending.current = ahead?.content ?? null
-    return ahead?.loaded ?? null
-  })
+  // Nothing is fetched before the inbox view arrives, since ThreadView then
+  // mounts Thread again under a new key
+  const [content, reload] = useThreadContent(id, row?.updatedAt ?? null, !view.value)
   const timelineRef = useRef<HTMLElement>(null)
   const data = typeof content === "string" ? null : content
-
-  useEffect(() => {
-    if (!view.value || content !== null) return
-    let current = true
-    // A fetch made ahead is waited for once, and a retry fetches again
-    const loading = pending.current?.catch(() => fetchThread(id)) ?? fetchThread(id)
-    pending.current = null
-    loading.then(
-      (d) => current && setContent(d),
-      (e: unknown) => current && setContent(errorText(e)),
-    )
-    return () => {
-      current = false
-    }
-  }, [content])
 
   useEffect(() => {
     const el = timelineRef.current
@@ -94,11 +71,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   )
   document.title = `sema · ${thread?.title ?? "Loading…"}`
   const failed = typeof content === "string" && (
-    <Status
-      error
-      text={`Couldn't load thread: ${content}`}
-      retry={() => setContent(null)}
-    />
+    <Status error text={`Couldn't load thread: ${content}`} retry={reload} />
   )
   if (!view.value || !thread) {
     return (
