@@ -133,19 +133,24 @@ export const ThreadState = z.enum([
 ])
 export type ThreadState = z.infer<typeof ThreadState>
 
-export type NewsEventKind =
-  | "commented"
-  | "reviewed"
-  | "review_comment"
-  | "merged"
-  | "closed"
-  | "reopened"
-  | "committed"
-  | "head_ref_force_pushed"
-  | "review_requested"
-  | "ready_for_review"
-  | "convert_to_draft"
-  | "renamed"
+/** Timeline events that count as news. GitHub sends many more, which a
+ *  stored timeline keeps as they are. */
+export const NewsEventKind = z.enum([
+  "commented",
+  "reviewed",
+  "review_comment",
+  "merged",
+  "closed",
+  "reopened",
+  "committed",
+  "head_ref_force_pushed",
+  "review_requested",
+  "ready_for_review",
+  "convert_to_draft",
+  "renamed",
+])
+export type NewsEventKind = z.infer<typeof NewsEventKind>
+const NEWS_EVENTS: ReadonlySet<string> = new Set(NewsEventKind.options)
 
 /** Append-only journal record */
 export interface JournalEntry {
@@ -210,8 +215,12 @@ export const TimelineEvent = z.object({
 })
 export type TimelineEvent = z.infer<typeof TimelineEvent>
 
-/** A dated timeline event enriched with mention detection */
-export type NewsItem = TimelineEvent & { at: string; mentionsYou: boolean }
+/** A dated news event enriched with mention detection */
+export type NewsItem = TimelineEvent & {
+  event: NewsEventKind
+  at: string
+  mentionsYou: boolean
+}
 
 export const ThreadSize = z.object({
   additions: z.number(),
@@ -252,7 +261,7 @@ export const Why = RuleMatch.extend({
   reason: z.string(),
   title: z.string(),
   news: z
-    .array(z.object({ who: z.string().nullable(), event: z.string(), at: z.string() }))
+    .array(z.object({ who: z.string().nullable(), event: NewsEventKind, at: z.string() }))
     .nullable(),
   newsTotal: z.number().optional(),
 })
@@ -296,7 +305,6 @@ export type ThreadRow = z.infer<typeof ThreadRow>
 
 /** Explicit API shape for a timeline item returned by GET /api/thread */
 export const ThreadItem = TimelineEvent.pick({
-  event: true,
   who: true,
   at: true,
   state: true,
@@ -306,6 +314,7 @@ export const ThreadItem = TimelineEvent.pick({
   diffHunk: true,
   rename: true,
 }).extend({
+  event: NewsEventKind,
   key: z.string(),
   body: z.string().nullable(),
   bodyHtml: z.string().nullable(),
@@ -388,21 +397,6 @@ export function itemKey(e: TimelineEvent): string {
   return `${e.event}:${e.at ?? ""}:${e.who ?? ""}:${extra}`
 }
 
-const NEWS_EVENTS: ReadonlySet<string> = new Set<NewsEventKind>([
-  "commented",
-  "reviewed",
-  "review_comment",
-  "merged",
-  "closed",
-  "reopened",
-  "committed",
-  "head_ref_force_pushed",
-  "review_requested",
-  "ready_for_review",
-  "convert_to_draft",
-  "renamed",
-])
-
 export const NEWS_FIRST = 20
 export const NEWS_MAX = 50
 
@@ -419,7 +413,7 @@ export function newsOf(
     : null
   return events
     .filter(
-      (e): e is TimelineEvent & { at: string } =>
+      (e): e is TimelineEvent & { event: NewsEventKind; at: string } =>
         NEWS_EVENTS.has(e.event) && e.at !== null && e.at > (since ?? ""),
     )
     .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
