@@ -50,6 +50,16 @@ describe("timeline", () => {
     ])
   })
 
+  test("a merge has no closed line of its own, and any other close does", () => {
+    const at = "2026-11-22T01:49:37.000Z"
+    const units = timeline([
+      item({ key: "early", event: "closed", who: "bob", at: "2026-11-20T00:00:00.000Z" }),
+      item({ key: "m", event: "merged", who: "bob", at }),
+      item({ key: "c", event: "closed", who: "bob", at }),
+    ])
+    expect(shape(units)).toEqual([["m"], ["early"]])
+  })
+
   test("collapses seen items and tracks only unseen ones with keys", () => {
     const units = timeline([
       item({ key: "a" }),

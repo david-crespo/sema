@@ -108,7 +108,8 @@ function entry(item: ThreadItem): TimelineEntry {
  *  ancestor in the list. A thread stays under the review of its first comment
  *  while every comment in it belongs to that review. A review with no body or
  *  verdict and no thread under it is left out when some of its comments are in
- *  the list, since their threads show them elsewhere. */
+ *  the list, since their threads show them elsewhere. The close that comes
+ *  with a merge is left out too. */
 export function timeline(items: ThreadItem[]): TimelineUnit[] {
   const index = new Map(items.map((e, i) => [e.key, i]))
   const threads = new Map<number, number[]>()
@@ -147,6 +148,12 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
       reviewStateText(e.state) === "reviewed" &&
       items.some((c) => c.review === e.key)
     if (shownElsewhere) continue
+    // GitHub records a merge as a merge and a close by the same person at the
+    // same time
+    const withMerge =
+      e.event === "closed" &&
+      items.some((m) => m.event === "merged" && m.who === e.who && m.at === e.at)
+    if (withMerge) continue
     const last = Math.max(i, ...own.map((t) => t.at(-1)!))
     units.push([last, { kind: "item", entry: entry(e), threads: own.map(thread) }])
   }
