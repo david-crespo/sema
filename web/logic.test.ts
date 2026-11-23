@@ -4,8 +4,6 @@ import {
   hunkLines,
   parseHash,
   partition,
-  pausedMs,
-  resumeMs,
   timeline,
   timeOf,
   when,
@@ -263,20 +261,6 @@ describe("undo timing", () => {
   test("offers undo for the server's window less the round trip and a margin", () => {
     expect(undoWindowMs(4000, 200)).toBe(3500)
     expect(undoWindowMs(400, 200)).toBeLessThanOrEqual(0)
-  })
-
-  test("a paused undo resumes with the time to the server's deadline", () => {
-    const t = { canUndo: true, deadline: 10_000 }
-    const remaining = pausedMs(3000, 5000, 6000)
-    expect(remaining).toBe(2000)
-    // Held for 3 more seconds: the deadline wins over the paused remainder
-    expect(resumeMs(t, remaining, 9000)).toBe(1000)
-    expect(resumeMs(t, remaining, 11_000)).toBeLessThan(0)
-  })
-
-  test("other toasts resume with the time they had left", () => {
-    expect(resumeMs({ canUndo: false, deadline: 0 }, 1500, 9000)).toBe(1500)
-    expect(pausedMs(1000, 0, 5000)).toBe(0)
   })
 
   test("the undo message reports what the undo did", () => {

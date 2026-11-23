@@ -281,17 +281,6 @@ export function hunkLines(hunk: string) {
 export const undoWindowMs = (undoMs: number, roundTripMs: number) =>
   undoMs - roundTripMs - 300
 
-/** Time left on a toast when its timer resumes. Pausing never extends an undo
- *  past the server's deadline. */
-export const resumeMs = (
-  toast: { canUndo: boolean; deadline: number },
-  remaining: number,
-  now: number,
-) => (toast.canUndo ? toast.deadline - now : remaining)
-
-export const pausedMs = (remaining: number, startedAt: number, now: number) =>
-  Math.max(0, remaining - (now - startedAt))
-
 export function undoMessage(threads: UndoResult[], mode: WriteMode | undefined): string {
   if (threads.some((t) => t.outcome === "alreadySent")) {
     return `Already ${mode === "simulate" ? "simulated" : "sent to GitHub"}, restored in sema only`

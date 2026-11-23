@@ -47,6 +47,25 @@ test.describe("swiping @touch", () => {
     expect(journal(sema, "b")).toHaveLength(2)
   })
 
+  test("Undo goes away at the server's deadline while a finger is on the toast, and the toast goes when it lifts", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save" })
+    const sema = await start({ undoMs: 2000 })
+    await page.goto(sema.url)
+    await swipe(page, row(page, "Crash on save"), 250)
+    const undo = toast(page).getByRole("button", { name: /undo/i })
+    await expect(undo).toBeVisible()
+
+    const lift = await startSwipe(page, toast(page), 0)
+    await expect(undo).toBeHidden()
+    await expect(toast(page)).toContainText(/done/i)
+    await lift()
+    await expect(toast(page)).toBeHidden()
+  })
+
   test("a short swipe or a vertical drag on a row springs back and does nothing", async ({
     page,
     github,

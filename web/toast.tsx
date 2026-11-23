@@ -9,32 +9,28 @@ import {
   swallowSwipeClick,
   transitionEnd,
 } from "./gesture.ts"
-import { pausedMs, resumeMs } from "./logic.ts"
 
 interface Toast {
   text: string
   canUndo: boolean
   batch: number | null
-  /** When the server stops accepting an undo for the batch */
+  /** When the toast goes, which for an undo is when the server stops
+   *  accepting one for the batch */
   deadline: number
 }
 
 export const toast = signal<Toast | null>(null)
 
-/** Counts toasts shown, so stale timers and gestures can tell theirs is gone */
+/** Counts toasts shown, so stale gestures can tell theirs is gone */
 let gen = 0
 export const toastGen = () => gen
 let timer: ReturnType<typeof setTimeout> | undefined
-let remaining = 0
-let timerStarted = 0
+/** Whether a finger is on the toast */
+let held = false
 /** Counts motions, so a settle that ends late leaves a newer one alone */
 let motion = 0
 
-function stopTimer() {
-  clearTimeout(timer)
-  timer = undefined
-}
-
+/** Show a toast for `ms`, or with 0 until another replaces it */
 export function showToast(
   text: string,
   {
@@ -43,39 +39,25 @@ export function showToast(
     batch = null,
   }: { canUndo?: boolean; ms?: number; batch?: number | null } = {},
 ) {
-  stopTimer()
+  clearTimeout(timer)
   gen++
-  remaining = ms
-  toast.value = { text, canUndo, batch, deadline: Date.now() + ms }
+  toast.value = { text, canUndo, batch, deadline: ms > 0 ? Date.now() + ms : Infinity }
   still()
-  if (ms > 0) startTimer()
+  if (ms > 0) timer = setTimeout(expire, ms)
 }
 
 export function hideToast() {
-  stopTimer()
+  clearTimeout(timer)
   gen++
   toast.value = null
   still()
 }
 
-function startTimer() {
-  stopTimer()
+/** At its deadline the toast goes, or while a finger holds it, its Undo */
+function expire() {
   const t = toast.value
-  if (!t) return
-  remaining = resumeMs(t, remaining, Date.now())
-  if (remaining <= 0) return
-  timerStarted = Date.now()
-  const g = gen
-  timer = setTimeout(() => {
-    timer = undefined
-    if (g === gen) hideToast()
-  }, remaining)
-}
-
-function pauseTimer() {
-  if (!timer) return
-  stopTimer()
-  remaining = pausedMs(remaining, timerStarted, Date.now())
+  if (held && t) toast.value = { ...t, canUndo: false }
+  else hideToast()
 }
 
 const bar = () => document.getElementById("undo-bar")
@@ -122,8 +104,10 @@ function grab(e: PointerEvent & { currentTarget: HTMLElement }) {
       place(el, dx, dy, 1 - fade * 0.6)
     },
     async end(d, cancelled) {
-      if (g !== gen) return
-      if (!d.locked) return startTimer()
+      held = false
+      // A toast whose time ran out while held goes on release
+      if (Date.now() >= (toast.value?.deadline ?? Infinity)) return hideToast()
+      if (g !== gen || !d.locked) return
       el.classList.remove("swiping")
       const dismiss =
         !cancelled &&
@@ -132,7 +116,6 @@ function grab(e: PointerEvent & { currentTarget: HTMLElement }) {
             isFlick(dx, d.vx, 24)
           : dy >= Math.max(28, height * 0.55) || isFlick(dy, d.vy, 16, 0.35))
       if (!dismiss) {
-        startTimer()
         if (prefersReducedMotion()) return still(el)
         const m = ++motion
         el.classList.add("settling")
@@ -141,7 +124,6 @@ function grab(e: PointerEvent & { currentTarget: HTMLElement }) {
         if (m === motion && g === gen) still(el)
         return
       }
-      stopTimer()
       if (prefersReducedMotion()) return hideToast()
       el.classList.add("dismissing")
       if (d.locked === "x") place(el, dx > 0 ? innerWidth : -(width + 48), 0, 0)
@@ -151,7 +133,7 @@ function grab(e: PointerEvent & { currentTarget: HTMLElement }) {
     },
   })
   if (!dragging) return
-  pauseTimer()
+  held = true
   if (el.classList.contains("settling")) still(el)
 }
 
