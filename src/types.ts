@@ -411,8 +411,11 @@ export type ThreadContent = z.infer<typeof ThreadContent>
 
 /** A GitHub call that did not go out or whose outcome is unknown, listed
  *  until a later action on the thread affects the call's channel (the done,
- *  or the subscription) */
+ *  or the subscription), a later call on that channel replaces it, or, for
+ *  one that did not go out, GitHub has been told what the user wants on that
+ *  channel. `id` is the call's. */
 export const SendFailure = z.object({
+  id: z.number(),
   threadId: z.string(),
   title: z.string(),
   call: CallKind,
@@ -420,6 +423,17 @@ export const SendFailure = z.object({
   error: z.string().nullable(),
 })
 export type SendFailure = z.infer<typeof SendFailure>
+
+/** What a retry of a failure did: queued calls for its action again, found
+ *  nothing to send, or refused one whose outcome is unknown */
+export const RetryOutcome = z.enum(["queued", "nothing", "unknown"])
+export type RetryOutcome = z.infer<typeof RetryOutcome>
+
+/** Response to POST /api/retry */
+export const Retried = z.object({
+  ok: z.literal(true),
+  outcome: RetryOutcome.exclude(["unknown"]),
+})
 
 /** Response payload for GET /api/inbox */
 export const InboxView = z.object({

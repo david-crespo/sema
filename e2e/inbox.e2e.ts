@@ -1053,6 +1053,38 @@ test.describe("sema's own rules and state", () => {
     await expect(page.getByText(/GitHub 502/)).toBeHidden()
   })
 
+  test("Retry sends a failed call again, and an unknown one has no Retry", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "f", title: "Crash on save" })
+    putThread(github, { id: "u", title: "Add caching" })
+    // Live, with the fake GitHub client, as above
+    const sema = await start({ mode: "live" })
+    for (const [id, state] of [
+      ["f", "failed"],
+      ["u", "unknown"],
+    ] as const) {
+      const n = github.state.inbox.find((t) => t.id === id)!
+      sema.store.act([{ id, updatedAt: n.updatedAt }], "done", 0)
+      const [call] = sema.store.callsFor(id)
+      sema.store.claim(call!, null)
+      sema.store.finish(call!, { state, error: "GitHub 422: nope" })
+    }
+    await page.goto(sema.url)
+    const failed = page.locator(".banner-error").filter({ hasText: /crash on save/i })
+    const unknown = page.locator(".banner-error").filter({ hasText: /add caching/i })
+    await expect(unknown).toBeVisible()
+    await expect(unknown.getByRole("button")).toHaveCount(0)
+
+    await failed.getByRole("button", { name: "Retry" }).click()
+    await expect(toast(page)).toContainText(/sending again: done on crash on save/i)
+    await expect(failed).toBeHidden()
+    await expect.poll(() => github.state.writes).toEqual(["done f"])
+    await expect(unknown).toBeVisible()
+  })
+
   test("a long error with no spaces doesn't widen the page at phone width", async ({
     page,
     github,

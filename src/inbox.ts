@@ -28,6 +28,7 @@ import {
   type InboxView,
   type Mode,
   type NewsItem,
+  type RetryOutcome,
   type RuleMatch,
   type ShownThread,
   type ThreadComment,
@@ -679,6 +680,14 @@ export class Inbox {
     return threads
   }
 
+  /** Send a listed failure's calls again (see Store.retry) */
+  retry(callId: number): RetryOutcome {
+    if (this.#closed) throw new Error("Inbox is closed")
+    const outcome = this.#store.retry(callId)
+    if (outcome === "queued") this.#didWrite()
+    return outcome
+  }
+
   markSeen(threadId: string, keys: string[]): boolean {
     return this.#store.markSeen(threadId, keys)
   }
@@ -741,7 +750,7 @@ export class Inbox {
         if (rateLimit) {
           // Retry when GitHub says to, holding back the rest of the queue
           const wait = Math.max(rateLimit.retryAfterMs ?? RATE_LIMIT_MS, 1000)
-          this.#store.retry(call, Date.now() + wait, message)
+          this.#store.throttle(call, Date.now() + wait, message)
           this.#changed()
           return
         }

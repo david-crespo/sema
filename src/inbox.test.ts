@@ -1365,9 +1365,16 @@ describe("Inbox", () => {
         ["done", "expired"],
       ])
       expect((await inbox.view()).failures).toEqual([
-        { threadId: "1", title: "Thread 1", call: "done", github: "expired", error },
-        { threadId: "2", title: "Thread 2", call: "unsubscribe", github: "expired", error },
-        { threadId: "2", title: "Thread 2", call: "done", github: "expired", error },
+        { id: 1, threadId: "1", title: "Thread 1", call: "done", github: "expired", error },
+        {
+          id: 2,
+          threadId: "2",
+          title: "Thread 2",
+          call: "unsubscribe",
+          github: "expired",
+          error,
+        },
+        { id: 3, threadId: "2", title: "Thread 2", call: "done", github: "expired", error },
       ])
     }
   })
@@ -1662,6 +1669,7 @@ describe("Inbox", () => {
     expect(state.writes).toEqual(["unsubscribe 1"])
     expect((await inbox.view()).failures).toEqual([
       {
+        id: 1,
         threadId: "1",
         title: "Thread 1",
         call: "unsubscribe",
@@ -1669,6 +1677,7 @@ describe("Inbox", () => {
         error: "GitHub 422 for unsubscribe 1: nope",
       },
       {
+        id: 2,
         threadId: "1",
         title: "Thread 1",
         call: "done",
@@ -1680,6 +1689,102 @@ describe("Inbox", () => {
     // Undoing the batch takes its failures off the list
     inbox.undo(store.actionsFor("1")[0]!.batch)
     expect((await inbox.view()).failures).toEqual([])
+  })
+
+  describe("Retry", () => {
+    /** A live inbox whose writes fail with the errors in `errors`, in order,
+     *  and then succeed */
+    const start = async (errors: Error[] = [], dbPath?: string) => {
+      const { state, client } = makeFakeGitHub()
+      const github: GitHubClient = {
+        ...client,
+        async write(op, id) {
+          state.writes.push(`${op} ${id}`)
+          const error = errors.shift()
+          if (error) throw error
+        },
+      }
+      const { inbox, store } = makeInbox(github, { dbPath, mode: "live", undoMs: 0 })
+      await inbox.view()
+      await inbox.idle()
+      const failures = async () => (await inbox.view()).failures
+      const calls = (id: string) =>
+        store.callsFor(id).map((c) => [c.actionId, c.kind, c.state])
+      return { state, inbox, store, failures, calls }
+    }
+
+    /** A database whose calls for `act` on thread `id` expired */
+    const expired = async (id: string, act: "done" | "unsubscribe") => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const first = makeInbox(makeFakeGitHub().client, {
+        dbPath,
+        mode: "live",
+        undoMs: 60_000,
+      })
+      await first.inbox.view()
+      await first.inbox.idle()
+      first.inbox.act(shown(id), act)
+      await first.inbox.close()
+      return dbPath
+    }
+
+    test("of a failed done sends it once, as a new call of the same action, and the failure goes away", async () => {
+      const t = await start([new Error("GitHub 422: nope")])
+      t.inbox.act(shown("1"), "done")
+      await expect.poll(t.failures).toMatchObject([{ call: "done", github: "failed" }])
+      const [failure] = await t.failures()
+      expect(t.inbox.retry(failure!.id)).toBe("queued")
+      // A second request for the same failure does nothing
+      expect(t.inbox.retry(failure!.id)).toBe("nothing")
+      await expect.poll(() => t.state.writes).toEqual(["done 1", "done 1"])
+      await expect.poll(t.failures).toEqual([])
+      const [action] = t.store.actionsFor("1")
+      expect(t.store.actionsFor("1")).toHaveLength(1)
+      expect(t.calls("1")).toEqual([
+        [action!.id, "done", "failed"],
+        [action!.id, "done", "sent"],
+      ])
+      await new Promise((r) => setTimeout(r, 30))
+      expect(t.state.writes).toEqual(["done 1", "done 1"])
+    })
+
+    test("of an expired unsubscribe sends the unsubscribe and then the done", async () => {
+      const t = await start([], await expired("2", "unsubscribe"))
+      const listed = await t.failures()
+      expect(listed.map((f) => [f.call, f.github])).toEqual([
+        ["unsubscribe", "expired"],
+        ["done", "expired"],
+      ])
+      expect(t.inbox.retry(listed[1]!.id)).toBe("queued")
+      expect(t.inbox.retry(listed[0]!.id)).toBe("nothing")
+      await expect.poll(() => t.state.writes).toEqual(["unsubscribe 2", "done 2"])
+      await expect.poll(t.failures).toEqual([])
+    })
+
+    test("of a done whose sighting is no longer the newest ends stale and sends nothing", async () => {
+      const t = await start([], await expired("1", "done"))
+      const [failure] = await t.failures()
+      // GitHub has newer activity that sema has not synced yet
+      t.state.inbox = [makeNotification("1", T1), makeNotification("2")]
+      expect(t.inbox.retry(failure!.id)).toBe("queued")
+      await expect.poll(() => t.store.callsFor("1").at(-1)?.state).toBe("stale")
+      expect(t.state.writes).toEqual([])
+      expect(await t.failures()).toEqual([])
+    })
+
+    test("of a call whose outcome is unknown is refused and sends nothing", async () => {
+      const t = await start([
+        Object.assign(new Error("GitHub 502"), { unknownOutcome: true }),
+      ])
+      t.inbox.act(shown("1"), "done")
+      await expect.poll(t.failures).toMatchObject([{ github: "unknown" }])
+      const [failure] = await t.failures()
+      expect(t.inbox.retry(failure!.id)).toBe("unknown")
+      await new Promise((r) => setTimeout(r, 30))
+      expect(t.state.writes).toEqual(["done 1"])
+      expect(await t.failures()).toEqual([failure])
+    })
   })
 
   describe("an undo while its unsubscribe is in flight", () => {
@@ -1701,14 +1806,12 @@ describe("Inbox", () => {
         failures: [],
       },
       {
-        name: "sends no subscribe when the unsubscribe failed, since GitHub kept the subscription",
+        name: "sends no subscribe and lists nothing when the unsubscribe failed, since GitHub kept the subscription",
         error: new Error("GitHub 422 for unsubscribe 1: nope"),
         unsubscribe: "failed",
         subscribe: "blocked",
         writes: ["unsubscribe 1"],
-        failures: [
-          { github: "blocked", error: "Not sent: the unsubscribe before it is failed" },
-        ],
+        failures: [],
       },
       {
         name: "blocks the subscribe and lists it when the unsubscribe's outcome is unknown",
@@ -1757,6 +1860,7 @@ describe("Inbox", () => {
         expect(state.writes).toEqual(writes)
         expect((await inbox.view()).failures).toEqual(
           failures.map((f) => ({
+            id: 3,
             threadId: "1",
             title: "Thread 1",
             call: "subscribe",

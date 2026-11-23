@@ -434,6 +434,27 @@ describe("HTTP server", () => {
     expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=t1`)).json())
   })
 
+  test("a retry says what it did, and refuses a call whose outcome is unknown", async () => {
+    const { port } = await start()
+    const retry = vi.spyOn(inbox!, "retry")
+    const post = async () => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/retry`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ call: 7 }),
+      })
+      return [res.status, await res.text()]
+    }
+    retry.mockReturnValueOnce("queued")
+    expect(await post()).toEqual([200, '{"ok":true,"outcome":"queued"}'])
+    retry.mockReturnValueOnce("unknown")
+    expect(await post()).toEqual([
+      409,
+      "Not sent again: it may have reached GitHub, so check the thread there",
+    ])
+    expect(retry.mock.calls).toEqual([[7], [7]])
+  })
+
   test("refuses an action naming an unknown thread and records nothing, and acts once on a repeated one", async () => {
     const { port, store } = await start()
     const base = `http://127.0.0.1:${port}`

@@ -2,10 +2,11 @@
 // long-poll, the route, threads acted on, and navigation between views.
 
 import { signal } from "@preact/signals"
+import { match } from "ts-pattern"
 import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
-import type { InboxView, ThreadRow, UserAct } from "../src/types.ts"
+import type { InboxView, SendFailure, ThreadRow, UserAct } from "../src/types.ts"
 
 export const view = signal<InboxView | null>(null)
 export const loadError = signal("")
@@ -138,6 +139,23 @@ export async function refresh() {
     if (!res.ok) throw await httpError(res)
   } catch (e) {
     showToast(`Couldn't refresh: ${errorText(e)}`, { ms: 4000 })
+  }
+}
+
+/** Send a listed failure's calls again */
+export async function retry(f: SendFailure) {
+  try {
+    const res = await serial(() => api.retry.$post({ json: { call: f.id } }))
+    if (!res.ok) throw await httpError(res)
+    const { outcome } = checked((s) => s.Retried, await res.json())
+    await load().catch(() => {})
+    const text = match(outcome)
+      .with("queued", () => "Sending again")
+      .with("nothing", () => "Nothing to send")
+      .exhaustive()
+    showToast(`${text}: ${f.call} on ${f.title}`, { ms: 4000 })
+  } catch (e) {
+    showToast(`Couldn't retry: ${errorText(e)}`, { ms: 5000 })
   }
 }
 

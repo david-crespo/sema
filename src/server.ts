@@ -159,6 +159,19 @@ export function createApp(options: ServerOptions) {
       valid("json", z.object({ batch: z.int("batch must be an integer") })),
       (c) => c.json({ ok: true, threads: inbox.undo(c.req.valid("json").batch) }, 200),
     )
+    .post(
+      "/api/retry",
+      valid("json", z.object({ call: z.int("call must be an integer") })),
+      (c) => {
+        const outcome = inbox.retry(c.req.valid("json").call)
+        return outcome === "unknown"
+          ? c.text(
+              "Not sent again: it may have reached GitHub, so check the thread there",
+              409,
+            )
+          : c.json({ ok: true, outcome }, 200)
+      },
+    )
     .post("/api/refresh", (c) => {
       void inbox.sync(true)
       return c.json({ ok: true }, 200)

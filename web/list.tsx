@@ -19,6 +19,7 @@ import {
   loadError,
   openThread,
   refresh,
+  retry,
   threadPath,
   view,
 } from "./state.ts"
@@ -76,14 +77,23 @@ export function ListView() {
           </button>
         </div>
       )}
-      {v?.failures.map((f) => (
-        <div class="banner-error row">
-          <span>{`${match(f.github)
-            .with("unknown", () => "Outcome unknown")
-            .with("failed", "blocked", "refused", "expired", () => "Failed")
-            .exhaustive()}: ${f.call} on ${f.title}${f.error ? ` (${f.error})` : ""}`}</span>
-        </div>
-      ))}
+      {v?.failures.map((f) => {
+        // Only a call known not to have reached GitHub is sent again
+        const [label, retryable] = match(f.github)
+          .with("unknown", () => ["Outcome unknown", false] as const)
+          .with("failed", "blocked", "refused", "expired", () => ["Failed", true] as const)
+          .exhaustive()
+        return (
+          <div key={f.id} class="banner-error row">
+            <span>{`${label}: ${f.call} on ${f.title}${f.error ? ` (${f.error})` : ""}`}</span>
+            {retryable && (
+              <button type="button" class="btn" onClick={() => void retry(f)}>
+                Retry
+              </button>
+            )}
+          </div>
+        )
+      })}
       {status ? (
         <Status text={status} error={!v && Boolean(loadError.value)} />
       ) : (

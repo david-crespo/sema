@@ -37,6 +37,7 @@ import {
   whyOf,
   type Mode,
   type NewsItem,
+  type RetryOutcome,
   type RuleMatch,
   type ShownThread,
   type ThreadContent,
@@ -449,22 +450,22 @@ export class Store {
       .map((r) => Call.parse(r))
   }
 
-  /** Recompute derived columns for one thread. With `added`, an action just
-   *  appended, also queue the calls it needs: on each channel the action
-   *  affects, end the waiting call, and add a call where what the user wants
-   *  differs from what GitHub has been told. */
-  #refresh(threadId: string, added?: { id: number; delayMs: number }) {
+  /** Derive a thread's state from its sightings and actions: what the user
+   *  wants, the call each channel needs so that GitHub has been told that
+   *  (`needs`), and the latest action that affects each channel */
+  #derive(threadId: string) {
     const db = this.#db
     const sightings = db
       .prepare(
         "SELECT id, updated_at, own FROM sightings WHERE thread_id = ? ORDER BY updated_at",
       )
       .all(threadId)
-    if (!sightings.length) return { unsubscribed: false, unresolved: [] }
+    if (!sightings.length) return null
 
     const updatedAtById = new Map(sightings.map((n) => [Number(n.id), text(n.updated_at)]))
 
     const actions = this.#actions("thread_id = ?", threadId)
+    const byId = new Map(actions.map((a) => [a.id, a]))
     const standingSet = standingIds(actions)
     const standing = actions.filter((a) => standingSet.has(a.id))
 
@@ -483,17 +484,56 @@ export class Store {
     const unsubscribed = standing.some((a) => a.kind === "unsubscribe")
     const userClear = standing.findLast((a) => a.kind !== "undo" && clears(a.actor))
 
-    if (added) {
-      const action = actions.find((a) => a.id === added.id)!
-      const byId = new Map(actions.map((a) => [a.id, a]))
-      const told = this.#calls(`thread_id = ? AND state IN (${TOLD})`, threadId)
-      const subscription = told.findLast((c) => c.kind !== "done")?.kind
-      const doneThrough =
-        told
-          .flatMap((c) => (c.sightingId === null ? [] : [updatedAtById.get(c.sightingId)!]))
-          .sort()
-          .at(-1) ?? ""
-      const { kind } = db.prepare("SELECT kind FROM threads WHERE id = ?").get(threadId)!
+    const told = this.#calls(`thread_id = ? AND state IN (${TOLD})`, threadId)
+    const subscription = told.findLast((c) => c.kind !== "done")?.kind
+    const doneThrough =
+      told
+        .flatMap((c) => (c.sightingId === null ? [] : [updatedAtById.get(c.sightingId)!]))
+        .sort()
+        .at(-1) ?? ""
+    const { kind } = db.prepare("SELECT kind FROM threads WHERE id = ?").get(threadId)!
+    const needs: Record<Channel, CallKind | null> = {
+      subscription:
+        kind === "Release" || unsubscribed === (subscription === "unsubscribe")
+          ? null
+          : unsubscribed
+            ? "unsubscribe"
+            : "subscribe",
+      done:
+        !inbox && clearedThrough !== null && clearedThrough > doneThrough ? "done" : null,
+    }
+    const latest: Partial<Record<Channel, number>> = {}
+    for (const a of actions) for (const c of channelsOf(a, byId)) latest[c] = a.id
+
+    return {
+      sightings,
+      byId,
+      cleared,
+      unresolved,
+      inbox,
+      shown,
+      unsubscribed,
+      userClear,
+      updatedAtById,
+      told,
+      needs,
+      latest,
+    }
+  }
+
+  /** Recompute derived columns for one thread. With `queue`, an action that
+   *  was just appended or has a failed call to retry, also queue the calls it
+   *  needs: on each channel the action affects and no later action does, end
+   *  the waiting call, and add a call where what the user wants differs from
+   *  what GitHub has been told. Returns how many calls it added. */
+  #refresh(threadId: string, queue?: { id: number; delayMs: number }) {
+    const db = this.#db
+    const d = this.#derive(threadId)
+    if (!d) return { unsubscribed: false, unresolved: [], queued: 0 }
+
+    let queued = 0
+    if (queue) {
+      const action = d.byId.get(queue.id)!
       const now = new Date().toISOString()
       const end = db.prepare(
         `UPDATE calls SET state = ?, ended_at = ?, ended_by = ?
@@ -506,9 +546,10 @@ export class Store {
       // A subscription call follows one still in flight, so it goes out only
       // if that one did, and an unsubscribe's done follows the subscription
       // call it adds
-      const inFlight = told.findLast((c) => c.kind !== "done" && c.state === "sending")
+      const inFlight = d.told.findLast((c) => c.kind !== "done" && c.state === "sending")
       let previous: number | null = null
-      for (const channel of channelsOf(action, byId)) {
+      for (const channel of channelsOf(action, d.byId)) {
+        if (d.latest[channel] !== action.id) continue
         end.run(
           action.kind === "undo" ? "cancelled" : "replaced",
           now,
@@ -516,34 +557,23 @@ export class Store {
           threadId,
           channel === "done" ? 1 : 0,
         )
-        const call = match<Channel, CallKind | null>(channel)
-          .with("subscription", () =>
-            kind === "Release" || unsubscribed === (subscription === "unsubscribe")
-              ? null
-              : unsubscribed
-                ? "unsubscribe"
-                : "subscribe",
-          )
-          .with("done", () =>
-            !inbox && clearedThrough !== null && clearedThrough > doneThrough
-              ? "done"
-              : null,
-          )
-          .exhaustive()
+        const call = d.needs[channel]
         if (!call) continue
         previous = Number(
           put.run(
             action.id,
             threadId,
             call,
-            call === "done" ? cleared!.sightingId : null,
+            call === "done" ? d.cleared!.sightingId : null,
             channel === "done" ? previous : (inFlight?.id ?? null),
-            new Date(Date.now() + added.delayMs).toISOString(),
+            new Date(Date.now() + queue.delayMs).toISOString(),
           ).lastInsertRowid,
         )
+        queued++
       }
     }
 
+    const { shown, sightings, userClear } = d
     db.prepare(
       `INSERT OR REPLACE INTO thread_state (thread_id, shown_sighting_id, shown_at,
          newest_at, inbox, unsubscribed, cleared_through, cleared_by)
@@ -553,13 +583,17 @@ export class Store {
       Number(shown.id),
       text(shown.updated_at),
       text(sightings.at(-1)!.updated_at),
-      inbox ? 1 : 0,
-      unsubscribed ? 1 : 0,
-      userClear ? updatedAtById.get(userClear.sightingId)! : null,
+      d.inbox ? 1 : 0,
+      d.unsubscribed ? 1 : 0,
+      userClear ? d.updatedAtById.get(userClear.sightingId)! : null,
       userClear?.actor ?? null,
     )
 
-    return { unsubscribed, unresolved: unresolved.map((n) => text(n.updated_at)) }
+    return {
+      unsubscribed: d.unsubscribed,
+      unresolved: d.unresolved.map((n) => text(n.updated_at)),
+      queued,
+    }
   }
 
   #append(
@@ -1090,12 +1124,12 @@ export class Store {
       .run(state, new Date().toISOString(), error, call.id)
   }
 
-  /** Record that GitHub throttled a live send, and retry it with a new call
+  /** Record that GitHub throttled a live send, and send it again with a new call
    *  for the same action at `at` (ms), which the calls that followed it then
    *  follow. A later action that put a waiting call on the same channel while
    *  it was sending has already taken its place, so it gets no retry. Holds
    *  back the other waiting calls until `at` too. */
-  retry(call: Call, at: number, error: string) {
+  throttle(call: Call, at: number, error: string) {
     this.#tx(() => {
       this.#db
         .prepare(
@@ -1123,26 +1157,46 @@ export class Store {
 
   /** Calls that did not go out or have an unknown outcome, except those on a
    *  channel that a later action on the thread affects (an undo or a new
-   *  action) */
+   *  action) or that a later call on the thread replaces, and those that did
+   *  not go out on a channel where GitHub has been told what the user wants */
   failures(): SendFailure[] {
     const title = this.#db.prepare("SELECT title FROM threads WHERE id = ?")
-    return this.#calls(`state IN (${list(SendFailure.shape.github.options)})`)
+    return this.#calls(
+      `state IN (${list(SendFailure.shape.github.options)}) AND NOT EXISTS (
+         SELECT 1 FROM calls n WHERE n.thread_id = calls.thread_id
+           AND (n.kind = 'done') = (calls.kind = 'done') AND n.id > calls.id)`,
+    )
       .filter((c) => {
-        const actions = this.#actions("thread_id = ?", c.threadId)
-        const byId = new Map(actions.map((a) => [a.id, a]))
-        return !actions.some(
-          (a) =>
-            a.id > c.actionId &&
-            channelsOf(a, byId).includes(c.kind === "done" ? "done" : "subscription"),
+        const d = this.#derive(c.threadId)
+        const channel = c.kind === "done" ? "done" : "subscription"
+        return (
+          d?.latest[channel] === c.actionId &&
+          (c.state === "unknown" || d.needs[channel] !== null)
         )
       })
       .map((c) => ({
+        id: c.id,
         threadId: c.threadId,
         title: text(title.get(c.threadId)?.title),
         call: c.kind,
         github: SendFailure.shape.github.parse(c.state),
         error: c.error,
       }))
+  }
+
+  /** Retry a listed failure: queue its action's calls again through the
+   *  reconciliation that follows an action (see #refresh), to be sent at once
+   *  and claimed like any other. A failure whose outcome is unknown is
+   *  refused, since its request may have reached GitHub. */
+  retry(callId: number): RetryOutcome {
+    return this.#tx(() => {
+      const failure = this.failures().find((f) => f.id === callId)
+      if (!failure) return "nothing"
+      if (failure.github === "unknown") return "unknown"
+      const [call] = this.#calls("id = ?", callId)
+      const { queued } = this.#refresh(call!.threadId, { id: call!.actionId, delayMs: 0 })
+      return queued ? "queued" : "nothing"
+    })
   }
 
   /** A thread's actions (oldest first), for inspection and tests */
