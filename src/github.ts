@@ -45,6 +45,8 @@ const Subject = z.object({
   deletions: z.number().nullish(),
   changed_files: z.number().nullish(),
   head: z.object({ sha: z.string() }).nullish(),
+  /** On the issue of a pull request */
+  pull_request: z.object({ merged_at: z.string().nullish() }).nullish(),
 })
 export type Subject = z.infer<typeof Subject>
 
@@ -519,6 +521,13 @@ export function createGitHubClient(
         headers: { accept: "application/vnd.github.full+json" },
       })
       if (res.status === 404 || res.status === 410) return null
+      // GitHub answers 422 for a pull request that changes too many files.
+      // Its issue has everything but the head commit and the size of the diff.
+      const issue = res.status === 422 && url.replace(/\/pulls\/(\d+)$/, "/issues/$1")
+      if (issue && issue !== url) {
+        const s = await this.getSubject(issue)
+        return s && { ...s, merged: Boolean(s.pull_request?.merged_at) }
+      }
       if (!res.ok) throw await readFailure(res, url)
       return Subject.parse(await res.json())
     },

@@ -785,6 +785,29 @@ describe("github client", () => {
   })
 })
 
+test("a pull request that GitHub can't return, for too many changed files, comes from its issue", async () => {
+  const paths: string[] = []
+  const client = createGitHubClient(ONE_TOKEN, async (input) => {
+    const { pathname } = new URL(String(input))
+    paths.push(pathname)
+    return pathname.endsWith("/pulls/7")
+      ? Response.json(
+          { message: "The request could not be processed because too many files changed" },
+          { status: 422 },
+        )
+      : Response.json({
+          html_url: "https://github.com/o/r/pull/7",
+          state: "closed",
+          draft: false,
+          user: { login: "alice" },
+          pull_request: { merged_at: "2026-11-20T00:00:00Z" },
+        })
+  })
+  const subject = await client.getSubject("https://api.github.com/repos/o/r/pulls/7")
+  expect(subject).toMatchObject({ state: "closed", merged: true, draft: false })
+  expect(paths).toEqual(["/repos/o/r/pulls/7", "/repos/o/r/issues/7"])
+})
+
 describe("tokens", () => {
   test("writes use the notifications token, also for a thread in a repo with a read token", async () => {
     const { client, sent } = tokenClient(TOKENS)
