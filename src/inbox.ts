@@ -89,8 +89,14 @@ export function mergedByUserAt(
 export interface Me {
   login: string
   name: string | null
-  teams: string[]
+  /** Qualified team names ("org/team"), or null when they couldn't be fetched */
+  teams: string[] | null
 }
+
+const NOBODY: Me = { login: "", name: null, teams: [] }
+
+/** `me` for matching mentions on display, where unknown teams match none */
+const forDisplay = (me: Me) => ({ ...me, teams: me.teams ?? [] })
 
 /** Whether `me` performed `e`. A commit's `who` is its git author name, so a
  *  commit is attributed by that name matching the login or profile name. */
@@ -328,7 +334,7 @@ export class Inbox {
     const rows = this.#store.inboxRows()
 
     if (loaded.rules.length) {
-      const me = await this.#who().catch(() => ({ login: "", teams: [] }))
+      const me = forDisplay(await this.#who().catch(() => NOBODY))
       const contexts = this.#store.inboxFilterData()
       for (const r of rows) {
         const ctx = contexts.get(r.id)
@@ -392,11 +398,11 @@ export class Inbox {
     let filteredBy = null
 
     if (isIssueOrPr(t)) {
-      const [me, events] = await Promise.all(
+      const [who, events] = await Promise.all(
         storedOnly
           ? [this.#viewer, this.#store.timeline(t.id, t.newestUpdatedAt)]
           : [
-              this.#who().catch(() => ({ login: "", teams: [] })),
+              this.#who().catch(() => NOBODY),
               this.#events({
                 id: t.id,
                 repo: t.repo,
@@ -406,7 +412,8 @@ export class Inbox {
               }),
             ],
       )
-      if (!me || !events) return null
+      if (!who || !events) return null
+      const me = forDisplay(who)
       const computed = newItems(events, t, t.clearedSince, t.clearedActor, me)
       cleared = computed.cleared
       const evalResult = loaded.rules.length
@@ -507,6 +514,8 @@ export class Inbox {
 
   async #sync(force: boolean): Promise<boolean> {
     const db = this.#store
+    // Teams that couldn't be fetched are asked for again once per sync
+    if (this.#viewer && !this.#viewer.teams) this.#me = null
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: string[] = []
     const fetchedIds = new Set<string>()
@@ -605,7 +614,7 @@ export class Inbox {
   #who() {
     return (this.#me ??= Promise.all([
       this.#github.viewer(),
-      this.#github.myTeams().catch(() => []),
+      this.#github.myTeams().catch(() => null),
     ])
       .then(([user, teams]) => {
         this.#viewer = { ...user, teams }
@@ -684,7 +693,9 @@ export class Inbox {
 
   /** Judge a new sighting for the automatic rules from a freshly fetched
    *  timeline. When the timeline can't be fetched or is behind the
-   *  notification, `news` and `own` are null and `mergedOwn` is false. */
+   *  notification, `news` and `own` are null and `mergedOwn` is false. While
+   *  the user's teams are unknown, `news` is null, since a team mention can't
+   *  be told from no mention. */
   async #judge(t: {
     id: string
     repo: string
@@ -709,7 +720,7 @@ export class Inbox {
       // The merged-PR sweep retries only a sighting that couldn't be judged here.
       this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
       return {
-        news: newsOf(events, previous, me),
+        news: me.teams ? newsOf(events, previous, { ...me, teams: me.teams }) : null,
         own: onlyOwn(events, t, previous, me),
         mergedOwn: mergedByOwn(events, t, me),
         events,

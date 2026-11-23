@@ -258,7 +258,8 @@ export interface SightingSnapshot {
   size: ThreadSize | null
   reason: NotificationReason
   unsubscribed: boolean
-  /** News since the previous sighting, or null when the timeline was unavailable */
+  /** News since the previous sighting, or null when it couldn't be judged: the
+   *  timeline was unavailable or the user's teams unknown */
   items: SnapshotItem[] | null
 }
 

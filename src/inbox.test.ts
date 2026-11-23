@@ -696,6 +696,75 @@ describe("Inbox", () => {
     })
   })
 
+  test("the unsubscribed rule clears nothing while the user's teams are unknown", async () => {
+    const { state, client } = makeFakeGitHub()
+    let teamsFail = true
+    let teamFetches = 0
+    const github: GitHubClient = {
+      ...client,
+      async myTeams() {
+        teamFetches++
+        if (teamsFail) throw new Error("GitHub 403 for /user/teams")
+        return client.myTeams()
+      },
+    }
+    const at = (minute: number) =>
+      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
+    const pr = (n: number) => `https://api.github.com/repos/o/r/pulls/${n}`
+    const sight = (id: string, n: number, minute: number) => ({
+      ...makeNotification(id, at(minute)),
+      subject: { title: id, kind: "PullRequest", url: pr(n), latestCommentUrl: null },
+    })
+    for (const n of [11, 12]) {
+      state.subjects[pr(n)] = { user: { login: "alice" }, state: "open" }
+      state.timelines[`o/r#${n}`] = []
+    }
+    state.inbox = [sight("m", 11, 0), sight("q", 12, 0)]
+    const { inbox, store } = makeInbox(github, { mode: "live", undoMs: 5 })
+    const settle = async () => {
+      await inbox.idle()
+      await expect.poll(() => store.nextSendAt("live")).toBeNull()
+    }
+    await inbox.view()
+    await settle()
+    inbox.act(
+      shown("m", "q").map((t) => ({ ...t, updatedAt: at(0) })),
+      "unsubscribe",
+    )
+    await settle()
+
+    // A team mention while the teams can't be fetched
+    state.timelines["o/r#11"] = [
+      { event: "commented", id: 1, who: "bob", at: at(10), body: "@o/web look" },
+    ]
+    state.inbox = [sight("m", 11, 10), sight("q", 12, 0)]
+    await inbox.sync()
+    await settle()
+    expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["m"])
+    expect(store.journalFor("m").filter((e) => e.actor === "rule")).toEqual([])
+
+    // A later sync fetches the teams, and the rule clears quiet activity
+    teamsFail = false
+    const fetched = teamFetches
+    state.timelines["o/r#12"] = [
+      { event: "commented", id: 2, who: "bob", at: at(20), body: "text" },
+    ]
+    state.inbox = [sight("m", 11, 10), sight("q", 12, 20)]
+    await inbox.sync()
+    await settle()
+    expect(teamFetches).toBeGreaterThan(fetched)
+    expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["m"])
+    expect(store.journalFor("q").filter((e) => e.actor === "rule")).toHaveLength(1)
+    expect((await inbox.thread("m"))?.items.map((e) => e.mentionsYou)).toEqual([true])
+    expect(state.writes).toEqual([
+      "unsubscribe m",
+      "done m",
+      "unsubscribe q",
+      "done q",
+      "done q",
+    ])
+  })
+
   test("evaluates filters.json on read, keeps human comments past bot floods, and preserves state across restarts", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
     const dbPath = join(tmp, "sema.db")
