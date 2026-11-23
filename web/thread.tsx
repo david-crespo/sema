@@ -295,7 +295,9 @@ function CommentThread({ t }: { t: ReviewThread }) {
             </code>
             <span class="event-summary">
               <span class="event-action truncate">
-                {`${n} comment${n === 1 ? "" : "s"}, last ${last.who || "someone"}`}
+                {n === 1
+                  ? `1 comment by ${last.who || "someone"}`
+                  : `${n} comments, last ${last.who || "someone"}`}
               </span>
             </span>
           </span>
