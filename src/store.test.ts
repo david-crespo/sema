@@ -203,6 +203,31 @@ describe("Store", () => {
     expect(store.threadData("u-1")?.clearedSince).toBe("2026-11-20T10:00:00.000Z")
   })
 
+  test("the user's last clear follows user, own, and merged dones through undo and undo of undo", () => {
+    const store = makeStore()
+    const at = (h: number) => `2026-11-20T${h}:00:00.000Z`
+    const sight = (h: number, overrides: Partial<FetchedSighting> = {}) => {
+      const n = makeNotification({ id: "c", updatedAt: at(h) })
+      store.record(n, makeSighting(n, overrides), LIVE)
+    }
+    const cleared = () => {
+      const t = store.threadData("c")!
+      return [t.clearedSince, t.clearedActor]
+    }
+    sight(10)
+    expect(cleared()).toEqual([null, null])
+    store.act([{ id: "c", updatedAt: at(10) }], "done", LIVE)
+    expect(cleared()).toEqual([at(10), "user"])
+    sight(11, { own: true })
+    expect(cleared()).toEqual([at(11), "own"])
+    store.undo(store.journalFor("c").at(-1)!.batch, LIVE)
+    expect(cleared()).toEqual([at(10), "user"])
+    store.undo(store.journalFor("c").at(-1)!.batch, LIVE)
+    expect(cleared()).toEqual([at(11), "own"])
+    sight(12, { mergedOwn: true })
+    expect(cleared()).toEqual([at(12), "merged"])
+  })
+
   test("a new sighting under another repo name updates the thread's repo", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "1" })

@@ -57,7 +57,11 @@ const TABLES = `
     latest INTEGER,
     updated_at TEXT,
     inbox INTEGER NOT NULL DEFAULT 0,
-    unsubscribed INTEGER NOT NULL DEFAULT 0
+    unsubscribed INTEGER NOT NULL DEFAULT 0,
+    -- Where the user last cleared the thread: the sighting and actor of the
+    -- last live done by the user or by a rule that clears for them
+    cleared_through TEXT,
+    cleared_by TEXT
   );
   CREATE TABLE notifications (
     id INTEGER PRIMARY KEY,
@@ -327,6 +331,9 @@ export class Store {
     const shown = inbox ? unresolved : notes
     const latest = shown.findLast((n) => n.own !== 1) ?? shown.at(-1)!
     const unsubscribed = entries.some((e) => live.has(e.id) && e.what === "unsubscribe")
+    const userDone = entries.findLast(
+      (e) => live.has(e.id) && e.what === "done" && clears(e.actor),
+    )
 
     const gone = entries.filter((e) => GONE.includes(e.github))
     const subscription = gone.findLast(
@@ -377,12 +384,16 @@ export class Store {
     }
 
     db.prepare(
-      "UPDATE threads SET latest = ?, updated_at = ?, inbox = ?, unsubscribed = ? WHERE id = ?",
+      `UPDATE threads SET latest = ?, updated_at = ?, inbox = ?, unsubscribed = ?,
+         cleared_through = ?, cleared_by = ?
+       WHERE id = ?`,
     ).run(
       Number(latest.id),
       text(latest.updated_at),
       inbox ? 1 : 0,
       unsubscribed ? 1 : 0,
+      userDone ? updatedAtById.get(userDone.notificationId)! : null,
+      userDone?.actor ?? null,
       threadId,
     )
 
@@ -645,6 +656,7 @@ export class Store {
         `SELECT t.id, t.repo, t.kind, t.number, t.url, t.title, n.reason,
            t.updated_at, t.state, t.author, t.labels_json, t.size_json,
            t.inbox, t.unsubscribed, t.body, t.body_html, t.comment_json,
+           t.cleared_through, t.cleared_by,
            (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
          FROM threads t
            JOIN notifications n ON n.id = t.latest
@@ -652,17 +664,6 @@ export class Store {
       )
       .get(threadId)
     if (!r) return null
-
-    const entries = this.#entries("thread_id = ?", threadId)
-    const live = liveIds(entries)
-    const done = entries.findLast(
-      (e) => e.what === "done" && live.has(e.id) && clears(e.actor),
-    )
-    const clearedRow = done
-      ? this.#db
-          .prepare("SELECT updated_at FROM notifications WHERE id = ?")
-          .get(done.notificationId)
-      : null
 
     return {
       id: text(r.id),
@@ -683,8 +684,8 @@ export class Store {
       body: str(r.body),
       bodyHtml: str(r.body_html),
       comment: r.comment_json ? json(ThreadComment, r.comment_json) : null,
-      clearedSince: str(clearedRow?.updated_at),
-      clearedActor: done?.actor ?? null,
+      clearedSince: str(r.cleared_through),
+      clearedActor: Actor.nullable().parse(r.cleared_by),
     }
   }
 
@@ -756,7 +757,7 @@ export class Store {
     const db = this.#db
     const threads = db
       .prepare(
-        `SELECT t.id, coalesce(t.body, '') AS body,
+        `SELECT t.id, coalesce(t.body, '') AS body, t.cleared_through, t.cleared_by,
            (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at,
            tl.updated_at AS tl_updated_at
          FROM threads t
@@ -764,44 +765,6 @@ export class Store {
          WHERE t.inbox = 1`,
       )
       .all()
-
-    const journalRows = db
-      .prepare(
-        `SELECT j.id, j.thread_id, j.actor, j.what, j.reverses, n.updated_at AS note_at
-         FROM journal j
-           JOIN threads t ON t.id = j.thread_id
-           JOIN notifications n ON n.id = j.notification_id
-         WHERE t.inbox = 1
-           AND EXISTS (SELECT 1 FROM journal d WHERE d.thread_id = t.id AND d.what = 'done')
-         ORDER BY j.thread_id, j.id`,
-      )
-      .all()
-
-    const byThread = new Map<
-      string,
-      { id: number; actor: Actor; what: Act; reverses: number | null; noteAt: string }[]
-    >()
-    for (const r of journalRows) {
-      const tid = text(r.thread_id)
-      let list = byThread.get(tid)
-      if (!list) byThread.set(tid, (list = []))
-      list.push({
-        id: Number(r.id),
-        actor: Actor.parse(r.actor),
-        what: Act.parse(r.what),
-        reverses: r.reverses === null ? null : Number(r.reverses),
-        noteAt: text(r.note_at),
-      })
-    }
-
-    const clearedByThread = new Map<string, { since: string; actor: Actor }>()
-    for (const [tid, entries] of byThread) {
-      const live = liveIds(entries)
-      const done = entries.findLast(
-        (e) => e.what === "done" && live.has(e.id) && clears(e.actor),
-      )
-      if (done) clearedByThread.set(tid, { since: done.noteAt, actor: done.actor })
-    }
 
     const getEventsJson = db.prepare(
       "SELECT events_json FROM timelines WHERE thread_id = ?",
@@ -824,11 +787,10 @@ export class Store {
           }
         }
       }
-      const cleared = clearedByThread.get(id)
       out.set(id, {
         body: text(r.body),
-        clearedSince: cleared?.since ?? null,
-        clearedActor: cleared?.actor ?? null,
+        clearedSince: str(r.cleared_through),
+        clearedActor: Actor.nullable().parse(r.cleared_by),
         events,
       })
     }
