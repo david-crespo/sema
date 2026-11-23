@@ -282,8 +282,6 @@ export class Inbox {
     this.#simulatedMs = options.simulatedMs ?? SIMULATED_MS
     this.#waitMs = options.waitMs ?? WAIT_MS
     this.#idleSyncMs = options.idleSyncMs ?? 0
-    // Resume any pending sends recovered on startup.
-    this.#scheduleSends()
     this.#scheduleSync()
   }
 

@@ -283,7 +283,7 @@ describe("Store", () => {
     expect(user_version).toBe(SCHEMA_VERSION)
   })
 
-  test("startup returns an interrupted simulation to waiting", () => {
+  test("startup expires an interrupted simulation", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
     const s1 = new Store(dbPath, "simulate")
@@ -292,11 +292,27 @@ describe("Store", () => {
     s1.act(shown("r"), "done", 0)
     expect(s1.claim(s1.due()[0]!)).toBe(true)
     s1.close()
-    expect(
-      makeStore(dbPath, "simulate")
-        .due()
-        .map((e) => e.github),
-    ).toEqual(["waiting"])
+    const s2 = makeStore(dbPath, "simulate")
+    expect(s2.journalFor("r").map((e) => e.github)).toEqual(["expired"])
+    expect(s2.due()).toEqual([])
+  })
+
+  test("claim does not send the done of an unsubscribe whose call expired", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    const store = makeStore(dbPath)
+    const n = makeNotification({ id: "x" })
+    store.record(n, makeSighting(n), 0)
+    store.act(shown("x"), "unsubscribe", 0)
+    const raw = new DatabaseSync(dbPath)
+    raw.exec("UPDATE journal SET github = 'expired' WHERE call = 'unsubscribe'")
+    raw.close()
+    const [done] = store.due()
+    expect(store.claim(done!)).toBe(false)
+    expect(store.journalFor("x").map((e) => [e.github, e.error])).toEqual([
+      ["expired", null],
+      ["failed", "Not sent: the unsubscribe before it is expired"],
+    ])
   })
 
   test("persists seen_items and timelines with staleness invalidation", () => {

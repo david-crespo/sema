@@ -100,7 +100,8 @@ export type Call = z.infer<typeof Call>
 
 /** Delivery state for a journal entry's GitHub call. `simulated` is a call
  *  completed locally without any GitHub delivery; `sent` is a confirmed one;
- *  `unknown` is a live send interrupted before its outcome was recorded. */
+ *  `unknown` is a live send interrupted before its outcome was recorded;
+ *  `expired` is a call an earlier run of the process left unsent. */
 export const GithubState = z.enum([
   "none",
   "waiting",
@@ -109,6 +110,7 @@ export const GithubState = z.enum([
   "simulated",
   "unknown",
   "failed",
+  "expired",
   "superseded",
   "stale",
 ])
@@ -326,13 +328,13 @@ export const ThreadContent = ThreadRow.extend({
 })
 export type ThreadContent = z.infer<typeof ThreadContent>
 
-/** A GitHub call that failed or whose outcome is unknown, listed until a later
- *  action on the thread replaces it */
+/** A GitHub call that failed, expired, or whose outcome is unknown, listed
+ *  until a later action on the thread replaces it */
 export const SendFailure = z.object({
   threadId: z.string(),
   title: z.string(),
   call: Call.nullable(),
-  github: GithubState.extract(["failed", "unknown"]),
+  github: GithubState.extract(["failed", "expired", "unknown"]),
   error: z.string().nullable(),
 })
 export type SendFailure = z.infer<typeof SendFailure>

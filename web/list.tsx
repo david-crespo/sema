@@ -80,7 +80,7 @@ export function ListView() {
         <div class="banner-error row">
           <span>{`${match(f.github)
             .with("unknown", () => "Outcome unknown")
-            .with("failed", () => "Failed")
+            .with("failed", "expired", () => "Failed")
             .exhaustive()}: ${f.call ?? "call"} on ${f.title}${f.error ? ` (${f.error})` : ""}`}</span>
         </div>
       ))}

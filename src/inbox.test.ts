@@ -1122,26 +1122,66 @@ describe("Inbox", () => {
       },
     )
 
-    const { inbox: first } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
-    await first.view()
-    await first.idle()
-    first.act(shown(...ids), "done")
-    await first.close()
+    const { inbox, store } = makeInbox(
+      { ...client, write: transport.write },
+      { dbPath, mode: "live", undoMs: 60_000 },
+    )
+    await inbox.view()
+    await inbox.idle()
+    inbox.act(shown(...ids), "done")
     const raw = new DatabaseSync(dbPath)
     raw.exec(`UPDATE journal SET send_at = 0;
       UPDATE journal SET call = NULL WHERE thread_id = '2';
       UPDATE journal SET call = 'bogus' WHERE thread_id = '3'`)
     raw.close()
-
-    const { store } = makeInbox(
-      { ...client, write: transport.write },
-      { dbPath, mode: "live" },
-    )
+    // The sync's end schedules the calls that are now due
+    await inbox.sync()
     await expect
       .poll(() => ids.map((id) => store.journalFor(id).at(-1)?.github))
       .toEqual(["failed", "failed", "failed"])
     expect(sent).toEqual([])
     expect(state.writes).toEqual([])
+  })
+
+  test("calls left waiting by an earlier run expire, are never sent, and are listed", async () => {
+    for (const mode of ["simulate", "live"] as const) {
+      tmp ??= mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, `${mode}.db`)
+      const { client } = makeFakeGitHub()
+      // Write attempts in order
+      const attempts: string[] = []
+      const github: GitHubClient = {
+        ...client,
+        async write(op, id) {
+          attempts.push(`${op} ${id}`)
+        },
+      }
+      const { inbox: first } = makeInbox(github, { dbPath, mode, undoMs: 60_000 })
+      await first.view()
+      await first.idle()
+      first.act(shown("1"), "done")
+      first.act(shown("2"), "unsubscribe")
+      await first.close()
+      // Their undo delay has passed by the next run
+      new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
+
+      const { inbox, store } = makeInbox(github, { dbPath, mode, undoMs: 0 })
+      await new Promise((r) => setTimeout(r, 30))
+      const error = "Not sent: sema stopped before sending it"
+      expect(attempts, mode).toEqual([])
+      expect(
+        ["1", "2"].flatMap((id) => store.journalFor(id).map((e) => [e.call, e.github])),
+      ).toEqual([
+        ["done", "expired"],
+        ["unsubscribe", "expired"],
+        ["done", "expired"],
+      ])
+      expect((await inbox.view()).failures).toEqual([
+        { threadId: "1", title: "Thread 1", call: "done", github: "expired", error },
+        { threadId: "2", title: "Thread 2", call: "unsubscribe", github: "expired", error },
+        { threadId: "2", title: "Thread 2", call: "done", github: "expired", error },
+      ])
+    }
   })
 
   test("a live send interrupted by a crash is never sent again", async () => {
@@ -1168,7 +1208,7 @@ describe("Inbox", () => {
     // The done paired with an unsubscribe of unknown outcome is not sent either
     expect(store.journalFor("2").map((e) => [e.github, e.error])).toEqual([
       ["unknown", null],
-      ["failed", "Not sent: the unsubscribe before it is unknown"],
+      ["expired", "Not sent: sema stopped before sending it"],
     ])
 
     // Undoing the unsubscribe that may have reached GitHub restores the subscription
@@ -1254,23 +1294,6 @@ describe("Inbox", () => {
     const [entry] = store.journalFor("1")
     expect(entry?.github).toBe("waiting")
     expect(entry!.sendAt! - before).toBeGreaterThan(30_000)
-  })
-
-  test("writes queued for a repo later added to skipRepos are not sent", async () => {
-    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-    const dbPath = join(tmp, "sema.db")
-    const { state, client } = makeFakeGitHub()
-    const { inbox: first } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
-    await first.view()
-    await first.idle()
-    first.act(shown("1"), "done")
-    await first.close()
-    new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
-
-    const { store } = makeInbox(client, { dbPath, mode: "live", skipRepos: ["O/R"] })
-    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("failed")
-    expect(store.journalFor("1")[0]?.error).toBe("Not sent: o/r is in skipRepos")
-    expect(state.writes).toEqual([])
   })
 
   test("a write is not sent once the listing shows its thread in a skipped repo", async () => {

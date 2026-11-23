@@ -307,14 +307,17 @@ export class Store {
         `${path} was created in ${created} mode, and this sema runs in ${mode} mode. Use another database file for ${mode} mode.`,
       )
     }
-    // A live send interrupted by a crash may or may not have reached GitHub,
-    // so it is never sent again. An interrupted simulation can simply rerun.
-    this.#db.prepare("UPDATE journal SET github = ? WHERE github = 'sending'").run(
-      match(mode)
-        .with("live", () => "unknown")
-        .with("simulate", () => "waiting")
-        .exhaustive(),
-    )
+    // A call from an earlier run is never sent. A live send it interrupted
+    // may or may not have reached GitHub, so its outcome is unknown. Every
+    // other call it left unsent, simulations included, expires.
+    if (mode === "live") {
+      this.#db.exec("UPDATE journal SET github = 'unknown' WHERE github = 'sending'")
+    }
+    this.#db
+      .prepare(
+        "UPDATE journal SET github = 'expired', error = ? WHERE github IN ('waiting', 'sending')",
+      )
+      .run("Not sent: sema stopped before sending it")
   }
 
   #tx<T>(f: () => T): T {
@@ -935,15 +938,15 @@ export class Store {
 
   /** Transition a waiting entry to `sending`. A `done` whose thread has since
    *  received a newer sighting is marked `stale` instead, and an entry after a
-   *  call in its batch that failed or has an unknown outcome is marked
-   *  `failed`; both return false. */
+   *  call in its batch that failed, expired, or has an unknown outcome is
+   *  marked `failed`; both return false. */
   claim(e: JournalEntry): boolean {
     const db = this.#db
     const { id } = db.prepare(`SELECT ${NEWEST_NOTE} AS id`).get(e.threadId)!
     const blocker = db
       .prepare(
         `SELECT call, github FROM journal
-         WHERE batch = ? AND thread_id = ? AND id < ? AND github IN ('failed', 'unknown')`,
+         WHERE batch = ? AND thread_id = ? AND id < ? AND github IN ('failed', 'expired', 'unknown')`,
       )
       .get(e.batch, e.threadId, e.id)
     const [github, error]: [GithubState, string | null] = blocker
@@ -990,11 +993,12 @@ export class Store {
     })
   }
 
-  /** Calls that failed or have an unknown outcome, except those that a later
-   *  entry on the same thread and channel (an undo or a new action) replaced */
+  /** Calls that failed, expired, or have an unknown outcome, except those that
+   *  a later entry on the same thread and channel (an undo or a new action)
+   *  replaced */
   failures(): SendFailure[] {
     const title = this.#db.prepare("SELECT title FROM threads WHERE id = ?")
-    return this.#entries("github IN ('failed', 'unknown')")
+    return this.#entries("github IN ('failed', 'expired', 'unknown')")
       .filter((e) => {
         const entries = this.#entries("thread_id = ?", e.threadId)
         const byId = new Map(entries.map((x) => [x.id, x]))
