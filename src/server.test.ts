@@ -13,6 +13,7 @@ import type { GitHubClient, Listing, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { createApp, normalizeHost } from "./server.ts"
 import { Store } from "./store.ts"
+import { captureLog } from "./test-log.ts"
 import type {
   InboxView,
   ThreadContent,
@@ -598,6 +599,48 @@ describe("HTTP server", () => {
       "no-store",
     )
   })
+  test("logs each request once it is answered, refused ones and a long-poll included", async () => {
+    const log = captureLog()
+    inbox = new Inbox({
+      store: new Store(":memory:", "simulate"),
+      github: makeClient(),
+      waitMs: 200,
+    })
+    const app = createApp({ inbox, staticDir: STATIC_DIR })
+    const request = (
+      path: string,
+      init: { method?: string; host?: string; body?: string } = {},
+    ) =>
+      app.request(path, {
+        method: init.method ?? "GET",
+        headers: { host: init.host ?? "localhost", "content-type": "application/json" },
+        ...(init.body !== undefined && { body: init.body }),
+      })
+    await request("/api/inbox")
+    await inbox.idle()
+    const { version } = (await (await request("/api/inbox")).json()) as InboxView
+    log.length = 0
+
+    await request(`/api/inbox?since=${version}`)
+    await request("/api/thread?id=t1")
+    await request("/", { host: "evil.example" })
+    await request("/api/inbox?since=-1")
+    await request("/api/thread?id=nope")
+    await request("/api/act", { method: "POST", body: "x".repeat(2 * 1024 * 1024) })
+    expect(log).toEqual(
+      [
+        `GET /api/inbox\\?since=${version} 200`,
+        "GET /api/thread\\?id=t1 200",
+        "GET / 403",
+        "GET /api/inbox\\?since=-1 400",
+        "GET /api/thread\\?id=nope 404",
+        "POST /api/act 413",
+      ].map((line) => expect.stringMatching(new RegExp(`^${line} \\d+ms$`))),
+    )
+    // The long-poll's line has its whole wait
+    expect(Number(log[0]!.match(/(\d+)ms$/)![1])).toBeGreaterThanOrEqual(190)
+  })
+
   test("compresses responses when the client accepts it, including the long-poll", async () => {
     const { port } = await start()
     await inbox!.idle()

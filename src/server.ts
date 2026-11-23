@@ -1,6 +1,6 @@
-// HTTP layer for sema: checks the Host header against an allowlist and
-// Sec-Fetch-Site on POSTs, validates each route's input, calls Inbox, and
-// serves the page at / and /thread/<id>, with the current inbox
+// HTTP layer for sema: logs each request, checks the Host header against an
+// allowlist and Sec-Fetch-Site on POSTs, validates each route's input, calls
+// Inbox, and serves the page at / and /thread/<id>, with the current inbox
 // view in it, under a Content-Security-Policy. Responses are compressed when
 // the client accepts it. The chained app's type is the page's typed API client.
 // exitOnSignals closes the server and the inbox on SIGINT and SIGTERM.
@@ -115,6 +115,15 @@ export function createApp(options: ServerOptions) {
     .onError((err, c) =>
       c.text(err.message, err instanceof HTTPException ? err.status : 500),
     )
+    .use(async (c, next) => {
+      // The access log: one line per request once it is answered, refused
+      // ones included, and a long-poll once it ends
+      const started = performance.now()
+      await next()
+      const { pathname, search } = new URL(c.req.url)
+      const ms = Math.round(performance.now() - started)
+      log(`${c.req.method} ${pathname}${search} ${c.res.status} ${ms}ms`)
+    })
     .use(async (c, next) => {
       c.header("x-content-type-options", "nosniff")
       c.header("cache-control", "no-store")
