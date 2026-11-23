@@ -167,6 +167,26 @@ describe("Inbox", () => {
     ])
   })
 
+  test("a thread view on the user's PR shows someone else's commit and leaves out the user's", async () => {
+    const { state, client } = makeFakeGitHub()
+    state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
+    const n = makeNotification("1", T0, "author")
+    state.inbox = [{ ...n, subject: { ...n.subject, latestCommentUrl: null } }]
+    state.timelines["o/r#7"] = [
+      {
+        event: "committed",
+        sha: "abc",
+        who: "Alice Smith",
+        at: "2026-11-20T09:00:00.000Z",
+      },
+      { event: "committed", sha: "def", who: "Me Myself", at: "2026-11-20T09:30:00.000Z" },
+    ]
+    const { inbox } = makeInbox(client)
+    await inbox.sync()
+    const content = await inbox.thread("1")
+    expect(content!.items.map((e) => e.key)).toEqual(["committed:abc"])
+  })
+
   test("a thread view gets a review thread whole, with what came before the clear as seen", async () => {
     const { state, client } = makeFakeGitHub()
     const sighting = (updatedAt: string) => {
@@ -354,6 +374,12 @@ describe("Inbox", () => {
         name: "undated event by someone else",
         author: "me",
         events: [comment(1, "me", 5), { ...comment(2, "bob", 0), at: null }],
+        cleared: false,
+      },
+      {
+        name: "someone else acts after the notification",
+        author: "me",
+        events: [comment(1, "me", 5), comment(2, "bob", 11)],
         cleared: false,
       },
       {

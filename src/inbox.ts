@@ -149,8 +149,9 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
 }
 
 /** True when the timeline shows `me` acting between `previous` and `updatedAt`
- *  and nobody else: no other actor in that window, no undated event by someone
- *  else, and, on a first sighting (`previous` null), `me` opened the thread. */
+ *  and nobody else since `previous`: no other actor in that window or after
+ *  it, since a done would clear that too, no undated event by someone else,
+ *  and, on a first sighting (`previous` null), `me` opened the thread. */
 export function onlyOwn(
   events: readonly TimelineEvent[],
   t: { author: string | null; updatedAt: string },
@@ -158,15 +159,17 @@ export function onlyOwn(
   me: Me,
 ): boolean {
   if (!previous && t.author !== me.login) return false
-  const inWindow = events.filter(
-    (e) => !e.at || (e.at > (previous ?? "") && e.at <= t.updatedAt),
+  const since = events.filter((e) => !e.at || e.at > (previous ?? ""))
+  return (
+    since.some((e) => e.at && e.at <= t.updatedAt && byMe(e, me)) &&
+    since.every((e) => byMe(e, me))
   )
-  return inWindow.some((e) => e.at && byMe(e, me)) && inWindow.every((e) => byMe(e, me))
 }
 
+/** The news since the user last cleared the thread, without the user's own items */
 function newItems(
   events: TimelineEvent[],
-  t: { kind: string; author: string | null },
+  t: { kind: string },
   clearedSince: string | null,
   clearedActor: ClearActor | null,
   me: Me,
@@ -175,9 +178,7 @@ function newItems(
     .with("merged", () => mergedByUserAt(events, t, me.login) ?? clearedSince)
     .with("user", "own", null, () => clearedSince)
     .exhaustive()
-  const items = newsOf(events, since, me.login).filter((e) =>
-    e.event === "committed" ? t.author !== me.login : e.who !== me.login,
-  )
+  const items = newsOf(events, since, me.login).filter((e) => !byMe(e, me))
   return { cleared: since !== null, items }
 }
 
