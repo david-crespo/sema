@@ -1,0 +1,189 @@
+// A scripted history in live mode against the fake GitHub client, recording
+// every outbound write attempt in order and every journal entry. Its expected
+// output stays the same across refactors of the store and the inbox.
+
+import { afterEach, expect, test } from "vitest"
+import { makeFakeGitHub, makeNotification, T0, T1 } from "./fake-github.ts"
+import type { GitHubClient } from "./github.ts"
+import { Inbox } from "./inbox.ts"
+import { Store } from "./store.ts"
+import type { Call, ThreadNotification, TimelineEvent } from "./types.ts"
+
+const IDS = [
+  "own",
+  "merged",
+  "done",
+  "undone",
+  "unsub",
+  "rate",
+  "fail",
+  "unknown",
+  "stale",
+  "muted",
+]
+
+const opened: Inbox[] = []
+afterEach(async () => {
+  await Promise.all(opened.splice(0).map((i) => i.close()))
+})
+
+test("a scripted history sends exactly these calls and journals exactly these entries", async () => {
+  const { state, client } = makeFakeGitHub()
+  const prUrl = (n: number) => `https://api.github.com/repos/o/r/pulls/${n}`
+  const sighting = (
+    id: string,
+    updatedAt = T0,
+    reason = "subscribed",
+  ): ThreadNotification => {
+    const n = makeNotification(id, updatedAt, reason)
+    const number = 100 + IDS.indexOf(id)
+    return { ...n, subject: { ...n.subject, url: prUrl(number), latestCommentUrl: null } }
+  }
+  const listing = new Map(IDS.map((id) => [id, sighting(id)]))
+  const list = () => (state.inbox = [...listing.values()])
+  IDS.forEach((id, i) => {
+    state.subjects[prUrl(100 + i)] = {
+      html_url: `https://github.com/o/r/pull/${100 + i}`,
+      user: { login: id === "own" ? "me" : "alice" },
+      state: id === "merged" ? "closed" : "open",
+      merged: id === "merged",
+    }
+    state.timelines[`o/r#${100 + i}`] = []
+  })
+  const timeline = (id: string): TimelineEvent[] =>
+    state.timelines[`o/r#${100 + IDS.indexOf(id)}`]!
+  timeline("own").push({ event: "commented", id: 1, who: "me", at: T0, body: "note" })
+  timeline("merged").push({ event: "merged", id: 2, who: "me", at: T0 })
+  list()
+
+  // Write attempts in order, and errors to throw for the next attempts of a call
+  const attempts: string[] = []
+  const failures = new Map<string, Error>()
+  const github: GitHubClient = {
+    ...client,
+    async write(op: Call, id: string) {
+      const key = `${op} ${id}`
+      attempts.push(key)
+      const error = failures.get(key)
+      failures.delete(key)
+      if (error) throw error
+    },
+  }
+
+  const store = new Store(":memory:")
+  const inbox = new Inbox({ store, github, mode: "live", undoMs: 10, simulatedMs: 0 })
+  opened.push(inbox)
+  const settle = async () => {
+    await inbox.idle()
+    await expect
+      .poll(
+        () =>
+          IDS.flatMap((id) => store.journalFor(id)).filter((e) =>
+            ["waiting", "sending"].includes(e.github),
+          ),
+        { timeout: 3000 },
+      )
+      .toEqual([])
+    await inbox.idle()
+  }
+  const lastBatch = (id: string) => store.journalFor(id).at(-1)!.batch
+
+  // The own and merged rules act on the first sync
+  await inbox.sync()
+  await settle()
+
+  inbox.act([{ id: "done", updatedAt: T0 }], "done")
+  await settle()
+
+  inbox.act([{ id: "undone", updatedAt: T0 }], "done")
+  inbox.undo(lastBatch("undone"))
+  await settle()
+
+  // Unsubscribe, undo after it was sent, and undo that undo
+  inbox.act([{ id: "unsub", updatedAt: T0 }], "unsubscribe")
+  await settle()
+  inbox.undo(lastBatch("unsub"))
+  await settle()
+  inbox.undo(lastBatch("unsub"))
+  await settle()
+
+  failures.set(
+    "done rate",
+    Object.assign(new Error("GitHub 429"), { rateLimit: { retryAfterMs: 0 } }),
+  )
+  inbox.act([{ id: "rate", updatedAt: T0 }], "done")
+  await settle()
+
+  failures.set("unsubscribe fail", new Error("GitHub 422"))
+  inbox.act([{ id: "fail", updatedAt: T0 }], "unsubscribe")
+  await settle()
+
+  failures.set(
+    "done unknown",
+    Object.assign(new Error("GitHub 502"), { unknownOutcome: true }),
+  )
+  inbox.act([{ id: "unknown", updatedAt: T0 }], "done")
+  await settle()
+
+  // Newer activity on GitHub before the done goes out
+  inbox.act([{ id: "stale", updatedAt: T0 }], "done")
+  listing.set("stale", sighting("stale", T1))
+  list()
+  await settle()
+
+  // The unsubscribed rule clears quiet activity on a muted thread
+  inbox.act([{ id: "muted", updatedAt: T0 }], "unsubscribe")
+  await settle()
+  timeline("muted").push({ event: "commented", id: 3, who: "bob", at: T1, body: "hi" })
+  listing.set("muted", sighting("muted", T1))
+  list()
+  await inbox.sync()
+  await settle()
+
+  const journal = IDS.flatMap((id) =>
+    store
+      .journalFor(id)
+      .map((e) => `${id}: ${e.actor} ${e.what} ${e.call ?? "-"} ${e.origin} ${e.github}`),
+  )
+  expect({ attempts, journal }).toMatchInlineSnapshot(`
+    {
+      "attempts": [
+        "done own",
+        "done merged",
+        "done done",
+        "unsubscribe unsub",
+        "done unsub",
+        "subscribe unsub",
+        "unsubscribe unsub",
+        "done rate",
+        "done rate",
+        "unsubscribe fail",
+        "done unknown",
+        "unsubscribe muted",
+        "done muted",
+        "done muted",
+      ],
+      "journal": [
+        "own: own done done live sent",
+        "merged: merged done done live sent",
+        "done: user done done live sent",
+        "undone: user done done live superseded",
+        "undone: user undo - live none",
+        "unsub: user unsubscribe unsubscribe live sent",
+        "unsub: user done done live sent",
+        "unsub: user undo subscribe live sent",
+        "unsub: user undo - live none",
+        "unsub: user undo unsubscribe live sent",
+        "unsub: user undo - live none",
+        "rate: user done done live sent",
+        "fail: user unsubscribe unsubscribe live failed",
+        "fail: user done done live failed",
+        "unknown: user done done live unknown",
+        "stale: user done done live stale",
+        "muted: user unsubscribe unsubscribe live sent",
+        "muted: user done done live sent",
+        "muted: rule done done live sent",
+      ],
+    }
+  `)
+})
