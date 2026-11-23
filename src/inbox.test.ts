@@ -303,9 +303,10 @@ describe("Inbox", () => {
     inbox.sync()
     await inbox.idle()
 
-    // The news is carol's items; bob's root comes as seen
+    // The news is carol's items; bob's, from before the clear, come as seen
     const content = await inbox.thread("1")
     expect(content!.items.map((e) => [e.key, e.seen])).toEqual([
+      ["reviewed:50", true],
       ["review_comment:5", true],
       ["reviewed:60", false],
       ["review_comment:6", false],
@@ -1464,9 +1465,10 @@ describe("Inbox", () => {
       expect(await sight(10, [comment(3, "carol", 10)])).toEqual(["t"])
       expect(actors()).toEqual(["user done", "filter done"])
       const content = await inbox.thread("t")
-      expect(content!.items.map((e) => [e.key, e.who])).toEqual([
-        ["commented:2", "ci[bot]"],
-        ["commented:3", "carol"],
+      expect(content!.items.map((e) => [e.key, e.who, e.seen])).toEqual([
+        ["commented:1", "bob", true],
+        ["commented:2", "ci[bot]", false],
+        ["commented:3", "carol", false],
       ])
     })
 

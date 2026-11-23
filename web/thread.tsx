@@ -1,5 +1,5 @@
-// The thread view: header, opening post, and the activity since the user's
-// last visit, with seen tracking over the timeline.
+// The thread view: header, opening post, and the thread's activity, with seen
+// tracking over the timeline.
 
 import { Fragment } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
@@ -117,13 +117,15 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
             <Status text="Loading activity…" />
           ) : items.length ? (
             <>
-              <p class="timeline-label">New activity</p>
+              <p class="timeline-label">
+                {items.some((e) => !e.seen) ? "New activity" : "Activity"}
+              </p>
               <Rows items={items} />
             </>
           ) : comment ? (
             <LatestComment comment={comment} />
           ) : (
-            !solo && <Status text="No unseen activity." />
+            !solo && <Status text="No activity." />
           ))}
       </section>
     </>

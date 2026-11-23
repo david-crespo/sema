@@ -665,7 +665,7 @@ test.describe("seen and new activity", () => {
     await expect.poll(() => sema.store.seenKeys("s").size).toBe(1)
   })
 
-  test("after Done, new activity brings the thread back showing only what's new", async ({
+  test("after Done, new activity brings the thread back with what's new above the earlier activity, collapsed", async ({
     page,
     github,
     start,
@@ -689,7 +689,12 @@ test.describe("seen and new activity", () => {
     await sema.sync()
     await openThread(page, "Crash on save")
     await expect(page.getByText("Still happens on 2.1")).toBeVisible()
-    await expect(page.getByText("Stack trace attached")).toHaveCount(0)
+    const cards = page.locator(".timeline .event-card")
+    await expect(cards).toHaveCount(2)
+    await expect(cards.nth(0)).toContainText("carol")
+    await expect(cards.nth(0)).not.toHaveClass(/is-collapsed/)
+    await expect(cards.nth(1)).toContainText("bob")
+    await expect(cards.nth(1)).toHaveClass(/is-collapsed/)
   })
 
   test("a thread marked done just before new activity arrives comes back when the page hears of it", async ({
