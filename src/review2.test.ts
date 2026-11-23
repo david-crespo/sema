@@ -1,18 +1,18 @@
-// Tests for the findings of a second outside review of the send path and the
-// automatic rules. Each drives the sequence a finding describes through the
-// real Inbox and Store with the fake GitHub client. A `test.fails` is a
-// reproduced finding, named for what should hold.
+// Findings of a second outside review that are reproduced and left as they
+// are. Each test drives the sequence a finding describes through the real
+// Inbox and Store with the fake GitHub client, and is a `test.fails` named
+// for what the finding says should hold.
 
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, test } from "vitest"
-import { COMMENT_URL, makeFakeGitHub, makeNotification, PR_URL } from "./fake-github.ts"
+import { makeFakeGitHub, makeNotification, PR_URL } from "./fake-github.ts"
 import type { GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
-import type { Mode, ThreadNotification, TimelineEvent, UserAct } from "./types.ts"
+import type { TimelineEvent } from "./types.ts"
 
 const UNDO_MS = 20
 const at = (minute: number) => `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
@@ -28,14 +28,8 @@ const comment = (
   at: at(minute),
   body,
 })
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-
-const BOTS = { id: "bots", name: "bots", itemActors: ["ci[bot]"] }
-const BUMPS = { id: "bumps", name: "bumps", title: ["bump"] }
-const ALL = { id: "all", name: "all", repo: "o/r" }
 
 let tmp = ""
-let files = 0
 let mtime = 1_000_000
 const inboxes: Inbox[] = []
 
@@ -47,61 +41,23 @@ afterEach(async () => {
   rmSync(tmp, { recursive: true, force: true })
 })
 
-const writeRules = (path: string, rules: unknown[]) => {
-  writeFileSync(path, JSON.stringify({ rules }))
-  mtime += 10
-  utimesSync(path, mtime, mtime)
-}
-
-/** A live inbox over the fake client with thread "t" on PR 7, whose reads,
- *  listings, and writes the test can hold or fail through `hooks` */
-function setup(
-  opts: {
-    rules?: unknown[]
-    mode?: Mode
-    dbPath?: string
-    skipRepos?: string[]
-    author?: string
-    undoMs?: number
-    repo?: string
-    wrap?: (client: GitHubClient) => GitHubClient
-  } = {},
-) {
+/** A live inbox over the fake client with thread "t" on PR 7 and these
+ *  filter rules, whose writes the test can hold or fail through `hooks` */
+function setup(rules: unknown[] = []) {
   captureLog()
-  const fake = makeFakeGitHub()
-  const { state } = fake
-  state.subjects[PR_URL] = {
-    ...state.subjects[PR_URL],
-    user: { login: opts.author ?? "alice" },
-  }
-  const repo = opts.repo ?? "o/r"
-  const timeline: TimelineEvent[] = (state.timelines[`${repo}#7`] = [])
-  const filtersPath = join(tmp, `filters-${++files}.json`)
-  if (opts.rules) writeRules(filtersPath, opts.rules)
+  const { state, client } = makeFakeGitHub()
+  state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "alice" } }
+  const timeline: TimelineEvent[] = (state.timelines["o/r#7"] = [])
+  const filtersPath = join(tmp, "filters.json")
+  writeFileSync(filtersPath, JSON.stringify({ rules }))
+  utimesSync(filtersPath, (mtime += 10), mtime)
   const hooks = {
-    listCalls: 0,
-    listGate: null as Promise<void> | null,
-    timelineGate: null as Promise<void> | null,
-    subjectError: null as Error | null,
     /** Thrown by the next writes, in order */
     writeErrors: [] as Error[],
     writeGate: null as Promise<void> | null,
   }
-  const hooked: GitHubClient = {
-    ...fake.client,
-    async listInbox(since) {
-      hooks.listCalls++
-      await hooks.listGate
-      return fake.client.listInbox(since)
-    },
-    async getSubject(url) {
-      if (hooks.subjectError) throw hooks.subjectError
-      return fake.client.getSubject(url)
-    },
-    async getTimeline(r, n) {
-      await hooks.timelineGate
-      return fake.client.getTimeline(r, n)
-    },
+  const github: GitHubClient = {
+    ...client,
     async write(op, id) {
       state.writes.push(`${op} ${id}`)
       await hooks.writeGate
@@ -109,29 +65,13 @@ function setup(
       if (error) throw error
     },
   }
-  const undoMs = opts.undoMs ?? UNDO_MS
-  const store = new Store(opts.dbPath ?? ":memory:", opts.mode ?? "live")
-  const inbox = new Inbox({
-    store,
-    github: opts.wrap?.(hooked) ?? hooked,
-    filtersPath,
-    skipRepos: opts.skipRepos,
-    undoMs,
-  })
+  const store = new Store(":memory:", "live")
+  const inbox = new Inbox({ store, github, filtersPath, undoMs: UNDO_MS })
   inboxes.push(inbox)
 
-  const list = (
-    minute: number,
-    reason = "subscribed",
-    subject: Partial<ThreadNotification["subject"]> = {},
-  ) => {
-    const n = makeNotification("t", at(minute), reason, repo)
-    state.inbox = [
-      {
-        ...n,
-        subject: { ...n.subject, title: "Thread t", latestCommentUrl: null, ...subject },
-      },
-    ]
+  const list = (minute: number, reason = "subscribed", title = "Thread t") => {
+    const n = makeNotification("t", at(minute), reason)
+    state.inbox = [{ ...n, subject: { ...n.subject, title, latestCommentUrl: null } }]
   }
   const visible = async () => (await inbox.view()).rows.map((r) => r.id)
   const settle = async () => {
@@ -139,46 +79,18 @@ function setup(
     await inbox.idle()
     return visible()
   }
-  const sight = async (
-    minute: number,
-    events: TimelineEvent[],
-    reason?: string,
-    subject?: Partial<ThreadNotification["subject"]>,
-  ) => {
-    list(minute, reason, subject)
+  const sight = async (minute: number, events: TimelineEvent[], reason?: string) => {
+    list(minute, reason)
     timeline.push(...events)
     return settle()
   }
-  const act = (minute: number, kind: UserAct = "done", ids = ["t"]) => {
-    const acted = inbox.act(
-      ids.map((id) => ({ id, updatedAt: at(minute) })),
-      kind,
-    )
-    if (acted.batch === undefined) throw new Error(`refused: ${JSON.stringify(acted)}`)
-    return acted.batch
-  }
-  /** Act, and wait until past the deadline and the send */
-  const done = async (minute: number, kind: UserAct = "done", ids = ["t"]) => {
-    act(minute, kind, ids)
-    await sleep(undoMs + 10)
+  /** Done on the sighting at `minute`, and wait until past its deadline and send */
+  const done = async (minute: number) => {
+    inbox.act([{ id: "t", updatedAt: at(minute) }], "done")
+    await new Promise((r) => setTimeout(r, UNDO_MS + 10))
     await inbox.idle()
   }
-  const actors = () => store.actionsFor("t").map((a) => `${a.actor} ${a.kind}`)
-  return {
-    state,
-    hooks,
-    timeline,
-    filtersPath,
-    inbox,
-    store,
-    list,
-    visible,
-    settle,
-    sight,
-    act,
-    done,
-    actors,
-  }
+  return { state, hooks, inbox, list, visible, settle, sight, done }
 }
 
 describe("second review", () => {
@@ -207,17 +119,18 @@ describe("second review", () => {
   // Finding 6. Known: GitHub dates every comment, so the undated one can't
   // happen; event kinds outside NewsEventKind are dropped the same way.
   test.fails("6: an itemActors rule keeps a thread whose undated new comment mentions the user", async () => {
-    const h = setup({ rules: [BOTS] })
+    const h = setup([{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }])
     const undated = { ...comment(2, "bob", 0, "@me can you look"), at: null }
     expect(await h.sight(0, [comment(1, "ci[bot]", 0), undated])).toEqual(["t"])
   })
 
-  // Finding 15, the view during a rule's done
+  // Finding 15, the view during a rule's done. Known: the row shows for the
+  // length of one request, and stays when the request fails.
   test.fails("15: a thread a filter is clearing isn't shown while its done is in flight", async () => {
-    const h = setup({ rules: [BUMPS] })
+    const h = setup([{ id: "bumps", name: "bumps", title: ["bump"] }])
     const gate = Promise.withResolvers<void>()
     h.hooks.writeGate = gate.promise
-    h.list(0, "subscribed", { title: "Bump foo" })
+    h.list(0, "subscribed", "Bump foo")
     const syncing = h.inbox.sync()
     await expect.poll(() => h.state.writes).toEqual(["done t"])
     const shown = await h.visible()
@@ -226,26 +139,14 @@ describe("second review", () => {
     expect(shown).toEqual([])
   })
 
-  // Finding 15, two unresolved sightings after a failed done
+  // Finding 15, two unresolved sightings after a failed done. Known: a filter
+  // acts only on a thread's sole unresolved sighting, so the thread stays
+  // until the user clears it.
   test.fails("15: a repo filter clears a thread whose done failed before another matching sighting", async () => {
-    const h = setup({ rules: [ALL] })
+    const h = setup([{ id: "all", name: "all", repo: "o/r" }])
     h.hooks.writeErrors.push(new Error("GitHub 502"))
     expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
     expect(await h.sight(5, [comment(2, "bob", 5)])).toEqual(["t"])
     expect(await h.settle()).toEqual([])
-  })
-
-  // Finding 17
-  test.fails("17: the thread view has the latest comment once GitHub's timeline does, after a lagging fetch", async () => {
-    const h = setup()
-    // The notification points to comment 99, which GitHub's timeline lacks for now
-    expect(
-      await h.sight(0, [comment(1, "bob", 0)], "subscribed", {
-        latestCommentUrl: COMMENT_URL,
-      }),
-    ).toEqual(["t"])
-    h.timeline.push(comment(99, "bob", 0))
-    const content = await h.inbox.thread("t")
-    expect(content?.items.map((e) => e.key)).toContain("commented:99")
   })
 })

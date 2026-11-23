@@ -408,6 +408,17 @@ export class Store {
     return str(row?.at)
   }
 
+  /** The latest comment URL of a thread's sighting at `updatedAt`, or null
+   *  when it has none */
+  latestCommentUrl(threadId: string, updatedAt: string): string | null {
+    const row = this.#db
+      .prepare(
+        "SELECT latest_comment_url FROM sightings WHERE thread_id = ? AND updated_at = ?",
+      )
+      .get(threadId, updatedAt)
+    return str(row?.latest_comment_url)
+  }
+
   /** Newest sighting timestamp per thread ID */
   updatedAts(): Map<string, string> {
     const rows = this.#db.prepare("SELECT thread_id, newest_at FROM thread_state").all()

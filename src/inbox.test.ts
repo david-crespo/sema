@@ -537,6 +537,32 @@ describe("Inbox", () => {
     })
   })
 
+  test("a thread view shows a timeline behind the notification as it is, and fetches it again until it has the latest comment", async () => {
+    const { state, client } = makeFakeGitHub()
+    // The notification points to comment 99, which GitHub's timeline lacks for now
+    state.inbox = [makeNotification("1")]
+    state.timelines["o/r#7"] = [
+      { event: "commented", id: 1, who: "bob", at: T0, body: "a" },
+    ]
+    const { inbox } = makeInbox(client)
+    await inbox.sync()
+    await inbox.idle()
+    expect((await inbox.thread("1"))!.items.map((e) => e.key)).toEqual(["commented:1"])
+    state.timelines["o/r#7"].push({
+      event: "commented",
+      id: 99,
+      who: "bob",
+      at: T0,
+      body: "b",
+    })
+    const keys = ["commented:1", "commented:99"]
+    expect((await inbox.thread("1"))!.items.map((e) => e.key)).toEqual(keys)
+    // Kept as fresh now
+    const fetches = state.timelineFetches
+    expect((await inbox.thread("1"))!.items.map((e) => e.key)).toEqual(keys)
+    expect(state.timelineFetches).toBe(fetches)
+  })
+
   test("a thread's timeline is fetched once for concurrent reads, and a newer stored one wins", async () => {
     const { state, client } = makeFakeGitHub()
     state.inbox = [makeNotification("1")]
@@ -1424,7 +1450,10 @@ describe("Inbox", () => {
     const dbPath = join(tmp, "sema.db")
 
     const { state, client } = makeFakeGitHub()
-    state.inbox = [makeNotification("1", T0), makeNotification("2", T0)]
+    state.inbox = ["1", "2"].map((id) => {
+      const n = makeNotification(id, T0)
+      return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
+    })
     state.timelines["o/r#7"] = [
       { event: "commented", id: 10, who: "ci[bot]", at: T0, body: "build ok" },
     ]

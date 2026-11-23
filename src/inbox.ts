@@ -771,7 +771,10 @@ export class Inbox {
   }
 
   /** A thread's timeline for display: stored when fresh for `t.updatedAt`,
-   *  otherwise fetched and stored, sharing a fetch already in flight */
+   *  otherwise fetched, sharing a fetch already in flight. A fetched timeline
+   *  is stored as fresh only when it has the latest comment of the sighting
+   *  at `t.updatedAt`, as on arrival; one behind it is fetched again next
+   *  time. */
   #events(t: TimelineTarget): Promise<TimelineEvent[]> {
     const stored = this.#closed ? null : this.#store.timeline(t.id, t.updatedAt)
     if (stored) return Promise.resolve(stored)
@@ -780,7 +783,9 @@ export class Inbox {
     if (!fetching) {
       fetching = this.#fetchEvents(t)
         .then((all) => {
-          if (!this.#closed && this.#store.hasThread(t.id)) {
+          if (this.#closed || !this.#store.hasThread(t.id)) return all
+          const latest = this.#store.latestCommentUrl(t.id, t.updatedAt)
+          if (!latest || hasLatestComment(all, latest)) {
             this.#store.saveTimeline(t.id, t.updatedAt, all)
           }
           return all
