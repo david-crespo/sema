@@ -23,7 +23,6 @@ import {
   CallState,
   ClearActor,
   DIRECT_REASONS,
-  MERGED,
   OWN,
   SendFailure,
   ThreadComment,
@@ -203,6 +202,17 @@ const TABLES = `
 const newestSighting = (thread: string) =>
   `(SELECT id FROM sightings WHERE thread_id = ${thread} ORDER BY updated_at DESC LIMIT 1)`
 
+/** Whether the merged rule has marked the thread `thread` (an SQL expression)
+ *  done since someone else last acted on it: at or after its newest sighting
+ *  that isn't only the user's own activity. The rule acts once per close, and
+ *  a later close by the user follows someone else's activity, such as a
+ *  reopen. */
+const closeHandled = (thread: string) =>
+  `EXISTS (SELECT 1 FROM actions a JOIN sightings s ON s.id = a.sighting_id
+     WHERE a.thread_id = ${thread} AND a.actor = 'merged'
+       AND s.updated_at >= coalesce((SELECT max(updated_at) FROM sightings
+         WHERE thread_id = ${thread} AND own IS NOT 1), ''))`
+
 export interface FetchedSighting {
   repo: string
   kind: ThreadKind
@@ -220,7 +230,9 @@ export interface FetchedSighting {
    *  unavailable or behind the notification */
   news: NewsItem[] | null
   own: boolean | null
-  mergedOwn?: boolean
+  /** What the merged rule records, when the user closed the thread and nobody
+   *  else acted since */
+  closedOwn?: RuleMatch | null
   /** The first filter rule that matches */
   filter?: RuleMatch | null
   events?: TimelineEvent[] | null
@@ -604,8 +616,8 @@ export class Store {
   }
 
   /** Record a fetched notification sighting, persist any timeline, and apply
-   *  automatic rules (merged PR by user, non-addressed activity on unsubscribed
-   *  thread, own-activity-only notification). */
+   *  automatic rules (a thread the user merged or closed, non-addressed
+   *  activity on an unsubscribed thread, own-activity-only notification). */
   record(n: ThreadNotification, fetched: FetchedSighting, delayMs: number) {
     const { updatedAt } = n
     this.#tx(() => {
@@ -674,8 +686,8 @@ export class Store {
       const quiet =
         UNADDRESSED_REASONS.has(n.reason) && !!news && news.every((e) => !e.mentionsYou)
       const [actor, ruleMatch]: [Actor, RuleMatch] | [null, null] =
-        fetched.mergedOwn && !addressed && !this.#hasMergedDone(n.id)
-          ? ["merged", MERGED]
+        fetched.closedOwn && !addressed && !this.#closeHandled(n.id)
+          ? ["merged", fetched.closedOwn]
           : sole && unsubscribed && quiet
             ? ["unsubscribed", UNSUBSCRIBED]
             : sole && fetched.own && !addressed
@@ -708,26 +720,23 @@ export class Store {
     return !!row && DIRECT_REASONS.has(text(row.reason)) && row.previous !== row.reason
   }
 
-  #hasMergedDone(threadId: string): boolean {
-    return !!this.#db
-      .prepare("SELECT 1 FROM actions WHERE thread_id = ? AND actor = 'merged'")
-      .get(threadId)
+  #closeHandled(threadId: string): boolean {
+    return !!this.#db.prepare(`SELECT ${closeHandled("?1")} AS h`).get(threadId)!.h
   }
 
-  /** Inbox PRs in merged state that the merged rule has not archived before */
-  inboxMergedPrs(): TimelineTarget[] {
+  /** Inbox issues and PRs in a closed state that the merged rule has not
+   *  handled (see closeHandled) */
+  inboxClosed(): TimelineTarget[] {
     return this.#db
       .prepare(
         `SELECT t.id, t.repo, t.kind, t.number,
            ts.newest_at
          FROM ${THREADS}
          WHERE ts.inbox = 1
-           AND t.kind = 'PullRequest'
+           AND t.kind IN ('Issue', 'PullRequest')
            AND t.number IS NOT NULL
-           AND t.state = 'merged'
-           AND NOT EXISTS (
-             SELECT 1 FROM actions a WHERE a.thread_id = t.id AND a.actor = 'merged'
-           )
+           AND t.state NOT IN ('open', 'draft')
+           AND NOT ${closeHandled("t.id")}
          ORDER BY ts.shown_at`,
       )
       .all()
@@ -742,9 +751,9 @@ export class Store {
 
   /** Mark inbox threads done as one batch for a rule's sweep, each only while
    *  `updatedAt` is still its newest sighting and unresolved: for the merged
-   *  rule, unless that rule marked the thread done before or that sighting
-   *  newly addresses the user, and for a filter, only while that sighting is
-   *  the thread's sole unresolved one. Returns the count. */
+   *  rule, unless that rule has handled the close (see closeHandled) or that
+   *  sighting newly addresses the user, and for a filter, only while that
+   *  sighting is the thread's sole unresolved one. Returns the count. */
   markDone(
     actor: "merged" | "filter",
     threads: { id: string; updatedAt: string; why: Why }[],
@@ -758,7 +767,7 @@ export class Store {
           match(actor)
             .with(
               "merged",
-              () => !this.#hasMergedDone(t.id) && !this.#addressed(t.id, t.updatedAt),
+              () => !this.#closeHandled(t.id) && !this.#addressed(t.id, t.updatedAt),
             )
             .with("filter", () => unresolved.length === 1)
             .exhaustive()

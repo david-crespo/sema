@@ -338,6 +338,7 @@ export const Call = z.discriminatedUnion("state", [
 export type Call = z.infer<typeof Call>
 
 export const MERGED: RuleMatch = { rule: "merged", condition: "mergedByYou" }
+export const CLOSED: RuleMatch = { rule: "merged", condition: "closedByYou" }
 export const UNSUBSCRIBED: RuleMatch = { rule: "unsubscribed", condition: "unaddressed" }
 export const OWN: RuleMatch = { rule: "own", condition: "onlyYou" }
 

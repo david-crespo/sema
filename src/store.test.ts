@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, test } from "vitest"
 import { SCHEMA_VERSION, Store, standingIds, type FetchedSighting } from "./store.ts"
-import type { Mode, ThreadNotification } from "./types.ts"
+import { MERGED, type Mode, type ThreadNotification } from "./types.ts"
 
 const makeNotification = (
   overrides: Partial<ThreadNotification> = {},
@@ -168,16 +168,17 @@ describe("Store", () => {
     ])
     expect(store.callsFor("own-1").map((c) => c.kind)).toEqual(["done"])
 
-    // 2. Merged PR by user records merged:done once (even if later undone)
+    // 2. Merged PR by user records merged:done once (even if later undone),
+    // until someone else acts
     const m1 = makeNotification({ id: "m-1", updatedAt: "2026-11-20T10:00:00.000Z" })
-    store.record(m1, makeSighting(m1, { state: "merged", mergedOwn: true }), 0)
+    store.record(m1, makeSighting(m1, { state: "merged", closedOwn: MERGED }), 0)
     expect(store.inboxRows()).toEqual([])
     expect(store.actionsFor("m-1").map((a) => [a.actor, a.kind])).toEqual([
       ["merged", "done"],
     ])
     store.undo(store.actionsFor("m-1")[0]!.batch, 0)
     const m2 = makeNotification({ id: "m-1", updatedAt: "2026-11-20T11:00:00.000Z" })
-    store.record(m2, makeSighting(m2, { state: "merged", mergedOwn: true }), 0)
+    store.record(m2, makeSighting(m2, { state: "merged", own: true, closedOwn: MERGED }), 0)
     expect(store.inboxRows().map((r) => r.id)).toEqual(["m-1"])
 
     // 3. Unsubscribed thread ignores later non-addressed activity, resurfaces on mention
@@ -224,7 +225,7 @@ describe("Store", () => {
     expect(cleared()).toEqual([at(10), "user"])
     store.undo(store.actionsFor("c").at(-1)!.batch, 0)
     expect(cleared()).toEqual([at(11), "own"])
-    sight(12, { mergedOwn: true })
+    sight(12, { closedOwn: MERGED })
     expect(cleared()).toEqual([at(12), "merged"])
   })
 

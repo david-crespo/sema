@@ -1,8 +1,8 @@
 // Inbox coordinator: syncs GitHub notifications into Store and judges them
-// for the automatic rules (user-merged PR, unsubscribed non-addressed,
-// own-activity-only, and filters.json), sweeps the inbox with the filter
-// rules when they change, assembles thread content, and drains the delayed
-// send queue according to the configured write mode.
+// for the automatic rules (a thread the user merged or closed, unsubscribed
+// non-addressed, own-activity-only, and filters.json), sweeps the inbox with
+// the filter rules when they change, assembles thread content, and drains the
+// delayed send queue according to the configured write mode.
 
 import { stat } from "node:fs/promises"
 import { match } from "ts-pattern"
@@ -15,6 +15,7 @@ import {
   type TimelineTarget,
 } from "./store.ts"
 import {
+  CLOSED,
   MERGED,
   errorMessage,
   itemKey,
@@ -27,6 +28,7 @@ import {
   type InboxView,
   type Mode,
   type NewsItem,
+  type RuleMatch,
   type ShownThread,
   type ThreadComment,
   type ThreadContent,
@@ -106,16 +108,28 @@ export function hasLatestComment(events: readonly TimelineEvent[], url: string):
   return !!event && events.some((e) => e.event === event && e.id === Number(m![2]))
 }
 
-/** True when `me` merged the PR and nobody else acted at or after that merge.
- *  An undated event by someone else may be later, so it also counts. */
-export function mergedByOwn(
-  events: readonly TimelineEvent[],
-  t: { kind: string },
-  me: Me,
-): boolean {
-  const mergedAt = mergedByUserAt(events, t, me.login)
-  if (!mergedAt) return false
-  return events.every((e) => byMe(e, me) || (e.at !== null && e.at < mergedAt))
+/** When `me` closed the thread and nobody else acted at or after that close,
+ *  what the merged rule records: MERGED when the close came with the user's
+ *  merge, which GitHub records as a merge and a close at the same time, and
+ *  CLOSED otherwise. The close is the user's last close or merge, unless any
+ *  reopen follows it. An undated event by someone else may be later, so it
+ *  also counts. */
+export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch | null {
+  const ends = events.filter((e) => ["closed", "merged", "reopened"].includes(e.event))
+  const closedAt = ends
+    .flatMap((e) => (e.event !== "reopened" && e.who === me.login && e.at ? [e.at] : []))
+    .sort()
+    .at(-1)
+  if (
+    !closedAt ||
+    ends.some((e) => e.event === "reopened" && (e.at ?? closedAt) >= closedAt) ||
+    !events.every((e) => byMe(e, me) || (e.at !== null && e.at < closedAt))
+  )
+    return null
+  const merged = ends.some(
+    (e) => e.event === "merged" && e.who === me.login && e.at === closedAt,
+  )
+  return merged ? MERGED : CLOSED
 }
 
 /** True when the timeline shows `me` acting between `previous` and `updatedAt`
@@ -168,7 +182,7 @@ export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
   stored: ThreadDetail | null = null,
-): Promise<Omit<FetchedSighting, "news" | "own" | "mergedOwn" | "filter" | "events">> {
+): Promise<Omit<FetchedSighting, "news" | "own" | "closedOwn" | "filter" | "events">> {
   const { subject, repo } = n
   const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
   const s = subject.url ? await github.getSubject(subject.url) : null
@@ -267,7 +281,7 @@ export class Inbox {
   #viewer: Me | null = null
   /** Timeline fetches for display in flight, by `id@updatedAt` */
   #fetching = new Map<string, Promise<TimelineEvent[]>>()
-  #checkedMerged = new Set<string>()
+  #checkedClosed = new Set<string>()
   #backfilling: Promise<void> | null = null
   #backfillTried = new Set<string>()
 
@@ -465,17 +479,17 @@ export class Inbox {
       if (this.#closed) return false
       if (!failed.length) db.setMeta("last_modified", listing.lastModified)
 
-      // Retry the merge rule on merged inbox PRs it hasn't judged at their
-      // newest sighting, when this listing still has that notification, using
-      // a freshly fetched timeline.
+      // Retry the merged rule on closed inbox issues and PRs it hasn't judged
+      // at their newest sighting, when this listing still has that
+      // notification, using a freshly fetched timeline.
       const listed = new Map(threads.map((n) => [n.id, n]))
       const candidates = db
-        .inboxMergedPrs()
+        .inboxClosed()
         .filter(
           (c) =>
             listed.get(c.id)?.updatedAt === c.updatedAt &&
             !fetchedIds.has(c.id) &&
-            !this.#checkedMerged.has(`${c.id}@${c.updatedAt}`),
+            !this.#checkedClosed.has(`${c.id}@${c.updatedAt}`),
         )
       const me = candidates.length ? await this.#who().catch(() => null) : null
       if (me && !this.#closed) {
@@ -484,10 +498,11 @@ export class Inbox {
           const n = listed.get(c.id)!
           const events = await this.#fetchEvents(c, latestCommentOf(n)).catch(() => null)
           if (!events) return
-          this.#checkedMerged.add(`${c.id}@${c.updatedAt}`)
-          if (!mergedByOwn(events, c, me)) return
+          this.#checkedClosed.add(`${c.id}@${c.updatedAt}`)
+          const closed = closedByOwn(events, me)
+          if (!closed) return
           const news = newsOf(events, db.previousSeen(c.id, c.updatedAt), me.login)
-          const why = whyOf(MERGED, { reason: n.reason, title: n.subject.title }, news)
+          const why = whyOf(closed, { reason: n.reason, title: n.subject.title }, news)
           done.push({ ...c, why })
         })
         if (!this.#closed && done.length) db.markDone("merged", done, this.#undoMs)
@@ -606,7 +621,7 @@ export class Inbox {
 
   /** Judge a new sighting for the automatic rules from a freshly fetched
    *  timeline. When the timeline can't be fetched or is behind the
-   *  notification, `news` and `own` are null and `mergedOwn` is false. */
+   *  notification, `news`, `own`, and `closedOwn` are null. */
   async #judge(t: {
     id: string
     repo: string
@@ -618,26 +633,26 @@ export class Inbox {
   }): Promise<{
     news: NewsItem[] | null
     own: boolean | null
-    mergedOwn: boolean
+    closedOwn: RuleMatch | null
     events?: TimelineEvent[] | null
   }> {
-    if (!isIssueOrPr(t)) return { news: [], own: null, mergedOwn: false }
+    if (!isIssueOrPr(t)) return { news: [], own: null, closedOwn: null }
     const previous = this.#store.previousSeen(t.id, t.updatedAt)
     try {
       const [me, events] = await Promise.all([
         this.#who(),
         this.#fetchEvents({ ...t, number: t.number! }, t.latestCommentUrl),
       ])
-      // The merged-PR sweep retries only a sighting that couldn't be judged here.
-      this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
+      // The closed-thread sweep retries only a sighting that couldn't be judged here.
+      this.#checkedClosed.add(`${t.id}@${t.updatedAt}`)
       return {
         news: newsOf(events, previous, me.login),
         own: onlyOwn(events, t, previous, me),
-        mergedOwn: mergedByOwn(events, t, me),
+        closedOwn: closedByOwn(events, me),
         events,
       }
     } catch {
-      return { news: null, own: null, mergedOwn: false }
+      return { news: null, own: null, closedOwn: null }
     }
   }
 

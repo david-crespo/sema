@@ -671,6 +671,169 @@ describe("Inbox", () => {
     })
   })
 
+  describe("the merged rule clears a thread the user closed", () => {
+    const at = (minute: number) =>
+      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
+    const ISSUE_URL = "https://api.github.com/repos/o/r/issues/7"
+    const event = (event: string, who: string, minute: number): TimelineEvent => ({
+      event,
+      id: 900 + minute,
+      who,
+      at: at(minute),
+    })
+    const closed = event("closed", "me", 5)
+
+    // Thread "c" is seen at 10:00 while open, then at 10:10 with `reason` and
+    // these events, after which GitHub has it in `state`
+    const cases: {
+      name: string
+      kind: "Issue" | "PullRequest"
+      events: TimelineEvent[]
+      state?: "closed" | "open"
+      merged?: boolean
+      reason?: string
+      cleared: string | null
+    }[] = [
+      { name: "a closed issue", kind: "Issue", events: [closed], cleared: "closedByYou" },
+      {
+        name: "a closed PR",
+        kind: "PullRequest",
+        events: [closed],
+        cleared: "closedByYou",
+      },
+      {
+        name: "a merged PR",
+        kind: "PullRequest",
+        events: [event("merged", "me", 5), closed],
+        merged: true,
+        cleared: "mergedByYou",
+      },
+      {
+        name: "someone else's comment after the close",
+        kind: "Issue",
+        events: [closed, { ...event("commented", "bob", 6), body: "wait" }],
+        cleared: null,
+      },
+      {
+        name: "someone else's reopen",
+        kind: "Issue",
+        events: [closed, event("reopened", "bob", 6)],
+        state: "open",
+        cleared: null,
+      },
+      {
+        name: "the user's own reopen",
+        kind: "Issue",
+        events: [closed, event("reopened", "me", 6)],
+        state: "open",
+        cleared: null,
+      },
+      {
+        name: "a sighting that newly addresses the user",
+        kind: "Issue",
+        events: [closed],
+        reason: "mention",
+        cleared: null,
+      },
+      {
+        name: "a close by someone else",
+        kind: "Issue",
+        events: [event("closed", "bob", 5)],
+        cleared: null,
+      },
+    ]
+
+    const start = (kind: "Issue" | "PullRequest") => {
+      const { state, client } = makeFakeGitHub()
+      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+      const url = kind === "Issue" ? ISSUE_URL : PR_URL
+      const list = (minute: number, reason = "subscribed") => {
+        const n = makeNotification("c", at(minute), reason)
+        state.inbox = [
+          { ...n, subject: { ...n.subject, kind, url, latestCommentUrl: null } },
+        ]
+      }
+      const subject = (s: "open" | "closed", merged = false) =>
+        (state.subjects[url] = { html_url: "https://github.com/o/r/7", state: s, merged })
+      const sync = async () => {
+        await inbox.sync()
+        await inbox.idle()
+        await expect.poll(() => store.nextSendAt()).toBeNull()
+      }
+      const rows = async () => (await inbox.view()).rows.map((r) => r.id)
+      const conditions = () =>
+        store.actionsFor("c").map((a) => ("why" in a ? a.why?.condition : a.kind))
+      state.timelines["o/r#7"] = []
+      return { state, inbox, store, list, subject, sync, rows, conditions }
+    }
+
+    describe.each([
+      { judged: "on arrival", sweep: false },
+      { judged: "by the sweep", sweep: true },
+    ])("$judged", ({ sweep }) => {
+      test.each(cases)("$name", async (c) => {
+        const t = start(c.kind)
+        t.subject("open")
+        t.list(0)
+        await t.sync()
+        t.subject(c.state ?? "closed", c.merged)
+        t.state.timelines["o/r#7"] = c.events
+        t.list(10, c.reason)
+        // Without a timeline on arrival, the sweep in the next sync judges it
+        if (sweep) t.state.timelineError = new Error("GitHub 502")
+        await t.sync()
+        if (sweep) {
+          expect(t.store.actionsFor("c")).toEqual([])
+          t.state.timelineError = null
+          await t.sync()
+        }
+        expect(await t.rows()).toEqual(c.cleared ? [] : ["c"])
+        expect(t.state.writes).toEqual(c.cleared ? ["done c"] : [])
+        expect(t.conditions()).toEqual(c.cleared ? [c.cleared] : [])
+        expect(t.store.actionsFor("c").map((a) => a.actor)).toEqual(
+          c.cleared ? ["merged"] : [],
+        )
+      })
+    })
+
+    test("after an undo of its done, the rule leaves the thread for the same close", async () => {
+      const t = start("Issue")
+      t.subject("closed")
+      t.state.timelines["o/r#7"] = [{ ...event("commented", "bob", 0), body: "x" }, closed]
+      t.list(10)
+      await t.sync()
+      expect(await t.rows()).toEqual([])
+      t.inbox.undo(t.store.actionsFor("c")[0]!.batch)
+      // The user comments on the closed issue
+      t.state.timelines["o/r#7"].push({ ...event("commented", "me", 20), body: "note" })
+      t.list(20)
+      await t.sync()
+      expect(await t.rows()).toEqual(["c"])
+      expect(t.conditions()).toEqual(["closedByYou", "undo"])
+    })
+
+    test("a close after someone else reopened the thread clears it again", async () => {
+      const t = start("Issue")
+      t.subject("closed")
+      t.state.timelines["o/r#7"] = [{ ...event("commented", "bob", 0), body: "x" }, closed]
+      t.list(10)
+      await t.sync()
+      expect(await t.rows()).toEqual([])
+      t.subject("open")
+      t.state.timelines["o/r#7"].push(event("reopened", "bob", 20))
+      t.list(20)
+      await t.sync()
+      expect(await t.rows()).toEqual(["c"])
+      t.subject("closed")
+      t.state.timelines["o/r#7"].push(event("closed", "me", 30))
+      t.list(30)
+      await t.sync()
+      expect(await t.rows()).toEqual([])
+      expect(t.conditions()).toEqual(["closedByYou", "closedByYou"])
+      expect(t.state.writes).toEqual(["done c", "done c"])
+    })
+  })
+
   describe("unsubscribed rule clears only quiet activity it judged", () => {
     const at = (minute: number) =>
       `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
