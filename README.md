@@ -64,7 +64,7 @@ Tokens are never logged. The startup log shows which setup is in use and the own
 - `src/types.ts` — domain types and pure timeline helpers
 - `src/config.ts` — JSON config and environment loader
 - `src/github.ts` — GitHub REST API client and token resolution
-- `src/store.ts` — SQLite store (`node:sqlite`), append-only journal, sighting snapshots, timelines, seen items
+- `src/store.ts` — SQLite store (`node:sqlite`), append-only journal, timelines, seen items
 - `src/filters.ts` — `filters.json` parser, compiler, and read-time evaluator
 - `src/inbox.ts` — sync engine, automatic rules, delayed send queue, and thread content assembly
 - `src/server.ts` — Hono app: security checks, validated `/api/*` JSON routes, the page at each of its paths with the inbox view and a thread's content in it, static files, and compression

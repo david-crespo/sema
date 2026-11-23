@@ -1,7 +1,6 @@
 // SQLite store (node:sqlite) for sema.
 //
-// Notifications are kept per (thread_id, updated_at) sighting with a compact
-// input snapshot, and every user or rule action is appended to the journal so
+// Notifications are kept per (thread_id, updated_at) sighting, and every user or rule action is appended to the journal so
 // any action can be reversed via liveIds. Thread state (inbox membership,
 // cleared_through, unsubscribed, and GitHub sync progress) is derived from
 // notifications and journal entries by #refresh.
@@ -29,7 +28,6 @@ import {
   type JournalEntry,
   type NotificationReason,
   type ShownThread,
-  type SightingSnapshot,
   type ThreadKind,
   type ThreadNotification,
   type ThreadRow,
@@ -73,7 +71,6 @@ const TABLES = `
     updated_at TEXT NOT NULL,
     seen_at TEXT NOT NULL,
     reason TEXT NOT NULL,
-    snapshot_json TEXT NOT NULL,
     -- 1 when everything since the thread's previous notification was only the
     -- user's own activity; 0 when someone else acted; null when not judged
     own INTEGER,
@@ -139,7 +136,10 @@ export interface FetchedSighting {
   body: string | null
   bodyHtml: string | null
   comment: ThreadComment | null
-  snapshot: SightingSnapshot
+  /** Whether the news since the previous sighting mentions the user, or null
+   *  when that is unknown: the timeline was unavailable or the user's teams
+   *  unknown */
+  mentioned: boolean | null
   own: boolean | null
   mergedOwn?: boolean
   events?: TimelineEvent[] | null
@@ -463,14 +463,6 @@ export class Store {
     return str(row?.at)
   }
 
-  /** Whether a thread is currently unsubscribed locally */
-  isUnsubscribed(threadId: string): boolean {
-    const row = this.#db
-      .prepare("SELECT unsubscribed FROM threads WHERE id = ?")
-      .get(threadId)
-    return row?.unsubscribed === 1
-  }
-
   /** Newest sighting timestamp per thread ID */
   updatedAts(): Map<string, string> {
     const rows = this.#db
@@ -541,15 +533,14 @@ export class Store {
 
       const { changes } = this.#db
         .prepare(
-          `INSERT INTO notifications (thread_id, updated_at, seen_at, reason, snapshot_json, own)
-           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+          `INSERT INTO notifications (thread_id, updated_at, seen_at, reason, own)
+           VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
         )
         .run(
           n.id,
           updatedAt,
           now,
           n.reason,
-          JSON.stringify(fetched.snapshot),
           fetched.own === null ? null : Number(fetched.own),
         )
 
@@ -560,9 +551,7 @@ export class Store {
       // The unsubscribed and own rules clear a sighting only when it is the
       // thread's sole unresolved one, so they never clear an earlier sighting.
       const sole = unresolved.length === 1
-      const items = fetched.snapshot.items
-      const quiet =
-        UNADDRESSED_REASONS.has(n.reason) && !!items && items.every((i) => !i.mentionsYou)
+      const quiet = UNADDRESSED_REASONS.has(n.reason) && fetched.mentioned === false
       const actor: Actor | null =
         fetched.mergedOwn && !this.#hasMergedDone(n.id)
           ? "merged"

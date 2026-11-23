@@ -19,14 +19,12 @@ import {
   itemKey,
   newsOf,
   threadViewItems,
-  toSnapshotItems,
   toThreadItem,
   type Actor,
   type InboxView,
   type JournalEntry,
   type NewsItem,
   type ShownThread,
-  type SightingSnapshot,
   type ThreadComment,
   type ThreadContent,
   type ThreadItem,
@@ -184,7 +182,7 @@ export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
   stored: StoredThread | null = null,
-): Promise<Omit<FetchedSighting, "snapshot" | "own" | "mergedOwn" | "events">> {
+): Promise<Omit<FetchedSighting, "mentioned" | "own" | "mergedOwn" | "events">> {
   const { subject, repo } = n
   const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
   const s = subject.url ? await github.getSubject(subject.url) : null
@@ -537,7 +535,7 @@ export class Inbox {
         fetchedIds.add(n.id)
         try {
           const subject = await fetchThreadSubject(this.#github, n, db.threadData(n.id))
-          const { news, own, mergedOwn, events } = await this.#judge({
+          const judged = await this.#judge({
             id: n.id,
             repo: subject.repo,
             kind: subject.kind,
@@ -546,30 +544,8 @@ export class Inbox {
             updatedAt: n.updatedAt,
             latestCommentUrl: latestCommentOf(n),
           })
-          const snapshot: SightingSnapshot = {
-            v: 1,
-            repo: subject.repo,
-            kind: subject.kind,
-            number: subject.number,
-            title: subject.title,
-            body: subject.body,
-            comment: subject.comment
-              ? { author: subject.comment.author, body: subject.comment.body }
-              : null,
-            state: subject.state,
-            author: subject.author,
-            labels: subject.labels,
-            size: subject.size,
-            reason: n.reason,
-            unsubscribed: db.isUnsubscribed(n.id),
-            items: news && toSnapshotItems(news),
-          }
           if (!this.#closed) {
-            db.record(
-              n,
-              { ...subject, snapshot, own, mergedOwn, events },
-              this.#sendOptions(),
-            )
+            db.record(n, { ...subject, ...judged }, this.#sendOptions())
           }
         } catch (e) {
           failed.push(errorMessage(e))
@@ -698,9 +674,9 @@ export class Inbox {
 
   /** Judge a new sighting for the automatic rules from a freshly fetched
    *  timeline. When the timeline can't be fetched or is behind the
-   *  notification, `news` and `own` are null and `mergedOwn` is false. While
-   *  the user's teams are unknown, `news` is null, since a team mention can't
-   *  be told from no mention. */
+   *  notification, `mentioned` and `own` are null and `mergedOwn` is false.
+   *  While the user's teams are unknown, `mentioned` is null, since a team
+   *  mention can't be told from no mention. */
   async #judge(t: {
     id: string
     repo: string
@@ -710,12 +686,12 @@ export class Inbox {
     updatedAt: string
     latestCommentUrl: string | null
   }): Promise<{
-    news: NewsItem[] | null
+    mentioned: boolean | null
     own: boolean | null
     mergedOwn: boolean
     events?: TimelineEvent[] | null
   }> {
-    if (!isIssueOrPr(t)) return { news: [], own: null, mergedOwn: false }
+    if (!isIssueOrPr(t)) return { mentioned: false, own: null, mergedOwn: false }
     const previous = this.#store.previousSeen(t.id, t.updatedAt)
     try {
       const [me, events] = await Promise.all([
@@ -725,13 +701,15 @@ export class Inbox {
       // The merged-PR sweep retries only a sighting that couldn't be judged here.
       this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
       return {
-        news: me.teams ? newsOf(events, previous, { ...me, teams: me.teams }) : null,
+        mentioned: me.teams
+          ? newsOf(events, previous, { ...me, teams: me.teams }).some((e) => e.mentionsYou)
+          : null,
         own: onlyOwn(events, t, previous, me),
         mergedOwn: mergedByOwn(events, t, me),
         events,
       }
     } catch {
-      return { news: null, own: null, mergedOwn: false }
+      return { mentioned: null, own: null, mergedOwn: false }
     }
   }
 

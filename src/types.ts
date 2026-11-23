@@ -209,22 +209,6 @@ export type TimelineEvent = z.infer<typeof TimelineEvent>
 /** A timeline event enriched with mention detection */
 export type NewsItem = TimelineEvent & { mentionsYou: boolean }
 
-/** Compact item stored in a per-sighting input snapshot */
-export interface SnapshotItem {
-  key: string
-  event: string
-  who: string | null
-  at: string | null
-  body: string | null
-  mentionsYou: boolean
-  state?: string
-  requested?: string
-  path?: string
-  line?: number
-  diffHunk?: string
-  rename?: { from: string; to: string }
-}
-
 export const ThreadSize = z.object({
   additions: z.number(),
   deletions: z.number(),
@@ -239,26 +223,6 @@ export const ThreadComment = z.object({
   bodyHtml: z.string().nullable(),
 })
 export type ThreadComment = z.infer<typeof ThreadComment>
-
-/** Compact per-sighting snapshot retained for offline filter evaluation */
-export interface SightingSnapshot {
-  v: 1
-  repo: string
-  kind: ThreadKind
-  number: number | null
-  title: string
-  body: string | null
-  comment: { author: string | null; body: string | null } | null
-  state: ThreadState | null
-  author: string | null
-  labels: string[]
-  size: ThreadSize | null
-  reason: NotificationReason
-  unsubscribed: boolean
-  /** News since the previous sighting, or null when it couldn't be judged: the
-   *  timeline was unavailable or the user's teams unknown */
-  items: SnapshotItem[] | null
-}
 
 /** A filter rule match attached to an inbox thread or hidden timeline item */
 export const FilterMatch = z.object({
@@ -497,22 +461,4 @@ export function toThreadItem(
     seen,
     hiddenBy,
   }
-}
-
-/** Convert timeline items into compact sighting snapshot items */
-export function toSnapshotItems(items: readonly NewsItem[]): SnapshotItem[] {
-  return items.map((e) => ({
-    key: itemKey(e),
-    event: e.event,
-    who: e.who ?? e.name ?? null,
-    at: canonicalIso(e.at),
-    body: e.body ?? null,
-    mentionsYou: e.mentionsYou,
-    ...(e.state && { state: e.state }),
-    ...(e.requested && { requested: e.requested }),
-    ...(e.path && { path: e.path }),
-    ...(e.line !== undefined && { line: e.line }),
-    ...(e.diffHunk && { diffHunk: e.diffHunk }),
-    ...(e.rename && { rename: e.rename }),
-  }))
 }

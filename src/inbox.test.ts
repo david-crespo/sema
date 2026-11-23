@@ -7,7 +7,7 @@ import { makeFakeGitHub, makeNotification, PR_URL, T0, T1 } from "./fake-github.
 import { createGitHubClient, type GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
-import type { SnapshotItem, ThreadContent, TimelineEvent, WriteMode } from "./types.ts"
+import type { ThreadContent, TimelineEvent, WriteMode } from "./types.ts"
 
 /** Threads as the page shows them at their first sighting */
 const shown = (...ids: string[]) => ids.map((id) => ({ id, updatedAt: T0 }))
@@ -139,7 +139,7 @@ describe("Inbox", () => {
     ])
   })
 
-  test("a thread view gets a review thread whole, while rules and snapshots see only the news", async () => {
+  test("a thread view gets a review thread whole, while rules see only the news", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
     const dbPath = join(tmp, "sema.db")
     const filtersPath = join(tmp, "filters.json")
@@ -187,18 +187,6 @@ describe("Inbox", () => {
       ["review_comment:5", true, null],
       ["reviewed:60", false, "carol"],
       ["review_comment:6", false, "carol"],
-    ])
-    const raw = new DatabaseSync(dbPath, { readOnly: true })
-    const rows = raw
-      .prepare("SELECT snapshot_json FROM notifications ORDER BY updated_at")
-      .all()
-    raw.close()
-    const snapshotKeys = rows.map((r) =>
-      JSON.parse(String(r.snapshot_json)).items.map((e: SnapshotItem) => e.key),
-    )
-    expect(snapshotKeys).toEqual([
-      ["reviewed:50", "review_comment:5"],
-      ["reviewed:60", "review_comment:6"],
     ])
   })
 
@@ -456,7 +444,7 @@ describe("Inbox", () => {
       )
     })
 
-    test("a sighting judged after a timeline error stays and records no items", async () => {
+    test("a sighting judged after a timeline error stays and is not judged as own", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const { state, client } = makeFakeGitHub()
@@ -478,10 +466,9 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
       expect(store.journalFor("e")).toEqual([])
       const raw = new DatabaseSync(dbPath, { readOnly: true })
-      const row = raw.prepare("SELECT own, snapshot_json FROM notifications").get()!
+      const row = raw.prepare("SELECT own FROM notifications").get()!
       raw.close()
       expect(row.own).toBeNull()
-      expect(JSON.parse(row.snapshot_json as string).items).toBeNull()
     })
 
     test("undoing an own-activity done brings the thread back", async () => {
