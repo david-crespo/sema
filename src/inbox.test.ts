@@ -183,6 +183,74 @@ describe("Inbox", () => {
     ])
   })
 
+  describe("resolved review threads", () => {
+    const setup = () => {
+      const fake = makeFakeGitHub()
+      const n = makeNotification("1", T1)
+      fake.state.inbox = [{ ...n, subject: { ...n.subject, latestCommentUrl: null } }]
+      const comment = (id: number, inReplyTo?: number): TimelineEvent => ({
+        event: "review_comment",
+        id,
+        who: "bob",
+        at: `2026-11-20T10:0${id}:00.000Z`,
+        ...(inReplyTo && { inReplyTo }),
+      })
+      fake.state.reviewComments["o/r#7"] = [comment(1), comment(2, 1), comment(3)]
+      return fake
+    }
+    const resolvedOf = async (inbox: Inbox, storedOnly = false) =>
+      (await inbox.thread("1", { storedOnly }))!.items.map((e) => [e.key, e.resolved])
+
+    test("mark the first comment of each resolved thread, stored with the timeline", async () => {
+      const { state, client } = setup()
+      // A resolved thread whose first comment sema doesn't have marks nothing
+      state.resolved["o/r#7"] = [1, 99]
+      const { inbox, store } = makeInbox(client)
+      await inbox.sync()
+      const expected = [
+        ["review_comment:1", true],
+        ["review_comment:2", undefined],
+        ["review_comment:3", undefined],
+      ]
+      expect(await resolvedOf(inbox)).toEqual(expected)
+      expect(await resolvedOf(inbox, true)).toEqual(expected)
+      expect(
+        store
+          .timeline("1", T1)
+          ?.filter((e) => e.resolved)
+          .map((e) => e.id),
+      ).toEqual([1])
+      expect(state.resolvedFetches).toBe(1)
+    })
+
+    test("aren't asked for on a pull request without review comments", async () => {
+      const { state, client } = makeFakeGitHub()
+      const { inbox } = makeInbox(client)
+      await inbox.sync()
+      await inbox.thread("1")
+      expect(state.timelineFetches).toBeGreaterThan(0)
+      expect(state.resolvedFetches).toBe(0)
+    })
+
+    test("are unknown when they can't be read, and the thread shows as before", async () => {
+      const log = captureLog()
+      const { state, client } = setup()
+      state.resolvedError = new Error("GitHub 502 reading review threads")
+      const { inbox, store } = makeInbox(client)
+      await inbox.sync()
+      expect((await inbox.view()).error).toBeNull()
+      expect(await resolvedOf(inbox)).toEqual([
+        ["review_comment:1", undefined],
+        ["review_comment:2", undefined],
+        ["review_comment:3", undefined],
+      ])
+      expect(store.timeline("1", T1)).toHaveLength(3)
+      expect(log).toContainEqual(
+        expect.stringMatching(/^stderr: .*review threads of o\/r#7: GitHub 502/),
+      )
+    })
+  })
+
   test("a thread view on the user's PR shows someone else's commit and leaves out the user's", async () => {
     const { state, client } = makeFakeGitHub()
     state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }

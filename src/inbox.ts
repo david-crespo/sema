@@ -857,15 +857,32 @@ export class Inbox {
   ): Promise<TimelineEvent[]> {
     const [timeline, reviewComments] = await Promise.all([
       this.#github.getTimeline(t.repo, t.number),
-      t.kind === "PullRequest"
-        ? this.#github.getReviewComments(t.repo, t.number)
-        : Promise.resolve([]),
+      t.kind === "PullRequest" ? this.#reviewComments(t) : Promise.resolve([]),
     ])
     const events = [...timeline, ...reviewComments]
     if (latestCommentUrl && !hasLatestComment(events, latestCommentUrl)) {
       throw new Error(`The timeline of ${t.repo}#${t.number} lacks its latest comment`)
     }
     return events
+  }
+
+  /** A pull request's review comments, with `resolved` on the first comment of
+   *  each review thread GitHub has resolved. The resolved threads are asked for
+   *  only when there are comments. When they can't be read, no comment has
+   *  `resolved`. */
+  async #reviewComments(t: TimelineTarget): Promise<TimelineEvent[]> {
+    const comments = await this.#github.getReviewComments(t.repo, t.number)
+    if (!comments.length) return comments
+    const resolved = await this.#github
+      .getResolvedThreads(t.repo, t.number)
+      .catch((e: unknown) => {
+        logError(`couldn't read the review threads of ${nameOf(t)}: ${errorMessage(e)}`)
+        return null
+      })
+    const ids = new Set(resolved)
+    return comments.map((c) =>
+      c.id !== undefined && ids.has(c.id) ? { ...c, resolved: true } : c,
+    )
   }
 
   /** A thread's timeline for display: stored when fresh for `t.updatedAt`,

@@ -172,6 +172,8 @@ export const TimelineEvent = z.object({
   /** For a review comment, the review it belongs to and the comment it replies to */
   reviewId: z.number().optional(),
   inReplyTo: z.number().optional(),
+  /** On the first comment of a review thread, true when GitHub has it resolved */
+  resolved: z.boolean().optional(),
 })
 export type TimelineEvent = z.infer<typeof TimelineEvent>
 
@@ -300,6 +302,7 @@ export const ThreadItem = TimelineEvent.pick({
   line: true,
   diffHunk: true,
   rename: true,
+  resolved: true,
 }).extend({
   event: NewsEventKind,
   key: z.string(),
@@ -470,6 +473,7 @@ export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
     ...(e.rename && { rename: e.rename }),
     ...(e.reviewId !== undefined && { review: `reviewed:${e.reviewId}` }),
     ...(e.inReplyTo !== undefined && { replyTo: `review_comment:${e.inReplyTo}` }),
+    ...(e.resolved && { resolved: true }),
     mentionsYou: e.mentionsYou,
     seen,
   }
