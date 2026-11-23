@@ -277,6 +277,25 @@ export interface TimelineTarget {
   updatedAt: string
 }
 
+/** A thread's id, and its repo and number when it has one */
+export type ThreadRef = Pick<ThreadRow, "id" | "repo" | "number">
+
+/** A call that reached an end state, with its thread */
+export interface EndedCall {
+  thread: ThreadRef
+  kind: CallKind
+  state: CallState
+  error: string | null
+}
+
+/** An action as recorded, with its thread and the waiting calls it ended */
+export interface Recorded {
+  thread: ThreadRef
+  actor: Actor
+  kind: ActionKind
+  ended: EndedCall[]
+}
+
 type Channel = "subscription" | "done"
 
 type Value = SQLOutputValue | undefined
@@ -288,6 +307,7 @@ function text(v: Value): string {
   return v
 }
 const str = (v: Value): string | null => (v === null || v === undefined ? null : text(v))
+const num = (v: Value): number | null => (v === null || v === undefined ? null : Number(v))
 const json = <T>(schema: z.ZodType<T>, v: Value): T => schema.parse(JSON.parse(text(v)))
 const Labels = z.array(z.string())
 const Events = z.array(TimelineEvent)
@@ -304,7 +324,7 @@ function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
     id: text(r.id),
     repo: text(r.repo),
     kind: text(r.kind),
-    number: r.number === null ? null : Number(r.number),
+    number: num(r.number),
     title: text(r.title),
     url: text(r.url),
     reason: text(r.reason),
@@ -316,6 +336,13 @@ function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
     unsubscribed: r.unsubscribed === 1,
   }
 }
+
+const endedCall = (thread: ThreadRef, r: Record<string, SQLOutputValue>): EndedCall => ({
+  thread,
+  kind: CallKind.parse(r.kind),
+  state: CallState.parse(r.state),
+  error: str(r.error),
+})
 
 /** Return IDs of actions not reversed by another standing action. Actions
  *  must be ordered ascending by ID so each action's reversers appear after it. */
@@ -353,6 +380,8 @@ const clears = (actor: Actor): boolean =>
 export class Store {
   /** The mode the database was created in, which is the only one it opens in */
   readonly mode: Mode
+  /** The calls of an earlier run that opening the database ended */
+  readonly recovered: EndedCall[]
   #db: DatabaseSync
   #lock: DatabaseSync | null = null
 
@@ -396,15 +425,19 @@ export class Store {
     // A call from an earlier run is never sent. A live send it interrupted
     // may or may not have reached GitHub, so its outcome is unknown. Every
     // call it left waiting expires.
-    const now = new Date().toISOString()
-    this.#db
-      .prepare("UPDATE calls SET state = 'unknown', ended_at = ? WHERE state = 'sending'")
-      .run(now)
-    this.#db
+    this.recovered = this.#db
       .prepare(
-        "UPDATE calls SET state = 'expired', ended_at = ?, error = ? WHERE state = 'waiting'",
+        `UPDATE calls SET state = iif(state = 'sending', 'unknown', 'expired'), ended_at = ?,
+           error = iif(state = 'sending', error, ?)
+         WHERE state IN ('sending', 'waiting')
+         RETURNING thread_id, kind, state, error,
+           (SELECT repo FROM threads WHERE id = thread_id) AS repo,
+           (SELECT number FROM threads WHERE id = thread_id) AS number`,
       )
-      .run(now, "Not sent: sema stopped before sending it")
+      .all(new Date().toISOString(), "Not sent: sema stopped before sending it")
+      .map((r) =>
+        endedCall({ id: text(r.thread_id), repo: text(r.repo), number: num(r.number) }, r),
+      )
   }
 
   #tx<T>(f: () => T): T {
@@ -491,10 +524,13 @@ export class Store {
         .flatMap((c) => (c.sightingId === null ? [] : [updatedAtById.get(c.sightingId)!]))
         .sort()
         .at(-1) ?? ""
-    const { kind } = db.prepare("SELECT kind FROM threads WHERE id = ?").get(threadId)!
+    const t = db
+      .prepare("SELECT kind, repo, number FROM threads WHERE id = ?")
+      .get(threadId)!
+    const thread = { id: threadId, repo: text(t.repo), number: num(t.number) }
     const needs: Record<Channel, CallKind | null> = {
       subscription:
-        kind === "Release" || unsubscribed === (subscription === "unsubscribe")
+        t.kind === "Release" || unsubscribed === (subscription === "unsubscribe")
           ? null
           : unsubscribed
             ? "unsubscribe"
@@ -506,6 +542,7 @@ export class Store {
     for (const a of actions) for (const c of channelsOf(a, byId)) latest[c] = a.id
 
     return {
+      thread,
       sightings,
       byId,
       cleared,
@@ -525,19 +562,23 @@ export class Store {
    *  was just appended or has a failed call to retry, also queue the calls it
    *  needs: on each channel the action affects and no later action does, end
    *  the waiting call, and add a call where what the user wants differs from
-   *  what GitHub has been told. Returns how many calls it added. */
+   *  what GitHub has been told. Returns the thread, how many calls it added,
+   *  and the waiting calls it ended. */
   #refresh(threadId: string, queue?: { id: number; delayMs: number }) {
     const db = this.#db
     const d = this.#derive(threadId)
-    if (!d) return { unsubscribed: false, unresolved: [], queued: 0 }
+    if (!d)
+      return { thread: null, unsubscribed: false, unresolved: [], queued: 0, ended: [] }
 
     let queued = 0
+    const ended: EndedCall[] = []
     if (queue) {
       const action = d.byId.get(queue.id)!
       const now = new Date().toISOString()
       const end = db.prepare(
         `UPDATE calls SET state = ?, ended_at = ?, ended_by = ?
-         WHERE thread_id = ? AND state = 'waiting' AND (kind = 'done') = ?`,
+         WHERE thread_id = ? AND state = 'waiting' AND (kind = 'done') = ?
+         RETURNING kind, state, error`,
       )
       const put = db.prepare(
         `INSERT INTO calls (action_id, thread_id, kind, sighting_id, after_call, send_at)
@@ -550,12 +591,16 @@ export class Store {
       let previous: number | null = null
       for (const channel of channelsOf(action, d.byId)) {
         if (d.latest[channel] !== action.id) continue
-        end.run(
-          action.kind === "undo" ? "cancelled" : "replaced",
-          now,
-          action.id,
-          threadId,
-          channel === "done" ? 1 : 0,
+        ended.push(
+          ...end
+            .all(
+              action.kind === "undo" ? "cancelled" : "replaced",
+              now,
+              action.id,
+              threadId,
+              channel === "done" ? 1 : 0,
+            )
+            .map((r) => endedCall(d.thread, r)),
         )
         const call = d.needs[channel]
         if (!call) continue
@@ -590,9 +635,11 @@ export class Store {
     )
 
     return {
+      thread: d.thread,
       unsubscribed: d.unsubscribed,
       unresolved: d.unresolved.map((n) => text(n.updated_at)),
       queued,
+      ended,
     }
   }
 
@@ -600,13 +647,13 @@ export class Store {
     actor: Actor,
     actions: { threadId: string; kind: ActionKind; reverses?: number; why?: Why }[],
     delayMs: number,
-  ): number {
+  ): { batch: number; recorded: Recorded[] } {
     const batch = this.#nextBatch()
     const put = this.#db.prepare(
       `INSERT INTO actions (batch, thread_id, sighting_id, at, actor, kind, reverses, why)
        VALUES (?, ?, ${newestSighting("?")}, ?, ?, ?, ?, ?)`,
     )
-    for (const a of actions) {
+    const recorded = actions.map((a) => {
       const { lastInsertRowid } = put.run(
         batch,
         a.threadId,
@@ -617,9 +664,13 @@ export class Store {
         a.reverses ?? null,
         a.why ? JSON.stringify(a.why) : null,
       )
-      this.#refresh(a.threadId, { id: Number(lastInsertRowid), delayMs })
-    }
-    return batch
+      const { thread, ended } = this.#refresh(a.threadId, {
+        id: Number(lastInsertRowid),
+        delayMs,
+      })
+      return { thread: thread!, actor, kind: a.kind, ended }
+    })
+    return { batch, recorded }
   }
 
   meta(key: string): string | null {
@@ -651,10 +702,15 @@ export class Store {
 
   /** Record a fetched notification sighting, persist any timeline, and apply
    *  automatic rules (a thread the user merged or closed, non-addressed
-   *  activity on an unsubscribed thread, own-activity-only notification). */
-  record(n: ThreadNotification, fetched: FetchedSighting, delayMs: number) {
+   *  activity on an unsubscribed thread, own-activity-only notification).
+   *  Returns whether the sighting is new, and the rule's done when one acted. */
+  record(
+    n: ThreadNotification,
+    fetched: FetchedSighting,
+    delayMs: number,
+  ): { sighted: boolean; recorded: Recorded[] } {
     const { updatedAt } = n
-    this.#tx(() => {
+    return this.#tx(() => {
       const now = new Date().toISOString()
       this.#db
         .prepare(
@@ -708,9 +764,10 @@ export class Store {
         )
 
       const { unsubscribed, unresolved } = this.#refresh(n.id)
+      const sighted = changes > 0
       // Rules judge only a new sighting that is the thread's newest, so the
       // done they append (bound to the newest sighting) covers what they judged.
-      if (!changes || unresolved.at(-1) !== updatedAt) return
+      if (!sighted || unresolved.at(-1) !== updatedAt) return { sighted, recorded: [] }
       // The unsubscribed, own, and filter rules clear a sighting only when it
       // is the thread's sole unresolved one, so they never clear an earlier
       // sighting.
@@ -729,9 +786,14 @@ export class Store {
               : sole && filter
                 ? ["filter", filter]
                 : [null, null]
-      if (!actor) return
+      if (!actor) return { sighted, recorded: [] }
       const why = whyOf(ruleMatch, { reason: n.reason, title: fetched.title }, news)
-      this.#append(actor, [{ threadId: n.id, kind: "done", why }], delayMs)
+      const { recorded } = this.#append(
+        actor,
+        [{ threadId: n.id, kind: "done", why }],
+        delayMs,
+      )
+      return { sighted, recorded }
     })
   }
 
@@ -787,12 +849,12 @@ export class Store {
    *  `updatedAt` is still its newest sighting and unresolved: for the merged
    *  rule, unless that rule has handled the close (see closeHandled) or that
    *  sighting newly addresses the user, and for a filter, only while that
-   *  sighting is the thread's sole unresolved one. Returns the count. */
+   *  sighting is the thread's sole unresolved one. Returns the dones. */
   markDone(
     actor: "merged" | "filter",
     threads: { id: string; updatedAt: string; why: Why }[],
     delayMs: number,
-  ): number {
+  ): Recorded[] {
     return this.#tx(() => {
       const todo = threads.filter((t) => {
         const { unresolved } = this.#refresh(t.id)
@@ -807,14 +869,11 @@ export class Store {
             .exhaustive()
         )
       })
-      if (todo.length) {
-        this.#append(
-          actor,
-          todo.map((t) => ({ threadId: t.id, kind: "done" as const, why: t.why })),
-          delayMs,
-        )
-      }
-      return todo.length
+      return this.#append(
+        actor,
+        todo.map((t) => ({ threadId: t.id, kind: "done" as const, why: t.why })),
+        delayMs,
+      ).recorded
     })
   }
 
@@ -932,7 +991,7 @@ export class Store {
         id: text(r.id),
         repo: text(r.repo),
         kind: text(r.kind),
-        number: r.number === null ? null : Number(r.number),
+        number: num(r.number),
         title: text(r.title),
         author: str(r.author),
         body: str(r.body) ?? "",
@@ -953,7 +1012,7 @@ export class Store {
     shown: ShownThread[],
     act: UserAct,
     delayMs: number,
-  ): { batch: number | null; stale: string[]; unknown: string[] } {
+  ): { batch: number | null; stale: string[]; unknown: string[]; recorded: Recorded[] } {
     return this.#tx(() => {
       const current = this.#db.prepare(
         "SELECT shown_at FROM thread_state WHERE thread_id = ?",
@@ -967,23 +1026,21 @@ export class Store {
         else if (row.shown_at === updatedAt) ids.add(id)
         else stale.push(id)
       }
-      if (stale.length || unknown.length) return { batch: null, stale, unknown }
-      return {
-        batch: ids.size
-          ? this.#append(
-              "user",
-              [...ids].map((threadId) => ({ threadId, kind: act })),
-              delayMs,
-            )
-          : null,
-        stale,
-        unknown,
+      if (stale.length || unknown.length || !ids.size) {
+        return { batch: null, stale, unknown, recorded: [] }
       }
+      const appended = this.#append(
+        "user",
+        [...ids].map((threadId) => ({ threadId, kind: act })),
+        delayMs,
+      )
+      return { ...appended, stale, unknown }
     })
   }
 
-  /** Reverse the standing actions of `batch` and say what that did per thread */
-  undo(batch: number, delayMs: number): UndoResult[] {
+  /** Reverse the standing actions of `batch`, and say what that did per thread
+   *  and which undos it recorded */
+  undo(batch: number, delayMs: number): { threads: UndoResult[]; recorded: Recorded[] } {
     return this.#tx(() => {
       const told = this.#db.prepare(
         `SELECT 1 FROM calls WHERE action_id = ? AND state IN (${TOLD})`,
@@ -1013,8 +1070,10 @@ export class Store {
       const undos = results.flatMap((r) =>
         r.reverses.map((reverses) => ({ threadId: r.id, kind: "undo" as const, reverses })),
       )
-      if (undos.length) this.#append("user", undos, delayMs)
-      return results.map(({ id, outcome }) => ({ id, outcome }))
+      return {
+        threads: results.map(({ id, outcome }) => ({ id, outcome })),
+        recorded: this.#append("user", undos, delayMs).recorded,
+      }
     })
   }
 
@@ -1079,7 +1138,10 @@ export class Store {
    *  `stale`, and with a `refusal` the call is `refused`. A call whose
    *  predecessor is still waiting or sending stays waiting, and null is
    *  returned. */
-  claim(call: Call, refusal: string | null): CallState | null {
+  claim(
+    call: Call,
+    refusal: string | null,
+  ): { state: CallState; error: string | null } | null {
     const row = this.#db
       .prepare(
         `WITH next AS (
@@ -1102,7 +1164,7 @@ export class Store {
            error = CASE next.state WHEN 'blocked' THEN next.blocker
              WHEN 'refused' THEN :refusal END
          FROM next WHERE calls.id = next.id
-         RETURNING calls.state`,
+         RETURNING calls.state, calls.error`,
       )
       .get({
         id: call.id,
@@ -1110,7 +1172,7 @@ export class Store {
         refusal,
         claimed: this.mode === "live" ? "sending" : "simulated",
       })
-    return row ? CallState.parse(row.state) : null
+    return row ? { state: CallState.parse(row.state), error: str(row.error) } : null
   }
 
   /** Record a live send's outcome */

@@ -71,7 +71,7 @@ describe("Store", () => {
     }
     const { batch } = store.act(shown(...ids), "unsubscribe", 5000)
     expect(store.inboxRows()).toEqual([])
-    const undone = store.undo(batch!, 0)
+    const undone = store.undo(batch!, 0).threads
     expect(undone.map((t) => t.outcome)).toEqual(ids.map(() => "undone"))
     expect(store.inboxRows()).toHaveLength(251)
     expect(store.due()).toEqual([])
@@ -100,9 +100,9 @@ describe("Store", () => {
     expect(store.threadData("1")?.detail.inbox).toBe(false)
 
     // Undo before send cancels the waiting calls without queueing subscribe
-    const undone = store.undo(batch!, 5000)
+    const undone = store.undo(batch!, 5000).threads
     expect(undone).toEqual([{ id: "1", outcome: "undone" }])
-    expect(store.undo(batch!, 0)).toEqual([{ id: "1", outcome: "nothing" }])
+    expect(store.undo(batch!, 0).threads).toEqual([{ id: "1", outcome: "nothing" }])
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
     expect(store.threadData("1")?.detail.unsubscribed).toBe(false)
     const [unsubscribe, undo] = store.actionsFor("1")
@@ -115,10 +115,10 @@ describe("Store", () => {
     // Unsubscribe again, send its calls, then undo -> queues subscribe
     const again = store.act(shown("1"), "unsubscribe", 0).batch!
     for (const c of store.due()) {
-      expect(store.claim(c, null)).toBe("sending")
+      expect(store.claim(c, null)?.state).toBe("sending")
       store.finish(c, "sent")
     }
-    expect(store.undo(again, 0)).toEqual([{ id: "1", outcome: "alreadySent" }])
+    expect(store.undo(again, 0).threads).toEqual([{ id: "1", outcome: "alreadySent" }])
     expect(store.actionsFor("1").map((a) => a.kind)).toEqual([
       "unsubscribe",
       "undo",
@@ -273,7 +273,7 @@ describe("Store", () => {
 
     store.act(shown("b"), "unsubscribe", 0)
     const [unsubscribe] = store.due().filter((c) => c.threadId === "b")
-    expect(store.claim(unsubscribe!, null)).toBe("sending")
+    expect(store.claim(unsubscribe!, null)?.state).toBe("sending")
     store.throttle(unsubscribe!, Date.now() + 30_000, "GitHub 429")
     expect(order("b")).toEqual([["unsubscribe", "done", true]])
     expect(store.due()).toEqual([])
@@ -290,7 +290,7 @@ describe("Store", () => {
     const n2 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T11:00:00.000Z" })
     store.record(n2, makeSighting(n2), 0)
 
-    expect(store.claim(call!, null)).toBe("stale")
+    expect(store.claim(call!, null)?.state).toBe("stale")
     expect(store.callsFor("s-1")[0]?.state).toBe("stale")
   })
 
@@ -305,7 +305,7 @@ describe("Store", () => {
     }
     s1.act(shown("r-1"), "done", 0)
     const { batch: r2 } = s1.act(shown("r-2"), "done", 0)
-    for (const c of s1.due()) expect(s1.claim(c, null)).toBe("sending")
+    for (const c of s1.due()) expect(s1.claim(c, null)?.state).toBe("sending")
     // r-2 is undone while its request is in flight
     s1.undo(r2!, 0)
 
@@ -338,7 +338,7 @@ describe("Store", () => {
       s1.record(n, makeSighting(n), 0)
     }
     s1.act(shown("r-1", "r-2"), "done", 0)
-    expect(s1.claim(s1.due()[0]!, null)).toBe("simulated")
+    expect(s1.claim(s1.due()[0]!, null)?.state).toBe("simulated")
     s1.close()
     const s2 = makeStore(dbPath, "simulate")
     expect(["r-1", "r-2"].map((id) => s2.callsFor(id)[0]?.state)).toEqual([
@@ -360,7 +360,7 @@ describe("Store", () => {
       WHERE kind = 'unsubscribe'`)
     raw.close()
     const [done] = store.due()
-    expect(store.claim(done!, null)).toBe("blocked")
+    expect(store.claim(done!, null)?.state).toBe("blocked")
     expect(store.callsFor("x").map((c) => [c.state, c.error])).toEqual([
       ["expired", null],
       ["blocked", "Not sent: the unsubscribe before it is expired"],
@@ -376,15 +376,15 @@ describe("Store", () => {
       store.claim(c, null)
       store.finish(c, "sent")
     }
-    expect(store.undo(batch!, 0)).toEqual([{ id: "u", outcome: "alreadySent" }])
-    expect(store.undo(batch!, 0)).toEqual([{ id: "u", outcome: "nothing" }])
+    expect(store.undo(batch!, 0).threads).toEqual([{ id: "u", outcome: "alreadySent" }])
+    expect(store.undo(batch!, 0).threads).toEqual([{ id: "u", outcome: "nothing" }])
     const subscribes = () => store.callsFor("u").filter((c) => c.kind === "subscribe")
     expect(subscribes()).toHaveLength(1)
 
     // Undo the undo, which restores the unsubscribe, then undo the first batch again
     store.undo(store.actionsFor("u").at(-1)!.batch, 0)
     expect(store.threadData("u")?.detail.unsubscribed).toBe(true)
-    expect(store.undo(batch!, 0)).toEqual([{ id: "u", outcome: "alreadySent" }])
+    expect(store.undo(batch!, 0).threads).toEqual([{ id: "u", outcome: "alreadySent" }])
     expect(store.threadData("u")?.detail.unsubscribed).toBe(false)
     const [first, , restore, again] = store.actionsFor("u")
     expect(again).toMatchObject({ kind: "undo", reverses: restore!.id })
@@ -417,7 +417,7 @@ describe("Store", () => {
     test("a call moving backward, or changing once it ended", () => {
       const { store, raw, now } = setup("live")
       const [call] = store.due()
-      expect(store.claim(call!, null)).toBe("sending")
+      expect(store.claim(call!, null)?.state).toBe("sending")
       expect(() =>
         raw.exec("UPDATE calls SET state = 'waiting', claimed_at = NULL"),
       ).toThrow("A call can't move from sending to waiting")

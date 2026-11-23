@@ -8,7 +8,7 @@ import { createGitHubClient, type GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
-import type { ThreadContent, TimelineEvent, Mode } from "./types.ts"
+import type { ThreadContent, ThreadNotification, TimelineEvent, Mode } from "./types.ts"
 
 /** Threads as the page shows them at their first sighting */
 const shown = (...ids: string[]) => ids.map((id) => ({ id, updatedAt: T0 }))
@@ -1232,9 +1232,15 @@ describe("Inbox", () => {
       expect((await inbox.view()).filterError).toBeNull()
       expect(actors()).toEqual(["filter done sent"])
       expect(state.writes).toEqual(["done t"])
-      expect(log.filter((l) => l.startsWith("filters.json"))).toEqual([
-        "filters.json: marking 1 inbox threads done (rules bots)",
+      // The sweep has one line for its dones, and the sync counts them
+      expect(log.filter((l) => l.startsWith("action"))).toEqual([
+        "action filter done on 1 inbox thread (rules bots)",
       ])
+      expect(log).toContainEqual(
+        expect.stringMatching(
+          /^sync \d+ms: 1 listed, 0 new, rules marked 1 done \(filter 1\)$/,
+        ),
+      )
     })
 
     test("a sweep leaves a thread whose stored timeline is behind its newest sighting", async () => {
@@ -2161,6 +2167,105 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0, sent])
       await after(1)
       expect(listed()).toEqual([0, sent, sent + IDLE])
+    })
+  })
+
+  describe("log", () => {
+    /** A notification for a thread with no number, which the log names by its id */
+    const discussion = (id: string): ThreadNotification => ({
+      ...makeNotification(id),
+      subject: {
+        title: `Thread ${id}`,
+        kind: "Discussion",
+        url: null,
+        latestCommentUrl: null,
+      },
+    })
+    const only = (log: string[], prefix: RegExp) => log.filter((l) => prefix.test(l))
+
+    test("has one line per sync: what GitHub listed, the new sightings, the rules' dones, and its time", async () => {
+      const log = captureLog()
+      const { state, client } = makeFakeGitHub()
+      const own = makeNotification("own", T0, "author")
+      state.inbox = [
+        { ...own, subject: { ...own.subject, latestCommentUrl: null } },
+        discussion("d"),
+      ]
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
+      state.timelines["o/r#7"] = [
+        { event: "commented", id: 1, who: "me", at: T0, body: "x" },
+      ]
+      const { inbox } = makeInbox(client)
+      await inbox.sync()
+      state.unchanged = true
+      await inbox.sync()
+      state.listingError = new Error("GitHub 401 listing notifications: Bad credentials")
+      await inbox.sync()
+      expect(only(log, /^(stderr: )?(sync|action) /)).toEqual([
+        "action own done o/r#7",
+        expect.stringMatching(
+          /^sync \d+ms: 2 listed, 2 new, rules marked 1 done \(own 1\)$/,
+        ),
+        expect.stringMatching(/^sync \d+ms: not modified$/),
+        expect.stringMatching(
+          /^stderr: sync \d+ms failed: GitHub 401 listing notifications: Bad credentials$/,
+        ),
+      ])
+    })
+
+    test("has one line per action and per call an action ends", async () => {
+      const log = captureLog()
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [makeNotification("1"), discussion("d")]
+      const { inbox } = makeInbox(client, { undoMs: 1000 })
+      await inbox.sync()
+      const { batch } = inbox.act(shown("1", "d"), "unsubscribe")
+      inbox.undo(batch!)
+      expect(only(log, /^(action|call) /)).toEqual([
+        "action user unsubscribe o/r#7",
+        "action user unsubscribe d",
+        "action user undo o/r#7",
+        "call unsubscribe o/r#7 cancelled",
+        "call done o/r#7 cancelled",
+        "action user undo d",
+        "call unsubscribe d cancelled",
+        "call done d cancelled",
+      ])
+    })
+
+    test("has one line per call that ends: sent, failed with its error, expired, and simulated", async () => {
+      const log = captureLog()
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [makeNotification("1"), discussion("2")]
+      const github: GitHubClient = {
+        ...client,
+        async write(op, id) {
+          if (id === "2") throw new Error("GitHub 422: nope")
+          state.writes.push(`${op} ${id}`)
+        },
+      }
+      const live = makeInbox(github, { mode: "live", undoMs: 0 })
+      await live.inbox.sync()
+      live.inbox.act(shown("1", "2"), "done")
+      await expect.poll(() => live.store.callsFor("2")[0]?.state).toBe("failed")
+
+      // A call still waiting when sema stops expires when the database opens again
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const stopped = makeInbox(client, { dbPath, undoMs: 60_000 })
+      await stopped.inbox.sync()
+      stopped.inbox.act(shown("1"), "done")
+      await stopped.inbox.close()
+      const reopened = makeInbox(client, { dbPath, undoMs: 0 })
+      reopened.inbox.act(shown("2"), "done")
+      await expect.poll(() => reopened.store.callsFor("2")[0]?.state).toBe("simulated")
+
+      expect(only(log, /^(stderr: )?call /)).toEqual([
+        "call done o/r#7 sent",
+        "stderr: call done 2 failed: GitHub 422: nope",
+        "call done o/r#7 expired: Not sent: sema stopped before sending it",
+        "call done 2 simulated",
+      ])
     })
   })
 })

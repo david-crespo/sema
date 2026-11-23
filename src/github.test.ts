@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os"
 import { describe, expect, test } from "vitest"
 import {
   checkRequest,
@@ -7,6 +8,9 @@ import {
   type RateLimited,
   type Tokens,
 } from "./github.ts"
+import { Inbox } from "./inbox.ts"
+import { createApp } from "./server.ts"
+import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
 import type { CallKind } from "./types.ts"
 
@@ -190,7 +194,7 @@ describe("github client", () => {
     expect(calls).toBe(3)
   })
 
-  test("attaches rateLimit metadata on 429 and never leaks token in errors or the log", async () => {
+  test("attaches rateLimit metadata on 429, and no error or log line has a token", async () => {
     const secret = "ghp_super_secret_token_value"
     const log = captureLog()
     const client = createGitHubClient(
@@ -216,6 +220,62 @@ describe("github client", () => {
     expect(caught!.message).not.toContain(secret)
     expect(log).toHaveLength(4)
     expect(log.join()).not.toContain(secret)
+
+    // A run of the inbox and the server with read tokens set too, over a fetch
+    // that answers the listing and the subject and refuses everything else
+    log.length = 0
+    const PR = "https://api.github.com/repos/oxidecomputer/omicron/pulls/5"
+    const github = createGitHubClient(TOKENS, async (input) => {
+      const { pathname } = new URL(String(input))
+      if (pathname === "/notifications") {
+        return Response.json([
+          {
+            id: "1",
+            reason: "mention",
+            updated_at: "2026-11-20T10:00:00.000Z",
+            repository: { full_name: "oxidecomputer/omicron" },
+            subject: {
+              title: "Fix",
+              type: "PullRequest",
+              url: PR,
+              latest_comment_url: null,
+            },
+          },
+        ])
+      }
+      if (pathname === new URL(PR).pathname) return Response.json({ state: "open" })
+      return Response.json({ message: "Bad credentials" }, { status: 401 })
+    })
+    const store = new Store(":memory:", "live")
+    const inbox = new Inbox({ store, github, undoMs: 0 })
+    try {
+      const app = createApp({ inbox, staticDir: tmpdir() })
+      const request = (path: string, body?: unknown) =>
+        app.request(path, {
+          method: body === undefined ? "GET" : "POST",
+          headers: { host: "localhost", "content-type": "application/json" },
+          ...(body !== undefined && { body: JSON.stringify(body) }),
+        })
+      await request("/api/inbox")
+      await inbox.idle()
+      await request("/api/thread?id=1")
+      const threads = [{ id: "1", updatedAt: "2026-11-20T10:00:00.000Z" }]
+      await request("/api/act", { act: "done", threads })
+      await expect.poll(() => store.callsFor("1")[0]?.state).toBe("failed")
+    } finally {
+      await inbox.close()
+    }
+    for (const line of [
+      /^GET \/api\/inbox 200 \d+ms$/,
+      /^sync \d+ms: 1 listed, 1 new$/,
+      /^stderr: GitHub 401 for GET https:\/\/api.github.com\/repos\/oxidecomputer\/omicron\/issues\/5\/timeline/,
+      /^POST \/api\/act 200 \d+ms$/,
+      /^action user done oxidecomputer\/omicron#5$/,
+      /^stderr: call done oxidecomputer\/omicron#5 failed: GitHub 401: Bad credentials$/,
+    ]) {
+      expect(log).toContainEqual(expect.stringMatching(line))
+    }
+    for (const token of SECRETS) expect(log.join("\n")).not.toContain(token)
   })
 
   describe("a failed response", () => {

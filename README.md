@@ -85,9 +85,29 @@ In `live` mode, `sema` refuses to start without `SEMA_NOTIFICATIONS_TOKEN`, with
 
 Tokens are never logged. The startup log shows which setup is in use and the owners that have read tokens. When GitHub refuses a request, the page shows the status and GitHub's message, and the log has the request's method and URL and the whole response.
 
+## Log
+
+`sema` writes log lines to standard output and errors to standard error, and systemd or the start command appends them to a file. It doesn't open, rotate, or manage a log file. Each event is one line starting with an ISO-8601 UTC timestamp. A thread appears as its repo and number, or as its thread id when it has no number. Titles, comment text, request bodies, and tokens are never logged.
+
+- Requests: one line per HTTP request once the response ends, including refused requests and long-polls of `/api/inbox`, with the method, path and query, status, and duration in milliseconds. It has no bodies or headers.
+  `2026-11-22T19:52:03.412Z POST /api/act 200 4ms`
+- Syncs: how many notifications GitHub listed, how many were new, what the automatic rules marked done, and the duration. A sync that GitHub answers with 304 Not Modified has one short line. A failed sync has the error and goes to standard error.
+  `2026-11-22T19:52:01.120Z sync 912ms: 47 listed, 3 new, rules marked 1 done (own 1)`
+- Actions: the actor (`user` or a rule), the kind, and the thread. A rule's sweep of the inbox has a single line with the count.
+  `2026-11-22T19:52:03.411Z action user done oxidecomputer/omicron#3211`
+- Calls: the kind, the thread, and the end state (`sent`, `simulated`, `failed`, `unknown`, `stale`, `blocked`, `throttled`, `refused`, `expired`, `cancelled`, or `replaced`), with the error when there is one. `failed` and `unknown` calls go to standard error.
+  `2026-11-22T19:52:07.630Z call done oxidecomputer/omicron#3211 sent`
+- GitHub refusals: the method, URL, and full response body from GitHub, on standard error.
+  `2026-11-22T19:52:07.629Z GitHub 404 for DELETE https://api.github.com/notifications/threads/123: {"message":"Not Found"}`
+- Startup and shutdown: the settings in use at startup (see GitHub tokens) and the signal that stopped `sema`.
+  `2026-11-22T19:51:58.003Z sema listening on http://127.0.0.1:7440`
+
+The `actions` and `calls` tables in the database are the record of what was decided and sent (see Write modes). The log is for watching the process run.
+
 ## Layout
 
 - `src/types.ts` — domain types and pure timeline helpers
+- `src/log.ts` — the log function: a timestamp in front of each line
 - `src/config.ts` — JSON config and environment loader
 - `src/github.ts` — GitHub REST API client and token resolution
 - `src/store.ts` — SQLite store (`node:sqlite`): sightings, actions and their calls, derived thread state, timelines, seen items

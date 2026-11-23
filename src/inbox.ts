@@ -11,8 +11,11 @@ import { RequestError, type GitHubClient, type Subject } from "./github.ts"
 import { log, logError } from "./log.ts"
 import {
   Store,
+  type EndedCall,
   type FetchedSighting,
+  type Recorded,
   type ThreadDetail,
+  type ThreadRef,
   type TimelineTarget,
 } from "./store.ts"
 import {
@@ -56,6 +59,26 @@ const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
 
 const subjectLogin = (s: Subject | null): string | null =>
   s?.user?.login ?? s?.author?.login ?? null
+
+/** A thread as the log names it: owner/repo#number, or its id when it has no number */
+const nameOf = (t: ThreadRef) => (t.number === null ? t.id : `${t.repo}#${t.number}`)
+
+/** Log a call that reached an end state, to standard error when it failed or
+ *  may have reached GitHub */
+function logCall(c: EndedCall) {
+  const line = `call ${c.kind} ${nameOf(c.thread)} ${c.state}${c.error ? `: ${c.error}` : ""}`
+  if (c.state === "failed" || c.state === "unknown") logError(line)
+  else log(line)
+}
+
+/** Log each action and the calls it ended. A rule's sweep logs its own line
+ *  for all its actions instead of one per action. */
+function logActions(recorded: Recorded[], sweep = false) {
+  for (const r of recorded) {
+    if (!sweep) log(`action ${r.actor} ${r.kind} ${nameOf(r.thread)}`)
+    r.ended.forEach(logCall)
+  }
+}
 
 async function pool<T>(
   items: T[],
@@ -297,6 +320,7 @@ export class Inbox {
     this.#simulatedMs = options.simulatedMs ?? SIMULATED_MS
     this.#waitMs = options.waitMs ?? WAIT_MS
     this.#idleSyncMs = options.idleSyncMs ?? 0
+    options.store.recovered.forEach(logCall)
     this.#scheduleSync()
   }
 
@@ -393,12 +417,14 @@ export class Inbox {
     if (this.#closed) return Promise.resolve(false)
     if (force) this.#backfillTried.clear()
     clearTimeout(this.#syncTimer)
-    this.#syncing ??= this.#sync(force)
+    const started = performance.now()
+    this.#syncing ??= this.#sync(force, started)
       .catch((e: unknown) => {
         const { message, rateLimit } = RequestError.catch({
           message: errorMessage(e),
         }).parse(e)
         this.#error = message
+        logError(`sync ${Math.round(performance.now() - started)}ms failed: ${message}`)
         if (rateLimit) {
           this.#notBefore = Date.now() + (rateLimit.retryAfterMs ?? RATE_LIMIT_MS)
         }
@@ -430,12 +456,17 @@ export class Inbox {
     else this.#syncTimer = setTimeout(() => this.#scheduleSync(), at - Date.now())
   }
 
-  async #sync(force: boolean): Promise<boolean> {
+  /** Sync, and log what the sync did: how many notifications GitHub listed
+   *  and how many were new sightings, what the rules marked done, and how long
+   *  it took since `started` */
+  async #sync(force: boolean, started: number): Promise<boolean> {
     const db = this.#store
     await this.#loadFilters()
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: string[] = []
     const fetchedIds = new Set<string>()
+    let newSightings = 0
+    const ruled: Recorded[] = []
 
     if (listing) {
       this.#pollMs = listing.pollSeconds * 1000
@@ -471,7 +502,11 @@ export class Inbox {
             items: judged.news,
           })
           if (!this.#closed) {
-            db.record(n, { ...subject, ...judged, filter }, this.#undoMs)
+            const fetched = { ...subject, ...judged, filter }
+            const { sighted, recorded } = db.record(n, fetched, this.#undoMs)
+            if (sighted) newSightings++
+            logActions(recorded)
+            ruled.push(...recorded)
           }
         } catch (e) {
           failed.push(errorMessage(e))
@@ -507,17 +542,34 @@ export class Inbox {
           const why = whyOf(closed, { reason: n.reason, title: n.subject.title }, news)
           done.push({ ...c, why })
         })
-        if (!this.#closed && done.length) db.markDone("merged", done, this.#undoMs)
+        if (!this.#closed && done.length) {
+          const recorded = db.markDone("merged", done, this.#undoMs)
+          const n = recorded.length
+          if (n) log(`action merged done on ${n} closed inbox thread${n === 1 ? "" : "s"}`)
+          logActions(recorded, true)
+          ruled.push(...recorded)
+        }
       }
     }
 
-    if (this.#sweepDue && !this.#closed) await this.#sweepFilters()
+    if (this.#sweepDue && !this.#closed) ruled.push(...(await this.#sweepFilters()))
 
     if (this.#closed) return false
     db.setMeta("synced_at", new Date().toISOString())
     this.#error = failed.length
       ? `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
       : null
+    const rules = Object.entries(Object.groupBy(ruled, (r) => r.actor)).map(
+      ([actor, dones]) => `${actor} ${dones?.length}`,
+    )
+    const parts = [
+      listing ? `${listing.threads.length} listed, ${newSightings} new` : "not modified",
+      ...(ruled.length ? [`rules marked ${ruled.length} done (${rules.join(", ")})`] : []),
+      ...(this.#error ? [this.#error] : []),
+    ]
+    const line = `sync ${Math.round(performance.now() - started)}ms: ${parts.join(", ")}`
+    if (this.#error) logError(line)
+    else log(line)
     this.#scheduleSends()
     this.#backfillTimelines()
     return !failed.length
@@ -526,13 +578,14 @@ export class Inbox {
   /** Judge each inbox thread's newest sighting against the filter rules, as on
    *  arrival, and mark the matches done as one batch. The items an issue or
    *  pull request is judged on come from a timeline stored fresh for that
-   *  sighting, with its latest comment; a thread without one is left as it is. */
-  async #sweepFilters() {
+   *  sighting, with its latest comment; a thread without one is left as it is.
+   *  Returns the dones. */
+  async #sweepFilters(): Promise<Recorded[]> {
     const me = await this.#who().catch(() => null)
-    if (!me || this.#closed) return
+    if (!me || this.#closed) return []
     this.#sweepDue = false
     const { rules } = this.#filters
-    if (!rules.length) return
+    if (!rules.length) return []
     const done = this.#store.filterTargets().flatMap((t) => {
       if (this.#skipRepos.has(t.repo.toLowerCase())) return []
       const complete =
@@ -544,10 +597,14 @@ export class Inbox {
       const match = evaluateFilters(rules, { ...t, items: news })
       return match ? [{ id: t.id, updatedAt: t.updatedAt, why: whyOf(match, t, news) }] : []
     })
-    if (!done.length) return
+    if (!done.length) return []
     const ids = [...new Set(done.map((d) => d.why.rule))].join(", ")
-    log(`filters.json: marking ${done.length} inbox threads done (rules ${ids})`)
-    this.#store.markDone("filter", done, this.#undoMs)
+    const recorded = this.#store.markDone("filter", done, this.#undoMs)
+    const n = recorded.length
+    if (n)
+      log(`action filter done on ${n} inbox thread${n === 1 ? "" : "s"} (rules ${ids})`)
+    logActions(recorded, true)
+    return recorded
   }
 
   #who() {
@@ -662,7 +719,8 @@ export class Inbox {
    *  call it queued may start to go out. */
   act(shown: ShownThread[], act: UserAct) {
     if (this.#closed) throw new Error("Inbox is closed")
-    const { batch, stale, unknown } = this.#store.act(shown, act, this.#undoMs)
+    const { batch, stale, unknown, recorded } = this.#store.act(shown, act, this.#undoMs)
+    logActions(recorded)
     if (unknown.length) return { unknown }
     if (batch === null) return { batch, stale, undoMs: 0 }
     this.#didWrite()
@@ -676,7 +734,8 @@ export class Inbox {
 
   undo(batch: number) {
     if (this.#closed) throw new Error("Inbox is closed")
-    const threads = this.#store.undo(batch, this.#undoMs)
+    const { threads, recorded } = this.#store.undo(batch, this.#undoMs)
+    logActions(recorded)
     this.#didWrite()
     return threads
   }
@@ -729,16 +788,22 @@ export class Inbox {
     }
     for (const call of this.#store.due()) {
       if (this.#closed) return
-      const repo = this.#store.threadData(call.threadId)?.detail.repo.toLowerCase()
+      const detail = this.#store.threadData(call.threadId)?.detail
+      const repo = detail?.repo.toLowerCase()
       const skipped = !repo || this.#skipRepos.has(repo)
       const claimed = this.#store.claim(
         call,
         skipped ? `Not sent: ${repo} is in skipRepos` : null,
       )
-      if (claimed === "simulated" && this.#simulatedMs > 0) {
+      const ending = {
+        thread: detail ?? { id: call.threadId, repo: "", number: null },
+        kind: call.kind,
+      }
+      if (claimed && claimed.state !== "sending") logCall({ ...ending, ...claimed })
+      if (claimed?.state === "simulated" && this.#simulatedMs > 0) {
         await new Promise<void>((resolve) => setTimeout(resolve, this.#simulatedMs))
       }
-      if (claimed !== "sending") {
+      if (claimed?.state !== "sending") {
         if (claimed) this.#changed()
         continue
       }
@@ -752,19 +817,20 @@ export class Inbox {
           // Retry when GitHub says to, holding back the rest of the queue
           const wait = Math.max(rateLimit.retryAfterMs ?? RATE_LIMIT_MS, 1000)
           this.#store.throttle(call, Date.now() + wait, message)
+          logCall({ ...ending, state: "throttled", error: message })
           this.#changed()
           return
         }
-        this.#store.finish(call, {
-          state: unknownOutcome ? "unknown" : "failed",
-          error: message,
-        })
+        const state = unknownOutcome ? "unknown" : "failed"
+        this.#store.finish(call, { state, error: message })
+        logCall({ ...ending, state, error: message })
         this.#changed()
         continue
       }
       // An error here ends the drain with the call still `sending`, which the
       // next startup records as unknown
       this.#store.finish(call, "sent")
+      logCall({ ...ending, state: "sent", error: null })
       this.#changed()
     }
   }
