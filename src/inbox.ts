@@ -304,6 +304,9 @@ export class Inbox {
   #queue: Promise<void> = Promise.resolve()
   /** A sync that sync() queued and that hasn't started */
   #nextSync: Promise<boolean> | null = null
+  /** Whether the queued sync bypasses If-Modified-Since, as asked by any of
+   *  the callers it is for */
+  #nextForce = false
   /** Whether a sync is running */
   #syncing = false
   #syncTimer: ReturnType<typeof setTimeout> | undefined
@@ -334,7 +337,21 @@ export class Inbox {
   constructor(options: InboxOptions) {
     this.mode = options.store.mode
     this.#store = options.store
-    this.#github = options.github
+    // A throttled read holds back every later request, as a throttled write does
+    const github = options.github
+    const read = <T>(request: Promise<T>) =>
+      request.catch((e: unknown) => {
+        this.#throttle(e)
+        throw e
+      })
+    this.#github = {
+      listInbox: (since) => read(github.listInbox(since)),
+      getSubject: (url) => read(github.getSubject(url)),
+      getTimeline: (repo, number) => read(github.getTimeline(repo, number)),
+      getReviewComments: (repo, number) => read(github.getReviewComments(repo, number)),
+      viewer: () => read(github.viewer()),
+      write: (op, threadId) => github.write(op, threadId),
+    }
     this.#skipRepos = new Set((options.skipRepos ?? []).map((r) => r.toLowerCase()))
     this.#filtersPath = options.filtersPath ?? null
     this.#undoMs = options.undoMs ?? UNDO_MS
@@ -431,6 +448,7 @@ export class Inbox {
             ],
       )
       if (!me || !events) return null
+      if (this.#closed) throw new Error("Inbox is closed")
       const news = newItems(events, d, t.clearedSince, t.clearedActor, me)
       cleared = news.cleared
       const seen = this.#store.seenKeys(id)
@@ -444,37 +462,42 @@ export class Inbox {
   }
 
   /** Queue a GitHub inbox sync, unless one is queued and hasn't started.
-   *  `force` bypasses If-Modified-Since. Resolves to whether the sync fetched
-   *  everything. */
+   *  `force` bypasses If-Modified-Since, also for a queued sync it joins.
+   *  Resolves to whether the sync fetched everything. */
   sync(force = false): Promise<boolean> {
     if (this.#closed) return Promise.resolve(false)
     if (force) this.#backfillTried.clear()
     clearTimeout(this.#syncTimer)
+    this.#nextForce ||= force
     this.#nextSync ??= this.#run(() => {
+      const forced = this.#nextForce
       this.#nextSync = null
-      return this.#sync(force)
+      this.#nextForce = false
+      return this.#sync(forced)
     })
     this.#changed()
     return this.#nextSync
   }
 
   /** Sync, as a task in the queue, and resolve to whether it fetched
-   *  everything. A failure is the view's error, and a throttle holds back
-   *  every sync and send until GitHub's retry time. */
+   *  everything. A failure is the view's error. During a throttle or after
+   *  close, it requests nothing and resolves to false, and a throttle's sync
+   *  is scheduled for GitHub's retry time. */
   #sync(force = false): Promise<boolean> {
+    if (this.#closed) return Promise.resolve(false)
+    if (Date.now() < this.#notBefore) {
+      this.#changed()
+      this.#scheduleSync()
+      return Promise.resolve(false)
+    }
     const started = performance.now()
     this.#syncing = true
     this.#changed()
     return this.#pull(force, started)
       .catch((e: unknown) => {
-        const { message, rateLimit } = RequestError.catch({
-          message: errorMessage(e),
-        }).parse(e)
+        const message = errorMessage(e)
         this.#error = message
         logError(`sync ${Math.round(performance.now() - started)}ms failed: ${message}`)
-        if (rateLimit) {
-          this.#notBefore = Date.now() + (rateLimit.retryAfterMs ?? RATE_LIMIT_MS)
-        }
         return false
       })
       .finally(() => {
@@ -543,6 +566,10 @@ export class Inbox {
       await pool(changed, 8, async (n) => {
         if (this.#closed) return
         fetchedIds.add(n.id)
+        if (Date.now() < this.#notBefore) {
+          failed.push("held until GitHub's retry time")
+          return
+        }
         try {
           const stored = db.threadData(n.id)
           const subject = await fetchThreadSubject(this.#github, n, stored?.detail)
@@ -580,6 +607,7 @@ export class Inbox {
       const me = candidates.length ? await this.#who().catch(() => null) : null
       if (me && !this.#closed) {
         await pool(candidates, 4, async (c) => {
+          if (Date.now() < this.#notBefore) return
           const n = listed.get(c.id)!
           const events = await this.#fetchEvents(c, latestCommentOf(n)).catch(
             (e: unknown) => this.#closedFailed(c, e),
@@ -698,7 +726,7 @@ export class Inbox {
   }
 
   #backfillTimelines() {
-    if (this.#closed || this.#backfilling) return
+    if (this.#closed || this.#backfilling || Date.now() < this.#notBefore) return
     const candidates = this.#store
       .missingTimelines()
       .filter(
@@ -710,6 +738,11 @@ export class Inbox {
     for (const c of candidates) this.#backfillTried.add(`${c.id}@${c.updatedAt}`)
     this.#backfilling = pool(candidates, 4, async (c) => {
       if (this.#closed) return
+      // A later backfill tries again a thread a throttle held back
+      if (Date.now() < this.#notBefore) {
+        this.#backfillTried.delete(`${c.id}@${c.updatedAt}`)
+        return
+      }
       const events = await this.#events(c).catch(() => null)
       if (events && !this.#closed) this.#changed()
     }).finally(() => {
@@ -885,6 +918,7 @@ export class Inbox {
    *  or sent, and the actions are written. */
   async #send(batch: number, held: Held) {
     if (this.#closed) return
+    if (Date.now() < this.#notBefore) return this.#due(batch, held)
     const live = this.mode === "live"
     const synced = !live || (await this.#sync())
     for (let next = held.threads[0]; next && !this.#closed; next = held.threads[0]) {
@@ -935,16 +969,21 @@ export class Inbox {
       log(`${line} accepted`)
       return null
     } catch (e) {
-      const { message, rateLimit } = RequestError.catch({ message: errorMessage(e) }).parse(
-        e,
-      )
-      if (rateLimit) {
-        const wait = Math.max(rateLimit.retryAfterMs ?? RATE_LIMIT_MS, 1000)
-        this.#notBefore = Math.max(this.#notBefore, Date.now() + wait)
-      }
-      logError(`${line} ${rateLimit ? "throttled" : "failed"}: ${message}`)
+      const message = errorMessage(e)
+      logError(`${line} ${this.#throttle(e) ? "throttled" : "failed"}: ${message}`)
       return message
     }
+  }
+
+  /** When `e` is a throttle, hold back every later sync and send until
+   *  GitHub's retry time. Returns whether it is one. */
+  #throttle(e: unknown): boolean {
+    const { rateLimit } = RequestError.catch({ message: "" }).parse(e)
+    if (rateLimit) {
+      const wait = Math.max(rateLimit.retryAfterMs ?? RATE_LIMIT_MS, 1000)
+      this.#notBefore = Math.max(this.#notBefore, Date.now() + wait)
+    }
+    return !!rateLimit
   }
 
   /** Wait until the queue is empty and no backfill is running */

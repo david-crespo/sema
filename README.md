@@ -35,7 +35,7 @@ Each mode has its own database: `sema-simulate.db` or `sema-live.db` in the stat
 
 `sema` syncs with GitHub in the background, so the page comes with the stored inbox in it and shows the list at once, even when it is a few minutes old. It syncs at startup, then every minute while a page is open and every `idleSyncSeconds` while none is. A page counts as open for 90 seconds after its last request for the inbox, including the request for the page itself. When a page requests the inbox more than a poll interval (a minute, or GitHub's `X-Poll-Interval` if longer) after the last sync, `sema` syncs right away. The page shows the result when the sync finishes.
 
-Scheduled syncs are never closer together than GitHub's `X-Poll-Interval`, even when `idleSyncSeconds` is shorter. A failed sync is shown at the top of the inbox. The next one runs at the usual interval, or at the time in GitHub's `Retry-After` or rate limit reset header if that is later. The Refresh button syncs at once. With `idleSyncSeconds` set to `0`, `sema` syncs only while a page is open.
+Scheduled syncs are never closer together than GitHub's `X-Poll-Interval`, even when `idleSyncSeconds` is shorter. A failed sync is shown at the top of the inbox. The next one runs at the usual interval, or at the time in GitHub's `Retry-After` or rate limit reset header if that is later. The Refresh button syncs at once, except while GitHub throttles requests. With `idleSyncSeconds` set to `0`, `sema` syncs only while a page is open.
 
 ### Automatic rules
 
@@ -69,7 +69,7 @@ Your Done or Unsubscribe is held in the server's memory for five seconds. Meanwh
 
 When the delay ends, a `live` process waits for any sync in progress, syncs, and sends for each thread whose newest notification is still the one you acted on. A thread with newer activity comes back with it. Done is one request. Unsubscribe is two: the subscription set to ignored, then the done (only the done for a release). Each request GitHub accepts is a row in the `actions` table, which is never changed or deleted. A request that fails or times out records nothing and stops that thread's other request. The thread comes back with the error shown at the top of the inbox until you act on the thread again or `sema` restarts. There is no Retry button: to try again, act on the thread again. A rule's done that fails leaves its thread in the inbox. The merged rule and the filters judge the inbox at every sync, so they try again at the next one.
 
-Syncs and sends run one at a time. When GitHub throttles a request, nothing is sent or synced until the time GitHub gives. An action whose delay ends during the hold is sent after it. A rule's dones not yet sent are dropped, and the next sync decides again. At shutdown, `sema` finishes a request in flight and drops the actions it holds. If a request GitHub accepted was never recorded, as after a crash, the thread is in the inbox. Acting on it again sends a harmless repeat.
+Syncs and sends run one at a time. When GitHub throttles a request, read or write, nothing is sent or synced until the time GitHub gives, and the sync that was throttled fetches and sends nothing more. An action whose delay ends during the hold is sent after it. A rule's dones not yet sent are dropped, and the next sync decides again. At shutdown, `sema` finishes a request in flight and drops the actions it holds. If a request GitHub accepted was never recorded, as after a crash, the thread is in the inbox. Acting on it again sends a harmless repeat.
 
 These guard against a wrong write:
 

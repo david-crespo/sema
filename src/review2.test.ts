@@ -8,17 +8,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, test } from "vitest"
 import { COMMENT_URL, makeFakeGitHub, makeNotification, PR_URL } from "./fake-github.ts"
-import { createGitHubClient, type GitHubClient } from "./github.ts"
+import type { GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
-import {
-  errorMessage,
-  type Mode,
-  type ThreadNotification,
-  type TimelineEvent,
-  type UserAct,
-} from "./types.ts"
+import type { Mode, ThreadNotification, TimelineEvent, UserAct } from "./types.ts"
 
 const UNDO_MS = 20
 const at = (minute: number) => `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
@@ -35,21 +29,10 @@ const comment = (
   body,
 })
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
-const throttle = () =>
-  Object.assign(new Error("GitHub 429"), { rateLimit: { retryAfterMs: 60_000 } })
 
 const BOTS = { id: "bots", name: "bots", itemActors: ["ci[bot]"] }
 const BUMPS = { id: "bumps", name: "bumps", title: ["bump"] }
 const ALL = { id: "all", name: "all", repo: "o/r" }
-
-const DISCUSSION = "https://api.github.com/repos/o/r/discussions/3"
-const DISCUSSION_COMMENT = "https://api.github.com/repos/o/r/discussions/comments/30"
-const discussion = {
-  kind: "Discussion",
-  url: DISCUSSION,
-  latestCommentUrl: DISCUSSION_COMMENT,
-}
-const QUIET = { id: "quiet", name: "quiet", repo: "o/r", excludeBody: ["urgent"] }
 
 let tmp = ""
 let files = 0
@@ -229,70 +212,6 @@ describe("second review", () => {
     expect(await h.sight(0, [comment(1, "ci[bot]", 0), undated])).toEqual(["t"])
   })
 
-  // Finding 12, a send queued behind a throttled sync
-  test.fails("12: a send queued behind a throttled sync lists nothing until GitHub's time", async () => {
-    const h = setup()
-    expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-    const gate = Promise.withResolvers<void>()
-    h.hooks.listGate = gate.promise
-    const syncing = h.inbox.sync()
-    h.act(0)
-    // The deadline passes, and the send waits for the sync
-    await sleep(UNDO_MS + 10)
-    const listed = h.state.listings.length
-    h.hooks.listGate = null
-    h.state.listingError = throttle()
-    gate.resolve()
-    await syncing
-    await h.inbox.idle()
-    // The throttled listing, and none after it
-    expect(h.state.listings.length).toBe(listed + 1)
-  })
-
-  // Finding 12, Refresh during a throttle
-  test.fails("12: Refresh during a throttle lists nothing until GitHub's time", async () => {
-    const h = setup()
-    await h.sight(0, [])
-    h.state.listingError = throttle()
-    await h.inbox.sync()
-    h.state.listingError = null
-    const listed = h.state.listings.length
-    await h.inbox.sync(true)
-    expect(h.state.listings.length).toBe(listed)
-  })
-
-  // Finding 12, a throttled read
-  test.fails("12: a throttled timeline read holds back the sync's rule dones", async () => {
-    const reads = createGitHubClient(
-      { notifications: "tok", read: new Map() },
-      async (url) =>
-        String(url).includes("/issues/7/timeline")
-          ? new Response('{"message":"API rate limit exceeded"}', {
-              status: 429,
-              headers: { "retry-after": "60" },
-            })
-          : Response.json([]),
-    )
-    const h = setup({
-      rules: [BUMPS],
-      wrap: (client) => ({
-        ...client,
-        getTimeline: reads.getTimeline,
-        getReviewComments: reads.getReviewComments,
-      }),
-    })
-    const pr8 = "https://api.github.com/repos/o/r/pulls/8"
-    h.state.subjects[pr8] = { user: { login: "alice" }, state: "open" }
-    h.list(0)
-    const bump = makeNotification("bump", at(0))
-    h.state.inbox.push({
-      ...bump,
-      subject: { title: "Bump foo", kind: "PullRequest", url: pr8, latestCommentUrl: null },
-    })
-    await h.settle()
-    expect(h.state.writes).toEqual([])
-  })
-
   // Finding 13, a write that throws
   test.fails("13: a write that throws after an accepted request is reported, and the batch's other threads are sent", async () => {
     const h = setup()
@@ -390,48 +309,5 @@ describe("second review", () => {
     h.timeline.push(comment(99, "bob", 0))
     const content = await h.inbox.thread("t")
     expect(content?.items.map((e) => e.key)).toContain("commented:99")
-  })
-
-  // Finding 18, force on a coalesced sync
-  test.fails("18: a forced sync coalesced with a queued one lists in full", async () => {
-    const h = setup()
-    await h.sight(0, [])
-    void h.inbox.sync()
-    await h.inbox.sync(true)
-    expect(h.state.listedSince.at(-1)).toBeNull()
-  })
-
-  // Finding 18, a queued sync at shutdown
-  test.fails("18: a sync queued before shutdown lists nothing", async () => {
-    const h = setup()
-    await h.sight(0, [])
-    const gate = Promise.withResolvers<void>()
-    h.hooks.listGate = gate.promise
-    const before = h.hooks.listCalls
-    void h.inbox.sync()
-    await expect.poll(() => h.hooks.listCalls).toBe(before + 1)
-    void h.inbox.sync()
-    const closing = h.inbox.close()
-    h.hooks.listGate = null
-    gate.resolve()
-    await closing
-    expect(h.hooks.listCalls).toBe(before + 1)
-  })
-
-  // Finding 18, a thread view in flight at shutdown
-  test.fails("18: a thread view in flight at shutdown doesn't read the closed database", async () => {
-    const h = setup()
-    h.state.timelineError = new Error("GitHub 502")
-    expect(await h.sight(0, [])).toEqual(["t"])
-    h.state.timelineError = null
-    const gate = Promise.withResolvers<void>()
-    h.hooks.timelineGate = gate.promise
-    const viewing = h.inbox.thread("t").then(
-      () => "ok",
-      (e: unknown) => errorMessage(e),
-    )
-    await h.inbox.close()
-    gate.resolve()
-    expect(["ok", "Inbox is closed"]).toContain(await viewing)
   })
 })

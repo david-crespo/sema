@@ -329,6 +329,13 @@ async function failure(res: Response, method: string, url: string, what = "") {
   return { error, throttle: throttleOf(res, body) }
 }
 
+/** The error for a failed GET, with any throttle it asks for as its
+ *  `rateLimit` (see RequestError) */
+async function readFailure(res: Response, url: string, what = "") {
+  const { error, throttle } = await failure(res, "GET", url, what)
+  return throttle ? Object.assign(error, { rateLimit: throttle }) : error
+}
+
 /** Milliseconds in a header of whole seconds, or NaN when it isn't one */
 const seconds = (v: string) => (/^\d+$/.test(v.trim()) ? Number(v) * 1000 : NaN)
 
@@ -369,7 +376,7 @@ export function createGitHubClient(
       const res = await ghFetch(url, {
         headers: { accept: "application/vnd.github.full+json" },
       })
-      if (!res.ok) throw (await failure(res, "GET", url)).error
+      if (!res.ok) throw await readFailure(res, url)
       items.push(...z.array(schema).parse(await res.json()))
       // GitHub's link to the next page has the repo's id in place of its owner
       // and name, which tokenFor can't match to a read token. So the next
@@ -414,15 +421,7 @@ export function createGitHubClient(
           },
         })
         if (res.status === 304) return null
-        if (!res.ok) {
-          const { error, throttle } = await failure(
-            res,
-            "GET",
-            url,
-            "listing notifications",
-          )
-          throw throttle ? Object.assign(error, { rateLimit: throttle }) : error
-        }
+        if (!res.ok) throw await readFailure(res, url, "listing notifications")
         first ??= res
         threads.push(...z.array(Notification).parse(await res.json()))
         url = res.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null
@@ -439,7 +438,7 @@ export function createGitHubClient(
         headers: { accept: "application/vnd.github.full+json" },
       })
       if (res.status === 404 || res.status === 410) return null
-      if (!res.ok) throw (await failure(res, "GET", url)).error
+      if (!res.ok) throw await readFailure(res, url)
       return Subject.parse(await res.json())
     },
 
@@ -463,7 +462,7 @@ export function createGitHubClient(
       const res = await ghFetch(`${API}/user`, {
         headers: { accept: "application/vnd.github+json" },
       })
-      if (!res.ok) throw (await failure(res, "GET", `${API}/user`)).error
+      if (!res.ok) throw await readFailure(res, `${API}/user`)
       const user = User.parse(await res.json())
       return { login: user.login, name: user.name ?? null }
     },

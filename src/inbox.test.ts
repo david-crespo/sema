@@ -145,6 +145,15 @@ describe("Inbox", () => {
     expect(content!.items[0]).not.toHaveProperty("sha")
   })
 
+  test("a forced sync that joins a queued one lists in full", async () => {
+    const { state, client } = makeFakeGitHub()
+    const { inbox } = makeInbox(client)
+    await inbox.sync()
+    void inbox.sync()
+    await inbox.sync(true)
+    expect(state.listedSince).toEqual([null, null])
+  })
+
   test("thread items link review comments to their review and the comment they reply to", async () => {
     const { state, client } = makeFakeGitHub()
     state.inbox = [makeNotification("1", T1)]
@@ -1833,6 +1842,96 @@ describe("Inbox", () => {
       ])
     })
 
+    test("a send due behind a sync that GitHub throttles waits for GitHub's time, with no listing", async () => {
+      const gate = Promise.withResolvers<void>()
+      let gated = false
+      const { state, inbox } = await start({
+        wrap: (client) => ({
+          ...client,
+          async listInbox(since) {
+            if (gated) await gate.promise
+            return client.listInbox(since)
+          },
+        }),
+      })
+      gated = true
+      const syncing = inbox.sync()
+      inbox.act(shown("1"), "done")
+      // The deadline passes, and the send waits for the sync
+      await new Promise((r) => setTimeout(r, UNDO_MS + 10))
+      gated = false
+      state.listingError = Object.assign(new Error("GitHub 429"), {
+        rateLimit: { retryAfterMs: 60_000 },
+      })
+      const listed = state.listings.length
+      gate.resolve()
+      await syncing
+      await inbox.idle()
+      expect(state.listings.length).toBe(listed + 1)
+      expect(state.writes).toEqual([])
+    })
+
+    test("a sync during a throttle, such as a Refresh, lists nothing", async () => {
+      const { state, inbox } = await start()
+      state.listingError = Object.assign(new Error("GitHub 429"), {
+        rateLimit: { retryAfterMs: 60_000 },
+      })
+      await inbox.sync()
+      state.listingError = null
+      const listed = state.listings.length
+      await inbox.sync(true)
+      expect(state.listings.length).toBe(listed)
+    })
+
+    test("a sync queued at shutdown lists nothing", async () => {
+      const gate = Promise.withResolvers<void>()
+      let gated = false
+      let calls = 0
+      const { inbox } = await start({
+        wrap: (client) => ({
+          ...client,
+          async listInbox(since) {
+            calls++
+            if (gated) await gate.promise
+            return client.listInbox(since)
+          },
+        }),
+      })
+      gated = true
+      void inbox.sync()
+      await expect.poll(() => calls).toBe(2)
+      void inbox.sync()
+      const closing = inbox.close()
+      gated = false
+      gate.resolve()
+      await closing
+      expect(calls).toBe(2)
+    })
+
+    test("a thread view in flight at shutdown fails as closed", async () => {
+      const gate = Promise.withResolvers<void>()
+      let gated = false
+      const { state, inbox } = await start({
+        wrap: (client, state) => {
+          state.timelineError = new Error("GitHub 502")
+          return {
+            ...client,
+            async getTimeline(repo, number) {
+              if (gated) await gate.promise
+              return client.getTimeline(repo, number)
+            },
+          }
+        },
+      })
+      await inbox.idle()
+      state.timelineError = null
+      gated = true
+      const viewing = inbox.thread("1")
+      await inbox.close()
+      gate.resolve()
+      await expect(viewing).rejects.toThrow("Inbox is closed")
+    })
+
     test("shutdown drops a held action, and lets a request in flight finish and be written", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
@@ -2008,6 +2107,32 @@ describe("Inbox", () => {
         expect(state.writes).toContain("done 1")
         expect(kinds(store, "1")).toEqual([["user", "done"]])
       })
+    })
+
+    test("is held, with every later request, by a throttled read in the same sync", async () => {
+      captureLog()
+      const { state, client } = makeFakeGitHub()
+      const filtersPath = setup(state)
+      const reads = createGitHubClient(
+        { notifications: "tok", read: new Map() },
+        async (url) =>
+          String(url).includes("/issues/1/timeline")
+            ? new Response("{}", { status: 429, headers: { "retry-after": "60" } })
+            : Response.json([]),
+      )
+      const { inbox } = makeInbox(
+        {
+          ...client,
+          getTimeline: reads.getTimeline,
+          getReviewComments: reads.getReviewComments,
+        },
+        { mode: "live", filtersPath },
+      )
+      await inbox.sync()
+      expect(state.writes).toEqual([])
+      const listed = state.listings.length
+      await inbox.sync()
+      expect(state.listings.length).toBe(listed)
     })
 
     test("in simulate is written at once, with nothing sent", async () => {
