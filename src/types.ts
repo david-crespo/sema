@@ -156,7 +156,7 @@ export interface JournalEntry {
   at: string
   actor: Actor
   what: Act
-  notificationId: number
+  sightingId: number
   reverses: number | null
   call: Call | null
   github: GithubState
@@ -166,7 +166,9 @@ export interface JournalEntry {
   why: Why | null
 }
 
-/** Normalized notification listing entry produced at the GitHub boundary */
+/** A notification as GitHub's listing has it, normalized at the GitHub
+ *  boundary. GitHub lists notifications as threads, so its `id` is the thread
+ *  id, and each listing of a thread at a new `updatedAt` is a sighting. */
 export interface ThreadNotification {
   id: string
   reason: NotificationReason

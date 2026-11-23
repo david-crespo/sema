@@ -450,7 +450,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
       expect(store.journalFor("e")).toEqual([])
       const raw = new DatabaseSync(dbPath, { readOnly: true })
-      const row = raw.prepare("SELECT own FROM notifications").get()!
+      const row = raw.prepare("SELECT own FROM sightings").get()!
       raw.close()
       expect(row.own).toBeNull()
     })

@@ -1,9 +1,10 @@
 // SQLite store (node:sqlite) for sema.
 //
-// Notifications are kept per (thread_id, updated_at) sighting, and every user
-// or rule action is appended to the journal so any action can be reversed via
-// liveIds. Thread state (inbox membership, the sighting a row shows, and
-// unsubscribed) is derived from notifications and journal entries by #refresh.
+// Notifications are kept as sightings, one per (thread_id, updated_at), and
+// every user or rule action is appended to the journal so any action can be
+// reversed via liveIds. Thread state (inbox membership, the sighting a row
+// shows, and unsubscribed) is derived from sightings and journal entries by
+// #refresh.
 
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
@@ -61,10 +62,12 @@ const TABLES = `
     body TEXT,
     body_html TEXT,
     comment_json TEXT,
-    -- Derived from notifications + journal by Store.#refresh: the sighting a
-    -- row shows and its time, and the newest sighting's time
-    latest INTEGER,
-    updated_at TEXT,
+    -- Derived from sightings + journal by Store.#refresh: the sighting a row
+    -- shows and its time, and the newest sighting's time. A row shows the
+    -- newest sighting caused by someone else, so the shown sighting is older
+    -- than the newest when the newest is only the user's own activity.
+    shown_sighting_id INTEGER,
+    shown_at TEXT,
     newest_at TEXT,
     inbox INTEGER NOT NULL DEFAULT 0,
     unsubscribed INTEGER NOT NULL DEFAULT 0,
@@ -73,11 +76,12 @@ const TABLES = `
     cleared_through TEXT,
     cleared_by TEXT
   );
-  CREATE TABLE notifications (
+  CREATE TABLE sightings (
     id INTEGER PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads (id),
     updated_at TEXT NOT NULL,
-    seen_at TEXT NOT NULL,
+    -- When the poller first saw the notification
+    polled_at TEXT NOT NULL,
     reason TEXT NOT NULL,
     latest_comment_url TEXT,
     -- 1 when everything since the thread's previous notification was only the
@@ -92,7 +96,7 @@ const TABLES = `
     at TEXT NOT NULL,
     actor TEXT NOT NULL,
     what TEXT NOT NULL,
-    notification_id INTEGER NOT NULL REFERENCES notifications (id),
+    sighting_id INTEGER NOT NULL REFERENCES sightings (id),
     reverses INTEGER REFERENCES journal (id),
     call TEXT,
     github TEXT NOT NULL,
@@ -119,8 +123,8 @@ const TABLES = `
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 `
 
-const NEWEST_NOTE =
-  "(SELECT id FROM notifications WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1)"
+const NEWEST_SIGHTING =
+  "(SELECT id FROM sightings WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1)"
 
 /** Calls that reached GitHub or may have */
 const GONE: readonly GithubState[] = ["sending", "sent", "unknown"]
@@ -203,7 +207,7 @@ const Labels = z.array(z.string())
 const Events = z.array(TimelineEvent)
 
 /** A thread row's columns: the thread, and the reason of the sighting it shows */
-const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, n.reason, t.updated_at,
+const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, s.reason, t.shown_at,
   t.state, t.author, t.labels_json, t.size_json, t.unsubscribed`
 
 function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
@@ -215,7 +219,7 @@ function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
     title: text(r.title),
     url: text(r.url),
     reason: text(r.reason),
-    updatedAt: text(r.updated_at),
+    updatedAt: text(r.shown_at),
     state: ThreadState.nullable().parse(r.state),
     author: str(r.author),
     labels: json(Labels, r.labels_json),
@@ -349,7 +353,7 @@ export class Store {
         at: text(r.at),
         actor: Actor.parse(r.actor),
         what: Act.parse(r.what),
-        notificationId: Number(r.notification_id),
+        sightingId: Number(r.sighting_id),
         reverses: r.reverses === null ? null : Number(r.reverses),
         // A call sema doesn't know reads as no call, which write() refuses
         call: Call.nullable().catch(null).parse(r.call),
@@ -366,30 +370,30 @@ export class Store {
    *  same channel. */
   #refresh(threadId: string, added?: { id: number; delayMs: number }) {
     const db = this.#db
-    const notes = db
+    const sightings = db
       .prepare(
-        "SELECT id, updated_at, own FROM notifications WHERE thread_id = ? ORDER BY updated_at",
+        "SELECT id, updated_at, own FROM sightings WHERE thread_id = ? ORDER BY updated_at",
       )
       .all(threadId)
-    if (!notes.length) return { unsubscribed: false, unresolved: [] }
+    if (!sightings.length) return { unsubscribed: false, unresolved: [] }
 
-    const updatedAtById = new Map(notes.map((n) => [Number(n.id), text(n.updated_at)]))
+    const updatedAtById = new Map(sightings.map((n) => [Number(n.id), text(n.updated_at)]))
 
     const entries = this.#entries("thread_id = ?", threadId)
     const byId = new Map(entries.map((e) => [e.id, e]))
     const live = liveIds(entries)
 
     const done = entries.findLast((e) => live.has(e.id) && e.what === "done")
-    const clearedThrough = done ? updatedAtById.get(done.notificationId)! : null
+    const clearedThrough = done ? updatedAtById.get(done.sightingId)! : null
     // Every sighting after the last live done is in the inbox, own activity
     // included: the own rule's done is what clears it, so undoing that done
     // brings the thread back.
-    const unresolved = notes.filter((n) => text(n.updated_at) > (clearedThrough ?? ""))
+    const unresolved = sightings.filter((n) => text(n.updated_at) > (clearedThrough ?? ""))
     const inbox = unresolved.length > 0
     // The row shows the newest sighting caused by someone else, among the
     // unresolved ones when the thread is in the inbox.
-    const shown = inbox ? unresolved : notes
-    const latest = shown.findLast((n) => n.own !== 1) ?? shown.at(-1)!
+    const candidates = inbox ? unresolved : sightings
+    const shown = candidates.findLast((n) => n.own !== 1) ?? candidates.at(-1)!
     const unsubscribed = entries.some((e) => live.has(e.id) && e.what === "unsubscribe")
     const userDone = entries.findLast(
       (e) => live.has(e.id) && e.what === "done" && clears(e.actor),
@@ -402,7 +406,7 @@ export class Store {
     const doneThrough =
       gone
         .filter((e) => e.call === "done")
-        .map((e) => updatedAtById.get(e.notificationId)!)
+        .map((e) => updatedAtById.get(e.sightingId)!)
         .sort()
         .at(-1) ?? null
 
@@ -444,16 +448,16 @@ export class Store {
     }
 
     db.prepare(
-      `UPDATE threads SET latest = ?, updated_at = ?, newest_at = ?, inbox = ?,
+      `UPDATE threads SET shown_sighting_id = ?, shown_at = ?, newest_at = ?, inbox = ?,
          unsubscribed = ?, cleared_through = ?, cleared_by = ?
        WHERE id = ?`,
     ).run(
-      Number(latest.id),
-      text(latest.updated_at),
-      text(notes.at(-1)!.updated_at),
+      Number(shown.id),
+      text(shown.updated_at),
+      text(sightings.at(-1)!.updated_at),
       inbox ? 1 : 0,
       unsubscribed ? 1 : 0,
-      userDone ? updatedAtById.get(userDone.notificationId)! : null,
+      userDone ? updatedAtById.get(userDone.sightingId)! : null,
       userDone?.actor ?? null,
       threadId,
     )
@@ -468,8 +472,8 @@ export class Store {
   ): number {
     const batch = this.#nextBatch()
     const put = this.#db.prepare(
-      `INSERT INTO journal (batch, thread_id, at, actor, what, notification_id, reverses, github, why)
-       VALUES (?, ?, ?, ?, ?, ${NEWEST_NOTE}, ?, 'none', ?)`,
+      `INSERT INTO journal (batch, thread_id, at, actor, what, sighting_id, reverses, github, why)
+       VALUES (?, ?, ?, ?, ?, ${NEWEST_SIGHTING}, ?, 'none', ?)`,
     )
     for (const e of entries) {
       const { lastInsertRowid } = put.run(
@@ -502,7 +506,7 @@ export class Store {
   previousSeen(threadId: string, updatedAt: string): string | null {
     const row = this.#db
       .prepare(
-        "SELECT max(updated_at) AS at FROM notifications WHERE thread_id = ? AND updated_at < ?",
+        "SELECT max(updated_at) AS at FROM sightings WHERE thread_id = ? AND updated_at < ?",
       )
       .get(threadId, updatedAt)
     return str(row?.at)
@@ -560,7 +564,7 @@ export class Store {
 
       const { changes } = this.#db
         .prepare(
-          `INSERT INTO notifications (thread_id, updated_at, seen_at, reason, latest_comment_url, own)
+          `INSERT INTO sightings (thread_id, updated_at, polled_at, reason, latest_comment_url, own)
            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
         )
         .run(
@@ -609,11 +613,11 @@ export class Store {
     const row = this.#db
       .prepare(
         `SELECT reason, (
-           SELECT p.reason FROM notifications p
-           WHERE p.thread_id = n.thread_id AND p.updated_at < n.updated_at
+           SELECT p.reason FROM sightings p
+           WHERE p.thread_id = s.thread_id AND p.updated_at < s.updated_at
            ORDER BY p.updated_at DESC LIMIT 1
          ) AS previous
-         FROM notifications n WHERE thread_id = ? AND updated_at = ?`,
+         FROM sightings s WHERE thread_id = ? AND updated_at = ?`,
       )
       .get(threadId, updatedAt)
     return !!row && DIRECT_REASONS.has(text(row.reason)) && row.previous !== row.reason
@@ -642,7 +646,7 @@ export class Store {
              SELECT 1 FROM journal j
              WHERE j.thread_id = t.id AND j.actor = 'merged' AND j.what = 'done'
            )
-         ORDER BY t.updated_at`,
+         ORDER BY t.shown_at`,
       )
       .all()
       .map((r) => ({
@@ -701,9 +705,9 @@ export class Store {
   inboxRows(): ThreadRow[] {
     return this.#db
       .prepare(
-        `SELECT ${ROW_COLUMNS} FROM threads t JOIN notifications n ON n.id = t.latest
+        `SELECT ${ROW_COLUMNS} FROM threads t JOIN sightings s ON s.id = t.shown_sighting_id
          WHERE t.inbox = 1
-         ORDER BY t.updated_at DESC, t.id`,
+         ORDER BY t.shown_at DESC, t.id`,
       )
       .all()
       .map(rowOf)
@@ -715,7 +719,7 @@ export class Store {
       .prepare(
         `SELECT ${ROW_COLUMNS}, t.inbox, t.body, t.body_html, t.comment_json,
            t.newest_at, t.cleared_through, t.cleared_by
-         FROM threads t JOIN notifications n ON n.id = t.latest
+         FROM threads t JOIN sightings s ON s.id = t.shown_sighting_id
          WHERE t.id = ?`,
       )
       .get(threadId)
@@ -773,7 +777,7 @@ export class Store {
            AND t.kind IN ('Issue', 'PullRequest')
            AND (tl.updated_at IS NULL
              OR tl.updated_at < t.newest_at)
-         ORDER BY t.updated_at DESC, t.id`,
+         ORDER BY t.shown_at DESC, t.id`,
       )
       .all()
       .map((r) => ({
@@ -791,12 +795,12 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT t.id, t.repo, t.kind, t.number, t.title, t.author, t.body,
-           t.cleared_through, n.reason, n.updated_at, n.latest_comment_url, tl.events_json
+           t.cleared_through, s.reason, s.updated_at, s.latest_comment_url, tl.events_json
          FROM threads t
-           JOIN notifications n ON n.thread_id = t.id AND n.updated_at = t.newest_at
+           JOIN sightings s ON s.thread_id = t.id AND s.updated_at = t.newest_at
            LEFT JOIN timelines tl ON tl.thread_id = t.id AND tl.updated_at >= t.newest_at
          WHERE t.inbox = 1
-         ORDER BY t.updated_at DESC, t.id`,
+         ORDER BY t.shown_at DESC, t.id`,
       )
       .all()
       .map((r) => ({
@@ -826,14 +830,14 @@ export class Store {
     delayMs: number,
   ): { batch: number | null; stale: string[]; unknown: string[] } {
     return this.#tx(() => {
-      const current = this.#db.prepare("SELECT updated_at FROM threads WHERE id = ?")
+      const current = this.#db.prepare("SELECT shown_at FROM threads WHERE id = ?")
       const ids = new Set<string>()
       const stale: string[] = []
       const unknown: string[] = []
       for (const { id, updatedAt } of shown) {
         const row = current.get(id)
         if (!row) unknown.push(id)
-        else if (row.updated_at === updatedAt) ids.add(id)
+        else if (row.shown_at === updatedAt) ids.add(id)
         else stale.push(id)
       }
       if (stale.length || unknown.length) return { batch: null, stale, unknown }
@@ -942,7 +946,7 @@ export class Store {
    *  marked `failed`; both return false. */
   claim(e: JournalEntry): boolean {
     const db = this.#db
-    const { id } = db.prepare(`SELECT ${NEWEST_NOTE} AS id`).get(e.threadId)!
+    const { id } = db.prepare(`SELECT ${NEWEST_SIGHTING} AS id`).get(e.threadId)!
     const blocker = db
       .prepare(
         `SELECT call, github FROM journal
@@ -951,7 +955,7 @@ export class Store {
       .get(e.batch, e.threadId, e.id)
     const [github, error]: [GithubState, string | null] = blocker
       ? ["failed", `Not sent: the ${blocker.call} before it is ${blocker.github}`]
-      : e.call === "done" && Number(id) !== e.notificationId
+      : e.call === "done" && Number(id) !== e.sightingId
         ? ["stale", null]
         : ["sending", null]
     const { changes } = db
