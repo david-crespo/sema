@@ -495,6 +495,32 @@ describe("Inbox", () => {
     })
   })
 
+  test("a thread's timeline is fetched once for concurrent reads, and a newer stored one wins", async () => {
+    const { state, client } = makeFakeGitHub()
+    state.inbox = [makeNotification("1")]
+    state.timelines["o/r#7"] = [
+      { event: "commented", id: 99, who: "bob", at: T0, body: "first" },
+    ]
+    // The sync and the backfill after it can't fetch the timeline
+    state.timelineError = new Error("GitHub 502")
+    const { inbox, store } = makeInbox(client)
+    await inbox.sync()
+    await inbox.idle()
+    state.timelineError = null
+    // A display read with no stored timeline, twice at once
+    const fetches = state.timelineFetches
+    const bodies = async () => (await inbox.thread("1"))!.items.map((e) => e.body)
+    expect(await Promise.all([bodies(), bodies()])).toEqual([["first"], ["first"]])
+    expect(state.timelineFetches).toBe(fetches + 1)
+
+    store.saveTimeline("1", T0, [
+      { event: "commented", id: 99, who: "bob", at: T0, body: "first" },
+      { event: "commented", id: 100, who: "carol", at: T0, body: "second" },
+    ])
+    expect(await bodies()).toEqual(["first", "second"])
+    expect(state.timelineFetches).toBe(fetches + 1)
+  })
+
   test("keeps the stored detail when the subject and comment are gone", async () => {
     const { state, client } = makeFakeGitHub()
     state.inbox = [makeNotification("g", T0)]

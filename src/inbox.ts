@@ -269,7 +269,8 @@ export class Inbox {
   #me: Promise<Me> | null = null
   /** What #me resolved to */
   #viewer: Me | null = null
-  #timelines = new Map<string, Promise<TimelineEvent[]>>()
+  /** Timeline fetches for display in flight, by `id@updatedAt` */
+  #fetching = new Map<string, Promise<TimelineEvent[]>>()
   #checkedMerged = new Set<string>()
   #backfilling: Promise<void> | null = null
   #backfillTried = new Set<string>()
@@ -632,29 +633,25 @@ export class Inbox {
     return events
   }
 
-  /** A thread's timeline for display: cached, stored, or fetched and stored */
+  /** A thread's timeline for display: stored when fresh for `t.updatedAt`,
+   *  otherwise fetched and stored, sharing a fetch already in flight */
   #events(t: TimelineTarget): Promise<TimelineEvent[]> {
+    const stored = this.#closed ? null : this.#store.timeline(t.id, t.updatedAt)
+    if (stored) return Promise.resolve(stored)
     const key = `${t.id}@${t.updatedAt}`
-    let events = this.#timelines.get(key)
-    if (!events) {
-      const stored = this.#closed ? null : this.#store.timeline(t.id, t.updatedAt)
-      events = stored
-        ? Promise.resolve(stored)
-        : this.#fetchEvents(t).then(
-            (all) => {
-              if (!this.#closed && this.#store.hasThread(t.id)) {
-                this.#store.saveTimeline(t.id, t.updatedAt, all)
-              }
-              return all
-            },
-            (e: Error) => {
-              this.#timelines.delete(key)
-              throw e
-            },
-          )
-      this.#timelines.set(key, events)
+    let fetching = this.#fetching.get(key)
+    if (!fetching) {
+      fetching = this.#fetchEvents(t)
+        .then((all) => {
+          if (!this.#closed && this.#store.hasThread(t.id)) {
+            this.#store.saveTimeline(t.id, t.updatedAt, all)
+          }
+          return all
+        })
+        .finally(() => this.#fetching.delete(key))
+      this.#fetching.set(key, fetching)
     }
-    return events
+    return fetching
   }
 
   /** Judge a new sighting for the automatic rules from a freshly fetched

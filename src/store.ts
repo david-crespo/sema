@@ -226,7 +226,6 @@ const clears = (actor: Actor): boolean =>
 export class Store {
   #db: DatabaseSync
   #lock: DatabaseSync | null = null
-  #timelines = new Map<string, { updatedAt: string; events: TimelineEvent[] }>()
 
   constructor(path: string) {
     if (path !== ":memory:") {
@@ -695,17 +694,10 @@ export class Store {
 
   /** Persisted timeline events for `threadId` when fresh for `minUpdatedAt` */
   timeline(threadId: string, minUpdatedAt: string): TimelineEvent[] | null {
-    const minIso = canonicalIso(minUpdatedAt) ?? minUpdatedAt
-    const cached = this.#timelines.get(threadId)
-    if (cached && cached.updatedAt >= minIso) return cached.events
     const row = this.#db
-      .prepare("SELECT updated_at, events_json FROM timelines WHERE thread_id = ?")
-      .get(threadId)
-    if (!row) return null
-    const updatedAt = canonicalIso(text(row.updated_at)) ?? text(row.updated_at)
-    const events = json(Events, row.events_json)
-    this.#timelines.set(threadId, { updatedAt, events })
-    return updatedAt >= minIso ? events : null
+      .prepare("SELECT events_json FROM timelines WHERE thread_id = ? AND updated_at >= ?")
+      .get(threadId, canonicalIso(minUpdatedAt) ?? minUpdatedAt)
+    return row ? json(Events, row.events_json) : null
   }
 
   /** Persist a thread's timeline snapshot for notifications through `updatedAt` */
@@ -721,10 +713,6 @@ export class Store {
          WHERE excluded.updated_at >= timelines.updated_at`,
       )
       .run(threadId, iso, JSON.stringify(events))
-    const cached = this.#timelines.get(threadId)
-    if (!cached || iso >= cached.updatedAt) {
-      this.#timelines.set(threadId, { updatedAt: iso, events })
-    }
   }
 
   /** Inbox issues and PRs whose persisted timeline is missing or stale */
@@ -754,44 +742,23 @@ export class Store {
 
   /** Opening body, clear state, and fresh timeline for every inbox thread */
   inboxFilterData(): Map<string, InboxFilterContext> {
-    const db = this.#db
-    const threads = db
+    const threads = this.#db
       .prepare(
         `SELECT t.id, coalesce(t.body, '') AS body, t.cleared_through, t.cleared_by,
-           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at,
-           tl.updated_at AS tl_updated_at
+           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
          FROM threads t
-           LEFT JOIN timelines tl ON tl.thread_id = t.id
          WHERE t.inbox = 1`,
       )
       .all()
 
-    const getEventsJson = db.prepare(
-      "SELECT events_json FROM timelines WHERE thread_id = ?",
-    )
     const out = new Map<string, InboxFilterContext>()
     for (const r of threads) {
       const id = text(r.id)
-      const newestAt = text(r.newest_at)
-      const tlUpdatedAt = str(r.tl_updated_at)
-      let events: TimelineEvent[] | null = null
-      if (tlUpdatedAt && tlUpdatedAt >= newestAt) {
-        const cached = this.#timelines.get(id)
-        if (cached && cached.updatedAt === tlUpdatedAt) {
-          events = cached.events
-        } else {
-          const raw = getEventsJson.get(id)
-          if (raw) {
-            events = json(Events, raw.events_json)
-            this.#timelines.set(id, { updatedAt: tlUpdatedAt, events })
-          }
-        }
-      }
       out.set(id, {
         body: text(r.body),
         clearedSince: str(r.cleared_through),
         clearedActor: Actor.nullable().parse(r.cleared_by),
-        events,
+        events: this.timeline(id, text(r.newest_at)),
       })
     }
     return out
