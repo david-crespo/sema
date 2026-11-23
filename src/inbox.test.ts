@@ -1271,6 +1271,18 @@ describe("Inbox", () => {
       expect(actors()).toEqual(["user done"])
     })
 
+    test("a sweep sends no done for a thread whose newer sighting couldn't be fetched", async () => {
+      const { sight, filtersPath, client, state } = setup(null)
+      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
+      writeRules(filtersPath, [BOTS])
+      // GitHub lists the thread again for bob's comment, and its subject fetch fails
+      client.getSubject = async () => {
+        throw new Error("GitHub 502")
+      }
+      expect(await sight(5, [comment(2, "bob", 5)])).toEqual(["t"])
+      expect(state.writes).toEqual([])
+    })
+
     test("a sweep leaves threads in skipped repos, and nothing is sent for them", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")

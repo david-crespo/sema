@@ -199,17 +199,6 @@ function setup(
 }
 
 describe("second review", () => {
-  // Finding 1
-  test.fails("1: a sync that couldn't fetch a newer sighting sends no filter's done for the older one", async () => {
-    const h = setup()
-    expect(await h.sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
-    writeRules(h.filtersPath, [BOTS])
-    // GitHub lists the thread again for bob's comment, and its subject fetch fails
-    h.hooks.subjectError = new Error("GitHub 502")
-    await h.sight(5, [comment(2, "bob", 5)])
-    expect(h.state.writes).toEqual([])
-  })
-
   // Finding 3, a repeated direct reason
   test.fails("3: the own rule keeps a repeated mention, which may be a new one outside the timeline", async () => {
     const h = setup()

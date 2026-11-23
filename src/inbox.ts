@@ -500,17 +500,19 @@ export class Inbox {
       (n) => !this.#skipRepos.has(n.repo.toLowerCase()),
     )
     const listed = new Map(threads.map((n) => [n.id, n]))
+    // Whether a thread's newest stored sighting is the one GitHub lists, so
+    // that a rule's done for it covers everything on the thread. A thread
+    // whose newer sighting couldn't be fetched is listed at that one. With
+    // nothing new from GitHub (304), the stored sightings are current.
+    const listedAt = (t: { id: string; updatedAt: string }) =>
+      !listing || listed.get(t.id)?.updatedAt === t.updatedAt
     // Closed inbox issues and PRs that the merged rule hasn't judged at their
     // newest sighting, while this listing still has that notification: one
     // whose timeline couldn't be fetched, or whose done wasn't sent
     const unjudged = () =>
       db
         .inboxClosed()
-        .filter(
-          (c) =>
-            listed.get(c.id)?.updatedAt === c.updatedAt &&
-            !this.#checkedClosed.has(`${c.id}@${c.updatedAt}`),
-        )
+        .filter((c) => listedAt(c) && !this.#checkedClosed.has(`${c.id}@${c.updatedAt}`))
 
     if (listing) {
       this.#pollMs = listing.pollSeconds * 1000
@@ -577,7 +579,7 @@ export class Inbox {
       }
     }
 
-    if (!this.#closed) decided.push(...(await this.#sweepFilters()))
+    if (!this.#closed) decided.push(...(await this.#sweepFilters(listedAt)))
     const marked = await this.#markDone(decided)
 
     if (this.#closed) return false
@@ -632,16 +634,19 @@ export class Inbox {
   }
 
   /** Judge each inbox thread's newest sighting against the filter rules, as on
-   *  arrival. The items an issue or pull request is judged on come from a
-   *  timeline stored fresh for that sighting, with its latest comment; a
-   *  thread without one is left as it is. Returns the dones the rules decide. */
-  async #sweepFilters(): Promise<RuleDone[]> {
+   *  arrival, when `listedAt` says it is the one GitHub lists. The items an
+   *  issue or pull request is judged on come from a timeline stored fresh for
+   *  that sighting, with its latest comment; a thread without one is left as
+   *  it is. Returns the dones the rules decide. */
+  async #sweepFilters(
+    listedAt: (t: { id: string; updatedAt: string }) => boolean,
+  ): Promise<RuleDone[]> {
     const { rules } = this.#filters
     if (!rules.length) return []
     const me = await this.#who().catch(() => null)
     if (!me || this.#closed) return []
     return this.#store.filterTargets().flatMap((t): RuleDone[] => {
-      if (this.#skipRepos.has(t.repo.toLowerCase())) return []
+      if (this.#skipRepos.has(t.repo.toLowerCase()) || !listedAt(t)) return []
       const complete =
         !!t.events &&
         (!t.latestCommentUrl || hasLatestComment(t.events, t.latestCommentUrl))
