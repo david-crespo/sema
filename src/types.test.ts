@@ -36,7 +36,7 @@ const rc = (id: number, minutes: number, to?: number): NewsItem => ({
 const comments = (n: number, from: number) =>
   Array.from({ length: n }, (_, i) => commented(1000 + from + i, from + i))
 
-const unseen = (events: NewsItem[]) => events.map((e) => toThreadItem(e, false, null))
+const unseen = (events: NewsItem[]) => events.map((e) => toThreadItem(e, false))
 const keys = (items: ThreadItem[]) => items.map((e) => e.key)
 const seenOf = (items: ThreadItem[], key: string) => items.find((e) => e.key === key)?.seen
 
@@ -89,17 +89,9 @@ describe("threadViewItems", () => {
   test("comments the news doesn't have, such as those before the clear point, come too", () => {
     // Cleared at minute 5: the root is in the timeline but not the news
     const timeline = [rc(1, 0), ...comments(60, 10), rc(2, 100, 1)]
-    const news = timeline.slice(1).map((e) => toThreadItem(e, true, null))
+    const news = timeline.slice(1).map((e) => toThreadItem(e, true))
     const items = threadViewItems(news, true, timeline)
     expect(items).toHaveLength(NEWS_MAX + 1)
-    expect(items[0]).toMatchObject({ key: "review_comment:1", seen: true, hiddenBy: null })
-  })
-
-  test("a comment the news has keeps its filter match when brought in", () => {
-    const rule = { id: "r", name: "bots" }
-    const timeline = [rc(1, 0), ...comments(25, 1), rc(2, 100, 1)]
-    const news = unseen(timeline).map((e, i) => (i === 0 ? { ...e, hiddenBy: rule } : e))
-    const items = threadViewItems(news, false, timeline)
-    expect(items[0]).toMatchObject({ key: "review_comment:1", seen: true, hiddenBy: rule })
+    expect(items[0]).toMatchObject({ key: "review_comment:1", seen: true })
   })
 })

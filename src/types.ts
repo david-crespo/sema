@@ -54,9 +54,16 @@ export type WriteMode = (typeof WRITE_MODES)[number]
 export const Origin = z.enum(WRITE_MODES)
 export type Origin = z.infer<typeof Origin>
 
-/** Who recorded a journal entry */
-export const Actor = z.enum(["user", "own", "merged", "rule"])
+/** Who recorded a journal entry: the user, or an automatic rule (`rule` is
+ *  the unsubscribed rule) */
+export const Actor = z.enum(["user", "own", "merged", "rule", "filter"])
 export type Actor = z.infer<typeof Actor>
+
+/** Actors whose done is where the user last cleared a thread, so that what is
+ *  new is shown since then. A done by the unsubscribed rule or a filter isn't:
+ *  when the thread comes back, it shows everything since the user's own clear. */
+export const ClearActor = Actor.extract(["user", "own", "merged"])
+export type ClearActor = z.infer<typeof ClearActor>
 
 /** User-initiated actions accepted by the API */
 export const USER_ACTS = ["done", "unsubscribe"] as const
@@ -158,6 +165,7 @@ export interface JournalEntry {
   sendAt: number | null
   sentAt: string | null
   error: string | null
+  why: Why | null
 }
 
 /** Normalized notification listing entry produced at the GitHub boundary */
@@ -203,8 +211,8 @@ export const TimelineEvent = z.object({
 })
 export type TimelineEvent = z.infer<typeof TimelineEvent>
 
-/** A timeline event enriched with mention detection */
-export type NewsItem = TimelineEvent & { mentionsYou: boolean }
+/** A dated timeline event enriched with mention detection */
+export type NewsItem = TimelineEvent & { at: string; mentionsYou: boolean }
 
 export const ThreadSize = z.object({
   additions: z.number(),
@@ -221,14 +229,44 @@ export const ThreadComment = z.object({
 })
 export type ThreadComment = z.infer<typeof ThreadComment>
 
-/** A filter rule match attached to an inbox thread or hidden timeline item */
-export const FilterMatch = z.object({
-  id: z.string(),
-  name: z.string(),
-  scope: z.enum(["thread", "item", "all_items"]).optional(),
-  reason: z.string().optional(),
+/** What made an automatic rule act. `rule` is merged, unsubscribed, or own,
+ *  or a filter rule's id with its `name`. `condition` is what matched, with
+ *  the `term` it matched on or the number of `items` it judged. */
+export const RuleMatch = z.object({
+  rule: z.string(),
+  name: z.string().optional(),
+  condition: z.string(),
+  term: z.string().optional(),
+  items: z.number().optional(),
 })
-export type FilterMatch = z.infer<typeof FilterMatch>
+export type RuleMatch = z.infer<typeof RuleMatch>
+
+/** Why an automatic rule marked a notification done, as its journal entry
+ *  keeps it: the match, and what the rule looked at. `news` is the new items
+ *  since the previous sighting, or null without a timeline. */
+export const Why = RuleMatch.extend({
+  reason: z.string(),
+  title: z.string(),
+  news: z
+    .array(z.object({ who: z.string().nullable(), event: z.string(), at: z.string() }))
+    .nullable(),
+})
+export type Why = z.infer<typeof Why>
+
+export const MERGED: RuleMatch = { rule: "merged", condition: "mergedByYou" }
+export const UNSUBSCRIBED: RuleMatch = { rule: "unsubscribed", condition: "unaddressed" }
+export const OWN: RuleMatch = { rule: "own", condition: "onlyYou" }
+
+export const whyOf = (
+  match: RuleMatch,
+  { reason, title }: { reason: string; title: string },
+  news: readonly NewsItem[] | null,
+): Why => ({
+  ...match,
+  reason,
+  title,
+  news: news && news.map((e) => ({ who: e.who, event: e.event, at: e.at })),
+})
 
 /** An inbox thread row returned by GET /api/inbox */
 export const ThreadRow = z.object({
@@ -245,7 +283,6 @@ export const ThreadRow = z.object({
   labels: z.array(z.string()),
   size: ThreadSize.nullable(),
   unsubscribed: z.boolean(),
-  filteredBy: FilterMatch.nullable(),
 })
 export type ThreadRow = z.infer<typeof ThreadRow>
 
@@ -267,7 +304,6 @@ export const ThreadItem = TimelineEvent.pick({
   url: z.string().nullable(),
   mentionsYou: z.boolean(),
   seen: z.boolean(),
-  hiddenBy: FilterMatch.nullable(),
   /** For a review comment, the keys of its review and of the comment it replies to */
   review: z.string().optional(),
   replyTo: z.string().optional(),
@@ -305,6 +341,7 @@ export const InboxView = z.object({
   syncing: z.boolean(),
   syncedAt: z.string().nullable(),
   error: z.string().nullable(),
+  /** Why filters.json couldn't be loaded, while no filter acts */
   filterError: z.string().nullable(),
   failures: z.array(SendFailure),
 })
@@ -330,6 +367,10 @@ export function canonicalIso(raw: string | null | undefined): string | null {
   const ms = Date.parse(raw)
   return Number.isNaN(ms) ? raw : new Date(ms).toISOString()
 }
+
+/** The notification's latest comment URL, or null when it only points to the subject */
+export const latestCommentOf = (n: ThreadNotification): string | null =>
+  n.subject.latestCommentUrl !== n.subject.url ? n.subject.latestCommentUrl : null
 
 /** Stable key for a timeline item, used to track seen items across reloads */
 export function itemKey(e: TimelineEvent): string {
@@ -395,11 +436,11 @@ export function threadViewItems(
   cleared: boolean,
   timeline: NewsItem[],
 ): ThreadItem[] {
-  const kept = trimThreadItems(items, cleared)
+  const kept = items.slice(-(cleared ? NEWS_MAX : NEWS_FIRST))
   const known = new Map(items.map((e) => [e.key, e]))
   const comments = timeline
     .filter((e) => e.event === "review_comment")
-    .map((e) => known.get(itemKey(e)) ?? toThreadItem(e, true, null))
+    .map((e) => known.get(itemKey(e)) ?? toThreadItem(e, true))
   const root = new Map<string, string>()
   for (const c of comments) root.set(c.key, root.get(c.replyTo ?? "") ?? c.key)
   const roots = new Set(kept.flatMap((e) => root.get(e.key) ?? []))
@@ -412,29 +453,8 @@ export function threadViewItems(
   return [...kept, ...added].sort((a, b) => order.get(a.key)! - order.get(b.key)!)
 }
 
-/** Trim rendered thread items after item-level filtering so hidden items cannot
- *  crowd out visible items. Keeps up to `limit` items, prioritizing unhidden
- *  items when the list exceeds the cap. */
-function trimThreadItems(items: ThreadItem[], cleared: boolean): ThreadItem[] {
-  const limit = cleared ? NEWS_MAX : NEWS_FIRST
-  if (items.length <= limit) return items
-  const visible = items.filter((e) => !e.hiddenBy)
-  if (!visible.length) return items.slice(-limit)
-  const keptVisible = new Set(visible.slice(-limit))
-  // Keep every item from the earliest kept visible item onward, capped if
-  // hidden items would still make the tail huge.
-  const firstVisibleIdx = items.findIndex((e) => keptVisible.has(e))
-  const tail = items.slice(firstVisibleIdx)
-  if (tail.length <= limit * 2) return tail
-  return tail.filter((e, i) => keptVisible.has(e) || i >= tail.length - limit)
-}
-
 /** Build an explicit API ThreadItem without leaking internal event fields */
-export function toThreadItem(
-  e: NewsItem,
-  seen: boolean,
-  hiddenBy: FilterMatch | null,
-): ThreadItem {
+export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
   return {
     key: itemKey(e),
     event: e.event,
@@ -453,6 +473,5 @@ export function toThreadItem(
     ...(e.inReplyTo !== undefined && { replyTo: `review_comment:${e.inReplyTo}` }),
     mentionsYou: e.mentionsYou,
     seen,
-    hiddenBy,
   }
 }

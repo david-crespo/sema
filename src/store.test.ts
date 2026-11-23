@@ -38,7 +38,7 @@ const makeSighting = (
   body: "Opening body",
   bodyHtml: "<p>Opening body</p>",
   comment: null,
-  mentioned: false,
+  news: [],
   own: false,
   ...overrides,
 })

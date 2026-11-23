@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -104,7 +104,6 @@ describe("Inbox", () => {
       bodyHtml: "<p>Looks <strong>good</strong> @me</p>",
       mentionsYou: true,
       seen: false,
-      hiddenBy: null,
     })
     expect(content!.items[0]).not.toHaveProperty("id")
     expect(content!.items[0]).not.toHaveProperty("sha")
@@ -139,14 +138,7 @@ describe("Inbox", () => {
     ])
   })
 
-  test("a thread view gets a review thread whole, while rules see only the news", async () => {
-    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-    const dbPath = join(tmp, "sema.db")
-    const filtersPath = join(tmp, "filters.json")
-    writeFileSync(
-      filtersPath,
-      JSON.stringify({ rules: [{ id: "carol", name: "carol", itemActors: ["carol"] }] }),
-    )
+  test("a thread view gets a review thread whole, with what came before the clear as seen", async () => {
     const { state, client } = makeFakeGitHub()
     const sighting = (updatedAt: string) => {
       const n = makeNotification("1", updatedAt)
@@ -158,7 +150,7 @@ describe("Inbox", () => {
     state.reviewComments["o/r#7"] = [
       { event: "review_comment", id: 5, ...before, reviewId: 50 },
     ]
-    const { inbox } = makeInbox(client, { dbPath, filtersPath })
+    const { inbox } = makeInbox(client)
     await inbox.view()
     await inbox.idle()
     inbox.act(shown("1"), "done")
@@ -178,15 +170,12 @@ describe("Inbox", () => {
     inbox.sync()
     await inbox.idle()
 
-    // The rule judges only carol's items, so it matches; bob's root comes as seen
-    const match = { id: "carol", name: "carol", scope: "all_items" }
-    expect((await inbox.view()).rows[0]?.filteredBy).toEqual(match)
+    // The news is carol's items; bob's root comes as seen
     const content = await inbox.thread("1")
-    expect(content!.filteredBy).toEqual(match)
-    expect(content!.items.map((e) => [e.key, e.seen, e.hiddenBy?.id ?? null])).toEqual([
-      ["review_comment:5", true, null],
-      ["reviewed:60", false, "carol"],
-      ["review_comment:6", false, "carol"],
+    expect(content!.items.map((e) => [e.key, e.seen])).toEqual([
+      ["review_comment:5", true],
+      ["reviewed:60", false],
+      ["review_comment:6", false],
     ])
   })
 
@@ -709,43 +698,6 @@ describe("Inbox", () => {
     })
   })
 
-  test("an inbox view has the rows of the version it reports, however long the viewer takes", async () => {
-    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-    const dbPath = join(tmp, "sema.db")
-    const filtersPath = join(tmp, "filters.json")
-    writeFileSync(
-      filtersPath,
-      JSON.stringify({ rules: [{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }] }),
-    )
-    const { client } = makeFakeGitHub()
-    const { inbox: first } = makeInbox(client, { dbPath })
-    await first.view()
-    await first.idle()
-    await first.close()
-
-    let release = () => {}
-    const gate = new Promise<void>((r) => (release = r))
-    let asked = false
-    const github: GitHubClient = {
-      ...client,
-      async viewer() {
-        asked = true
-        await gate
-        return client.viewer()
-      },
-    }
-    const { inbox } = makeInbox(github, { dbPath, filtersPath, undoMs: 60_000 })
-    const pending = inbox.view()
-    await expect.poll(() => asked).toBe(true)
-    await inbox.idle()
-    inbox.act(shown("1"), "done")
-    release()
-    const view = await pending
-    const after = await inbox.view()
-    expect(view.version).toBe(after.version)
-    expect(view.rows.map((r) => r.id)).toEqual(["2"])
-  })
-
   describe("a team_mention notification is never cleared by the automatic rules", () => {
     const at = (minute: number) =>
       `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
@@ -799,22 +751,263 @@ describe("Inbox", () => {
     })
   })
 
-  test("evaluates filters.json on read, keeps human comments past bot floods, and preserves state across restarts", async () => {
+  describe("filter rules mark a notification done", () => {
+    const at = (minute: number) =>
+      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
+    const comment = (
+      id: number,
+      who: string,
+      minute: number,
+      body = "text",
+    ): TimelineEvent => ({
+      event: "commented",
+      id,
+      who,
+      at: at(minute),
+      body,
+    })
+    const BOTS = { id: "bots", name: "bots", itemActors: ["ci[bot]"] }
+    const TITLE = { id: "bumps", name: "bumps", title: ["bump"], skipIfAddressed: true }
+    let mtime = 1_000_000
+    const writeRules = (path: string, rules: unknown) => {
+      writeFileSync(path, typeof rules === "string" ? rules : JSON.stringify({ rules }))
+      mtime += 10
+      utimesSync(path, mtime, mtime)
+    }
+    const setup = (
+      rules: unknown,
+      opts: {
+        author?: string
+        repo?: string
+        skipRepos?: string[]
+        undoMs?: number
+        dbPath?: string
+      } = {},
+    ) => {
+      tmp ??= mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const filtersPath = join(tmp, "filters.json")
+      if (rules !== null) writeRules(filtersPath, rules)
+      const fake = makeFakeGitHub()
+      fake.state.subjects[PR_URL] = {
+        ...fake.state.subjects[PR_URL],
+        user: { login: opts.author ?? "alice" },
+      }
+      const timeline: TimelineEvent[] = (fake.state.timelines[`${opts.repo ?? "o/r"}#7`] =
+        [])
+      const { inbox, store } = makeInbox(fake.client, {
+        mode: "live",
+        undoMs: opts.undoMs ?? 5,
+        filtersPath,
+        skipRepos: opts.skipRepos,
+        dbPath: opts.dbPath,
+      })
+      const list = (minute: number, reason = "subscribed", title = "Thread t") => {
+        const n = makeNotification("t", at(minute), reason, opts.repo)
+        fake.state.inbox = [
+          { ...n, subject: { ...n.subject, title, latestCommentUrl: null } },
+        ]
+      }
+      const settle = async () => {
+        await inbox.sync()
+        await inbox.idle()
+        await expect.poll(() => store.nextSendAt("live")).toBeNull()
+        return (await inbox.view()).rows.map((r) => r.id)
+      }
+      const sight = async (
+        minute: number,
+        events: TimelineEvent[],
+        reason?: string,
+        title?: string,
+      ) => {
+        list(minute, reason, title)
+        timeline.push(...events)
+        return settle()
+      }
+      const actors = () =>
+        store.journalFor("t").map((e) => `${e.actor} ${e.what} ${e.github}`)
+      return { ...fake, timeline, inbox, store, filtersPath, list, settle, sight, actors }
+    }
+
+    test("a title rule matches with or without a timeline, and an item rule only with one", async () => {
+      const title = setup([{ id: "bumps", name: "bumps", title: ["bump"] }])
+      title.state.timelineError = new Error("GitHub 502")
+      expect(await title.sight(0, [], "subscribed", "Bump foo")).toEqual([])
+      expect(title.actors()).toEqual(["filter done sent"])
+      expect(title.store.journalFor("t")[0]!.why).toEqual({
+        rule: "bumps",
+        name: "bumps",
+        condition: "title",
+        term: "bump",
+        reason: "subscribed",
+        title: "Bump foo",
+        news: null,
+      })
+
+      const items = setup([BOTS])
+      items.state.timelineError = new Error("GitHub 502")
+      expect(await items.sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
+      items.state.timelineError = null
+      expect(await items.sight(5, [comment(2, "ci[bot]", 5)])).toEqual(["t"])
+      expect(items.actors()).toEqual([])
+    })
+
+    test("an item rule judges the news since the previous sighting, and its done records it", async () => {
+      const { sight, actors, store, inbox, state } = setup([BOTS])
+      expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
+      expect(actors()).toEqual([])
+      inbox.act([{ id: "t", updatedAt: at(0) }], "done")
+      await expect.poll(() => state.writes).toEqual(["done t"])
+      expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
+      expect(state.writes).toEqual(["done t", "done t"])
+      expect(store.journalFor("t").at(-1)!.why).toEqual({
+        rule: "bots",
+        name: "bots",
+        condition: "itemActors",
+        items: 1,
+        reason: "subscribed",
+        title: "Thread t",
+        news: [{ who: "ci[bot]", event: "commented", at: at(5) }],
+      })
+    })
+
+    test("acts only on a thread's sole unresolved sighting", async () => {
+      const { sight, actors, inbox } = setup([BOTS])
+      expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
+      expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual(["t"])
+      expect(actors()).toEqual([])
+
+      inbox.act([{ id: "t", updatedAt: at(5) }], "done")
+      await expect.poll(() => actors()).toEqual(["user done sent"])
+      expect(await sight(10, [comment(3, "ci[bot]", 10)])).toEqual([])
+      expect(actors()).toEqual(["user done sent", "filter done sent"])
+    })
+
+    test("a rule that skips addressed threads keeps a mention and a team mention", async () => {
+      const mention = setup([TITLE])
+      const ping = comment(1, "bob", 0, "@me can you look")
+      expect(await mention.sight(0, [ping], "subscribed", "Bump foo")).toEqual(["t"])
+      expect(mention.actors()).toEqual([])
+
+      const team = setup([TITLE])
+      expect(
+        await team.sight(0, [comment(1, "bob", 0)], "team_mention", "Bump foo"),
+      ).toEqual(["t"])
+      expect(team.actors()).toEqual([])
+      expect(team.state.writes).toEqual([])
+    })
+
+    test("a thread a filter cleared comes back with activity that doesn't match, with everything since the user's clear", async () => {
+      const { sight, actors, inbox, state } = setup([BOTS])
+      expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
+      inbox.act([{ id: "t", updatedAt: at(0) }], "done")
+      await expect.poll(() => state.writes).toEqual(["done t"])
+      expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
+      expect(await sight(10, [comment(3, "carol", 10)])).toEqual(["t"])
+      expect(actors()).toEqual(["user done sent", "filter done sent"])
+      const content = await inbox.thread("t")
+      expect(content!.items.map((e) => [e.key, e.who])).toEqual([
+        ["commented:2", "ci[bot]"],
+        ["commented:3", "carol"],
+      ])
+    })
+
+    test("the earlier rules come first: merged, unsubscribed, own, and then filters", async () => {
+      const own = setup([BOTS, { id: "all", name: "all", repo: "o/r" }], { author: "me" })
+      expect(await own.sight(0, [comment(1, "me", 0)])).toEqual([])
+      expect(own.actors()).toEqual(["own done sent"])
+      expect(own.store.journalFor("t")[0]!.why).toMatchObject({
+        rule: "own",
+        condition: "onlyYou",
+      })
+
+      const unsub = setup([BOTS])
+      expect(await unsub.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
+      unsub.inbox.act([{ id: "t", updatedAt: at(0) }], "unsubscribe")
+      await expect.poll(() => unsub.state.writes).toEqual(["unsubscribe t", "done t"])
+      expect(await unsub.sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
+      expect(unsub.actors()).toEqual([
+        "user unsubscribe sent",
+        "user done sent",
+        "rule done sent",
+      ])
+    })
+
+    test("undoing a filter's done brings the thread back", async () => {
+      const { sight, inbox, store, actors } = setup([BOTS])
+      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([])
+      inbox.undo(store.journalFor("t")[0]!.batch)
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["t"])
+      expect(actors()).toEqual(["filter done sent", "user undo none"])
+    })
+
+    test("a done that newer activity overtakes before it is sent goes stale", async () => {
+      const { list, actors, inbox, state, timeline } = setup([BOTS], { undoMs: 300 })
+      list(0)
+      timeline.push(comment(1, "ci[bot]", 0))
+      await inbox.sync()
+      await inbox.idle()
+      expect(actors()).toEqual(["filter done waiting"])
+      // The sender's sync before sending sees the newer sighting
+      list(5)
+      timeline.push(comment(2, "bob", 5))
+      await expect.poll(() => actors()).toEqual(["filter done stale"])
+      expect(state.writes).toEqual([])
+    })
+
+    test("a sweep runs when filters.json changes, judging stored timelines fresh for the newest sighting", async () => {
+      const log = vi.spyOn(console, "log").mockImplementation(() => {})
+      const { sight, settle, actors, filtersPath, inbox, state } = setup(null)
+      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
+
+      writeRules(filtersPath, "{ not json")
+      expect(await settle()).toEqual(["t"])
+      expect((await inbox.view()).filterError).toMatch(/^filters.json: /)
+      expect(actors()).toEqual([])
+
+      writeRules(filtersPath, [BOTS])
+      expect(await settle()).toEqual([])
+      expect((await inbox.view()).filterError).toBeNull()
+      expect(actors()).toEqual(["filter done sent"])
+      expect(state.writes).toEqual(["done t"])
+      expect(log.mock.calls.filter(([l]) => String(l).startsWith("filters.json"))).toEqual([
+        ["filters.json: marking 1 inbox threads done (rules bots)"],
+      ])
+      log.mockRestore()
+    })
+
+    test("a sweep leaves a thread whose stored timeline is behind its newest sighting", async () => {
+      const { sight, settle, actors, filtersPath, inbox, state } = setup(null)
+      expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
+      inbox.act([{ id: "t", updatedAt: at(0) }], "done")
+      await expect.poll(() => state.writes).toEqual(["done t"])
+      state.timelineError = new Error("GitHub 502")
+      expect(await sight(5, [comment(2, "bob", 5)])).toEqual(["t"])
+      // The title matches, which needs no news, but the sweep judges only
+      // with a fresh timeline
+      writeRules(filtersPath, [{ id: "all", name: "all", title: ["thread"] }])
+      expect(await settle()).toEqual(["t"])
+      expect(actors()).toEqual(["user done sent"])
+    })
+
+    test("a sweep leaves threads in skipped repos, and nothing is sent for them", async () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const first = setup(null, { repo: "o/secret", dbPath })
+      expect(await first.sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
+      await first.inbox.close()
+
+      const second = setup([BOTS], { repo: "o/secret", dbPath, skipRepos: ["o/secret"] })
+      second.timeline.push(comment(1, "ci[bot]", 0))
+      second.list(0)
+      await second.settle()
+      expect(second.actors()).toEqual([])
+      expect(second.state.writes).toEqual([])
+    })
+  })
+
+  test("keeps seen items and timelines across restarts", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
     const dbPath = join(tmp, "sema.db")
-    const filtersPath = join(tmp, "filters.json")
-    writeFileSync(
-      filtersPath,
-      JSON.stringify({
-        rules: [
-          {
-            id: "bots",
-            name: "bots",
-            itemActors: ["ci[bot]"],
-          },
-        ],
-      }),
-    )
 
     const { state, client } = makeFakeGitHub()
     state.inbox = [makeNotification("1", T0), makeNotification("2", T0)]
@@ -822,53 +1015,22 @@ describe("Inbox", () => {
       { event: "commented", id: 10, who: "ci[bot]", at: T0, body: "build ok" },
     ]
 
-    const { inbox: first } = makeInbox(client, { dbPath, filtersPath })
+    const { inbox: first } = makeInbox(client, { dbPath })
     await first.view()
     await first.idle()
 
-    const v1 = await first.view()
-    expect(v1.rows.every((r) => r.filteredBy?.id === "bots")).toBe(true)
-
     const t1 = await first.thread("1")
-    expect(t1?.items[0]?.hiddenBy).toEqual({ id: "bots", name: "bots", scope: "item" })
+    expect(t1?.items.map((e) => [e.key, e.seen])).toEqual([["commented:10", false]])
     expect(first.markSeen("1", ["commented:10"])).toBe(true)
     const fetchesBeforeRestart = state.timelineFetches
     await first.close()
 
     // Reopen on the same DB: seen state and timelines survive without refetching
-    const { inbox: second } = makeInbox(client, { dbPath, filtersPath })
+    const { inbox: second } = makeInbox(client, { dbPath })
     const t2 = await second.thread("1")
     expect(t2?.items[0]?.seen).toBe(true)
     expect(state.timelineFetches).toBe(fetchesBeforeRestart)
     await second.close()
-
-    // A human comment earlier than 25 bot comments is not crowded out by trimming
-    const { state: floodState, client: floodClient } = makeFakeGitHub()
-    floodState.inbox = [makeNotification("flood", T1)]
-    const floodEvents: TimelineEvent[] = [
-      {
-        event: "commented",
-        id: 1,
-        who: "alice",
-        at: "2026-11-20T10:00:00.000Z",
-        body: "Important human comment",
-      },
-    ]
-    for (let i = 0; i < 25; i++) {
-      floodEvents.push({
-        event: "commented",
-        id: 100 + i,
-        who: "ci[bot]",
-        at: new Date(Date.parse("2026-11-20T10:01:00.000Z") + i * 1000).toISOString(),
-        body: `bot #${i}`,
-      })
-    }
-    floodState.timelines["o/r#7"] = floodEvents
-    const { inbox: floodInbox } = makeInbox(floodClient, { filtersPath })
-    await floodInbox.view()
-    await floodInbox.idle()
-    const ft = await floodInbox.thread("flood")
-    expect(ft?.items.some((e) => e.who === "alice")).toBe(true)
   })
 
   test("a bad thread ID or call in the journal fails without reaching GitHub", async () => {

@@ -14,8 +14,11 @@ import {
   Act,
   Actor,
   Call,
+  ClearActor,
   DIRECT_REASONS,
   GithubState,
+  MERGED,
+  OWN,
   Origin,
   SendFailure,
   ThreadComment,
@@ -23,8 +26,14 @@ import {
   ThreadState,
   TimelineEvent,
   UNADDRESSED_REASONS,
+  UNSUBSCRIBED,
+  Why,
   errorMessage,
+  latestCommentOf,
+  whyOf,
   type JournalEntry,
+  type NewsItem,
+  type RuleMatch,
   type ShownThread,
   type ThreadContent,
   type ThreadKind,
@@ -35,7 +44,7 @@ import {
   type UserAct,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 const TABLES = `
   CREATE TABLE threads (
@@ -70,6 +79,7 @@ const TABLES = `
     updated_at TEXT NOT NULL,
     seen_at TEXT NOT NULL,
     reason TEXT NOT NULL,
+    latest_comment_url TEXT,
     -- 1 when everything since the thread's previous notification was only the
     -- user's own activity; 0 when someone else acted; null when not judged
     own INTEGER,
@@ -89,7 +99,9 @@ const TABLES = `
     github TEXT NOT NULL,
     send_at INTEGER,
     sent_at TEXT,
-    error TEXT
+    error TEXT,
+    -- For an automatic rule's done, why it acted (a Why as JSON)
+    why TEXT
   );
   CREATE INDEX journal_thread ON journal (thread_id);
   CREATE INDEX journal_github ON journal (github);
@@ -133,11 +145,13 @@ export interface FetchedSighting {
   body: string | null
   bodyHtml: string | null
   comment: ThreadComment | null
-  /** Whether the news since the previous sighting mentions the user, or null
-   *  when the timeline was unavailable */
-  mentioned: boolean | null
+  /** New items since the previous sighting, or null when the timeline was
+   *  unavailable or behind the notification */
+  news: NewsItem[] | null
   own: boolean | null
   mergedOwn?: boolean
+  /** The first filter rule that matches */
+  filter?: RuleMatch | null
   events?: TimelineEvent[] | null
 }
 
@@ -150,13 +164,24 @@ export interface StoredThread {
   newestUpdatedAt: string
   /** Where the user last cleared the thread */
   clearedSince: string | null
-  clearedActor: Actor | null
+  clearedActor: ClearActor | null
 }
 
-export interface InboxFilterContext {
+/** An inbox thread's newest sighting for a filter sweep */
+export interface FilterTarget {
+  id: string
+  repo: string
+  kind: string
+  number: number | null
+  title: string
+  author: string | null
   body: string
-  clearedSince: string | null
-  clearedActor: Actor | null
+  /** Whether the user has cleared the thread before */
+  cleared: boolean
+  reason: string
+  updatedAt: string
+  latestCommentUrl: string | null
+  /** The stored timeline, when fresh for this sighting */
   events: TimelineEvent[] | null
 }
 
@@ -202,7 +227,16 @@ function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
     labels: json(Labels, r.labels_json),
     size: r.size_json ? json(ThreadSize, r.size_json) : null,
     unsubscribed: r.unsubscribed === 1,
-    filteredBy: null,
+  }
+}
+
+/** A stored why, or null when there is none or it can't be read, since it is
+ *  only for auditing */
+function readWhy(v: Value): Why | null {
+  try {
+    return Why.parse(JSON.parse(text(v)))
+  } catch {
+    return null
   }
 }
 
@@ -233,7 +267,7 @@ function channelOf(e: JournalEntry, byId: Map<number, JournalEntry>): Channel {
 const clears = (actor: Actor): boolean =>
   match(actor)
     .with("user", "own", "merged", () => true)
-    .with("rule", () => false)
+    .with("rule", "filter", () => false)
     .exhaustive()
 
 export class Store {
@@ -310,6 +344,7 @@ export class Store {
         sendAt: r.send_at === null ? null : Number(r.send_at),
         sentAt: str(r.sent_at),
         error: str(r.error),
+        why: readWhy(r.why),
       }))
   }
 
@@ -415,13 +450,13 @@ export class Store {
 
   #append(
     actor: Actor,
-    entries: { threadId: string; what: Act; reverses?: number }[],
+    entries: { threadId: string; what: Act; reverses?: number; why?: Why }[],
     options: SendOptions,
   ): number {
     const batch = this.#nextBatch()
     const put = this.#db.prepare(
-      `INSERT INTO journal (batch, thread_id, at, actor, what, notification_id, reverses, origin, github)
-       VALUES (?, ?, ?, ?, ?, ${NEWEST_NOTE}, ?, ?, 'none')`,
+      `INSERT INTO journal (batch, thread_id, at, actor, what, notification_id, reverses, origin, github, why)
+       VALUES (?, ?, ?, ?, ?, ${NEWEST_NOTE}, ?, ?, 'none', ?)`,
     )
     for (const e of entries) {
       const { lastInsertRowid } = put.run(
@@ -433,6 +468,7 @@ export class Store {
         e.threadId,
         e.reverses ?? null,
         options.origin,
+        e.why ? JSON.stringify(e.why) : null,
       )
       this.#refresh(e.threadId, { id: Number(lastInsertRowid), ...options })
     }
@@ -523,14 +559,15 @@ export class Store {
 
       const { changes } = this.#db
         .prepare(
-          `INSERT INTO notifications (thread_id, updated_at, seen_at, reason, own)
-           VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+          `INSERT INTO notifications (thread_id, updated_at, seen_at, reason, latest_comment_url, own)
+           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
         )
         .run(
           n.id,
           updatedAt,
           now,
           n.reason,
+          latestCommentOf(n),
           fetched.own === null ? null : Number(fetched.own),
         )
 
@@ -538,19 +575,26 @@ export class Store {
       // Rules judge only a new sighting that is the thread's newest, so the
       // done they append (bound to the newest sighting) covers what they judged.
       if (!changes || unresolved.at(-1) !== updatedAt) return
-      // The unsubscribed and own rules clear a sighting only when it is the
-      // thread's sole unresolved one, so they never clear an earlier sighting.
+      // The unsubscribed, own, and filter rules clear a sighting only when it
+      // is the thread's sole unresolved one, so they never clear an earlier
+      // sighting.
       const sole = unresolved.length === 1
-      const quiet = UNADDRESSED_REASONS.has(n.reason) && fetched.mentioned === false
-      const actor: Actor | null =
+      const { news, filter } = fetched
+      const quiet =
+        UNADDRESSED_REASONS.has(n.reason) && !!news && news.every((e) => !e.mentionsYou)
+      const [actor, ruleMatch]: [Actor, RuleMatch] | [null, null] =
         fetched.mergedOwn && !this.#hasMergedDone(n.id)
-          ? "merged"
+          ? ["merged", MERGED]
           : sole && unsubscribed && quiet
-            ? "rule"
+            ? ["rule", UNSUBSCRIBED]
             : sole && fetched.own && !addressed
-              ? "own"
-              : null
-      if (actor) this.#append(actor, [{ threadId: n.id, what: "done" }], options)
+              ? ["own", OWN]
+              : sole && filter
+                ? ["filter", filter]
+                : [null, null]
+      if (!actor) return
+      const why = whyOf(ruleMatch, { reason: n.reason, title: fetched.title }, news)
+      this.#append(actor, [{ threadId: n.id, what: "done", why }], options)
     })
   }
 
@@ -589,28 +633,31 @@ export class Store {
       }))
   }
 
-  /** Mark merged inbox PRs done as one batch by the merged rule, each only
-   *  while `updatedAt` is still its newest sighting; returns count */
-  markMerged(threads: { id: string; updatedAt: string }[], options: SendOptions): number {
+  /** Mark inbox threads done as one batch for a rule's sweep, each only while
+   *  `updatedAt` is still its newest sighting and unresolved: for the merged
+   *  rule, unless that rule marked the thread done before, and for a filter,
+   *  only while that sighting is the thread's sole unresolved one. Returns the
+   *  count. */
+  markDone(
+    actor: "merged" | "filter",
+    threads: { id: string; updatedAt: string; why: Why }[],
+    options: SendOptions,
+  ): number {
     return this.#tx(() => {
-      const check = this.#db.prepare(
-        `SELECT t.inbox,
-           t.newest_at
-         FROM threads t
-         WHERE t.id = ?
-           AND NOT EXISTS (
-             SELECT 1 FROM journal j
-             WHERE j.thread_id = t.id AND j.actor = 'merged' AND j.what = 'done'
-           )`,
-      )
       const todo = threads.filter((t) => {
-        const row = check.get(t.id)
-        return row?.inbox === 1 && row.newest_at === t.updatedAt
+        const { unresolved } = this.#refresh(t.id)
+        return (
+          unresolved.at(-1) === t.updatedAt &&
+          match(actor)
+            .with("merged", () => !this.#hasMergedDone(t.id))
+            .with("filter", () => unresolved.length === 1)
+            .exhaustive()
+        )
       })
       if (todo.length) {
         this.#append(
-          "merged",
-          todo.map((t) => ({ threadId: t.id, what: "done" as const })),
+          actor,
+          todo.map((t) => ({ threadId: t.id, what: "done" as const, why: t.why })),
           options,
         )
       }
@@ -659,7 +706,7 @@ export class Store {
       },
       newestUpdatedAt: text(r.newest_at),
       clearedSince: str(r.cleared_through),
-      clearedActor: Actor.nullable().parse(r.cleared_by),
+      clearedActor: ClearActor.nullable().parse(r.cleared_by),
     }
   }
 
@@ -714,28 +761,34 @@ export class Store {
       }))
   }
 
-  /** Opening body, clear state, and fresh timeline for every inbox thread */
-  inboxFilterData(): Map<string, InboxFilterContext> {
-    const threads = this.#db
+  /** Each inbox thread's newest sighting, with what the filter rules look at
+   *  and the thread's stored timeline when it is fresh for that sighting */
+  filterTargets(): FilterTarget[] {
+    return this.#db
       .prepare(
-        `SELECT t.id, coalesce(t.body, '') AS body, t.cleared_through, t.cleared_by,
-           t.newest_at
+        `SELECT t.id, t.repo, t.kind, t.number, t.title, t.author, t.body,
+           t.cleared_through, n.reason, n.updated_at, n.latest_comment_url, tl.events_json
          FROM threads t
-         WHERE t.inbox = 1`,
+           JOIN notifications n ON n.thread_id = t.id AND n.updated_at = t.newest_at
+           LEFT JOIN timelines tl ON tl.thread_id = t.id AND tl.updated_at >= t.newest_at
+         WHERE t.inbox = 1
+         ORDER BY t.updated_at DESC, t.id`,
       )
       .all()
-
-    const out = new Map<string, InboxFilterContext>()
-    for (const r of threads) {
-      const id = text(r.id)
-      out.set(id, {
-        body: text(r.body),
-        clearedSince: str(r.cleared_through),
-        clearedActor: Actor.nullable().parse(r.cleared_by),
-        events: this.timeline(id, text(r.newest_at)),
-      })
-    }
-    return out
+      .map((r) => ({
+        id: text(r.id),
+        repo: text(r.repo),
+        kind: text(r.kind),
+        number: r.number === null ? null : Number(r.number),
+        title: text(r.title),
+        author: str(r.author),
+        body: str(r.body) ?? "",
+        cleared: r.cleared_through !== null,
+        reason: text(r.reason),
+        updatedAt: text(r.updated_at),
+        latestCommentUrl: str(r.latest_comment_url),
+        events: r.events_json === null ? null : json(Events, r.events_json),
+      }))
   }
 
   /** Record a user action (`done` or `unsubscribe`, which also marks `done`)

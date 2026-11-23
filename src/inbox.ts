@@ -1,8 +1,10 @@
-// Inbox coordinator: syncs GitHub notifications into Store, applies automatic
-// rules (own-activity-only, user-merged PR, unsubscribed non-addressed),
-// evaluates read-time filters, assembles thread content, and drains the delayed
+// Inbox coordinator: syncs GitHub notifications into Store and judges them
+// for the automatic rules (user-merged PR, unsubscribed non-addressed,
+// own-activity-only, and filters.json), sweeps the inbox with the filter
+// rules when they change, assembles thread content, and drains the delayed
 // send queue according to the configured write mode.
 
+import { stat } from "node:fs/promises"
 import { match } from "ts-pattern"
 import { evaluateFilters, readFiltersFile, type LoadedFilters } from "./filters.ts"
 import { RequestError, type GitHubClient, type Subject } from "./github.ts"
@@ -14,12 +16,15 @@ import {
   type TimelineTarget,
 } from "./store.ts"
 import {
+  MERGED,
   errorMessage,
   itemKey,
+  latestCommentOf,
   newsOf,
   threadViewItems,
   toThreadItem,
-  type Actor,
+  whyOf,
+  type ClearActor,
   type InboxView,
   type JournalEntry,
   type NewsItem,
@@ -32,6 +37,7 @@ import {
   type ThreadState,
   type TimelineEvent,
   type UserAct,
+  type Why,
   type WriteMode,
 } from "./types.ts"
 
@@ -42,17 +48,12 @@ const RATE_LIMIT_MS = 60_000
 const OPEN_MS = 90_000
 const WAIT_MS = 25_000
 const SIMULATED_MS = 50
-const NO_FILTERS: LoadedFilters = { rules: [], error: null }
 
 const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
   t.number !== null && (t.kind === "Issue" || t.kind === "PullRequest")
 
 const subjectLogin = (s: Subject | null): string | null =>
   s?.user?.login ?? s?.author?.login ?? null
-
-/** The notification's latest comment URL, or null when it only points to the subject */
-const latestCommentOf = (n: ThreadNotification): string | null =>
-  n.subject.latestCommentUrl !== n.subject.url ? n.subject.latestCommentUrl : null
 
 async function pool<T>(
   items: T[],
@@ -139,12 +140,12 @@ function newItems(
   events: TimelineEvent[],
   t: { kind: string; author: string | null },
   clearedSince: string | null,
-  clearedActor: Actor | null,
+  clearedActor: ClearActor | null,
   me: Me,
 ): { cleared: boolean; items: NewsItem[] } {
   const since = match(clearedActor)
     .with("merged", () => mergedByUserAt(events, t, me.login) ?? clearedSince)
-    .with("user", "own", "rule", null, () => clearedSince)
+    .with("user", "own", null, () => clearedSince)
     .exhaustive()
   const items = newsOf(events, since, me.login).filter((e) =>
     e.event === "committed" ? t.author !== me.login : e.who !== me.login,
@@ -169,7 +170,7 @@ export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
   stored: ThreadDetail | null = null,
-): Promise<Omit<FetchedSighting, "mentioned" | "own" | "mergedOwn" | "events">> {
+): Promise<Omit<FetchedSighting, "news" | "own" | "mergedOwn" | "filter" | "events">> {
   const { subject, repo } = n
   const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
   const s = subject.url ? await github.getSubject(subject.url) : null
@@ -241,6 +242,11 @@ export class Inbox {
   #github: GitHubClient
   #skipRepos: Set<string>
   #filtersPath: string | null
+  #filters: LoadedFilters = { rules: [], error: null }
+  /** filters.json's modification time when it was loaded, null when it was
+   *  absent, and undefined before the first load */
+  #filtersMtime: number | null | undefined
+  #sweepDue = false
   #undoMs: number
   #simulatedMs: number
   #waitMs: number
@@ -291,9 +297,18 @@ export class Inbox {
     return { delayMs: this.#undoMs, origin: this.mode }
   }
 
-  #loadFilters(): Promise<LoadedFilters> {
-    if (!this.#filtersPath) return Promise.resolve(NO_FILTERS)
-    return readFiltersFile(this.#filtersPath)
+  /** Load filters.json when it is new or its modification time changed, and
+   *  then sweep the inbox with it once the sync has recorded the listing */
+  async #loadFilters() {
+    if (!this.#filtersPath) return
+    const mtime = await stat(this.#filtersPath).then(
+      (s) => s.mtimeMs,
+      () => null,
+    )
+    if (this.#filtersMtime !== undefined && mtime === this.#filtersMtime) return
+    this.#filtersMtime = mtime
+    this.#filters = await readFiltersFile(this.#filtersPath)
+    this.#sweepDue = true
   }
 
   /** Return the current inbox view. When `since` matches the current version,
@@ -315,46 +330,7 @@ export class Inbox {
     }
     this.#lastAsked = Date.now()
 
-    const loaded = await this.#loadFilters()
-    const me = loaded.rules.length ? await this.#who().catch(() => NOBODY) : NOBODY
-    // Nothing below awaits, so the rows, contexts, and version are of one state
     const rows = this.#store.inboxRows()
-
-    if (loaded.rules.length) {
-      const contexts = this.#store.inboxFilterData()
-      for (const r of rows) {
-        const ctx = contexts.get(r.id)
-        if (ctx?.events) {
-          const { cleared, items } = newItems(
-            ctx.events,
-            r,
-            ctx.clearedSince,
-            ctx.clearedActor,
-            me,
-          )
-          r.filteredBy = evaluateFilters(loaded.rules, {
-            repo: r.repo,
-            reason: r.reason,
-            title: r.title,
-            author: r.author,
-            body: ctx.body,
-            cleared,
-            items,
-          }).filteredBy
-        } else {
-          r.filteredBy = evaluateFilters(loaded.rules, {
-            repo: r.repo,
-            reason: r.reason,
-            title: r.title,
-            author: r.author,
-            body: ctx?.body ?? "",
-            cleared: ctx?.clearedSince !== null && ctx?.clearedSince !== undefined,
-            items: null,
-          }).filteredBy
-        }
-      }
-    }
-
     if (!this.#syncing) this.#backfillTimelines()
 
     return {
@@ -365,7 +341,7 @@ export class Inbox {
       syncing: this.#syncing !== null,
       syncedAt: this.#store.meta("synced_at"),
       error: this.#error,
-      filterError: loaded.error,
+      filterError: this.#filters.error,
       failures: this.#store.failures(),
     }
   }
@@ -379,11 +355,8 @@ export class Inbox {
     if (!t) return null
     const d = t.detail
 
-    const loaded = await this.#loadFilters()
     let cleared = t.clearedSince !== null
     let items: ThreadItem[] = []
-    let filteredBy = null
-
     if (isIssueOrPr(d)) {
       const [me, events] = await Promise.all(
         storedOnly
@@ -394,38 +367,16 @@ export class Inbox {
             ],
       )
       if (!me || !events) return null
-      const computed = newItems(events, d, t.clearedSince, t.clearedActor, me)
-      cleared = computed.cleared
-      const evalResult = loaded.rules.length
-        ? evaluateFilters(loaded.rules, {
-            repo: d.repo,
-            reason: d.reason,
-            title: d.title,
-            author: d.author,
-            body: d.body ?? "",
-            cleared,
-            items: computed.items,
-          })
-        : { filteredBy: null, hiddenBy: computed.items.map(() => null) }
-      filteredBy = evalResult.filteredBy
+      const news = newItems(events, d, t.clearedSince, t.clearedActor, me)
+      cleared = news.cleared
       const seen = this.#store.seenKeys(id)
-      const allItems = computed.items.map((e, i) =>
-        toThreadItem(e, seen.has(itemKey(e)), evalResult.hiddenBy[i] ?? null),
-      )
-      items = threadViewItems(allItems, cleared, newsOf(events, null, me.login))
-    } else if (loaded.rules.length) {
-      filteredBy = evaluateFilters(loaded.rules, {
-        repo: d.repo,
-        reason: d.reason,
-        title: d.title,
-        author: d.author,
-        body: d.body ?? "",
+      items = threadViewItems(
+        news.items.map((e) => toThreadItem(e, seen.has(itemKey(e)))),
         cleared,
-        items: null,
-      }).filteredBy
+        newsOf(events, null, me.login),
+      )
     }
-
-    return { ...d, filteredBy, cleared, items }
+    return { ...d, cleared, items }
   }
 
   /** Trigger a GitHub inbox sync if none is running. `force` bypasses
@@ -473,6 +424,7 @@ export class Inbox {
 
   async #sync(force: boolean): Promise<boolean> {
     const db = this.#store
+    await this.#loadFilters()
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: string[] = []
     const fetchedIds = new Set<string>()
@@ -492,11 +444,8 @@ export class Inbox {
       await pool(changed, 8, async (n) => {
         fetchedIds.add(n.id)
         try {
-          const subject = await fetchThreadSubject(
-            this.#github,
-            n,
-            db.threadData(n.id)?.detail,
-          )
+          const stored = db.threadData(n.id)
+          const subject = await fetchThreadSubject(this.#github, n, stored?.detail)
           const judged = await this.#judge({
             id: n.id,
             repo: subject.repo,
@@ -506,8 +455,15 @@ export class Inbox {
             updatedAt: n.updatedAt,
             latestCommentUrl: latestCommentOf(n),
           })
+          const filter = evaluateFilters(this.#filters.rules, {
+            ...subject,
+            reason: n.reason,
+            body: subject.body ?? "",
+            cleared: !!stored?.clearedSince,
+            items: judged.news,
+          })
           if (!this.#closed) {
-            db.record(n, { ...subject, ...judged }, this.#sendOptions())
+            db.record(n, { ...subject, ...judged, filter }, this.#sendOptions())
           }
         } catch (e) {
           failed.push(errorMessage(e))
@@ -531,17 +487,22 @@ export class Inbox {
         )
       const me = candidates.length ? await this.#who().catch(() => null) : null
       if (me && !this.#closed) {
-        const done: TimelineTarget[] = []
+        const done: { id: string; updatedAt: string; why: Why }[] = []
         await pool(candidates, 4, async (c) => {
-          const latest = latestCommentOf(listed.get(c.id)!)
-          const events = await this.#fetchEvents(c, latest).catch(() => null)
+          const n = listed.get(c.id)!
+          const events = await this.#fetchEvents(c, latestCommentOf(n)).catch(() => null)
           if (!events) return
           this.#checkedMerged.add(`${c.id}@${c.updatedAt}`)
-          if (mergedByOwn(events, c, me)) done.push(c)
+          if (!mergedByOwn(events, c, me)) return
+          const news = newsOf(events, db.previousSeen(c.id, c.updatedAt), me.login)
+          const why = whyOf(MERGED, { reason: n.reason, title: n.subject.title }, news)
+          done.push({ ...c, why })
         })
-        if (!this.#closed && done.length) db.markMerged(done, this.#sendOptions())
+        if (!this.#closed && done.length) db.markDone("merged", done, this.#sendOptions())
       }
     }
+
+    if (this.#sweepDue && !this.#closed) await this.#sweepFilters()
 
     if (this.#closed) return false
     db.setMeta("synced_at", new Date().toISOString())
@@ -551,6 +512,33 @@ export class Inbox {
     this.#scheduleSends()
     this.#backfillTimelines()
     return !failed.length
+  }
+
+  /** Judge each inbox thread's newest sighting against the filter rules, as on
+   *  arrival, and mark the matches done as one batch. The items an issue or
+   *  pull request is judged on come from a timeline stored fresh for that
+   *  sighting, with its latest comment; a thread without one is left as it is. */
+  async #sweepFilters() {
+    const me = await this.#who().catch(() => null)
+    if (!me || this.#closed) return
+    this.#sweepDue = false
+    const { rules } = this.#filters
+    if (!rules.length) return
+    const done = this.#store.filterTargets().flatMap((t) => {
+      if (this.#skipRepos.has(t.repo.toLowerCase())) return []
+      const complete =
+        !!t.events &&
+        (!t.latestCommentUrl || hasLatestComment(t.events, t.latestCommentUrl))
+      if (isIssueOrPr(t) && !complete) return []
+      const previous = this.#store.previousSeen(t.id, t.updatedAt)
+      const news = t.events ? newsOf(t.events, previous, me.login) : []
+      const match = evaluateFilters(rules, { ...t, items: news })
+      return match ? [{ id: t.id, updatedAt: t.updatedAt, why: whyOf(match, t, news) }] : []
+    })
+    if (!done.length) return
+    const ids = [...new Set(done.map((d) => d.why.rule))].join(", ")
+    console.log(`filters.json: marking ${done.length} inbox threads done (rules ${ids})`)
+    this.#store.markDone("filter", done, this.#sendOptions())
   }
 
   #who() {
@@ -626,7 +614,7 @@ export class Inbox {
 
   /** Judge a new sighting for the automatic rules from a freshly fetched
    *  timeline. When the timeline can't be fetched or is behind the
-   *  notification, `mentioned` and `own` are null and `mergedOwn` is false. */
+   *  notification, `news` and `own` are null and `mergedOwn` is false. */
   async #judge(t: {
     id: string
     repo: string
@@ -636,12 +624,12 @@ export class Inbox {
     updatedAt: string
     latestCommentUrl: string | null
   }): Promise<{
-    mentioned: boolean | null
+    news: NewsItem[] | null
     own: boolean | null
     mergedOwn: boolean
     events?: TimelineEvent[] | null
   }> {
-    if (!isIssueOrPr(t)) return { mentioned: false, own: null, mergedOwn: false }
+    if (!isIssueOrPr(t)) return { news: [], own: null, mergedOwn: false }
     const previous = this.#store.previousSeen(t.id, t.updatedAt)
     try {
       const [me, events] = await Promise.all([
@@ -651,13 +639,13 @@ export class Inbox {
       // The merged-PR sweep retries only a sighting that couldn't be judged here.
       this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
       return {
-        mentioned: newsOf(events, previous, me.login).some((e) => e.mentionsYou),
+        news: newsOf(events, previous, me.login),
         own: onlyOwn(events, t, previous, me),
         mergedOwn: mergedByOwn(events, t, me),
         events,
       }
     } catch {
-      return { mentioned: null, own: null, mergedOwn: false }
+      return { news: null, own: null, mergedOwn: false }
     }
   }
 

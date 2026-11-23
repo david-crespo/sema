@@ -10,7 +10,7 @@ npm run build
 npm start
 ```
 
-`npm run build` bundles the page from `web/` into `dist/`, which the server serves. The script and stylesheet go in `dist/assets/` with content hashes in their names, so the server lets browsers cache them for a year without checking back. The page is at `/` for the inbox, `/filtered` for the Filtered list, and `/thread/<id>` for a thread. It is never cached, since the server puts the current inbox in it, and on a thread's page the thread's content when it is already stored. Rebuild after changing anything under `web/`.
+`npm run build` bundles the page from `web/` into `dist/`, which the server serves. The script and stylesheet go in `dist/assets/` with content hashes in their names, so the server lets browsers cache them for a year without checking back. The page is at `/` for the inbox and `/thread/<id>` for a thread. It is never cached, since the server puts the current inbox in it, and on a thread's page the thread's content when it is already stored. Rebuild after changing anything under `web/`.
 
 By default, `sema` binds to `127.0.0.1:7440`, stores state in `~/.local/state/sema/`, and runs in `simulate` mode (reads from GitHub, never sends writes).
 
@@ -41,10 +41,19 @@ Scheduled syncs are never closer together than GitHub's `X-Poll-Interval`, even 
 When a new notification arrives, `sema` may mark it done by itself, judging from the thread's timeline fetched fresh from GitHub. When the timeline can't be fetched, or doesn't have the comment the notification points to yet, no rule acts.
 
 - merged: you merged the pull request and nobody acted after the merge.
-- own: everything since the previous notification is your own activity.
 - unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed`, `state_change`, or `ci_activity`, and nothing new mentions you.
+- own: everything since the previous notification is your own activity.
+- filter: a rule in `filtersPath` matches (see below).
 
-The own and unsubscribed rules act only when the notification is the thread's only one you haven't dealt with. A new mention, team mention, review request, or assignment is never cleared by the own rule, and mentions of a team are recognized by the notification's reason, not by the text. Each rule's done is undoable and is sent in `live` mode like your own.
+When more than one applies, the first in this list marks the notification done. The unsubscribed, own, and filter rules act only when the notification is the thread's only one you haven't dealt with. A new mention, team mention, review request, or assignment is never cleared by the own rule or by a filter rule with `skipIfAddressed`. Team mentions are recognized by the notification's reason. Each rule's done is undoable and is sent in `live` mode like your own. A thread a rule marked done comes back with the next notification the rules don't clear, showing everything since you last cleared it yourself.
+
+`filters.json` has a list of rules, and the first that matches marks the notification done. A rule that looks at new items (`itemActors`, `body`, `excludeBody`, or `skipIfAddressed`) needs the timeline. One that looks only at the repo, title, author, or reason can match without it. `sema` loads the file at startup and again when its modification time changes, checked at each sync. Each load also checks every thread in the inbox against the new rules, using the timeline stored for its newest notification and leaving any thread that has none, and logs how many threads it marked done. While the file can't be read or parsed, no filter rule acts and the inbox shows the error.
+
+Each automatic done records why in the journal: the rule, the condition and term that matched, and what it looked at. To see what the filters marked done:
+
+```sql
+SELECT j.at, j.why, t.repo, t.number, t.title, j.github FROM journal j JOIN threads t ON t.id = j.thread_id WHERE j.actor = 'filter' AND j.what = 'done' ORDER BY j.at DESC LIMIT 50;
+```
 
 ### Write modes
 
@@ -75,7 +84,7 @@ Tokens are never logged. The startup log shows which setup is in use and the own
 - `src/config.ts` — JSON config and environment loader
 - `src/github.ts` — GitHub REST API client and token resolution
 - `src/store.ts` — SQLite store (`node:sqlite`), append-only journal, timelines, seen items
-- `src/filters.ts` — `filters.json` parser, compiler, and read-time evaluator
+- `src/filters.ts` — `filters.json` parser, compiler, and evaluator
 - `src/inbox.ts` — sync engine, automatic rules, delayed send queue, and thread content assembly
 - `src/server.ts` — Hono app: security checks, validated `/api/*` JSON routes, the page at each of its paths with the inbox view and a thread's content in it, static files, and compression
 - `src/main.ts` — process entry point

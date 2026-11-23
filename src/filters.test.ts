@@ -45,28 +45,27 @@ describe("compileTerm", () => {
 })
 
 describe("evaluateFilters", () => {
-  test("title rule with addressed exception filters subscribed threads and keeps addressed ones", () => {
-    const rules = compileRules([
-      {
-        id: "internals",
-        name: "core: internals",
-        repo: "acme/core",
-        skipIfAddressed: true,
-        title: ["planner", "spool"],
-      },
-    ])
+  const internals = compileRules([
+    {
+      id: "internals",
+      name: "core: internals",
+      repo: "acme/core",
+      skipIfAddressed: true,
+      title: ["planner", "spool"],
+    },
+  ])
+  const byInternals = { rule: "internals", name: "core: internals", condition: "title" }
 
+  test("a title rule that skips addressed threads matches only unaddressed ones", () => {
     expect(
-      evaluateFilters(rules, baseInput({ title: "Refactor planner loop" })).filteredBy,
-    ).toEqual({ id: "internals", name: "core: internals", scope: "thread" })
-
+      evaluateFilters(internals, baseInput({ title: "Refactor planner loop" })),
+    ).toEqual({ ...byInternals, term: "planner" })
     expect(
       evaluateFilters(
-        rules,
+        internals,
         baseInput({ repo: "acme/other", title: "Refactor planner loop" }),
-      ).filteredBy,
+      ),
     ).toBeNull()
-
     for (const reason of [
       "author",
       "comment",
@@ -75,66 +74,57 @@ describe("evaluateFilters", () => {
       "assign",
       "team_mention",
     ]) {
+      const items = [{ event: "commented", who: "bob", body: "looks good" }]
       expect(
-        evaluateFilters(
-          rules,
-          baseInput({
-            reason,
-            title: "Refactor planner loop",
-            items: [{ event: "commented", who: "bob", body: "looks good" }],
-          }),
-        ).filteredBy,
+        evaluateFilters(internals, baseInput({ reason, title: "Refactor planner", items })),
+        reason,
       ).toBeNull()
     }
+  })
 
+  test("a new item that mentions the user is an address", () => {
+    const items = [{ event: "commented", who: "bob", body: "@me look", mentionsYou: true }]
     expect(
-      evaluateFilters(
-        rules,
-        baseInput({ reason: "mention", title: "Refactor planner loop", items: null }),
-      ).filteredBy,
+      evaluateFilters(internals, baseInput({ title: "Fix planner", items })),
     ).toBeNull()
   })
 
-  test("push-only new items on an addressed thread still match skipIfAddressed rules", () => {
-    const rules = compileRules([
-      {
-        id: "internals",
-        name: "core: internals",
-        repo: "acme/core",
-        skipIfAddressed: true,
-        title: ["planner"],
-      },
-    ])
+  test("pushes alone match a repeated author or comment reason, but never a direct address", () => {
+    const pushes = [
+      { event: "committed", who: "bob", body: "wip" },
+      { event: "head_ref_force_pushed", who: "bob" },
+    ]
+    const input = (reason: string, items = pushes) =>
+      baseInput({ reason, title: "Refactor planner loop", cleared: true, items })
+    expect(evaluateFilters(internals, input("comment"))).toEqual({
+      ...byInternals,
+      term: "planner",
+    })
+    expect(evaluateFilters(internals, input("author"))).not.toBeNull()
+    for (const reason of ["mention", "team_mention", "review_requested", "assign"]) {
+      expect(evaluateFilters(internals, input(reason)), reason).toBeNull()
+    }
+    const reply = { event: "commented", who: "bob", body: "ready for another look" }
+    expect(evaluateFilters(internals, input("comment", [pushes[0]!, reply]))).toBeNull()
+  })
 
-    expect(
-      evaluateFilters(
-        rules,
-        baseInput({
-          reason: "comment",
-          title: "Refactor planner loop",
-          cleared: true,
-          items: [
-            { event: "committed", who: "bob", body: "wip" },
-            { event: "head_ref_force_pushed", who: "bob" },
-          ],
-        }),
-      ).filteredBy,
-    ).toEqual({ id: "internals", name: "core: internals", scope: "thread" })
-
-    expect(
-      evaluateFilters(
-        rules,
-        baseInput({
-          reason: "comment",
-          title: "Refactor planner loop",
-          cleared: true,
-          items: [
-            { event: "committed", who: "bob", body: "wip" },
-            { event: "commented", who: "bob", body: "ready for another look" },
-          ],
-        }),
-      ).filteredBy,
-    ).toBeNull()
+  test("a rule that looks at new items doesn't match without them, and one that doesn't can", () => {
+    const title = compileRules([{ id: "t", name: "T", title: ["bump"] }])
+    expect(evaluateFilters(title, baseInput({ title: "Bump foo", items: null }))).toEqual({
+      rule: "t",
+      name: "T",
+      condition: "title",
+      term: "bump",
+    })
+    for (const rule of [
+      { id: "s", name: "S", title: ["bump"], skipIfAddressed: true },
+      { id: "b", name: "B", body: ["bump"] },
+      { id: "x", name: "X", title: ["bump"], excludeBody: ["security"] },
+      { id: "a", name: "A", itemActors: ["bot"] },
+    ]) {
+      const input = baseInput({ title: "Bump foo", items: null })
+      expect(evaluateFilters(compileRules([rule]), input), rule.id).toBeNull()
+    }
   })
 
   test("excludeBody checks review comment file paths and opening body only when never cleared", () => {
@@ -148,51 +138,29 @@ describe("evaluateFilters", () => {
         excludeBody: ["openapi/spec", "public API"],
       },
     ])
-
+    const path = "openapi/spec/v1.json"
+    const review = [{ event: "review_comment", who: "bob", body: "nit", path }]
     expect(
       evaluateFilters(
         rules,
-        baseInput({
-          title: "Update planner",
-          cleared: true,
-          items: [
-            {
-              event: "review_comment",
-              who: "bob",
-              body: "nit: rename field",
-              path: "openapi/spec/v1.json",
-            },
-          ],
-        }),
-      ).filteredBy,
+        baseInput({ title: "Update planner", cleared: true, items: review }),
+      ),
     ).toBeNull()
-
-    expect(
-      evaluateFilters(
-        rules,
-        baseInput({
-          title: "Update planner",
-          body: "Touches the public API surface.",
-          cleared: false,
-          items: [{ event: "commented", who: "bob", body: "lgtm" }],
-        }),
-      ).filteredBy,
-    ).toBeNull()
-
-    expect(
-      evaluateFilters(
-        rules,
-        baseInput({
-          title: "Update planner",
-          body: "Touches the public API surface.",
-          cleared: true,
-          items: [{ event: "commented", who: "bob", body: "rebased" }],
-        }),
-      ).filteredBy,
-    ).toEqual({ id: "internals", name: "core: internals", scope: "thread" })
+    const opening = (cleared: boolean) =>
+      baseInput({
+        title: "Update planner",
+        body: "Touches the public API surface.",
+        cleared,
+        items: [{ event: "commented", who: "bob", body: "lgtm" }],
+      })
+    expect(evaluateFilters(rules, opening(false))).toBeNull()
+    expect(evaluateFilters(rules, opening(true))).toEqual({
+      ...byInternals,
+      term: "planner",
+    })
   })
 
-  test("body matcher checks opening body when never cleared and new items", () => {
+  test("a body rule checks the opening body when never cleared and the new items", () => {
     const rules = compileRules([
       {
         id: "series",
@@ -203,19 +171,13 @@ describe("evaluateFilters", () => {
         body: ["quorum_state", "quorum state"],
       },
     ])
-
+    const bySeries = { rule: "series", name: "core: series", condition: "body" }
     expect(
       evaluateFilters(
         rules,
-        baseInput({
-          title: "[2/n] Add helper",
-          body: "Part of quorum_state refactor",
-          cleared: false,
-          items: [],
-        }),
-      ).filteredBy,
-    ).toEqual({ id: "series", name: "core: series", scope: "thread" })
-
+        baseInput({ title: "[2/n] Add helper", body: "Part of quorum state refactor" }),
+      ),
+    ).toEqual({ ...bySeries, term: "quorum state" })
     expect(
       evaluateFilters(
         rules,
@@ -228,57 +190,35 @@ describe("evaluateFilters", () => {
               event: "review_comment",
               who: "bob",
               body: "nit",
-              path: "src/quorum_state/mod.rs",
+              path: "src/quorum_state/a.rs",
             },
           ],
         }),
-      ).filteredBy,
-    ).toEqual({ id: "series", name: "core: series", scope: "thread" })
+      ),
+    ).toEqual({ ...bySeries, term: "quorum_state" })
   })
 
-  test("per-item bots rule filters bot-only threads and hides bot items alongside human items", () => {
+  test("an itemActors rule matches when every new item is by one of its actors", () => {
     const rules = compileRules([
-      {
-        id: "bots",
-        name: "bots",
-        itemActors: ["preview[bot]", "ci[bot]"],
-      },
+      { id: "bots", name: "bots", itemActors: ["preview[bot]", "ci[bot]"] },
     ])
-
-    const botOnly = evaluateFilters(
-      rules,
-      baseInput({
-        reason: "author",
-        items: [
-          { event: "commented", who: "preview[bot]", body: "deployed" },
-          { event: "commented", who: "ci[bot]", body: "passed" },
-        ],
-      }),
-    )
-    expect(botOnly.filteredBy).toEqual({ id: "bots", name: "bots", scope: "all_items" })
-    expect(botOnly.hiddenBy).toEqual([
-      { id: "bots", name: "bots", scope: "item" },
-      { id: "bots", name: "bots", scope: "item" },
-    ])
-
-    const mixed = evaluateFilters(
-      rules,
-      baseInput({
-        reason: "author",
-        items: [
-          { event: "commented", who: "preview[bot]", body: "deployed" },
-          { event: "commented", who: "bob", body: "nice work" },
-        ],
-      }),
-    )
-    expect(mixed.filteredBy).toBeNull()
-    expect(mixed.hiddenBy).toEqual([{ id: "bots", name: "bots", scope: "item" }, null])
-
-    expect(evaluateFilters(rules, baseInput({ items: [] })).filteredBy).toBeNull()
-    expect(evaluateFilters(rules, baseInput({ items: null })).filteredBy).toBeNull()
+    const comment = (who: string) => ({ event: "commented", who, body: "text" })
+    expect(
+      evaluateFilters(
+        rules,
+        baseInput({
+          reason: "author",
+          items: [comment("preview[bot]"), comment("CI[bot]")],
+        }),
+      ),
+    ).toEqual({ rule: "bots", name: "bots", condition: "itemActors", items: 2 })
+    const mixed = [comment("preview[bot]"), comment("bob")]
+    expect(evaluateFilters(rules, baseInput({ items: mixed }))).toBeNull()
+    expect(evaluateFilters(rules, baseInput({ items: [] }))).toBeNull()
+    expect(evaluateFilters(rules, baseInput({ items: null }))).toBeNull()
   })
 
-  test("thread-author rule respects addressed exception and title exclusion", () => {
+  test("an authors rule respects the addressed exception and title exclusion", () => {
     const rules = compileRules([
       {
         id: "bot-prs",
@@ -288,52 +228,51 @@ describe("evaluateFilters", () => {
         excludeTitle: ["SECURITY"],
       },
     ])
-
+    const byBotPrs = {
+      rule: "bot-prs",
+      name: "bot PRs",
+      condition: "authors",
+      term: "dep-bot[bot]",
+    }
+    const input = (overrides: Partial<FilterInput>) =>
+      baseInput({ repo: "acme/any-repo", author: "dep-bot[bot]", ...overrides })
+    expect(evaluateFilters(rules, input({ title: "Bump foo from 1.0 to 1.1" }))).toEqual(
+      byBotPrs,
+    )
+    expect(evaluateFilters(rules, input({ title: "Bump foo [SECURITY]" }))).toBeNull()
     expect(
       evaluateFilters(
         rules,
-        baseInput({
-          repo: "acme/any-repo",
-          author: "dep-bot[bot]",
-          title: "Bump foo from 1.0 to 1.1",
-        }),
-      ).filteredBy,
-    ).toEqual({ id: "bot-prs", name: "bot PRs", scope: "thread" })
-
-    expect(
-      evaluateFilters(
-        rules,
-        baseInput({
-          author: "dep-bot[bot]",
-          title: "Bump foo [SECURITY]",
-        }),
-      ).filteredBy,
-    ).toBeNull()
-
-    expect(
-      evaluateFilters(
-        rules,
-        baseInput({
+        input({
           reason: "mention",
-          author: "dep-bot[bot]",
-          title: "Bump foo",
-          items: [{ event: "commented", who: "bob", body: "cc @me" }],
+          items: [{ event: "commented", who: "bob", body: "cc" }],
         }),
-      ).filteredBy,
+      ),
     ).toBeNull()
-
     expect(
       evaluateFilters(
         rules,
-        baseInput({
+        input({
           reason: "comment",
-          author: "dep-bot[bot]",
-          title: "Bump foo",
           cleared: true,
           items: [{ event: "head_ref_force_pushed", who: "dep-bot[bot]" }],
         }),
-      ).filteredBy,
-    ).toEqual({ id: "bot-prs", name: "bot PRs", scope: "thread" })
+      ),
+    ).toEqual(byBotPrs)
+  })
+
+  test("a repo-only rule matches on the repo, and the first matching rule wins", () => {
+    const rules = compileRules([
+      { id: "none", name: "None", title: ["nothing here"] },
+      { id: "repo", name: "Repo", repo: ["acme/other", "ACME/core"] },
+      { id: "later", name: "Later", title: ["routine"] },
+    ])
+    expect(evaluateFilters(rules, baseInput())).toEqual({
+      rule: "repo",
+      name: "Repo",
+      condition: "repo",
+      term: "acme/core",
+    })
   })
 })
 

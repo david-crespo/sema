@@ -337,13 +337,13 @@ describe("HTTP server", () => {
     expect(await head.text()).toBe("")
   })
 
-  test("serves the page at the inbox, Filtered, and thread paths, and nothing else", async () => {
+  test("serves the page at the inbox and thread paths, and nothing else", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
 
-    for (const path of ["/", "/filtered", "/thread/t1", "/thread/nope", "/filtered?x=1"]) {
+    for (const path of ["/", "/thread/t1", "/thread/nope", "/?x=1"]) {
       const res = await fetch(`${base}${path}`)
       expect(res.status, path).toBe(200)
       expect(res.headers.get("cache-control")).toBe("no-store")
@@ -355,7 +355,7 @@ describe("HTTP server", () => {
     for (const path of [
       "/index.html",
       "/%69ndex.html",
-      "/filtered/",
+      "/filtered",
       "/inbox",
       "/thread",
       "/thread/",
@@ -393,7 +393,7 @@ describe("HTTP server", () => {
       body: hostile,
       bodyHtml: hostile,
     })
-    for (const path of ["/", "/filtered", "/thread/nope"]) {
+    for (const path of ["/", "/thread/nope"]) {
       expect(pageThread(await (await fetch(`${base}${path}`)).text()), path).toBeNull()
     }
     // A thread whose timeline isn't stored yet comes without its content

@@ -1,6 +1,6 @@
 // HTTP layer for sema: checks the Host header against an allowlist and
 // Sec-Fetch-Site on POSTs, validates each route's input, calls Inbox, and
-// serves the page at /, /filtered, and /thread/<id>, with the current inbox
+// serves the page at / and /thread/<id>, with the current inbox
 // view in it, under a Content-Security-Policy. Responses are compressed when
 // the client accepts it. The chained app's type is the page's typed API client.
 // exitOnSignals closes the server and the inbox on SIGINT and SIGTERM.
@@ -179,7 +179,7 @@ export function createApp(options: ServerOptions) {
           : c.text("Thread not found", 404)
       },
     )
-    .on("GET", ["/", "/filtered", `/thread/:id{${THREAD_ID}}`], async (c) => {
+    .on("GET", ["/", `/thread/:id{${THREAD_ID}}`], async (c) => {
       // Read on each request, so the page from the latest build is served
       const page = await readFile(join(options.staticDir, "index.html"), "utf8")
       const view = dataBlock("inbox-view", await inbox.view())

@@ -1,14 +1,17 @@
-// Read-time inbox filter engine. Rules are read from a user-editable
-// filters.json file and evaluated on read without modifying the journal.
+// Filter rules: the parser and compiler for the user-editable filters.json,
+// and the evaluation of the rules against one notification. A matching rule
+// is the filter rule among the automatic rules, which marks the notification
+// done.
 
 import { readFile } from "node:fs/promises"
 import { z } from "zod"
 import {
   ADDRESSED_REASONS,
+  DIRECT_REASONS,
   errorCode,
   errorMessage,
   isRecord,
-  type FilterMatch,
+  type RuleMatch,
 } from "./types.ts"
 
 export const FILTERS_FILE = "filters.json"
@@ -39,15 +42,15 @@ const Rule = z
           REPO_ERROR,
         )
         .nullish(),
-      /** When true, do not filter threads where the user is addressed, unless
-       *  every new item is a push event */
+      /** When true, do not match a notification where the user is addressed:
+       *  by its reason or by a mention in a new item. A reason of `author` or
+       *  `comment`, which GitHub repeats, still matches when every new item is
+       *  a push. */
       skipIfAddressed: z.boolean("must be a boolean").optional(),
       /** Match thread author login (case-insensitive; any login matches) */
       authors: terms,
-      /** Per-item rule: match individual timeline items by actor login
-       *  (case-insensitive). Marks matching items with hiddenBy: rule.id and
-       *  filters the thread only when at least one new item exists and every
-       *  new item matches. */
+      /** Match when there is at least one new item and every new item is by
+       *  one of these logins (case-insensitive) */
       itemActors: terms,
       /** Match thread title (word-boundary, case-insensitive; any term matches) */
       title: terms,
@@ -93,15 +96,21 @@ const FiltersFile = z.strictObject(
 
 export type FilterRule = z.infer<typeof Rule>
 
+/** A search term and its compiled pattern */
+interface Term {
+  term: string
+  re: RegExp
+}
+
 export interface CompiledRule {
   rule: FilterRule
   repos: Set<string> | null
   authors: Set<string> | null
   itemActors: Set<string> | null
-  title: RegExp[]
-  body: RegExp[]
-  excludeTitle: RegExp[]
-  excludeBody: RegExp[]
+  title: Term[]
+  body: Term[]
+  excludeTitle: Term[]
+  excludeBody: Term[]
 }
 
 export interface LoadedFilters {
@@ -114,6 +123,7 @@ export interface FilterItem {
   who: string | null
   body?: string | null
   path?: string
+  mentionsYou?: boolean
 }
 
 export interface FilterInput {
@@ -121,18 +131,12 @@ export interface FilterInput {
   reason: string
   title: string
   author: string | null
+  /** The opening body */
   body: string
-  /** Whether the user has previously cleared the thread */
+  /** Whether the user has cleared the thread before */
   cleared: boolean
-  /** New items since last clear, or null when the timeline is unavailable */
+  /** New items since the previous sighting, or null without a complete timeline */
   items: FilterItem[] | null
-}
-
-export interface FilterEvaluation {
-  filteredBy: FilterMatch | null
-  /** Parallel to input.items (empty when input.items is null): the first
-   *  per-item rule match that hid each item, or null */
-  hiddenBy: (FilterMatch | null)[]
 }
 
 /** Timeline events that represent pushes rather than direct replies */
@@ -173,6 +177,9 @@ export function parseFiltersFile(text: string): FilterRule[] {
   throw new Error(issue ? issueText(issue, data) : `${FILTERS_FILE} is invalid`)
 }
 
+const compileTerms = (terms: readonly string[] = []): Term[] =>
+  terms.map((term) => ({ term, re: compileTerm(term) }))
+
 export function compileRules(rules: readonly FilterRule[]): CompiledRule[] {
   return rules.map((rule) => {
     const repoList =
@@ -186,111 +193,88 @@ export function compileRules(rules: readonly FilterRule[]): CompiledRule[] {
       itemActors: rule.itemActors?.length
         ? new Set(rule.itemActors.map((a) => a.toLowerCase()))
         : null,
-      title: (rule.title ?? []).map(compileTerm),
-      body: (rule.body ?? []).map(compileTerm),
-      excludeTitle: (rule.excludeTitle ?? []).map(compileTerm),
-      excludeBody: (rule.excludeBody ?? []).map(compileTerm),
+      title: compileTerms(rule.title),
+      body: compileTerms(rule.body),
+      excludeTitle: compileTerms(rule.excludeTitle),
+      excludeBody: compileTerms(rule.excludeBody),
     }
   })
 }
 
-const fileCache = new Map<string, { text: string; loaded: LoadedFilters }>()
-
-/** Read and compile filters.json at `filePath`. Absent file returns empty rules
- *  with no error; invalid JSON or schema returns empty rules with an error. */
+/** Read and compile filters.json at `filePath`. An absent file has no rules
+ *  and no error. An unreadable or invalid one has no rules and an error, so
+ *  that no rule acts rather than some. */
 export async function readFiltersFile(filePath: string): Promise<LoadedFilters> {
-  let text: string | null
   try {
-    text = await readFile(filePath, "utf8")
+    return {
+      rules: compileRules(parseFiltersFile(await readFile(filePath, "utf8"))),
+      error: null,
+    }
   } catch (e) {
-    fileCache.delete(filePath)
     if (errorCode(e) === "ENOENT") return { rules: [], error: null }
     return { rules: [], error: `${FILTERS_FILE}: ${errorMessage(e)}` }
   }
-  const cached = fileCache.get(filePath)
-  if (cached && cached.text === text) return cached.loaded
-  let loaded: LoadedFilters
-  try {
-    loaded = { rules: compileRules(parseFiltersFile(text)), error: null }
-  } catch (e) {
-    loaded = { rules: [], error: `${FILTERS_FILE}: ${errorMessage(e)}` }
-  }
-  fileCache.set(filePath, { text, loaded })
-  return loaded
 }
 
-function matchesAny(regexes: readonly RegExp[], text: string): boolean {
-  return regexes.some((re) => re.test(text))
-}
+const find = (terms: readonly Term[], text: string) => terms.find((t) => t.re.test(text))
 
+/** The title, the opening body when the user has never cleared the thread, and
+ *  each new item's body and file path */
 function messageText(input: FilterInput): string {
   const parts = [input.title]
   if (!input.cleared && input.body) parts.push(input.body)
-  if (input.items) {
-    for (const item of input.items) {
-      if (item.body) parts.push(item.body)
-      if (item.path) parts.push(item.path)
-    }
+  for (const item of input.items ?? []) {
+    if (item.body) parts.push(item.body)
+    if (item.path) parts.push(item.path)
   }
   return parts.join("\n")
 }
 
-/** Evaluate `rules` against one thread and its new items. Returns the first
- *  matching rule for the thread (filteredBy) and, for each new item, the first
- *  per-item rule ID that hides it (hiddenBy). */
+/** The first rule that matches the notification, with what matched. A rule
+ *  that looks at the new items (`itemActors`, `body`, `excludeBody`, or
+ *  `skipIfAddressed`) matches only when they are known. */
 export function evaluateFilters(
   rules: readonly CompiledRule[],
   input: FilterInput,
-): FilterEvaluation {
-  const hiddenBy: (FilterMatch | null)[] = input.items ? input.items.map(() => null) : []
-  if (!rules.length) return { filteredBy: null, hiddenBy }
-
-  const addressed = ADDRESSED_REASONS.has(input.reason)
-  const repoLower = input.repo.toLowerCase()
-  const authorLower = input.author?.toLowerCase() ?? null
-  let text: string | null = null
-  const getText = () => (text ??= messageText(input))
-
-  let filteredBy: FilterMatch | null = null
-
+): RuleMatch | null {
+  const repo = input.repo.toLowerCase()
+  const author = input.author?.toLowerCase() ?? null
+  const text = messageText(input)
   for (const c of rules) {
-    if (filteredBy && !c.itemActors) continue
-    if (c.repos && !c.repos.has(repoLower)) continue
-    if (c.authors && (!authorLower || !c.authors.has(authorLower))) continue
-    if (c.title.length > 0 && !matchesAny(c.title, input.title)) continue
-    if (c.body.length > 0 && !matchesAny(c.body, getText())) continue
-    if (c.excludeTitle.length > 0 && matchesAny(c.excludeTitle, input.title)) continue
-    if (c.excludeBody.length > 0 && matchesAny(c.excludeBody, getText())) continue
+    const { rule } = c
+    const { items } = input
+    const needsItems =
+      !!c.itemActors || !!c.body.length || !!c.excludeBody.length || !!rule.skipIfAddressed
+    if (needsItems && !items) continue
+    if (c.repos && !c.repos.has(repo)) continue
+    if (c.authors && (!author || !c.authors.has(author))) continue
+    const title = find(c.title, input.title)
+    if (c.title.length && !title) continue
+    const body = find(c.body, text)
+    if (c.body.length && !body) continue
+    if (find(c.excludeTitle, input.title) || find(c.excludeBody, text)) continue
 
-    if (c.itemActors) {
-      if (!input.items || input.items.length === 0) continue
-      let allMatched = true
-      for (let i = 0; i < input.items.length; i++) {
-        const item = input.items[i]!
-        const actorMatch = !!item.who && c.itemActors.has(item.who.toLowerCase())
-        const allowed = !c.rule.skipIfAddressed || !addressed || isPush(item)
-        if (actorMatch && allowed) {
-          if (hiddenBy[i] === null) {
-            hiddenBy[i] = { id: c.rule.id, name: c.rule.name, scope: "item" }
-          }
-        } else {
-          allMatched = false
-        }
-      }
-      if (allMatched && !filteredBy) {
-        filteredBy = { id: c.rule.id, name: c.rule.name, scope: "all_items" }
-      }
+    // A direct address never matches. A repeated reason that addresses the
+    // user matches only when every new item is a push.
+    const addressed =
+      ADDRESSED_REASONS.has(input.reason) || !!items?.some((i) => i.mentionsYou)
+    const pushesOnly = !!items?.length && items.every(isPush)
+    if (
+      rule.skipIfAddressed &&
+      (DIRECT_REASONS.has(input.reason) || (addressed && !pushesOnly))
+    )
       continue
-    }
+    const actors = c.itemActors
+    const byActors =
+      !!items?.length && items.every((i) => !!i.who && !!actors?.has(i.who.toLowerCase()))
+    if (actors && !byActors) continue
 
-    if (c.rule.skipIfAddressed && addressed) {
-      if (!input.items || input.items.length === 0 || !input.items.every(isPush)) continue
-    }
-
-    if (!filteredBy) {
-      filteredBy = { id: c.rule.id, name: c.rule.name, scope: "thread" }
-    }
+    const named = { rule: rule.id, name: rule.name }
+    if (actors) return { ...named, condition: "itemActors", items: items?.length }
+    if (body) return { ...named, condition: "body", term: body.term }
+    if (title) return { ...named, condition: "title", term: title.term }
+    if (c.authors) return { ...named, condition: "authors", term: input.author ?? "" }
+    return { ...named, condition: "repo", term: input.repo }
   }
-
-  return { filteredBy, hiddenBy }
+  return null
 }

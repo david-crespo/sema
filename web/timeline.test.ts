@@ -12,7 +12,6 @@ const item = (over: Partial<ThreadItem>): ThreadItem => ({
   url: null,
   mentionsYou: false,
   seen: false,
-  hiddenBy: null,
   ...over,
 })
 

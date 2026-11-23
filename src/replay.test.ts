@@ -2,6 +2,9 @@
 // every outbound write attempt in order and every journal entry. Its expected
 // output stays the same across refactors of the store and the inbox.
 
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { afterEach, expect, test } from "vitest"
 import { makeFakeGitHub, makeNotification, T0, T1 } from "./fake-github.ts"
 import type { GitHubClient } from "./github.ts"
@@ -20,11 +23,14 @@ const IDS = [
   "unknown",
   "stale",
   "muted",
+  "filtered",
 ]
 
 const opened: Inbox[] = []
+const dirs: string[] = []
 afterEach(async () => {
   await Promise.all(opened.splice(0).map((i) => i.close()))
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
 test("a scripted history sends exactly these calls and journals exactly these entries", async () => {
@@ -37,7 +43,11 @@ test("a scripted history sends exactly these calls and journals exactly these en
   ): ThreadNotification => {
     const n = makeNotification(id, updatedAt, reason)
     const number = 100 + IDS.indexOf(id)
-    return { ...n, subject: { ...n.subject, url: prUrl(number), latestCommentUrl: null } }
+    const title = id === "filtered" ? "Bump foo" : n.subject.title
+    return {
+      ...n,
+      subject: { ...n.subject, title, url: prUrl(number), latestCommentUrl: null },
+    }
   }
   const listing = new Map(IDS.map((id) => [id, sighting(id)]))
   const list = () => (state.inbox = [...listing.values()])
@@ -70,8 +80,23 @@ test("a scripted history sends exactly these calls and journals exactly these en
     },
   }
 
+  const dir = mkdtempSync(join(tmpdir(), "sema-replay-"))
+  dirs.push(dir)
+  const filtersPath = join(dir, "filters.json")
+  writeFileSync(
+    filtersPath,
+    JSON.stringify({ rules: [{ id: "bumps", name: "bumps", title: ["bump"] }] }),
+  )
+
   const store = new Store(":memory:")
-  const inbox = new Inbox({ store, github, mode: "live", undoMs: 10, simulatedMs: 0 })
+  const inbox = new Inbox({
+    store,
+    github,
+    mode: "live",
+    filtersPath,
+    undoMs: 10,
+    simulatedMs: 0,
+  })
   opened.push(inbox)
   const settle = async () => {
     await inbox.idle()
@@ -88,7 +113,7 @@ test("a scripted history sends exactly these calls and journals exactly these en
   }
   const lastBatch = (id: string) => store.journalFor(id).at(-1)!.batch
 
-  // The own and merged rules act on the first sync
+  // The own, merged, and filter rules act on the first sync
   await inbox.sync()
   await settle()
 
@@ -150,6 +175,7 @@ test("a scripted history sends exactly these calls and journals exactly these en
       "attempts": [
         "done own",
         "done merged",
+        "done filtered",
         "done done",
         "unsubscribe unsub",
         "done unsub",
@@ -183,6 +209,7 @@ test("a scripted history sends exactly these calls and journals exactly these en
         "muted: user unsubscribe unsubscribe live sent",
         "muted: user done done live sent",
         "muted: rule done done live sent",
+        "filtered: filter done done live sent",
       ],
     }
   `)
