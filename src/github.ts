@@ -352,7 +352,15 @@ export function createGitHubClient(
       })
       if (!res.ok) throw new Error(`GitHub ${res.status} for ${url}: ${await res.text()}`)
       items.push(...z.array(schema).parse(await res.json()))
-      url = res.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null
+      // GitHub's link to the next page has the repo's id in place of its owner
+      // and name, which tokenFor can't match to a read token. So the next
+      // request is the first URL with the link's page number.
+      const next = res.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1]
+      const page = next && new URL(next).searchParams.get("page")
+      if (next && !page) throw new Error(`GitHub's next link for ${first} has no page`)
+      const paged = new URL(first)
+      if (page) paged.searchParams.set("page", page)
+      url = page ? paged.href : null
     }
     return items
   }

@@ -553,17 +553,18 @@ describe("tokens", () => {
   })
 
   test("later pages of a repo listing keep the owner's read token", async () => {
+    // GitHub's link to the next page has the repo's id, not its owner and name
     const next =
-      "https://api.github.com/repos/oxidecomputer/omicron/issues/1/timeline?page=2"
+      "https://api.github.com/repositories/249571104/issues/1/timeline?per_page=100&page=2"
     const { client, sent } = tokenClient(TOKENS, (url) =>
-      url === next
+      url.includes("page=2")
         ? new Response("[]")
         : new Response("[]", { headers: { link: `<${next}>; rel="next"` } }),
     )
     await client.getTimeline("oxidecomputer/omicron", 1)
     expect(sent).toEqual([
       `GET /repos/oxidecomputer/omicron/issues/1/timeline?per_page=100 Bearer ${OXIDE}`,
-      `GET /repos/oxidecomputer/omicron/issues/1/timeline?page=2 Bearer ${OXIDE}`,
+      `GET /repos/oxidecomputer/omicron/issues/1/timeline?per_page=100&page=2 Bearer ${OXIDE}`,
     ])
   })
 
