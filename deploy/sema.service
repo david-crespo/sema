@@ -1,0 +1,63 @@
+# sema on the VM: runs the release that /opt/sema/current points to, as
+# the sema system user, with its database and filters.json in /var/lib/sema.
+# sema binds to 127.0.0.1 only (see src/main.ts), and `tailscale serve` puts
+# it on the tailnet. deploy/deploy.sh installs this file.
+
+[Unit]
+Description=sema, a GitHub notifications inbox
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=sema
+Group=sema
+WorkingDirectory=/opt/sema/current
+ExecStart=/usr/bin/node src/main.ts
+Environment=NODE_ENV=production
+Environment=SEMA_STATE_DIR=/var/lib/sema
+Environment=SEMA_PORT=7440
+Environment=SEMA_MODE=simulate
+# The mode, the tokens, and any other SEMA_* settings, which override the
+# defaults above. systemd reads this file as root before it starts sema, so
+# it is root's alone (mode 0600): an EnvironmentFile needs no code in sema,
+# where systemd credentials would mean reading each token from a file.
+EnvironmentFile=/etc/sema/sema.env
+Restart=on-failure
+RestartSec=2
+# sema exits at most 30 seconds after SIGTERM, when a GitHub request in
+# flight hasn't finished
+TimeoutStopSec=40
+
+# systemd creates /var/lib/sema owned by sema and makes it writable under
+# ProtectSystem=strict. A data disk mounted at /var/lib/sema works the same.
+StateDirectory=sema
+StateDirectoryMode=0700
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# No MemoryDenyWriteExecute: V8's JIT needs memory that is writable and executable
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,43 @@
+# Backs up the current mode's database into /var/lib/sema/backups, keeping
+# the newest 14. sema-backup.timer starts it daily. deploy/deploy.sh installs
+# this file.
+
+[Unit]
+Description=Back up the sema database
+
+[Service]
+Type=oneshot
+User=sema
+Group=sema
+WorkingDirectory=/opt/sema/current
+Environment=SEMA_MODE=simulate
+# For SEMA_MODE, which names the database file, as in sema.service
+EnvironmentFile=/etc/sema/sema.env
+ExecStart=/usr/bin/node scripts/backup.ts /var/lib/sema/sema-${SEMA_MODE}.db /var/lib/sema/backups
+
+StateDirectory=sema
+StateDirectoryMode=0700
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

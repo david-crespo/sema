@@ -1,0 +1,14 @@
+# Starts sema-backup.service every day at 08:00 UTC, an hour before the
+# VM's unattended-upgrades reboot window, or at the next boot if the VM was
+# off then.
+
+[Unit]
+Description=Back up the sema database daily
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target
