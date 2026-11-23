@@ -1519,6 +1519,91 @@ describe("Inbox", () => {
     expect((await inbox.view()).failures).toEqual([])
   })
 
+  describe("an undo while its unsubscribe is in flight", () => {
+    const cases: {
+      name: string
+      /** How the unsubscribe ends: sent, or the error it fails with */
+      error: Error | null
+      unsubscribe: string
+      subscribe: string
+      writes: string[]
+      failures: { github: string; error: string }[]
+    }[] = [
+      {
+        name: "sends the subscribe once the unsubscribe is sent",
+        error: null,
+        unsubscribe: "sent",
+        subscribe: "sent",
+        writes: ["unsubscribe 1", "subscribe 1"],
+        failures: [],
+      },
+      {
+        name: "sends no subscribe when the unsubscribe failed, since GitHub kept the subscription",
+        error: new Error("GitHub 422 for unsubscribe 1: nope"),
+        unsubscribe: "failed",
+        subscribe: "blocked",
+        writes: ["unsubscribe 1"],
+        failures: [
+          { github: "blocked", error: "Not sent: the unsubscribe before it is failed" },
+        ],
+      },
+      {
+        name: "blocks the subscribe and lists it when the unsubscribe's outcome is unknown",
+        error: Object.assign(new Error("GitHub 502 for unsubscribe 1"), {
+          unknownOutcome: true,
+        }),
+        unsubscribe: "unknown",
+        subscribe: "blocked",
+        writes: ["unsubscribe 1"],
+        failures: [
+          { github: "blocked", error: "Not sent: the unsubscribe before it is unknown" },
+        ],
+      },
+    ]
+
+    test.each(cases)(
+      "$name",
+      async ({ error, unsubscribe, subscribe, writes, failures }) => {
+        const { state, client } = makeFakeGitHub()
+        const unsubscribed = Promise.withResolvers<void>()
+        const github: GitHubClient = {
+          ...client,
+          async write(op, id) {
+            state.writes.push(`${op} ${id}`)
+            // GitHub holds the unsubscribe until the test lets it end
+            if (op === "unsubscribe") await unsubscribed.promise
+          },
+        }
+        const { inbox, store } = makeInbox(github, { mode: "live", undoMs: 20 })
+        await inbox.view()
+        await inbox.idle()
+        const { batch } = inbox.act(shown("1"), "unsubscribe")
+        await expect.poll(() => state.writes).toEqual(["unsubscribe 1"])
+
+        expect(inbox.undo(batch!)).toEqual([{ id: "1", outcome: "alreadySent" }])
+        if (error) unsubscribed.reject(error)
+        else unsubscribed.resolve()
+        await expect
+          .poll(() => store.callsFor("1").map((c) => [c.kind, c.state]))
+          .toEqual([
+            ["unsubscribe", unsubscribe],
+            ["done", "cancelled"],
+            ["subscribe", subscribe],
+          ])
+        await new Promise((r) => setTimeout(r, 50))
+        expect(state.writes).toEqual(writes)
+        expect((await inbox.view()).failures).toEqual(
+          failures.map((f) => ({
+            threadId: "1",
+            title: "Thread 1",
+            call: "subscribe",
+            ...f,
+          })),
+        )
+      },
+    )
+  })
+
   test("a delivered call whose outcome can't be recorded is unknown and never sent again", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
     const dbPath = join(tmp, "sema.db")

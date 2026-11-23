@@ -491,8 +491,11 @@ export class Store {
         `INSERT INTO calls (action_id, thread_id, kind, sighting_id, after_call, send_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      // An unsubscribe's done follows the subscription call it adds
-      let after: number | null = null
+      // A subscription call follows one still in flight, so it goes out only
+      // if that one did, and an unsubscribe's done follows the subscription
+      // call it adds
+      const inFlight = told.findLast((c) => c.kind !== "done" && c.state === "sending")
+      let previous: number | null = null
       for (const channel of channelsOf(action, byId)) {
         end.run(
           action.kind === "undo" ? "cancelled" : "replaced",
@@ -516,13 +519,13 @@ export class Store {
           )
           .exhaustive()
         if (!call) continue
-        after = Number(
+        previous = Number(
           put.run(
             action.id,
             threadId,
             call,
             call === "done" ? cleared!.sightingId : null,
-            after,
+            channel === "done" ? previous : (inFlight?.id ?? null),
             new Date(Date.now() + added.delayMs).toISOString(),
           ).lastInsertRowid,
         )
