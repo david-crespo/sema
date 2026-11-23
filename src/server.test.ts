@@ -472,6 +472,52 @@ describe("HTTP server", () => {
     ])
   })
 
+  test("refuses a body over 1 MiB with 413, with or without a length, and records nothing", async () => {
+    const { store } = await start()
+    await inbox!.view()
+    await inbox!.idle()
+    // In process, so the refusal can't race the client still sending the body
+    const app = createApp({ inbox: inbox!, staticDir: STATIC_DIR })
+    const body = (padding: number) =>
+      JSON.stringify({
+        act: "done",
+        threads: [{ id: "t1", updatedAt: T0 }],
+        padding: "x".repeat(padding),
+      })
+    const post = (payload: string | ReadableStream<Uint8Array>, length?: number) =>
+      app.request("/api/act", {
+        method: "POST",
+        headers: {
+          host: "localhost",
+          "content-type": "application/json",
+          ...(length !== undefined && { "content-length": `${length}` }),
+        },
+        body: payload,
+        ...(typeof payload !== "string" && { duplex: "half" }),
+      })
+    const stream = (text: string) =>
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          const bytes = new TextEncoder().encode(text)
+          for (let i = 0; i < bytes.length; i += 64 * 1024)
+            c.enqueue(bytes.slice(i, i + 64 * 1024))
+          c.close()
+        },
+      })
+    const big = body(1024 * 1024)
+
+    for (const res of [await post(big, big.length), await post(stream(big))]) {
+      expect([res.status, await res.text()]).toEqual([413, "Request body too large"])
+    }
+    expect(store.journalFor("t1")).toEqual([])
+
+    // A body just under the limit is read
+    const fits = body(1024 * 1024 - body(0).length)
+    expect(fits.length).toBe(1024 * 1024)
+    expect((await post(fits, fits.length)).status).toBe(200)
+    expect(store.journalFor("t1").map((e) => e.what)).toEqual(["done"])
+  })
+
   test("refuses bad input with 400 and a message, and sets cache headers", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`
