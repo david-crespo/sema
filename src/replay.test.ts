@@ -24,6 +24,8 @@ const IDS = [
   "stale",
   "muted",
   "filtered",
+  "unsubUndone",
+  "replaced",
 ]
 
 const opened: Inbox[] = []
@@ -164,6 +166,16 @@ test("a scripted history sends exactly these calls and journals exactly these en
   await inbox.sync()
   await settle()
 
+  // Unsubscribe and undo before anything is sent
+  inbox.act([{ id: "unsubUndone", updatedAt: T0 }], "unsubscribe")
+  inbox.undo(lastBatch("unsubUndone"))
+  await settle()
+
+  // A done that a later action on the same sighting replaces before it is sent
+  inbox.act([{ id: "replaced", updatedAt: T0 }], "done")
+  inbox.act([{ id: "replaced", updatedAt: T0 }], "unsubscribe")
+  await settle()
+
   const journal = IDS.flatMap((id) =>
     store
       .journalFor(id)
@@ -187,6 +199,8 @@ test("a scripted history sends exactly these calls and journals exactly these en
         "unsubscribe muted",
         "done muted",
         "done muted",
+        "unsubscribe replaced",
+        "done replaced",
       ],
       "journal": [
         "own: own done done sent",
@@ -209,6 +223,13 @@ test("a scripted history sends exactly these calls and journals exactly these en
         "muted: user done done sent",
         "muted: unsubscribed done done sent",
         "filtered: filter done done sent",
+        "unsubUndone: user unsubscribe unsubscribe superseded",
+        "unsubUndone: user done done superseded",
+        "unsubUndone: user undo - none",
+        "unsubUndone: user undo - none",
+        "replaced: user done done superseded",
+        "replaced: user unsubscribe unsubscribe sent",
+        "replaced: user done done sent",
       ],
     }
   `)
