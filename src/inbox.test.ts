@@ -1256,6 +1256,20 @@ describe("Inbox", () => {
       expect(team.state.writes).toEqual([])
     })
 
+    test("a sweep leaves a thread with a held action, which Undo brings back", async () => {
+      const { sight, settle, actors, filtersPath, inbox, state } = setup(null, {
+        undoMs: 500,
+      })
+      expect(await sight(0, [], "subscribed", "Bump foo")).toEqual(["t"])
+      const batch = batchOf(inbox.act([{ id: "t", updatedAt: at(0) }], "done"))
+      writeRules(filtersPath, [{ id: "bumps", name: "bumps", title: ["bump"] }])
+      expect(await settle()).toEqual([])
+      expect(state.writes).toEqual([])
+      expect(inbox.undo(batch)).toEqual(["t"])
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["t"])
+      expect(actors()).toEqual([])
+    })
+
     test("a rule without skipIfAddressed marks a first mention done, even with no timeline", async () => {
       const { sight, actors, state } = setup([{ id: "all", name: "all", repo: "o/r" }])
       state.timelineError = new Error("GitHub 502")
@@ -1434,6 +1448,7 @@ describe("Inbox", () => {
         mode?: Mode
         dbPath?: string
         skipRepos?: string[]
+        undoMs?: number
         wrap?: (client: GitHubClient, state: FakeState) => GitHubClient
       } = {},
     ) => {
@@ -1453,6 +1468,7 @@ describe("Inbox", () => {
         mode: opts.mode ?? "live",
         dbPath: opts.dbPath,
         skipRepos: opts.skipRepos,
+        undoMs: opts.undoMs,
       })
       await inbox.sync()
       const rows = async () => (await inbox.view()).rows.map((r) => r.id)
@@ -1699,6 +1715,54 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["done 2"])
       expect(kinds(store, "2")).toEqual([["user", "done"]])
       expect(await rows()).toEqual(["1"])
+    })
+
+    test("a thread with a held action is shown again once it has newer activity", async () => {
+      const { state, inbox, rows } = await start({ undoMs: 500 })
+      inbox.act(shown("1"), "done")
+      expect(await rows()).toEqual(["2"])
+      state.inbox = [makeNotification("1", T1), makeNotification("2")]
+      await inbox.sync()
+      expect(await rows()).toEqual(["1", "2"])
+    })
+
+    test("Done on a row whose newer sighting is only the user's own activity covers that sighting", async () => {
+      const comment = (id: number, who: string, at: string): TimelineEvent => ({
+        event: "commented",
+        id,
+        who,
+        at,
+        body: "text",
+      })
+      const sighting = (at: string) => {
+        const n = makeNotification("1", at)
+        return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
+      }
+      const { state, inbox, store } = await start({
+        wrap: (client, state) => {
+          state.inbox = [sighting(T0)]
+          state.timelines["o/r#7"] = [comment(1, "bob", T0)]
+          return client
+        },
+      })
+      // The user replies, and the row still shows bob's sighting
+      state.inbox = [sighting(T1)]
+      state.timelines["o/r#7"]!.push(comment(2, "me", T1))
+      await inbox.sync()
+      expect((await inbox.view()).rows.map((r) => r.updatedAt)).toEqual([T0])
+      inbox.act(shown("1"), "done")
+      await pastDeadline(inbox)
+      expect(kinds(store, "1")).toEqual([["user", "done"]])
+      expect(store.threadData("1")?.clearedSince).toBe(T1)
+    })
+
+    test("an Unsubscribe from a page that missed another device's Done is sent", async () => {
+      const { state, inbox } = await start()
+      inbox.act(shown("1"), "done")
+      await pastDeadline(inbox)
+      inbox.act(shown("1"), "unsubscribe")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["done 1", "unsubscribe 1", "done 1"])
     })
 
     test("a second action on a thread with a held action is refused as stale", async () => {

@@ -229,52 +229,6 @@ describe("second review", () => {
     expect(await h.sight(0, [comment(1, "ci[bot]", 0), undated])).toEqual(["t"])
   })
 
-  // Finding 10, the own sighting behind the shown one
-  test("10: Done on a row whose newer sighting is only the user's own activity covers that sighting", async () => {
-    const h = setup()
-    expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-    // The user replies, and the row still shows bob's sighting
-    expect(await h.sight(5, [comment(2, "me", 5)])).toEqual(["t"])
-    expect((await h.inbox.view()).rows[0]?.updatedAt).toBe(at(0))
-    await h.done(0)
-    expect(h.actors()).toEqual(["user done"])
-    expect(h.store.threadData("t")?.clearedSince).toBe(at(5))
-  })
-
-  // Finding 10, a page that missed another device's Done
-  test("10: an Unsubscribe from a page that missed another device's Done is sent", async () => {
-    const h = setup()
-    expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-    await h.done(0)
-    await h.done(0, "unsubscribe")
-    expect(h.state.writes).toEqual(["done t", "unsubscribe t", "done t"])
-  })
-
-  // Finding 11, a newer sighting during a hold
-  test.fails("11: a newer sighting recorded during a hold shows the thread at once", async () => {
-    const h = setup({ undoMs: 500 })
-    expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-    h.act(0)
-    h.list(5)
-    h.timeline.push(comment(2, "carol", 5))
-    await h.inbox.sync()
-    // The thread view says it is in the inbox, and the list leaves it out
-    expect((await h.inbox.thread("t"))?.inbox).toBe(true)
-    expect(await h.visible()).toEqual(["t"])
-  })
-
-  // Finding 11, a rule's done during a hold
-  test.fails("11: Undo after a sweep marked the thread done during the hold doesn't report it as back", async () => {
-    const h = setup({ undoMs: 500 })
-    expect(await h.sight(0, [], "subscribed", { title: "Bump foo" })).toEqual(["t"])
-    const batch = h.act(0)
-    writeRules(h.filtersPath, [BUMPS])
-    await h.settle()
-    expect(h.actors()).toEqual(["filter done"])
-    const undone = h.inbox.undo(batch)
-    expect(await h.visible()).toEqual(undone)
-  })
-
   // Finding 12, a send queued behind a throttled sync
   test.fails("12: a send queued behind a throttled sync lists nothing until GitHub's time", async () => {
     const h = setup()

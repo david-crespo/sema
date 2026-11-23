@@ -396,9 +396,18 @@ export class Inbox {
     }
   }
 
-  /** The threads of held actions, which the view leaves out */
+  /** The threads of held actions, each with the sighting it was made for */
+  #heldThreads(): { id: string; updatedAt: string }[] {
+    return [...this.#held.values()].flatMap((h) => h.threads)
+  }
+
+  /** The threads of held actions whose newest sighting is still the one
+   *  acted on, which the view leaves out */
   #hidden(): Set<string> {
-    return new Set([...this.#held.values()].flatMap((h) => h.threads.map((t) => t.id)))
+    const newest = this.#store.updatedAts()
+    return new Set(
+      this.#heldThreads().flatMap((t) => (newest.get(t.id) === t.updatedAt ? [t.id] : [])),
+    )
   }
 
   /** Full thread content for the thread detail view in one call, or null for
@@ -617,9 +626,10 @@ export class Inbox {
 
   /** Mark done what the rules decided, one thread at a time: send each done
    *  that may still stand (see Store.mayMark), and write it once GitHub
-   *  accepts it, or at once in simulate. A failed done leaves the thread in
-   *  the inbox, and a throttle stops the rest. A merged rule's done that
-   *  wasn't sent is judged again by a later sync. Returns the dones written. */
+   *  accepts it, or at once in simulate. A thread with a held action, a
+   *  failed done, and a throttle each leave a thread in the inbox, and a
+   *  throttle stops the rest. A merged rule's done that wasn't sent is judged
+   *  again by a later sync. Returns the dones written. */
   async #markDone(decided: RuleDone[]): Promise<RuleDone[]> {
     const marked: RuleDone[] = []
     const tried = new Set<string>()
@@ -628,6 +638,7 @@ export class Inbox {
       tried.add(d.id)
       const t = this.#store.threadData(d.id)!.detail
       const unsent =
+        this.#heldThreads().some((h) => h.id === d.id) ||
         Date.now() < this.#notBefore ||
         (this.mode === "live" && (await this.#request("done", t)) !== null)
       if (unsent && d.actor === "merged")
@@ -804,8 +815,8 @@ export class Inbox {
 
   /** Hold a user action on threads as the page showed them, to be sent at
    *  its deadline unless it is undone first. Refuses it when a thread is
-   *  unknown, or stale: its current sighting isn't the one shown, or it has
-   *  a held action already. */
+   *  unknown, or stale: its current sighting isn't the one shown, or a held
+   *  action has its newest sighting already. */
   act(shown: ShownThread[], act: UserAct) {
     if (this.#closed) throw new Error("Inbox is closed")
     const { threads, stale, unknown } = this.#store.current(shown)
