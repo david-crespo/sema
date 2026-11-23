@@ -350,11 +350,11 @@ const When = ({ at, dated }: { at: string | null; dated?: boolean }) =>
   ) : null
 
 /** A review thread: its location and diff once, then its comments, with the
- *  leading seen ones folded, or all of it on one line when nothing is new or
- *  it is resolved. The line counts the new comments. */
+ *  leading seen ones folded, or all of it on one line when nothing is new.
+ *  The line says when the thread is resolved and counts the new comments. */
 function CommentThread({ t }: { t: ReviewThread }) {
   const all = t.folded === t.comments.length
-  const [collapsed, setCollapsed] = useState(all || t.resolved)
+  const [collapsed, setCollapsed] = useState(all)
   const [unfolded, setUnfolded] = useState(all || !t.folded)
   const root = t.comments[0]!.item
   const last = t.comments.at(-1)!.item

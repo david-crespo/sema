@@ -98,7 +98,7 @@ export interface ReviewThread {
   /** How many leading comments are seen and fold under one line.
    *  When that is all of them, the whole thread shows as one line. */
   folded: number
-  /** Whether GitHub has the thread resolved, which shows it as one line */
+  /** Whether GitHub has the thread resolved */
   resolved: boolean
 }
 

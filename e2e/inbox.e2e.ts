@@ -634,7 +634,7 @@ test.describe("review threads", () => {
     await expect(page.getByText("Renamed it")).toBeVisible()
   })
 
-  test("a resolved thread says so and starts folded, its new comments counted until it opens", async ({
+  test("a resolved thread says so, and starts open while it has new comments and folded after", async ({
     page,
     github,
     start,
@@ -651,16 +651,19 @@ test.describe("review threads", () => {
     await openThread(page, "Add caching")
 
     const line = page.getByRole("button", { name: /src\/cache\.ts:12/ })
-    await expect(line).toHaveAttribute("aria-expanded", "false")
+    await expect(line).toHaveAttribute("aria-expanded", "true")
     await expect(line).toContainText("Resolved · 2 comments, last alice · 2 new")
-    await expect(page.getByText("Renamed it")).toBeHidden()
-    // Folded, its comments stay new past the dwell and the send. Only the two
-    // reviews, which have no line of their own, count as seen.
-    await page.waitForTimeout(3000)
-    expect(sema.store.seenKeys("pr").size).toBe(2)
-    await line.click()
     await expect(page.getByText("Renamed it")).toBeVisible()
+    // Its two comments are seen, and the two reviews, which have no line of
+    // their own
     await expect.poll(() => sema.store.seenKeys("pr").size).toBe(4)
+
+    await page.getByRole("button", { name: "← Inbox" }).click()
+    await openThread(page, "Add caching")
+    await expect(line).toHaveAttribute("aria-expanded", "false")
+    await expect(line).toContainText("Resolved · 2 comments, last alice")
+    await expect(line).not.toContainText("new")
+    await expect(page.getByText("Renamed it")).toBeHidden()
   })
 
   test("ordinary comments stay in time order around the threads", async ({
