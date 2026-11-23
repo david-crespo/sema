@@ -286,7 +286,7 @@ describe("Store", () => {
     expect(user_version).toBe(SCHEMA_VERSION)
   })
 
-  test("persists seen_items, opens, and timelines with staleness invalidation", () => {
+  test("persists seen_items and timelines with staleness invalidation", () => {
     const store = makeStore()
     const n = makeNotification({ id: "t-1", updatedAt: "2026-11-20T10:00:00.000Z" })
     store.record(n, makeSighting(n), LIVE)
@@ -294,10 +294,6 @@ describe("Store", () => {
     expect(store.markSeen("missing", ["k1"])).toBe(false)
     expect(store.markSeen("t-1", ["commented:1", "commented:2"])).toBe(true)
     expect(store.seenKeys("t-1")).toEqual(new Set(["commented:1", "commented:2"]))
-
-    expect(store.recordOpen("missing", "thread")).toBe(false)
-    expect(store.recordOpen("t-1", "thread")).toBe(true)
-    expect(store.recordOpen("t-1", "github", "commented:1")).toBe(true)
 
     expect(store.missingTimelines().map((t) => t.id)).toEqual(["t-1"])
     store.saveTimeline("t-1", "2026-11-20T10:00:00Z", [

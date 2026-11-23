@@ -25,7 +25,6 @@ import {
   type InboxView,
   type JournalEntry,
   type NewsItem,
-  type OpenWhat,
   type ShownThread,
   type SightingSnapshot,
   type ThreadComment,
@@ -761,10 +760,6 @@ export class Inbox {
 
   markSeen(threadId: string, keys: string[]): boolean {
     return this.#store.markSeen(threadId, keys)
-  }
-
-  recordOpen(threadId: string, what: OpenWhat, itemKey: string | null = null): boolean {
-    return this.#store.recordOpen(threadId, what, itemKey)
   }
 
   #didWrite() {

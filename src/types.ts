@@ -110,9 +110,6 @@ export const GithubState = z.enum([
 ])
 export type GithubState = z.infer<typeof GithubState>
 
-export const OPEN_WHATS = ["thread", "github"] as const
-export type OpenWhat = (typeof OPEN_WHATS)[number]
-
 export type ThreadKind =
   | "PullRequest"
   | "Issue"

@@ -16,7 +16,7 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
-import { OPEN_WHATS, USER_ACTS } from "./types.ts"
+import { USER_ACTS } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SHUTDOWN_GRACE_MS = 1000
@@ -175,25 +175,6 @@ export function createApp(options: ServerOptions) {
       (c) => {
         const { thread, items } = c.req.valid("json")
         return inbox.markSeen(thread, items)
-          ? c.json({ ok: true }, 200)
-          : c.text("Thread not found", 404)
-      },
-    )
-    .post(
-      "/api/opened",
-      valid(
-        "json",
-        z.object({
-          ...ThreadRef,
-          what: z.enum(OPEN_WHATS, {
-            error: `what must be one of ${OPEN_WHATS.join(", ")}`,
-          }),
-          item: z.string("item must be a string").nullish(),
-        }),
-      ),
-      (c) => {
-        const { thread, what, item } = c.req.valid("json")
-        return inbox.recordOpen(thread, what, item ?? null)
           ? c.json({ ok: true }, 200)
           : c.text("Thread not found", 404)
       },

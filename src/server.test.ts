@@ -264,7 +264,7 @@ describe("HTTP server", () => {
     expect(thread.bodyHtml).toBe("<p>Body <strong>md</strong></p>")
     expect(thread.items[0]).toMatchObject({ key: "commented:77", seen: false })
 
-    // Mark seen and record opens
+    // Mark seen
     expect(
       (
         await fetch(`${base}/api/seen`, {
@@ -275,16 +275,6 @@ describe("HTTP server", () => {
       ).status,
     ).toBe(200)
     expect(store.seenKeys("t1")).toEqual(new Set(["commented:77"]))
-
-    expect(
-      (
-        await fetch(`${base}/api/opened`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ thread: "t1", what: "thread" }),
-        })
-      ).status,
-    ).toBe(200)
 
     // An act on a sighting other than the current one is refused
     const act = (updatedAt: string) =>
@@ -392,9 +382,7 @@ describe("HTTP server", () => {
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
     const effects = [
-      ...(["recordOpen", "markSeen", "saveTimeline"] as const).map((m) =>
-        vi.spyOn(store, m),
-      ),
+      ...(["markSeen", "saveTimeline"] as const).map((m) => vi.spyOn(store, m)),
       ...(["getTimeline", "getReviewComments", "viewer", "myTeams"] as const).map((m) =>
         vi.spyOn(github, m),
       ),
@@ -561,7 +549,7 @@ describe("HTTP server", () => {
       400,
       "items must be an array of non-empty strings",
     ])
-    expect(await refused(post("opened", '{"thread":" ","what":"thread"}'))).toEqual([
+    expect(await refused(post("seen", '{"thread":" ","items":[]}'))).toEqual([
       400,
       "Missing thread",
     ])

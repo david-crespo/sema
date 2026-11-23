@@ -28,7 +28,6 @@ import {
   errorMessage,
   type JournalEntry,
   type NotificationReason,
-  type OpenWhat,
   type ShownThread,
   type SightingSnapshot,
   type ThreadKind,
@@ -106,14 +105,6 @@ const TABLES = `
     seen_at TEXT NOT NULL,
     PRIMARY KEY (thread_id, item_key)
   );
-  CREATE TABLE opens (
-    id INTEGER PRIMARY KEY,
-    thread_id TEXT NOT NULL REFERENCES threads (id),
-    at TEXT NOT NULL,
-    what TEXT NOT NULL,
-    item_key TEXT
-  );
-  CREATE INDEX opens_thread ON opens (thread_id);
   CREATE TABLE timelines (
     thread_id TEXT PRIMARY KEY REFERENCES threads (id),
     updated_at TEXT NOT NULL,
@@ -996,17 +987,6 @@ export class Store {
       .prepare("SELECT item_key FROM seen_items WHERE thread_id = ?")
       .all(threadId)
     return new Set(rows.map((r) => text(r.item_key)))
-  }
-
-  /** Record that the user opened a thread or followed a GitHub link (local only) */
-  recordOpen(threadId: string, what: OpenWhat, itemKey: string | null = null): boolean {
-    return this.#tx(() => {
-      if (!this.hasThread(threadId)) return false
-      this.#db
-        .prepare("INSERT INTO opens (thread_id, at, what, item_key) VALUES (?, ?, ?, ?)")
-        .run(threadId, new Date().toISOString(), what, itemKey)
-      return true
-    })
   }
 
   /** Waiting entries created with `origin` whose delay has elapsed */
