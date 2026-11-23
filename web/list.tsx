@@ -1,5 +1,5 @@
 // The inbox list, with rows that swipe right for Done and left for
-// Unsubscribe.
+// Unsubscribe. Under a mouse, a row has buttons for the same actions.
 
 import { signal } from "@preact/signals"
 import { useRef } from "preact/hooks"
@@ -216,6 +216,28 @@ function Row({ row, highlighted }: { row: ThreadRow; highlighted: boolean }) {
           <div class="row-subject">{row.title}</div>
         </span>
       </a>
+      <div class="row-actions row">
+        {row.kind !== "Release" && (
+          <button
+            type="button"
+            class="btn"
+            title="Unsubscribe"
+            aria-label="Unsubscribe"
+            onClick={() => void leave(row, "unsubscribe")}
+          >
+            <Icon name="bell-slash" />
+          </button>
+        )}
+        <button
+          type="button"
+          class="btn"
+          title="Done"
+          aria-label="Done"
+          onClick={() => void leave(row, "done")}
+        >
+          <Icon name="check" />
+        </button>
+      </div>
     </div>
   )
 }

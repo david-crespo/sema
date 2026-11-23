@@ -313,6 +313,44 @@ a.btn {
   }
 }
 
+/* The Done and Unsubscribe buttons over the right end of a hovered row. A
+   touch screen has the swipe gestures instead. */
+.row-actions {
+  display: none;
+  position: absolute;
+  z-index: 2;
+  inset: 0 0 0 auto;
+  gap: 6px;
+  padding: 0 12px 0 28px;
+  background: linear-gradient(to right, transparent, var(--surface) 20px);
+  @media (hover: hover) {
+    .row-wrap:hover:not(.committing) & {
+      display: flex;
+    }
+    /* The row stays highlighted while the mouse is over a button */
+    .row-wrap:hover:has(&) .thread-row {
+      background: var(--surface);
+    }
+  }
+  .btn {
+    width: 34px;
+    min-height: 34px;
+    padding: 0;
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
+    border: 0;
+    border-radius: 8px;
+    color: var(--muted);
+    &:hover {
+      background: color-mix(in srgb, var(--ink) 15%, transparent);
+      color: var(--ink-strong);
+    }
+  }
+  .icon {
+    width: 16px;
+    height: 16px;
+  }
+}
+
 .row-icon {
   align-self: flex-start;
   height: 1lh;

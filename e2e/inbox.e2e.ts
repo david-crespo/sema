@@ -759,6 +759,46 @@ test.describe("acting on threads", () => {
     expect(await actions(sema, "d")).toEqual([])
   })
 
+  test("a row under the mouse has Done and Unsubscribe buttons that act on its thread without opening it", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save", kind: "Issue" })
+    putThread(github, { id: "b", title: "Add caching" })
+    putThread(github, { id: "r", title: "v2.0.0", kind: "Release" })
+    const sema = await start()
+    await page.goto(sema.url)
+    const button = (title: string, name: string) =>
+      page
+        .locator(".row-wrap")
+        .filter({ has: page.getByRole("link", { name: title }) })
+        .getByRole("button", { name })
+
+    await expect(button("Crash on save", "Done")).not.toBeVisible()
+    await row(page, "Crash on save").hover()
+    await expect(button("Add caching", "Done")).not.toBeVisible()
+    await button("Crash on save", "Done").click()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    await expect(toast(page)).toContainText(/marked done: crash on save/i)
+
+    await row(page, "Add caching").hover()
+    await button("Add caching", "Unsubscribe").click()
+    await expect(row(page, "Add caching")).toHaveCount(0)
+    await expect(toast(page)).toContainText(/unsubscribed: add caching/i)
+
+    await row(page, "v2.0.0").hover()
+    await expect(button("v2.0.0", "Done")).toBeVisible()
+    await expect(button("v2.0.0", "Unsubscribe")).toHaveCount(0)
+    await expect(page).toHaveURL(sema.url)
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
+    expect(await actions(sema, "b")).toEqual([
+      ["unsubscribe", "user"],
+      ["done", "user"],
+    ])
+    expect(await actions(sema, "r")).toEqual([])
+  })
+
   test("Undo is offered until just before the server's send deadline, and no later", async ({
     page,
     github,
