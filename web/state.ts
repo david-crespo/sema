@@ -2,8 +2,7 @@
 // long-poll, the route, threads acted on, and navigation between views.
 
 import { signal } from "@preact/signals"
-import { match } from "ts-pattern"
-import { checked, errorText, api, httpError, serial, HttpError } from "./api.ts"
+import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
 import type { InboxView, ThreadRow, UserAct } from "../src/types.ts"
@@ -14,25 +13,20 @@ export const loadError = signal("")
  *  `updatedAt` of the sighting acted on */
 export const gone = signal<ReadonlyMap<string, string>>(new Map())
 
-type Route = { kind: "inbox" } | { kind: "thread"; id: string }
-
-/** The route at a path: `/thread/<id>`, or else the inbox */
-function routeAt(path: string): Route {
+/** The thread at a path, `/thread/<id>`, or null for the list at any other */
+function threadAt(path: string) {
   const id = /^\/thread\/([^/]+)$/.exec(path)?.[1]
-  return id ? { kind: "thread", id: decodeURIComponent(id) } : { kind: "inbox" }
+  return id ? decodeURIComponent(id) : null
 }
 
-export const routePath = (r: Route) =>
-  match(r)
-    .with({ kind: "thread" }, ({ id }) => `/thread/${encodeURIComponent(id)}`)
-    .with({ kind: "inbox" }, () => "/")
-    .exhaustive()
+export const threadPath = (id: string) => `/thread/${encodeURIComponent(id)}`
 
 // A link from before paths, `#thread/<id>`, is replaced by its path
 if (location.hash.startsWith("#thread/")) {
   history.replaceState(null, "", `/${location.hash.slice(1)}`)
 }
-export const route = signal(routeAt(location.pathname))
+/** The thread on screen, or null when the list is */
+export const threadId = signal(threadAt(location.pathname))
 
 interface Nav {
   /** Whether the current thread was opened from the list */
@@ -48,8 +42,6 @@ export const nav: Nav = {
   pendingScroll: null,
 }
 
-export const findRow = (id: string) => view.value?.rows.find((r) => r.id === id) ?? null
-
 /** Hide a thread until the server drops the sighting at `updatedAt`, or
  *  show it again when `updatedAt` is null */
 function setGone(id: string, updatedAt: string | null) {
@@ -64,34 +56,31 @@ export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
   return res.status
 })
 
+/** Show the view for the page's path */
 export function onRouteChange() {
-  const next = routeAt(location.pathname)
-  if (routePath(next) === routePath(route.value)) return
-  if (toast.value && !toast.value.canUndo) hideToast()
-  if (route.value.kind === "inbox") nav.scrollY = scrollY
-  nav.pendingScroll = next.kind === "thread" ? 0 : nav.scrollY
-  route.value = next
-}
-
-/** Show a route in a new history entry */
-function push(next: Route) {
-  history.pushState(null, "", routePath(next))
-  onRouteChange()
+  const next = threadAt(location.pathname)
+  if (next === threadId.value) return
+  if (toast.value?.batch === null) hideToast()
+  if (threadId.value === null) nav.scrollY = scrollY
+  nav.pendingScroll = next === null ? nav.scrollY : 0
+  threadId.value = next
 }
 
 /** Open a thread from a row, so its back button returns to the list */
 export function openThread(id: string) {
   nav.fromList = true
-  push({ kind: "thread", id })
+  history.pushState(null, "", threadPath(id))
+  onRouteChange()
 }
 
+/** Show the list: back in history to it when the thread was opened from it,
+ *  or else in place of the thread */
 export function goToList(useHistoryBack: boolean) {
   const back = useHistoryBack && nav.fromList
   nav.fromList = false
   if (back) return history.back()
   history.replaceState(null, "", "/")
-  nav.pendingScroll = nav.scrollY
-  route.value = { kind: "inbox" }
+  onRouteChange()
 }
 
 function apply(next: InboxView) {
@@ -111,11 +100,8 @@ function apply(next: InboxView) {
 
 /** Show the inbox view the server put in the page, if it is there and parses */
 export function applyPageView() {
-  const text = document.getElementById("inbox-view")?.textContent
-  if (!text) return
-  try {
-    apply(checked((s) => s.InboxView, JSON.parse(text)))
-  } catch {}
+  const page = pageData<InboxView>("inbox-view", (s) => s.InboxView)
+  if (page) apply(page)
 }
 
 export async function load(since: number | null = null) {
@@ -181,7 +167,7 @@ export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: b
     // Offer Undo until the server may start sending, less the round trip and
     // 300 ms for an undo request to arrive
     const ms = undoMs - (Date.now() - started) - 300
-    showToast(text, ms > 0 ? { canUndo: true, ms, batch } : {})
+    showToast(text, ms > 0 ? { ms, batch } : {})
   } catch (e) {
     setGone(id, null)
     if (!(e instanceof HttpError && e.status === 409)) {
@@ -191,7 +177,7 @@ export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: b
     // The thread changed since it was shown: show it again instead of acting
     await load().catch(() => {})
     if (fromThread) {
-      history.replaceState(null, "", routePath({ kind: "thread", id }))
+      history.replaceState(null, "", threadPath(id))
       onRouteChange()
     }
     showToast(`New activity, not changed: ${title}`, { ms: 5000 })

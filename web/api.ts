@@ -19,6 +19,19 @@ export function checked<T>(pick: (s: Schemas) => ZodType, data: T): T {
   return data
 }
 
+/** The data the server put in the page's block `id`, checked like a response,
+ *  or null when it is missing or doesn't parse. The block is taken out of the
+ *  page, so its data is used once. */
+export function pageData<T>(id: string, pick: (s: Schemas) => ZodType): T | null {
+  const block = document.getElementById(id)
+  block?.remove()
+  try {
+    return block?.textContent ? checked(pick, JSON.parse(block.textContent)) : null
+  } catch {
+    return null
+  }
+}
+
 export class HttpError extends Error {
   readonly status: number
   constructor(status: number, message: string) {

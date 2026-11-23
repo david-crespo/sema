@@ -80,34 +80,19 @@ export function kindInfo(row: Pick<ThreadRow, "kind" | "state">) {
   return { icon, color: s.color, stateWord: s.word, kindWord, label }
 }
 
-const paths = (name: IconName) => ICONS[name].map((d) => <path key={d} d={d} />)
-
-export function Icon({
-  name,
-  color,
-  title,
-}: {
-  name: IconName
-  color: string
-  title: string
-}) {
+/** An icon in the text's color, or in a state's color */
+export function Icon(props: { name: IconName; color?: string; title?: string }) {
   return (
     <svg
-      class={`icon state-${color}`}
+      class={props.color ? `icon state-${props.color}` : "icon"}
       viewBox="0 0 16 16"
       fill="currentColor"
       aria-hidden="true"
     >
-      <title>{title}</title>
-      {paths(name)}
-    </svg>
-  )
-}
-
-export function SwipeIcon({ name }: { name: IconName }) {
-  return (
-    <svg class="swipe-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-      {paths(name)}
+      {props.title && <title>{props.title}</title>}
+      {ICONS[props.name].map((d) => (
+        <path key={d} d={d} />
+      ))}
     </svg>
   )
 }

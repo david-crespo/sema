@@ -11,11 +11,6 @@ const MESSAGE_EVENTS = new Set(["commented", "review_comment", "reviewed"])
 export const hasText = (html: string | null | undefined, text: string | null | undefined) =>
   Boolean(html?.trim() || text?.trim())
 
-function firstLine(text: string | null): string {
-  const line = (text ?? "").trim().split(/\r?\n/, 1)[0] ?? ""
-  return line.length > 100 ? `${line.slice(0, 99)}…` : line
-}
-
 export function reviewStateText(state: string | undefined): string {
   const s = (state ?? "").toLowerCase()
   if (s === "approved") return "approved"
@@ -39,8 +34,10 @@ export function oneLineDesc(e: ThreadItem): string {
     )
     .with("reviewed", () => reviewStateText(e.state))
     .with("committed", () => {
-      const msg = firstLine(e.body)
-      return msg ? `committed: ${msg}` : "pushed a commit"
+      // The message's first line, cut at 100 characters
+      const line = (e.body ?? "").trim().split(/\r?\n/, 1)[0] ?? ""
+      if (!line) return "pushed a commit"
+      return `committed: ${line.length > 100 ? `${line.slice(0, 99)}…` : line}`
     })
     .otherwise((event) => event.replaceAll("_", " "))
 }

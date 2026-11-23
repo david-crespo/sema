@@ -19,10 +19,10 @@ import {
   loadError,
   openThread,
   refresh,
-  routePath,
+  threadPath,
   view,
 } from "./state.ts"
-import { ago, fullTime, Icon, kindInfo, ModePill, Status, SwipeIcon } from "./parts.tsx"
+import { ago, fullTime, Icon, kindInfo, ModePill, Status } from "./parts.tsx"
 import type { ThreadRow } from "../src/types.ts"
 
 /** Touches this close to the screen edge are left to the browser's gestures */
@@ -160,19 +160,19 @@ function Row({ row }: { row: ThreadRow }) {
     <div class="row-wrap" data-thread={row.id}>
       <div class="swipe-bg swipe-done" aria-hidden="true">
         <span class="swipe-inner">
-          <SwipeIcon name="check" />
+          <Icon name="check" />
           <span>Done</span>
         </span>
       </div>
       <div class="swipe-bg swipe-unsub" aria-hidden="true">
         <span class="swipe-inner">
           <span>Unsubscribe</span>
-          <SwipeIcon name="bell-slash" />
+          <Icon name="bell-slash" />
         </span>
       </div>
       <a
         class="thread-row"
-        href={routePath({ kind: "thread", id: row.id })}
+        href={threadPath(row.id)}
         onPointerDown={(e) => swipe(e, e.currentTarget, row)}
         onClick={(e) => {
           if (swallowSwipeClick(e) || !plainClick(e)) return

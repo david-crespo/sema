@@ -3,7 +3,7 @@
 
 import { Fragment } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
-import { api, checked, errorText, httpError } from "./api.ts"
+import { api, checked, errorText, httpError, pageData } from "./api.ts"
 import {
   dayOf,
   fullTime,
@@ -15,16 +15,7 @@ import {
   when,
 } from "./parts.tsx"
 import { watchSeen } from "./seen.ts"
-import {
-  commitAction,
-  findRow,
-  gone,
-  goToList,
-  load,
-  loadError,
-  seenQueue,
-  view,
-} from "./state.ts"
+import { commitAction, gone, goToList, load, loadError, seenQueue, view } from "./state.ts"
 import {
   hasText,
   hunkLines,
@@ -37,7 +28,7 @@ import {
 import type { ThreadComment, ThreadContent, ThreadItem, ThreadRow } from "../src/types.ts"
 
 export function ThreadView({ id }: { id: string }) {
-  const row = findRow(id)
+  const row = view.value?.rows.find((r) => r.id === id) ?? null
   // Load the activity again whenever the thread changes
   const key = !view.value ? "waiting" : row ? `${row.id}@${row.updatedAt}` : `direct:${id}`
   return <Thread key={key} id={id} row={row} />
@@ -49,45 +40,26 @@ async function fetchThread(id: string) {
   return checked((s) => s.ThreadContent, await res.json())
 }
 
-/** The thread's content that the server put in the page, if it is there and
- *  parses, taken out so that it is used once */
-function pageThread(id: string): ThreadContent | null {
-  const block = document.getElementById("thread-content")
-  block?.remove()
-  if (!block?.textContent) return null
-  try {
-    const content: ThreadContent = checked(
-      (s) => s.ThreadContent,
-      JSON.parse(block.textContent),
-    )
-    return content.id === id ? content : null
-  } catch {
-    return null
-  }
-}
-
 function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   // The thread's content, an error message, or null while it loads
-  const [content, setContent] = useState<ThreadContent | string | null>(() =>
-    pageThread(id),
-  )
-  const [attempt, setAttempt] = useState(0)
+  const [content, setContent] = useState<ThreadContent | string | null>(() => {
+    const page = pageData<ThreadContent>("thread-content", (s) => s.ThreadContent)
+    return page?.id === id ? page : null
+  })
   const timelineRef = useRef<HTMLElement>(null)
   const data = typeof content === "string" ? null : content
 
   useEffect(() => {
-    if (!view.value) return
+    if (!view.value || content !== null) return
     let live = true
-    // Content from the page is handled the same as fetched content
-    const loaded = data ? Promise.resolve(data) : fetchThread(id)
-    loaded.then(
+    fetchThread(id).then(
       (d) => live && setContent(d),
       (e: unknown) => live && setContent(errorText(e)),
     )
     return () => {
       live = false
     }
-  }, [attempt])
+  }, [content])
 
   useEffect(() => {
     const el = timelineRef.current
@@ -103,25 +75,22 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
       <ModePill mode={view.value?.mode} />
     </header>
   )
-  const thread = row ?? data
-  document.title = `${(data ?? row)?.title ?? "Loading…"} · Inbox`
+  // The content once it loads, and the row until then
+  const thread = data ?? row
+  document.title = `${thread?.title ?? "Loading…"} · Inbox`
   const failed = typeof content === "string" && (
     <Status
       error
       text={`Couldn't load thread: ${content}`}
-      retry={() => {
-        setContent(null)
-        setAttempt(attempt + 1)
-      }}
+      retry={() => setContent(null)}
     />
   )
   if (!view.value || !thread) {
-    const retry = () => void load().catch(() => {})
     return (
       <>
         {header}
         {!view.value && loadError.value ? (
-          <Status error text={loadError.value} retry={retry} />
+          <Status error text={loadError.value} retry={() => void load().catch(() => {})} />
         ) : (
           failed || <Status text="Loading thread…" />
         )}
@@ -134,48 +103,13 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   const comment = !items.length && c && hasText(c.bodyHtml, c.body) ? c : null
   const hasBody = hasText(data?.bodyHtml, data?.body)
   const solo = Boolean(data) && !items.length && !comment && hasBody
-  const canAct = row ? !gone.value.has(row.id) : Boolean(data?.inbox) && !gone.value.has(id)
-  const k = kindInfo(thread)
-  // An act refers to the content on screen, or to the row while it loads
-  const act = (act: "done" | "unsubscribe") => () =>
-    void commitAction(data ?? thread, act, true)
+  const canAct = (row !== null || Boolean(data?.inbox)) && !gone.value.has(id)
 
   return (
     <>
       {header}
-      <section class={`thread-head${solo ? " is-solo" : ""}`}>
-        <div class="thread-meta">
-          <span class={`thread-kind state-${k.color}`}>
-            {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
-            {k.label}
-          </span>
-          <span>{thread.number ? `${thread.repo} #${thread.number}` : thread.repo}</span>
-          {thread.author && <span>{`by ${thread.author}`}</span>}
-          <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
-        </div>
-        <h1 class="thread-title">{thread.title}</h1>
-        <div class="thread-body" id="thread-body">
-          {data && hasBody && (
-            <BodyPreview html={data.bodyHtml} text={data.body} clamp={!solo} />
-          )}
-        </div>
-        <div class="thread-actions">
-          {canAct && (
-            <>
-              <button type="button" class="btn btn-primary" onClick={act("done")}>
-                Done
-              </button>
-              <button type="button" class="btn" onClick={act("unsubscribe")}>
-                Unsubscribe
-              </button>
-            </>
-          )}
-          <a class="btn btn-external" href={thread.url} target="_blank" rel="noreferrer">
-            Open on GitHub ↗
-          </a>
-        </div>
-      </section>
-      <section class="timeline" id="thread-timeline" ref={timelineRef}>
+      <Head thread={thread} post={hasBody ? data : null} solo={solo} canAct={canAct} />
+      <section class="timeline" ref={timelineRef}>
         {failed ||
           (!data ? (
             <Status text="Loading activity…" />
@@ -191,6 +125,50 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
           ))}
       </section>
     </>
+  )
+}
+
+/** The thread's kind, title, opening post, and actions */
+function Head(props: {
+  thread: ThreadRow
+  post: ThreadContent | null
+  solo: boolean
+  canAct: boolean
+}) {
+  const { thread, post, solo } = props
+  const k = kindInfo(thread)
+  const act = (act: "done" | "unsubscribe") => () => void commitAction(thread, act, true)
+  return (
+    <section class={`thread-head${solo ? " is-solo" : ""}`}>
+      <div class="thread-meta">
+        <span class={`thread-kind state-${k.color}`}>
+          {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
+          {k.label}
+        </span>
+        <span>{thread.number ? `${thread.repo} #${thread.number}` : thread.repo}</span>
+        {thread.author && <span>{`by ${thread.author}`}</span>}
+        <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
+      </div>
+      <h1 class="thread-title">{thread.title}</h1>
+      <div class="thread-body">
+        {post && <BodyPreview html={post.bodyHtml} text={post.body} clamp={!solo} />}
+      </div>
+      <div class="thread-actions">
+        {props.canAct && (
+          <>
+            <button type="button" class="btn btn-primary" onClick={act("done")}>
+              Done
+            </button>
+            <button type="button" class="btn" onClick={act("unsubscribe")}>
+              Unsubscribe
+            </button>
+          </>
+        )}
+        <a class="btn btn-external" href={thread.url} target="_blank" rel="noreferrer">
+          Open on GitHub ↗
+        </a>
+      </div>
+    </section>
   )
 }
 
@@ -302,7 +280,7 @@ function CommentThread({ t }: { t: ReviewThread }) {
           onClick={() => setCollapsed(!collapsed)}
         >
           <span class="event-mark" aria-hidden="true">
-            <Icon name="code-review" color="gray" title="" />
+            <Icon name="code-review" color="gray" />
           </span>
           <span class="event-desc">
             <code class="file-ref">
@@ -376,7 +354,7 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
       {look.kind === "speech" ? (
         <Avatar login={e.who} />
       ) : (
-        <Icon name={look.icon} color={look.tone ?? "gray"} title="" />
+        <Icon name={look.icon} color={look.tone ?? "gray"} />
       )}
     </span>
   )

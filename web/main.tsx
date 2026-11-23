@@ -4,15 +4,14 @@
 
 import { render } from "preact"
 import { useLayoutEffect } from "preact/hooks"
-import { match } from "ts-pattern"
 import { resetClickSuppression } from "./gesture.ts"
 import { ListView } from "./list.tsx"
 import {
   applyPageView,
   nav,
   onRouteChange,
-  route,
   seenQueue,
+  threadId,
   undo,
   watch,
 } from "./state.ts"
@@ -28,10 +27,7 @@ function App() {
   return (
     <>
       <div id="view-root">
-        {match(route.value)
-          .with({ kind: "thread" }, ({ id }) => <ThreadView id={id} />)
-          .with({ kind: "inbox" }, () => <ListView />)
-          .exhaustive()}
+        {threadId.value === null ? <ListView /> : <ThreadView id={threadId.value} />}
       </div>
       <UndoBar onUndo={() => void undo()} />
     </>

@@ -12,7 +12,7 @@ import {
 
 interface Toast {
   text: string
-  canUndo: boolean
+  /** The batch that Undo undoes, or null when the toast has no Undo */
   batch: number | null
   /** When the toast goes, which for an undo is when the server stops
    *  accepting one for the batch */
@@ -33,15 +33,11 @@ let motion = 0
 /** Show a toast for `ms`, or with 0 until another replaces it */
 export function showToast(
   text: string,
-  {
-    canUndo = false,
-    ms = 5000,
-    batch = null,
-  }: { canUndo?: boolean; ms?: number; batch?: number | null } = {},
+  { ms = 5000, batch = null }: { ms?: number; batch?: number | null } = {},
 ) {
   clearTimeout(timer)
   gen++
-  toast.value = { text, canUndo, batch, deadline: ms > 0 ? Date.now() + ms : Infinity }
+  toast.value = { text, batch, deadline: ms > 0 ? Date.now() + ms : Infinity }
   still()
   if (ms > 0) timer = setTimeout(expire, ms)
 }
@@ -56,7 +52,7 @@ export function hideToast() {
 /** At its deadline the toast goes, or while a finger holds it, its Undo */
 function expire() {
   const t = toast.value
-  if (held && t) toast.value = { ...t, canUndo: false }
+  if (held && t) toast.value = { ...t, batch: null }
   else hideToast()
 }
 
@@ -149,7 +145,7 @@ export function UndoBar({ onUndo }: { onUndo: () => void }) {
       onClickCapture={swallowSwipeClick}
     >
       {t && <span class="undo-text">{t.text}</span>}
-      {t?.canUndo && (
+      {t && t.batch !== null && (
         <button type="button" class="undo-btn" onClick={onUndo}>
           Undo
         </button>
