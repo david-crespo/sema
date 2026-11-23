@@ -93,6 +93,44 @@ describe("Store", () => {
     ])
   })
 
+  test("lists the threads out of the inbox by their latest done, newest first, a page at a time", () => {
+    const store = makeStore()
+    for (const id of ["own", "done", "unsub", "back"]) {
+      const n = makeNotification({ id })
+      record(store, n, makeSighting(n, { own: id === "own" }))
+    }
+    write(store, "done", ["done"])
+    write(store, "unsub", ["unsubscribe", "done"])
+    write(store, "back", ["done"])
+    // A thread that comes back leaves the list until it is done again
+    const T1 = "2026-11-20T11:00:00.000Z"
+    const back = makeNotification({ id: "back", updatedAt: T1 })
+    record(store, back, makeSighting(back))
+
+    const { rows, more } = store.doneRows(null, 50)
+    expect(more).toBe(false)
+    expect(rows.map((r) => [r.id, r.done.actor, r.done.unsubscribed, r.done.why])).toEqual([
+      ["unsub", "user", true, null],
+      ["done", "user", false, null],
+      ["own", "own", false, expect.objectContaining({ rule: "own", condition: "onlyYou" })],
+    ])
+    expect(rows[0]).toMatchObject({
+      title: "Fix widget",
+      updatedAt: T0,
+      unsubscribed: true,
+    })
+    expect(store.threadData("unsub")?.detail.done).toEqual(rows[0]!.done)
+    expect(store.threadData("back")?.detail.done).toBeNull()
+
+    write(store, "back", ["done"], T1)
+    const first = store.doneRows(null, 2)
+    expect(first.rows.map((r) => r.id)).toEqual(["back", "unsub"])
+    expect(first.more).toBe(true)
+    const second = store.doneRows(first.rows.at(-1)!.done.actionId, 2)
+    expect(second.rows.map((r) => r.id)).toEqual(["done", "own"])
+    expect(second.more).toBe(false)
+  })
+
   test("writes an action only while its sighting is the thread's newest", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "1" })

@@ -241,7 +241,7 @@ test.describe("keyboard", () => {
 
     await openThread(page, "Add caching")
     await page.keyboard.press("?")
-    await expect(help.locator("kbd", { hasText: /^d$/ })).toBeVisible()
+    await expect(help.getByText("Mark done")).toBeVisible()
     await expect(help.locator("kbd", { hasText: /^j$/ })).toHaveCount(0)
     // Escape closes the dialog and stays in the thread
     await page.keyboard.press("Escape")

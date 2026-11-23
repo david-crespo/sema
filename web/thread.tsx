@@ -1,11 +1,13 @@
-// The thread view: header, opening post, and the thread's activity, with seen
-// tracking over the timeline.
+// The thread view: header, who marked the thread done when it isn't in the
+// inbox, opening post, and the thread's activity, with seen tracking over the
+// timeline.
 
 import { Fragment } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { api, checked, errorText, httpError, pageData } from "./api.ts"
 import {
   dayOf,
+  doneBy,
   fullTime,
   Icon,
   kindInfo,
@@ -15,7 +17,16 @@ import {
   when,
 } from "./parts.tsx"
 import { watchSeen } from "./seen.ts"
-import { commitAction, gone, goToList, load, loadError, seenQueue, view } from "./state.ts"
+import {
+  commitAction,
+  gone,
+  goToList,
+  list,
+  load,
+  loadError,
+  seenQueue,
+  view,
+} from "./state.ts"
 import { showToast } from "./toast.tsx"
 import {
   hasText,
@@ -27,7 +38,13 @@ import {
   type ReviewThread,
   type TimelineEntry,
 } from "./timeline.ts"
-import type { ThreadComment, ThreadContent, ThreadItem, ThreadRow } from "../src/types.ts"
+import type {
+  Done,
+  ThreadComment,
+  ThreadContent,
+  ThreadItem,
+  ThreadRow,
+} from "../src/types.ts"
 
 export function ThreadView({ id }: { id: string }) {
   const row = view.value?.rows.find((r) => r.id === id) ?? null
@@ -74,7 +91,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   const header = (
     <header class="topbar row">
       <button type="button" class="btn btn-back" onClick={() => goToList(true)}>
-        ← Inbox
+        {list.value === "done" ? "← Done" : "← Inbox"}
       </button>
       <span class="topbar-spacer"></span>
       <ModePill mode={view.value?.mode} />
@@ -110,7 +127,13 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   return (
     <>
       {header}
-      <Head thread={thread} post={hasBody ? data : null} solo={solo} canAct={canAct} />
+      <Head
+        thread={thread}
+        post={hasBody ? data : null}
+        solo={solo}
+        canAct={canAct}
+        done={data?.done}
+      />
       <section class="timeline" ref={timelineRef}>
         {failed ||
           (!data ? (
@@ -132,13 +155,14 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   )
 }
 
-/** The thread's kind and title with its actions beside them, and its opening
- *  post */
+/** The thread's kind and title with its actions beside them, who marked it
+ *  done when it isn't in the inbox, and its opening post */
 function Head(props: {
   thread: ThreadRow
   post: ThreadContent | null
   solo: boolean
   canAct: boolean
+  done?: Done | null
 }) {
   const { thread, post, solo } = props
   const k = kindInfo(thread)
@@ -161,6 +185,16 @@ function Head(props: {
         </div>
         <Actions thread={thread} canAct={props.canAct} />
       </div>
+      {props.done && (
+        <p class="done-callout">
+          <Icon name="check" />
+          <strong>Done</strong>
+          <span class="done-callout-by">{doneBy(props.done)}</span>
+          <time class="nowrap" title={fullTime(props.done.at)}>
+            {when(props.done.at)}
+          </time>
+        </p>
+      )}
       <div class="thread-body">
         {post && <BodyPreview html={post.bodyHtml} text={post.body} clamp={!solo} />}
       </div>

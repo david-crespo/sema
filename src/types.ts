@@ -229,6 +229,14 @@ export const Why = RuleMatch.extend({
 })
 export type Why = z.infer<typeof Why>
 
+/** A why as stored with its action, in JSON, or null when it can't be read,
+ *  since it is only for auditing */
+export const WhyJson = z
+  .string()
+  .transform((s): unknown => JSON.parse(s))
+  .pipe(Why.nullable())
+  .catch(null)
+
 const ActionBase = {
   id: z.number(),
   threadId: z.string(),
@@ -238,20 +246,10 @@ const ActionBase = {
 }
 
 /** A request that GitHub accepted for the user or a rule, which is never
- *  changed. A rule's done has why it acted, or null when that can't be read,
- *  since it is only for auditing. */
+ *  changed. A rule's done has why it acted. */
 export const Action = z.union([
   z.object({ ...ActionBase, actor: z.literal("user"), kind: ActionKind }),
-  z.object({
-    ...ActionBase,
-    actor: RuleActor,
-    kind: z.literal("done"),
-    why: z
-      .string()
-      .transform((s): unknown => JSON.parse(s))
-      .pipe(Why.nullable())
-      .catch(null),
-  }),
+  z.object({ ...ActionBase, actor: RuleActor, kind: z.literal("done"), why: WhyJson }),
 ])
 export type Action = z.infer<typeof Action>
 
@@ -292,6 +290,26 @@ export const ThreadRow = z.object({
 })
 export type ThreadRow = z.infer<typeof ThreadRow>
 
+/** A thread's latest done: its action's id and time, who marked it done,
+ *  whether the user unsubscribed with it, and for a rule, why */
+export const Done = z.object({
+  actionId: z.number(),
+  at: z.string(),
+  actor: Actor,
+  unsubscribed: z.boolean(),
+  why: Why.nullable(),
+})
+export type Done = z.infer<typeof Done>
+
+/** A thread that isn't in the inbox, with its latest done */
+export const DoneRow = ThreadRow.extend({ done: Done })
+export type DoneRow = z.infer<typeof DoneRow>
+
+/** Response payload for GET /api/done: a page of done threads, latest done
+ *  first, and whether there are more */
+export const DoneView = z.object({ rows: z.array(DoneRow), more: z.boolean() })
+export type DoneView = z.infer<typeof DoneView>
+
 /** Explicit API shape for a timeline item returned by GET /api/thread */
 export const ThreadItem = TimelineEvent.pick({
   who: true,
@@ -320,6 +338,8 @@ export type ThreadItem = z.infer<typeof ThreadItem>
 /** Full thread payload returned by GET /api/thread */
 export const ThreadContent = ThreadRow.extend({
   inbox: z.boolean(),
+  /** The latest done, when the thread isn't in the inbox */
+  done: Done.nullable(),
   cleared: z.boolean(),
   body: z.string().nullable(),
   bodyHtml: z.string().nullable(),

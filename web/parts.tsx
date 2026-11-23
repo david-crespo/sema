@@ -1,9 +1,9 @@
 // Presentation shared by the list and thread views: times, a thread's kind
-// and state, icons, the mode pill, and status messages.
+// and state, who marked it done, icons, the mode pill, and status messages.
 
 import { match } from "ts-pattern"
 import { ICONS, type IconName } from "./icons.ts"
-import type { ThreadRow, ThreadState, Mode } from "../src/types.ts"
+import type { Done, RuleActor, ThreadRow, ThreadState, Mode } from "../src/types.ts"
 
 export function ago(iso: string | null): string {
   if (!iso) return ""
@@ -78,6 +78,46 @@ export function kindInfo(row: Pick<ThreadRow, "kind" | "state">) {
   const kindWord = row.kind === "PullRequest" ? "PR" : row.kind
   const label = [s.word, kindWord].filter(Boolean).join(" ")
   return { icon, color: s.color, stateWord: s.word, kindWord, label }
+}
+
+const RULES: Record<RuleActor, string> = {
+  merged: "Merged rule",
+  unsubscribed: "Unsubscribed rule",
+  own: "Own rule",
+  filter: "Filter",
+}
+
+/** Who marked a thread done and why, such as `You · unsubscribed` or
+ *  `Filter "omicron: internals" · title has "wicket"` */
+export function doneBy({ actor, unsubscribed, why }: Done): string {
+  if (actor === "user") return unsubscribed ? "You · unsubscribed" : "You"
+  if (!why) return RULES[actor]
+  const n = why.items ?? why.newsTotal ?? why.news?.length
+  const items = n ? ` (${n} item${n === 1 ? "" : "s"})` : ""
+  const what = match(why.condition)
+    .with("mergedByYou", () => "you merged it")
+    .with("closedByYou", () => "you closed it")
+    .with("unaddressed", () => "not addressed to you")
+    .with("onlyYou", () => `only your activity${items}`)
+    .with("itemActors", () => `activity only by listed people${items}`)
+    .with("title", () => `title has "${why.term}"`)
+    .with("body", () => `body has "${why.term}"`)
+    .with("files", () => `changes ${why.term}`)
+    .with("authors", () => `opened by ${why.term}`)
+    .with("repo", () => `in ${why.term}`)
+    .otherwise((condition) => condition)
+  const who = actor === "filter" ? `Filter "${why.name ?? why.rule}"` : RULES[actor]
+  return `${who} · ${what}`
+}
+
+/** A badge with a check mark and who marked a thread done and why */
+export function DoneBadge({ done }: { done: Done }) {
+  return (
+    <span class="done-badge row">
+      <Icon name="check" />
+      <span>{doneBy(done)}</span>
+    </span>
+  )
 }
 
 /** An icon in the text's color, or in a state's color */

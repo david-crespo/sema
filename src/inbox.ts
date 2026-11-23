@@ -39,6 +39,7 @@ import {
   whyOf,
   type ActionKind,
   type ClearActor,
+  type DoneView,
   type Health,
   type InboxView,
   type Mode,
@@ -515,6 +516,12 @@ export class Inbox {
       )
     }
     return { ...d, cleared, items }
+  }
+
+  /** A page of the threads that aren't in the inbox (see Store.doneRows) */
+  done(before: number | null, limit: number): DoneView {
+    if (this.#closed) throw new Error("Inbox is closed")
+    return this.#store.doneRows(before, limit)
   }
 
   /** Queue a GitHub inbox sync, unless one is queued and hasn't started.

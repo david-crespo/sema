@@ -1201,3 +1201,55 @@ test.describe("sema's own rules and state", () => {
     await expect(page.getByText(/can't reach inbox/i)).toBeHidden()
   })
 })
+
+test.describe("the Done list", () => {
+  test("has each thread out of the inbox, with who marked it done, why, and when", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save", kind: "Issue" })
+    putThread(github, { id: "b", title: "Add caching" })
+    putThread(github, { id: "c", title: "Bump serde" })
+    const sema = await start({
+      filters: { rules: [{ id: "bumps", name: "Dependency bumps", title: ["bump"] }] },
+    })
+    await page.goto(sema.url)
+    await expect(inboxCount(page)).toHaveText("2")
+    await openThread(page, "Crash on save")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await openThread(page, "Add caching")
+    await page.getByRole("button", { name: "Unsubscribe", exact: true }).click()
+    await sema.settle()
+
+    await page.getByRole("link", { name: "Done", exact: true }).click()
+    await expect(page).toHaveURL(/\/done$/)
+    const rows = page.locator(".thread-list .thread-row")
+    await expect(rows).toHaveCount(3)
+    await expect(rows.nth(0)).toContainText("Add caching")
+    await expect(rows.nth(0).locator(".done-badge")).toHaveText("You · unsubscribed")
+    await expect(rows.nth(0).locator(".row-time")).toHaveText(/^(now|\d+m)$/)
+    await expect(rows.nth(1)).toContainText("Crash on save")
+    await expect(rows.nth(1).locator(".done-badge")).toHaveText("You")
+    await expect(rows.nth(2).locator(".done-badge")).toHaveText(
+      'Filter "Dependency bumps" · title has "bump"',
+    )
+
+    // A done thread's page shows who marked it done and when, and its back button returns to the Done list
+    await rows.nth(1).click()
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Crash on save")
+    await expect(page.locator(".done-callout")).toHaveText(/^DoneYou(now|\d+m)$/)
+    await page.getByRole("button", { name: "← Done" }).click()
+    await expect(page).toHaveURL(/\/done$/)
+    await expect(rows).toHaveCount(3)
+
+    await page.keyboard.press("g")
+    await page.keyboard.press("i")
+    await expect(page).not.toHaveURL(/\/done$/)
+    await expect(inboxCount(page)).toHaveText("0")
+    // After g, d goes to the Done list
+    await page.keyboard.press("g")
+    await page.keyboard.press("d")
+    await expect(page).toHaveURL(/\/done$/)
+  })
+})

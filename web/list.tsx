@@ -1,8 +1,11 @@
-// The inbox list, with rows that swipe right for Done and left for
-// Unsubscribe. Under a mouse, a row has buttons for the same actions.
+// The inbox and Done lists, under their tabs. An inbox row swipes right for
+// Done and left for Unsubscribe. Under a mouse, it has buttons for the same
+// actions. A Done row has a badge with who marked the thread done and why,
+// and its time is when the thread was marked done.
 
 import { signal } from "@preact/signals"
-import { useRef } from "preact/hooks"
+import type { ComponentChildren } from "preact"
+import { useEffect, useRef } from "preact/hooks"
 import {
   drag,
   isFlick,
@@ -15,16 +18,23 @@ import {
   ACT_LABELS,
   commitAction,
   current,
+  doneError,
+  doneList,
+  LIST_PATHS,
+  list,
   listed,
   load,
+  loadDone,
   loadError,
   openThread,
   refresh,
+  showList,
   threadPath,
   view,
+  type List,
 } from "./state.ts"
-import { ago, fullTime, Icon, kindInfo, ModePill, Status } from "./parts.tsx"
-import type { ThreadRow, UserAct } from "../src/types.ts"
+import { ago, DoneBadge, fullTime, Icon, kindInfo, ModePill, Status } from "./parts.tsx"
+import type { DoneRow, ThreadRow, UserAct } from "../src/types.ts"
 
 /** Touches this close to the screen edge are left to the browser's gestures */
 const SWIPE_EDGE_PX = 22
@@ -40,10 +50,15 @@ const plainClick = (e: MouseEvent) =>
 
 export function ListView() {
   const v = view.value
+  const done = list.value === "done"
   const latest = listed.value
   const rows = useRef(latest)
   if (!busy.value) rows.current = latest
-  document.title = v ? `sema · Inbox (${latest.length})` : "sema · Inbox"
+  document.title = done
+    ? "sema · Done"
+    : v
+      ? `sema · Inbox (${latest.length})`
+      : "sema · Inbox"
   const error = loadError.value || v?.error || v?.filterError
   const status = !v
     ? loadError.value
@@ -58,10 +73,13 @@ export function ListView() {
   return (
     <>
       <header class="topbar row">
-        <h1 class="topbar-title">
-          Inbox
-          {v && <span class="inbox-count muted">{latest.length}</span>}
-        </h1>
+        <nav class="tabs row">
+          <Tab name="inbox">
+            Inbox
+            {v && <span class="inbox-count muted">{latest.length}</span>}
+          </Tab>
+          <Tab name="done">Done</Tab>
+        </nav>
         <span class="topbar-spacer"></span>
         {v?.syncing && <span class="sync-note muted nowrap">Syncing…</span>}
         <ModePill mode={v?.mode} />
@@ -82,7 +100,9 @@ export function ListView() {
           <span>{`Couldn't ${ACT_LABELS[f.kind].verb}: ${f.title} (${f.error})`}</span>
         </div>
       ))}
-      {status ? (
+      {done ? (
+        <DoneList />
+      ) : status ? (
         <Status text={status} error={!v && Boolean(loadError.value)} />
       ) : (
         <div class="thread-list">
@@ -92,6 +112,54 @@ export function ListView() {
         </div>
       )}
     </>
+  )
+}
+
+/** A list's tab: the page's heading when the list is on screen, and a link
+ *  to it otherwise */
+function Tab({ name, children }: { name: List; children: ComponentChildren }) {
+  if (name === list.value) return <h1 class="topbar-title">{children}</h1>
+  return (
+    <a
+      class="topbar-title tab"
+      href={LIST_PATHS[name]}
+      onClick={(e) => {
+        if (!plainClick(e)) return
+        e.preventDefault()
+        showList(name)
+      }}
+    >
+      {children}
+    </a>
+  )
+}
+
+/** The threads that aren't in the inbox, latest done first, loaded again
+ *  whenever the inbox changes */
+function DoneList() {
+  const d = doneList.value
+  const version = view.value?.version
+  useEffect(() => void loadDone(), [version])
+  const error = doneError.value
+  if (!d) {
+    return error ? (
+      <Status error text={error} retry={() => void loadDone()} />
+    ) : (
+      <Status text="Loading…" />
+    )
+  }
+  if (!d.rows.length) return <Status text="No threads are done yet." />
+  return (
+    <div class="thread-list">
+      {d.rows.map((r) => (
+        <Row key={r.id} row={r} highlighted={r.id === current.value} />
+      ))}
+      {d.more && (
+        <button type="button" class="btn list-more" onClick={() => void loadDone(true)}>
+          Show more
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -167,17 +235,24 @@ export async function leave(thread: ThreadRow, act: UserAct) {
   void commitAction(thread, act, false)
 }
 
-function Row({ row, highlighted }: { row: ThreadRow; highlighted: boolean }) {
+/** A thread's row. A done thread's row has a badge with who marked it done,
+ *  the time of that in place of the thread's latest activity, and no actions. */
+function Row({ row, highlighted }: { row: ThreadRow | DoneRow; highlighted: boolean }) {
   const k = kindInfo(row)
+  const done = "done" in row ? row.done : null
+  // A done row's time is when it was marked done, which the list is ordered by
+  const at = done?.at ?? row.updatedAt
   return (
     <div class="row-wrap" data-thread={row.id}>
-      <div class="swipe-bg swipe-done row muted" aria-hidden="true">
-        <span class="swipe-inner row">
-          <Icon name="check" />
-          <span>Done</span>
-        </span>
-      </div>
-      {row.kind !== "Release" && (
+      {!done && (
+        <div class="swipe-bg swipe-done row muted" aria-hidden="true">
+          <span class="swipe-inner row">
+            <Icon name="check" />
+            <span>Done</span>
+          </span>
+        </div>
+      )}
+      {!done && row.kind !== "Release" && (
         <div class="swipe-bg swipe-unsub row" aria-hidden="true">
           <span class="swipe-inner row">
             <span>Unsubscribe</span>
@@ -188,7 +263,7 @@ function Row({ row, highlighted }: { row: ThreadRow; highlighted: boolean }) {
       <a
         class={highlighted ? "thread-row is-current" : "thread-row"}
         href={threadPath(row.id)}
-        onPointerDown={(e) => swipe(e, e.currentTarget, row)}
+        onPointerDown={(e) => !done && swipe(e, e.currentTarget, row)}
         onClick={(e) => {
           if (swallowSwipeClick(e) || !plainClick(e)) return
           e.preventDefault()
@@ -209,35 +284,38 @@ function Row({ row, highlighted }: { row: ThreadRow; highlighted: boolean }) {
             {k.stateWord && k.stateWord !== "open" && (
               <span class={`row-state shrink-0 state-${k.color}`}>{k.stateWord}</span>
             )}
-            <time class="row-time nowrap shrink-0" title={fullTime(row.updatedAt)}>
-              {ago(row.updatedAt)}
+            <time class="row-time nowrap shrink-0" title={fullTime(at)}>
+              {ago(at)}
             </time>
           </span>
           <div class="row-subject">{row.title}</div>
+          {done && <DoneBadge done={done} />}
         </span>
       </a>
-      <div class="row-actions row">
-        {row.kind !== "Release" && (
+      {!done && (
+        <div class="row-actions row">
+          {row.kind !== "Release" && (
+            <button
+              type="button"
+              class="btn"
+              title="Unsubscribe"
+              aria-label="Unsubscribe"
+              onClick={() => void leave(row, "unsubscribe")}
+            >
+              <Icon name="bell-slash" />
+            </button>
+          )}
           <button
             type="button"
             class="btn"
-            title="Unsubscribe"
-            aria-label="Unsubscribe"
-            onClick={() => void leave(row, "unsubscribe")}
+            title="Done"
+            aria-label="Done"
+            onClick={() => void leave(row, "done")}
           >
-            <Icon name="bell-slash" />
+            <Icon name="check" />
           </button>
-        )}
-        <button
-          type="button"
-          class="btn"
-          title="Done"
-          aria-label="Done"
-          onClick={() => void leave(row, "done")}
-        >
-          <Icon name="check" />
-        </button>
-      </div>
+        </div>
+      )}
     </div>
   )
 }

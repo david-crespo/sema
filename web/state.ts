@@ -1,11 +1,12 @@
 // Page state and the actions that change it: the inbox view from the
-// long-poll, the route, threads acted on, and navigation between views.
+// long-poll, the Done list, the route, threads acted on, and navigation
+// between views.
 
-import { computed, effect, signal } from "@preact/signals"
+import { batch, computed, effect, signal } from "@preact/signals"
 import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
-import type { InboxView, ThreadRow, UserAct } from "../src/types.ts"
+import type { DoneView, InboxView, ThreadRow, UserAct } from "../src/types.ts"
 
 export const view = signal<InboxView | null>(null)
 export const loadError = signal("")
@@ -16,6 +17,9 @@ export const gone = signal<ReadonlyMap<string, string>>(new Map())
 export const listed = computed(() =>
   (view.value?.rows ?? []).filter((r) => !gone.value.has(r.id)),
 )
+/** The Done list as far as it is loaded, or null before it first loads */
+export const doneList = signal<DoneView | null>(null)
+export const doneError = signal("")
 /** The thread whose row is highlighted from the keyboard, or null */
 export const current = signal<string | null>(null)
 
@@ -33,20 +37,16 @@ export function successor(before: readonly string[], after: readonly string[], i
   )
 }
 
-// When the highlighted thread leaves the list, the highlight moves to its successor
-let order: string[] = []
-effect(() => {
-  const ids = listed.value.map((r) => r.id)
-  const id = current.value
-  if (id !== null && !ids.includes(id)) current.value = successor(order, ids, id)
-  order = ids
-})
-
-/** The thread at a path, `/thread/<id>`, or null for the list at any other */
+/** The thread at a path, `/thread/<id>`, or null for a list at any other */
 function threadAt(path: string) {
   const id = /^\/thread\/([^/]+)$/.exec(path)?.[1]
   return id ? decodeURIComponent(id) : null
 }
+
+export type List = "inbox" | "done"
+export const LIST_PATHS: Record<List, string> = { inbox: "/", done: "/done" }
+/** The list at a path: Done at its path, and the inbox at any other */
+const listAt = (path: string): List => (path === LIST_PATHS.done ? "done" : "inbox")
 
 export const threadPath = (id: string) => `/thread/${encodeURIComponent(id)}`
 
@@ -54,8 +54,23 @@ export const threadPath = (id: string) => `/thread/${encodeURIComponent(id)}`
 if (location.hash.startsWith("#thread/")) {
   history.replaceState(null, "", `/${location.hash.slice(1)}`)
 }
-/** The thread on screen, or null when the list is */
+/** The thread on screen, or null when a list is */
 export const threadId = signal(threadAt(location.pathname))
+/** The list on screen, or the one the open thread was opened from */
+export const list = signal(listAt(location.pathname))
+/** The rows of that list */
+export const listRows = computed(() =>
+  list.value === "done" ? (doneList.value?.rows ?? []) : listed.value,
+)
+
+// When the highlighted thread leaves the list, the highlight moves to its successor
+let order: string[] = []
+effect(() => {
+  const ids = listRows.value.map((r) => r.id)
+  const id = current.value
+  if (id !== null && !ids.includes(id)) current.value = successor(order, ids, id)
+  order = ids
+})
 
 interface Nav {
   /** Whether the current thread was opened from the list */
@@ -88,11 +103,23 @@ export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
 /** Show the view for the page's path */
 export function onRouteChange() {
   const next = threadAt(location.pathname)
-  if (next === threadId.value) return
+  const nextList = next === null ? listAt(location.pathname) : list.value
+  if (next === threadId.value && nextList === list.value) return
   if (toast.value?.batch === null) hideToast()
   if (threadId.value === null) nav.scrollY = scrollY
-  nav.pendingScroll = next === null ? nav.scrollY : 0
-  threadId.value = next
+  // Back from a thread, its list scrolls to where it was
+  nav.pendingScroll = next === null && nextList === list.value ? nav.scrollY : 0
+  batch(() => {
+    threadId.value = next
+    list.value = nextList
+  })
+}
+
+/** Show a list in place of the view on screen */
+export function showList(name: List) {
+  if (threadId.value === null && list.value === name) return
+  history.pushState(null, "", LIST_PATHS[name])
+  onRouteChange()
 }
 
 /** Open a thread from a row, so its back button returns to the list */
@@ -108,7 +135,7 @@ export function goToList(useHistoryBack: boolean) {
   const back = useHistoryBack && nav.fromList
   nav.fromList = false
   if (back) return history.back()
-  history.replaceState(null, "", "/")
+  history.replaceState(null, "", LIST_PATHS[list.value])
   onRouteChange()
 }
 
@@ -158,6 +185,26 @@ export async function watch() {
       if (++failures > 1 && !leaving) loadError.value = `Can't reach inbox: ${errorText(e)}`
       await new Promise((r) => setTimeout(r, failures > 1 ? 2000 : 500))
     }
+  }
+}
+
+const DONE_PAGE = 50
+
+/** Reload the rows the Done list shows, or with `more`, load the next page
+ *  after them */
+export async function loadDone(more = false) {
+  const shown = doneList.value?.rows ?? []
+  const query = more
+    ? { before: String(shown.at(-1)?.done.actionId), limit: String(DONE_PAGE) }
+    : { limit: String(Math.max(DONE_PAGE, shown.length)) }
+  try {
+    const res = await api.done.$get({ query }, { init: { cache: "no-store" } })
+    if (!res.ok) throw await httpError(res)
+    const page = checked((s) => s.DoneView, await res.json())
+    doneList.value = more ? { rows: [...shown, ...page.rows], more: page.more } : page
+    doneError.value = ""
+  } catch (e) {
+    doneError.value = `Couldn't load done threads: ${errorText(e)}`
   }
 }
 

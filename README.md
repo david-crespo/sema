@@ -104,14 +104,20 @@ In `live` mode, `sema` sends only two kinds of write request, both to `api.githu
 
 After you choose Done or Unsubscribe, the page shows Undo for about four seconds. Then `sema` sends the action to GitHub in `live` mode, or records it in `simulate` mode, unless the thread has newer activity or its repository is in `skipRepos`.
 
+## Done
+
+The Done tab, at `/done`, lists the threads that aren't in the inbox, the most recently marked done first. Each row has a badge with who marked the thread done and why, such as `You · unsubscribed` or `Filter "omicron: internals" · title has "wicket"`. The row's time is when the thread was marked done. A done thread's page has "Done", who and why, and that time in a box under its title. A thread that comes back leaves the list until it is marked done again.
+
 ## Keyboard
 
-In the list, `d`, `u`, and `o` act on the highlighted thread. In a thread, they act on that thread.
+In a thread, `d`, `u`, and `o` act on that thread. In the inbox, they act on the highlighted thread. In the Done list, `o` does.
 
 | Key      | What it does                                 |
 | -------- | -------------------------------------------- |
 | `j`, `k` | Highlights the next or previous row          |
 | `Enter`  | Opens the highlighted thread                 |
+| `g` `i`  | Goes to the inbox                            |
+| `g` `d`  | Goes to the Done list                        |
 | `d`      | Marks the thread done                        |
 | `u`      | Unsubscribes from the thread                 |
 | `o`      | Opens the thread on GitHub in a new tab      |

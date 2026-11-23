@@ -1,6 +1,6 @@
 // HTTP layer for sema: logs each request, checks the Host header against an
 // allowlist and Sec-Fetch-Site on POSTs, validates each route's input, calls
-// Inbox, and serves the page at / and /thread/<id>, with the current inbox
+// Inbox, and serves the page at /, /done, and /thread/<id>, with the current inbox
 // view in it, under a Content-Security-Policy, and the sync status at
 // /api/health for monitoring. Responses are compressed when
 // the client accepts it. The chained app's type is the page's typed API client.
@@ -83,6 +83,16 @@ const InboxQuery = z.object({
     .optional(),
 })
 
+/** A positive whole number in the query parameter `name` */
+const positive = (name: string) => {
+  const error = `Invalid ${name} parameter`
+  return z.coerce.number(error).int(error).min(1, error)
+}
+const DoneQuery = z.object({
+  before: positive("before").optional(),
+  limit: positive("limit").default(50),
+})
+
 const THREADS_ERROR = "threads must be an array of { id, updatedAt }"
 const ActBody = z.object({
   act: z.enum(USER_ACTS, `act must be one of ${USER_ACTS.join(", ")}`),
@@ -163,6 +173,10 @@ export function createApp(options: ServerOptions) {
         return content ? c.json(content, 200) : c.text("Thread not found", 404)
       },
     )
+    .get("/api/done", valid("query", DoneQuery), (c) => {
+      const { before, limit } = c.req.valid("query")
+      return c.json(inbox.done(before ?? null, limit), 200)
+    })
     .post("/api/act", valid("json", ActBody), (c) => {
       const { threads, act } = c.req.valid("json")
       const acted = inbox.act(threads, act)
@@ -200,7 +214,7 @@ export function createApp(options: ServerOptions) {
           : c.text("Thread not found", 404)
       },
     )
-    .on("GET", ["/", `/thread/:id{${THREAD_ID}}`], async (c) => {
+    .on("GET", ["/", "/done", `/thread/:id{${THREAD_ID}}`], async (c) => {
       // Read on each request, so the page from the latest build is served
       const page = await readFile(join(options.staticDir, "index.html"), "utf8")
       const view = dataBlock("inbox-view", await inbox.view())

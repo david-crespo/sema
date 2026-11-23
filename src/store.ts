@@ -28,9 +28,12 @@ import {
   UNADDRESSED_REASONS,
   UNSUBSCRIBED,
   Why,
+  WhyJson,
   errorMessage,
   latestCommentOf,
   whyOf,
+  type Done,
+  type DoneRow,
   type Mode,
   type NewsItem,
   type RuleActor,
@@ -255,6 +258,23 @@ const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, s.reason, t
 
 /** Threads with their derived state */
 const THREADS = "threads t JOIN thread_state ts ON ts.thread_id = t.id"
+
+/** The thread `t`'s latest done, joined as `a`, when it isn't in the inbox */
+const LATEST_DONE = `actions a ON ts.inbox = 0
+  AND a.id = (SELECT max(id) FROM actions WHERE thread_id = t.id AND kind = 'done')`
+
+/** A latest done's columns, with whether the user unsubscribed at its sighting */
+const DONE_COLUMNS = `a.id AS done_id, a.at AS done_at, a.actor AS done_actor,
+  a.why AS done_why, EXISTS (SELECT 1 FROM actions u
+    WHERE u.sighting_id = a.sighting_id AND u.kind = 'unsubscribe') AS done_unsubscribed`
+
+const doneOf = (r: Record<string, SQLOutputValue>): Done => ({
+  actionId: Number(r.done_id),
+  at: text(r.done_at),
+  actor: Actor.parse(r.done_actor),
+  unsubscribed: r.done_unsubscribed === 1,
+  why: WhyJson.nullable().parse(r.done_why),
+})
 
 function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
   return {
@@ -653,13 +673,29 @@ export class Store {
       .map(rowOf)
   }
 
+  /** Threads that aren't in the inbox, latest done first, at most `limit` of
+   *  them from before the done with id `before`, and whether there are more */
+  doneRows(before: number | null, limit: number): { rows: DoneRow[]; more: boolean } {
+    const rows = this.#db
+      .prepare(
+        `SELECT ${ROW_COLUMNS}, ${DONE_COLUMNS}
+         FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id JOIN ${LATEST_DONE}
+         WHERE ?1 IS NULL OR a.id < ?1
+         ORDER BY a.id DESC LIMIT ?2`,
+      )
+      .all(before, limit + 1)
+      .map((r) => ({ ...rowOf(r), done: doneOf(r) }))
+    return { rows: rows.slice(0, limit), more: rows.length > limit }
+  }
+
   /** Full stored data for one thread */
   threadData(threadId: string): StoredThread | null {
     const r = this.#db
       .prepare(
         `SELECT ${ROW_COLUMNS}, ts.inbox, t.body, t.body_html, t.comment_json,
-           ts.newest_at, ts.cleared_through, ts.cleared_by
+           ts.newest_at, ts.cleared_through, ts.cleared_by, ${DONE_COLUMNS}
          FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
+           LEFT JOIN ${LATEST_DONE}
          WHERE t.id = ?`,
       )
       .get(threadId)
@@ -668,6 +704,7 @@ export class Store {
       detail: {
         ...rowOf(r),
         inbox: r.inbox === 1,
+        done: r.done_id === null ? null : doneOf(r),
         body: str(r.body),
         bodyHtml: str(r.body_html),
         comment: r.comment_json ? json(ThreadComment, r.comment_json) : null,

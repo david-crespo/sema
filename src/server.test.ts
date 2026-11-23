@@ -15,6 +15,7 @@ import { createApp, normalizeHost } from "./server.ts"
 import { SCHEMA_VERSION, Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
 import {
+  DoneView,
   Health,
   type InboxView,
   type ThreadContent,
@@ -362,7 +363,7 @@ describe("HTTP server", () => {
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
 
-    for (const path of ["/", "/thread/t1", "/thread/nope", "/?x=1"]) {
+    for (const path of ["/", "/done", "/thread/t1", "/thread/nope", "/?x=1"]) {
       const res = await fetch(`${base}${path}`)
       expect(res.status, path).toBe(200)
       expect(res.headers.get("cache-control")).toBe("no-store")
@@ -376,6 +377,7 @@ describe("HTTP server", () => {
       "/%69ndex.html",
       "/filtered",
       "/inbox",
+      "/done/",
       "/thread",
       "/thread/",
       "/thread/t1/",
@@ -472,6 +474,46 @@ describe("HTTP server", () => {
     await expect
       .poll(() => store.actionsFor("t1").map((a) => a.kind), { timeout: 3000 })
       .toEqual(["unsubscribe", "done"])
+  })
+
+  test("lists done threads with who marked them done, a page at a time", async () => {
+    const { port } = await start()
+    const base = `http://127.0.0.1:${port}`
+    await (await fetch(`${base}/api/inbox`)).text()
+    await inbox!.idle()
+    const done = async (query = "") => {
+      const res = await fetch(`${base}/api/done${query}`)
+      return DoneView.parse(await res.json())
+    }
+    expect(await done()).toEqual({ rows: [], more: false })
+
+    await fetch(`${base}/api/act`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ threads: [{ id: "t1", updatedAt: T0 }], act: "unsubscribe" }),
+    })
+    await expect.poll(async () => (await done()).rows.length, { timeout: 3000 }).toBe(1)
+    const { rows, more } = await done("?limit=1")
+    expect(more).toBe(false)
+    expect(rows[0]).toMatchObject({
+      id: "t1",
+      title: "Fix server",
+      done: { actor: "user", unsubscribed: true, why: null },
+    })
+    expect(await done(`?before=${rows[0]!.done.actionId}`)).toEqual({
+      rows: [],
+      more: false,
+    })
+    const thread = (await (await fetch(`${base}/api/thread?id=t1`)).json()) as ThreadContent
+    expect(thread.done).toEqual(rows[0]!.done)
+
+    for (const query of ["?before=x", "?before=0", "?limit=0", "?limit=1.5"]) {
+      const res = await fetch(`${base}/api/done${query}`)
+      expect([res.status, await res.text()], query).toEqual([
+        400,
+        `Invalid ${query.slice(1).split("=")[0]} parameter`,
+      ])
+    }
   })
 
   test("refuses a body over 1 MiB with 413, with or without a length, and records nothing", async () => {

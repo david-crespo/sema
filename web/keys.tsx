@@ -1,13 +1,24 @@
-// Keyboard shortcuts for the list and thread views, and the dialog that
+// Keyboard shortcuts for the lists and the thread view, and the dialog that
 // lists them. One table has each key, its label, and what it does.
 
 import { leave } from "./list.tsx"
-import { current, listed, openThread, successor, threadId, undo } from "./state.ts"
+import {
+  current,
+  list,
+  listed,
+  listRows,
+  openThread,
+  showList,
+  successor,
+  threadId,
+  undo,
+  type List,
+} from "./state.ts"
 import { toast } from "./toast.tsx"
 import type { UserAct } from "../src/types.ts"
 
 /** The highlighted row */
-const target = () => listed.value.find((r) => r.id === current.value)
+const target = () => listRows.value.find((r) => r.id === current.value)
 
 /** The open thread's action bar control for a key, if the bar has it */
 const control = (key: string) =>
@@ -15,7 +26,7 @@ const control = (key: string) =>
 
 /** Move the highlight `by` rows, to the first or last row when there is none */
 function move(by: 1 | -1) {
-  const ids = listed.value.map((r) => r.id)
+  const ids = listRows.value.map((r) => r.id)
   const i = current.value === null ? -1 : ids.indexOf(current.value)
   const id =
     i < 0 ? ids.at(by > 0 ? 0 : -1) : ids[Math.max(0, Math.min(ids.length - 1, i + by))]
@@ -41,20 +52,30 @@ function act(kind: UserAct) {
   void leave(row, kind)
 }
 
-/** The shortcuts. `only` is the one view a key works in, when it isn't both. */
-const KEYS: { key: string; label: string; only?: "list" | "thread"; run: () => void }[] = [
-  { key: "j", label: "Next row", only: "list", run: () => move(1) },
-  { key: "k", label: "Previous row", only: "list", run: () => move(-1) },
+type Here = List | "thread"
+const LISTS: Here[] = ["inbox", "done"]
+const here = (): Here => (threadId.value === null ? list.value : "thread")
+
+/** The shortcuts. A `key` with a space is two keys pressed in turn. `only` has
+ *  the views a key works in, when it isn't all of them. */
+const KEYS: { key: string; label: string; only?: Here[]; run: () => void }[] = [
+  { key: "j", label: "Next row", only: LISTS, run: () => move(1) },
+  { key: "k", label: "Previous row", only: LISTS, run: () => move(-1) },
   {
     key: "Enter",
     label: "Open thread",
-    only: "list",
+    only: LISTS,
     run: () => {
       if (current.value !== null) openThread(current.value)
     },
   },
-  { key: "d", label: "Mark done", run: () => act("done") },
-  { key: "u", label: "Unsubscribe", run: () => act("unsubscribe") },
+  { key: "d", label: "Mark done", only: ["inbox", "thread"], run: () => act("done") },
+  {
+    key: "u",
+    label: "Unsubscribe",
+    only: ["inbox", "thread"],
+    run: () => act("unsubscribe"),
+  },
   {
     key: "o",
     label: "Open on GitHub",
@@ -67,9 +88,11 @@ const KEYS: { key: string; label: string; only?: "list" | "thread"; run: () => v
   {
     key: "y",
     label: "Copy GitHub link",
-    only: "thread",
+    only: ["thread"],
     run: () => control("y")?.click(),
   },
+  { key: "g i", label: "Go to Inbox", run: () => showList("inbox") },
+  { key: "g d", label: "Go to Done", run: () => showList("done") },
   {
     key: "z",
     label: "Undo",
@@ -88,6 +111,14 @@ const KEYS: { key: string; label: string; only?: "list" | "thread"; run: () => v
   },
 ]
 
+/** Whether a key works in the view on screen */
+const works = (k: (typeof KEYS)[number]) => k.only?.includes(here()) ?? true
+
+/** The time allowed between the keys of a two-key shortcut */
+const PREFIX_MS = 1500
+/** The first key of a two-key shortcut, and when it was pressed */
+let prefix = { key: "", at: 0 }
+
 export function onKey(e: KeyboardEvent) {
   const t = e.target
   const editing =
@@ -98,8 +129,13 @@ export function onKey(e: KeyboardEvent) {
   if (threadId.value !== null) current.value = threadId.value
   if (e.metaKey || e.ctrlKey || e.altKey) return
   if (document.querySelector("dialog")?.open && e.key !== "?") return
-  const here = threadId.value === null ? "list" : "thread"
-  const k = KEYS.find((k) => k.key === e.key && (k.only ?? here) === here)
+  const after = prefix.key && Date.now() - prefix.at < PREFIX_MS ? prefix.key : ""
+  prefix = { key: "", at: 0 }
+  if (!after && KEYS.some((k) => k.key.startsWith(`${e.key} `) && works(k))) {
+    prefix = { key: e.key, at: Date.now() }
+    return e.preventDefault()
+  }
+  const k = KEYS.find((k) => k.key === (after ? `${after} ${e.key}` : e.key) && works(k))
   if (!k || (e.repeat && !"jk".includes(k.key))) return
   e.preventDefault()
   k.run()
@@ -107,7 +143,6 @@ export function onKey(e: KeyboardEvent) {
 
 /** The shortcuts for the view on screen, opened with `?` */
 export function KeyHelp() {
-  const here = threadId.value === null ? "list" : "thread"
   return (
     <dialog
       class="keys"
@@ -117,10 +152,12 @@ export function KeyHelp() {
       <div class="keys-body">
         <h2 id="keys-title">Keyboard</h2>
         <dl>
-          {KEYS.filter((k) => (k.only ?? here) === here).map((k) => (
+          {KEYS.filter(works).map((k) => (
             <div key={k.key}>
               <dt>
-                <kbd>{k.key}</kbd>
+                {k.key.split(" ").map((key) => (
+                  <kbd key={key}>{key}</kbd>
+                ))}
               </dt>
               <dd>{k.label}</dd>
             </div>
