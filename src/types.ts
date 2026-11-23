@@ -50,8 +50,8 @@ export const WRITE_MODES = ["simulate", "live"] as const
 export type WriteMode = (typeof WRITE_MODES)[number]
 
 /** Where a journal entry came from: the write mode of the process that
- *  created it, or the gh-notif import. Only `live` entries are ever sent. */
-export const Origin = z.enum([...WRITE_MODES, "import"])
+ *  created it. Only `live` entries are ever sent. */
+export const Origin = z.enum(WRITE_MODES)
 export type Origin = z.infer<typeof Origin>
 
 /** Who recorded a journal entry */
@@ -164,7 +164,6 @@ export interface JournalEntry {
 export interface ThreadNotification {
   id: string
   reason: NotificationReason
-  unread: boolean
   /** Canonical UTC ISO-8601 timestamp (YYYY-MM-DDTHH:mm:ss.sssZ) */
   updatedAt: string
   repo: string
@@ -184,8 +183,6 @@ export const TimelineEvent = z.object({
   who: z.string().nullable(),
   /** Canonical UTC ISO-8601 timestamp (YYYY-MM-DDTHH:mm:ss.sssZ) */
   at: z.string().nullable(),
-  /** Fallback commit author name when no login is present */
-  name: z.string().optional(),
   /** Markdown source body, or commit message */
   body: z.string().nullish(),
   /** GitHub-rendered HTML body */
@@ -337,7 +334,7 @@ export function itemKey(e: TimelineEvent): string {
   if (e.event === "committed" && e.sha) return `committed:${e.sha}`
   if (e.id != null) return `${e.event}:${e.id}`
   const extra = e.sha ?? e.requested ?? (e.path ? `${e.path}:${e.line ?? ""}` : "")
-  return `${e.event}:${e.at ?? ""}:${e.who ?? e.name ?? ""}:${extra}`
+  return `${e.event}:${e.at ?? ""}:${e.who ?? ""}:${extra}`
 }
 
 const NEWS_EVENTS: ReadonlySet<string> = new Set<NewsEventKind>([
@@ -381,7 +378,6 @@ export function newsOf(
     .map(({ e, at }) => ({
       ...e,
       at,
-      who: e.who ?? e.name ?? null,
       mentionsYou: !mention
         ? false
         : e.event === "review_requested"
@@ -444,7 +440,7 @@ export function toThreadItem(
   return {
     key: itemKey(e),
     event: e.event,
-    who: e.who ?? e.name ?? null,
+    who: e.who,
     at: canonicalIso(e.at),
     body: e.body ?? null,
     bodyHtml: e.bodyHtml ?? null,

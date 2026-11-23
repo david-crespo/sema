@@ -57,7 +57,6 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
   const notif: ThreadNotification = {
     id: "t1",
     reason: "mention",
-    unread: true,
     updatedAt: T0,
     repo: "acme/core",
     subject: {

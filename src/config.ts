@@ -122,6 +122,5 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       fromEnv("SEMA_IDLE_SYNC_SECONDS", IdleSyncSeconds) ??
       file.idleSyncSeconds ??
       DEFAULT_IDLE_SYNC_SECONDS,
-    configPath,
   }
 }

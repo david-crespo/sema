@@ -1,9 +1,9 @@
 // SQLite store (node:sqlite) for sema.
 //
-// Notifications are kept per (thread_id, updated_at) sighting, and every user or rule action is appended to the journal so
-// any action can be reversed via liveIds. Thread state (inbox membership,
-// cleared_through, unsubscribed, and GitHub sync progress) is derived from
-// notifications and journal entries by #refresh.
+// Notifications are kept per (thread_id, updated_at) sighting, and every user
+// or rule action is appended to the journal so any action can be reversed via
+// liveIds. Thread state (inbox membership, the sighting a row shows, and
+// unsubscribed) is derived from notifications and journal entries by #refresh.
 
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
@@ -41,7 +41,6 @@ export const SCHEMA_VERSION = 2
 const TABLES = `
   CREATE TABLE threads (
     id TEXT PRIMARY KEY,
-    subject_api_url TEXT,
     repo TEXT NOT NULL,
     kind TEXT NOT NULL,
     number INTEGER,
@@ -54,16 +53,11 @@ const TABLES = `
     body TEXT,
     body_html TEXT,
     comment_json TEXT,
-    first_seen TEXT NOT NULL,
     -- Derived from notifications + journal by Store.#refresh
     latest INTEGER,
     updated_at TEXT,
     inbox INTEGER NOT NULL DEFAULT 0,
-    unsubscribed INTEGER NOT NULL DEFAULT 0,
-    cleared_through TEXT,
-    cleared_by TEXT,
-    subscribed INTEGER,
-    done_through TEXT
+    unsubscribed INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE notifications (
     id INTEGER PRIMARY KEY,
@@ -76,7 +70,6 @@ const TABLES = `
     own INTEGER,
     UNIQUE (thread_id, updated_at)
   );
-  CREATE INDEX notifications_thread ON notifications (thread_id, updated_at);
   CREATE TABLE journal (
     id INTEGER PRIMARY KEY,
     batch INTEGER NOT NULL,
@@ -105,7 +98,6 @@ const TABLES = `
   CREATE TABLE timelines (
     thread_id TEXT PRIMARY KEY REFERENCES threads (id),
     updated_at TEXT NOT NULL,
-    fetched_at TEXT NOT NULL,
     events_json TEXT NOT NULL
   );
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
@@ -386,33 +378,16 @@ export class Store {
     }
 
     db.prepare(
-      `UPDATE threads SET latest = ?, updated_at = ?, inbox = ?, unsubscribed = ?,
-         cleared_through = ?, cleared_by = ?, subscribed = ?, done_through = ?
-       WHERE id = ?`,
+      "UPDATE threads SET latest = ?, updated_at = ?, inbox = ?, unsubscribed = ? WHERE id = ?",
     ).run(
       Number(latest.id),
       text(latest.updated_at),
       inbox ? 1 : 0,
       unsubscribed ? 1 : 0,
-      clearedThrough,
-      done?.actor ?? null,
-      subscription === undefined ? null : subscription === "subscribe" ? 1 : 0,
-      doneThrough,
       threadId,
     )
 
     return { unsubscribed, unresolved: unresolved.map((n) => text(n.updated_at)) }
-  }
-
-  /** Recompute derived state for every thread */
-  recomputeAll() {
-    this.#tx(() => this.#refreshAll())
-  }
-
-  #refreshAll() {
-    for (const row of this.#db.prepare("SELECT id FROM threads").all()) {
-      this.#refresh(text(row.id))
-    }
   }
 
   #append(
@@ -483,12 +458,11 @@ export class Store {
       this.#db
         .prepare(
           `INSERT INTO threads (
-             id, subject_api_url, repo, kind, number, url, title, state, author,
-             labels_json, size_json, body, body_html, comment_json, first_seen
+             id, repo, kind, number, url, title, state, author,
+             labels_json, size_json, body, body_html, comment_json
            )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (id) DO UPDATE SET
-             subject_api_url = coalesce(excluded.subject_api_url, threads.subject_api_url),
              repo = excluded.repo,
              url = excluded.url,
              title = excluded.title,
@@ -502,7 +476,6 @@ export class Store {
         )
         .run(
           n.id,
-          n.subject.url,
           fetched.repo,
           fetched.kind,
           fetched.number,
@@ -515,7 +488,6 @@ export class Store {
           fetched.body,
           fetched.bodyHtml,
           fetched.comment ? JSON.stringify(fetched.comment) : null,
-          now,
         )
 
       if (fetched.events) this.saveTimeline(n.id, updatedAt, fetched.events)
@@ -625,18 +597,6 @@ export class Store {
         )
       }
       return todo.length
-    })
-  }
-
-  /** Backfill subject_api_url from a listing if previously missing */
-  setListedUrls(listed: readonly ThreadNotification[]) {
-    const stmt = this.#db.prepare(
-      "UPDATE threads SET subject_api_url = coalesce(subject_api_url, ?) WHERE id = ?",
-    )
-    this.#tx(() => {
-      for (const n of listed) {
-        if (n.subject.url) stmt.run(n.subject.url, n.id)
-      }
     })
   }
 
@@ -753,15 +713,14 @@ export class Store {
     const iso = canonicalIso(updatedAt) ?? updatedAt
     this.#db
       .prepare(
-        `INSERT INTO timelines (thread_id, updated_at, fetched_at, events_json)
-         VALUES (?, ?, ?, ?)
+        `INSERT INTO timelines (thread_id, updated_at, events_json)
+         VALUES (?, ?, ?)
          ON CONFLICT (thread_id) DO UPDATE SET
            updated_at = excluded.updated_at,
-           fetched_at = excluded.fetched_at,
            events_json = excluded.events_json
          WHERE excluded.updated_at >= timelines.updated_at`,
       )
-      .run(threadId, iso, new Date().toISOString(), JSON.stringify(events))
+      .run(threadId, iso, JSON.stringify(events))
     const cached = this.#timelines.get(threadId)
     if (!cached || iso >= cached.updatedAt) {
       this.#timelines.set(threadId, { updatedAt: iso, events })

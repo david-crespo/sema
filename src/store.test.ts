@@ -11,7 +11,6 @@ const makeNotification = (
 ): ThreadNotification => ({
   id: "100",
   reason: "subscribed",
-  unread: true,
   updatedAt: "2026-11-20T10:00:00.000Z",
   repo: "acme/core",
   subject: {

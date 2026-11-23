@@ -22,7 +22,6 @@ describe("loadConfig", () => {
       allowedHosts: [],
       filtersPath: join(tmp, "filters.json"),
       idleSyncSeconds: 900,
-      configPath: join(tmp, "config.json"),
     })
   })
 

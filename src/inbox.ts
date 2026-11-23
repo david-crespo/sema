@@ -553,7 +553,6 @@ export class Inbox {
       })
 
       if (this.#closed) return false
-      db.setListedUrls(threads)
       if (!failed.length) db.setMeta("last_modified", listing.lastModified)
 
       // Retry the merge rule on merged inbox PRs it hasn't judged at their

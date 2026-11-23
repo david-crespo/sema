@@ -18,7 +18,6 @@ export const makeNotification = (
 ): ThreadNotification => ({
   id,
   reason,
-  unread: true,
   updatedAt,
   repo,
   subject: {

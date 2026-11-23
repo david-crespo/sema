@@ -126,7 +126,6 @@ const Notification = z
   .object({
     id: z.string(),
     reason: z.string(),
-    unread: z.boolean(),
     updated_at: z.string(),
     repository: z.object({ full_name: z.string() }),
     subject: z.object({
@@ -139,7 +138,6 @@ const Notification = z
   .transform((n): ThreadNotification => ({
     id: n.id,
     reason: n.reason,
-    unread: n.unread,
     updatedAt: canonicalIso(n.updated_at) ?? n.updated_at,
     repo: n.repository.full_name,
     subject: {
