@@ -242,6 +242,43 @@ describe("Store", () => {
     expect(store.threadData("1")?.detail.repo).toBe("acme/renamed")
   })
 
+  test("a call is never due before a waiting call it follows", () => {
+    // So the sender never finds a due call held back by one that isn't due,
+    // which it would try again at once. A call follows a waiting call only as
+    // an unsubscribe's done, added after it with the same delay, or as a call
+    // repointed to a throttled call's retry, which postpone() holds back to
+    // the retry's time. postpone() keeps the order of waiting calls, and a
+    // subscription call follows only a call that is sending.
+    const store = makeStore()
+    /** For each waiting call that follows a waiting call, whether it is due
+     *  no earlier */
+    const order = (id: string) => {
+      const calls = store.callsFor(id)
+      return calls.flatMap((c) => {
+        const p = calls.find((q) => q.id === c.afterCall)
+        return c.state === "waiting" && p?.state === "waiting"
+          ? [[p.kind, c.kind, p.sendAt <= c.sendAt]]
+          : []
+      })
+    }
+    for (const id of ["a", "b"]) {
+      const n = makeNotification({ id })
+      store.record(n, makeSighting(n), 0)
+    }
+
+    store.act(shown("a"), "unsubscribe", 50)
+    expect(order("a")).toEqual([["unsubscribe", "done", true]])
+    store.postpone(Date.now() + 60_000)
+    expect(order("a")).toEqual([["unsubscribe", "done", true]])
+
+    store.act(shown("b"), "unsubscribe", 0)
+    const [unsubscribe] = store.due().filter((c) => c.threadId === "b")
+    expect(store.claim(unsubscribe!, null)).toBe("sending")
+    store.throttle(unsubscribe!, Date.now() + 30_000, "GitHub 429")
+    expect(order("b")).toEqual([["unsubscribe", "done", true]])
+    expect(store.due()).toEqual([])
+  })
+
   test("claim marks stale done instead of sending when newer sighting arrived", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T10:00:00.000Z" })

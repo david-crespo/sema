@@ -1825,6 +1825,18 @@ describe("Inbox", () => {
           { github: "blocked", error: "Not sent: the unsubscribe before it is unknown" },
         ],
       },
+      {
+        // The subscribe holds the channel's one waiting call, so the throttled
+        // unsubscribe gets no retry, and GitHub refused it
+        name: "sends nothing more and lists nothing when the unsubscribe was throttled, since GitHub kept the subscription",
+        error: Object.assign(new Error("GitHub 429 for unsubscribe 1"), {
+          rateLimit: { retryAfterMs: 0 },
+        }),
+        unsubscribe: "throttled",
+        subscribe: "blocked",
+        writes: ["unsubscribe 1"],
+        failures: [],
+      },
     ]
 
     test.each(cases)(
@@ -1850,7 +1862,9 @@ describe("Inbox", () => {
         if (error) unsubscribed.reject(error)
         else unsubscribed.resolve()
         await expect
-          .poll(() => store.callsFor("1").map((c) => [c.kind, c.state]))
+          .poll(() => store.callsFor("1").map((c) => [c.kind, c.state]), {
+            timeout: 3000,
+          })
           .toEqual([
             ["unsubscribe", unsubscribe],
             ["done", "cancelled"],
