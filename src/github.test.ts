@@ -235,6 +235,26 @@ describe("github client", () => {
     expect(await retryAfterMs()).toBeUndefined()
   })
 
+  test("a listing throttle with no usable time has no retry time, and any other has one", async () => {
+    const responses = [
+      new Response("slow down", { status: 429 }),
+      new Response("slow down", { status: 429, headers: { "retry-after": "soon" } }),
+      new Response("unavailable", { status: 503, headers: { "retry-after": "30" } }),
+      new Response("Resource not accessible", { status: 403 }),
+    ]
+    const client = createGitHubClient(ONE_TOKEN, async () => responses.shift()!)
+    const rateLimit = () =>
+      client.listInbox(null).then(
+        () => "listed",
+        (e: Partial<RateLimited>) => e.rateLimit,
+      )
+
+    expect(await rateLimit()).toEqual({ retryAfterMs: null })
+    expect(await rateLimit()).toEqual({ retryAfterMs: null })
+    expect(await rateLimit()).toEqual({ retryAfterMs: 30_000 })
+    expect(await rateLimit()).toBeUndefined()
+  })
+
   test("normalizes timeline timestamps, requested_team, and rename payloads", async () => {
     const client = createGitHubClient(
       ONE_TOKEN,

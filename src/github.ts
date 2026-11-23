@@ -53,10 +53,12 @@ export interface Listing {
 export type RateLimited = Error & { rateLimit: { retryAfterMs: number | null } }
 
 /** A failed request. `rateLimit` is set when GitHub asked for a retry later,
- *  and `unknownOutcome` when no response came back, so a write may have landed. */
+ *  and for a write only when GitHub refused it. `unknownOutcome` is set when
+ *  no response came back or GitHub answered with a server error, so a write
+ *  may have landed. */
 export const RequestError = z.object({
   message: z.string(),
-  rateLimit: z.object({ retryAfterMs: z.number().or(z.nan()).nullable() }).optional(),
+  rateLimit: z.object({ retryAfterMs: z.number().nullable() }).optional(),
   unknownOutcome: z.boolean().optional(),
 })
 
@@ -312,15 +314,30 @@ function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
   }
 }
 
-/** How long GitHub's response says to wait before retrying, or null when it gives no time */
-function retryAfterMs(res: Response): number | null {
+/** Milliseconds in a header of whole seconds, or NaN when it isn't one */
+const seconds = (v: string) => (/^\d+$/.test(v.trim()) ? Number(v) * 1000 : NaN)
+
+/** Whether a failed response asks for a retry later: null when it doesn't,
+ *  and otherwise how long to wait, with a null `retryAfterMs` when it gives
+ *  no usable time. A response asks with Retry-After, with no requests left
+ *  (x-ratelimit-remaining 0), or as a 429 or a 403 about a rate limit. */
+function throttleOf(res: Response, text: string): { retryAfterMs: number | null } | null {
   const after = res.headers.get("retry-after")
   const reset = res.headers.get("x-ratelimit-reset")
-  if (after) return Number(after) * 1000
-  if (res.headers.get("x-ratelimit-remaining") === "0" && reset) {
-    return Number(reset) * 1000 - Date.now()
-  }
-  return null
+  const exhausted = res.headers.get("x-ratelimit-remaining") === "0"
+  const throttled =
+    after !== null ||
+    exhausted ||
+    res.status === 429 ||
+    (res.status === 403 && /rate limit/i.test(text))
+  if (!throttled) return null
+  const ms =
+    after !== null
+      ? seconds(after)
+      : exhausted && reset !== null
+        ? seconds(reset) - Date.now()
+        : NaN
+  return { retryAfterMs: ms > 0 ? ms : null }
 }
 
 /** Create a GitHub REST API client using the supplied tokens */
@@ -354,21 +371,13 @@ export function createGitHubClient(
     if (res.ok) return
     const text = await res.text()
     const error = new Error(`GitHub ${res.status} for ${op} ${threadId}: ${text}`)
-    const after = res.headers.get("retry-after")
-    const reset = res.headers.get("x-ratelimit-reset")
-    if (after) {
-      throw Object.assign(error, {
-        rateLimit: { retryAfterMs: Number(after) * 1000 },
-      })
+    const throttle = throttleOf(res, text)
+    // Only a throttle that refused the write (a 429 or a 403) makes it safe to
+    // send again. A server error may come after the write took effect.
+    if (throttle && (res.status === 429 || res.status === 403)) {
+      throw Object.assign(error, { rateLimit: throttle })
     }
-    if (res.headers.get("x-ratelimit-remaining") === "0" && reset) {
-      throw Object.assign(error, {
-        rateLimit: { retryAfterMs: Number(reset) * 1000 - Date.now() },
-      })
-    }
-    if (res.status === 429 || (res.status === 403 && /rate limit/i.test(text))) {
-      throw Object.assign(error, { rateLimit: { retryAfterMs: null } })
-    }
+    if (res.status >= 500) throw Object.assign(error, { unknownOutcome: true })
     throw error
   }
 
@@ -386,13 +395,10 @@ export function createGitHubClient(
         })
         if (res.status === 304) return null
         if (!res.ok) {
-          const error = new Error(
-            `GitHub ${res.status} listing notifications: ${await res.text()}`,
-          )
-          const wait = retryAfterMs(res)
-          throw wait === null
-            ? error
-            : Object.assign(error, { rateLimit: { retryAfterMs: wait } })
+          const text = await res.text()
+          const error = new Error(`GitHub ${res.status} listing notifications: ${text}`)
+          const rateLimit = throttleOf(res, text)
+          throw rateLimit ? Object.assign(error, { rateLimit }) : error
         }
         first ??= res
         threads.push(...z.array(Notification).parse(await res.json()))

@@ -474,8 +474,9 @@ export class Inbox {
           message: errorMessage(e),
         }).parse(e)
         this.#error = message
-        const wait = rateLimit?.retryAfterMs
-        if (wait) this.#notBefore = Date.now() + wait
+        if (rateLimit) {
+          this.#notBefore = Date.now() + (rateLimit.retryAfterMs ?? RATE_LIMIT_MS)
+        }
         return false
       })
       .finally(() => {
@@ -793,11 +794,12 @@ export class Inbox {
 
   async #sendDue() {
     // A live send first syncs, so that claim() can see newer activity on
-    // GitHub. When the sync fails, sends wait for the next poll.
+    // GitHub. While a rate limit holds syncs back, or when the sync fails,
+    // sends wait for the next poll or the rate limit's retry time if later.
     if (this.mode === "live" && this.#store.due("live").length) {
       await this.#syncing
-      if (!(await this.sync())) {
-        this.#store.postpone("live", Date.now() + this.#pollMs)
+      if (Date.now() < this.#notBefore || !(await this.sync())) {
+        this.#store.postpone("live", Math.max(Date.now() + this.#pollMs, this.#notBefore))
         return
       }
     }

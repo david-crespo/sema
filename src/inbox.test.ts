@@ -1029,6 +1029,115 @@ describe("Inbox", () => {
     expect(state.writes).toEqual(["done 1", "done 1"])
   })
 
+  describe("a write is sent again only when GitHub throttled it", () => {
+    const MIN = 60_000
+    /** Rate limit headers whose reset is `seconds` from when they are made */
+    const exhausted = (seconds: number) => () => ({
+      "x-ratelimit-remaining": "0",
+      "x-ratelimit-reset": `${Math.floor(Date.now() / 1000) + seconds}`,
+    })
+    const cases: {
+      name: string
+      status: number
+      headers?: Record<string, string> | (() => Record<string, string>)
+      body?: string
+      github: "waiting" | "failed" | "unknown"
+      /** For a retry, how long after the attempt it is due */
+      retryMs?: number
+    }[] = [
+      {
+        name: "a 429 with Retry-After",
+        status: 429,
+        headers: { "retry-after": "120" },
+        github: "waiting",
+        retryMs: 2 * MIN,
+      },
+      { name: "a 429 with no delay header", status: 429, github: "waiting", retryMs: MIN },
+      {
+        name: "a 429 with a malformed Retry-After",
+        status: 429,
+        headers: { "retry-after": "soon" },
+        github: "waiting",
+        retryMs: MIN,
+      },
+      {
+        name: "a rate-limit 403 until the reset time",
+        status: 403,
+        headers: exhausted(600),
+        body: "API rate limit exceeded",
+        github: "waiting",
+        retryMs: 10 * MIN,
+      },
+      {
+        name: "a rate-limit 403 whose reset time is past",
+        status: 403,
+        headers: exhausted(-600),
+        body: "API rate limit exceeded",
+        github: "waiting",
+        retryMs: MIN,
+      },
+      {
+        name: "a secondary rate-limit 403",
+        status: 403,
+        body: "You have exceeded a secondary rate limit",
+        github: "waiting",
+        retryMs: MIN,
+      },
+      {
+        name: "an unrelated 403",
+        status: 403,
+        body: "Resource not accessible by personal access token",
+        github: "failed",
+      },
+      {
+        name: "a 422 with Retry-After",
+        status: 422,
+        headers: { "retry-after": "5" },
+        github: "failed",
+      },
+      {
+        name: "a 503 with Retry-After",
+        status: 503,
+        headers: { "retry-after": "5" },
+        github: "unknown",
+      },
+      { name: "a 500", status: 500, github: "unknown" },
+    ]
+
+    test.each(cases)("$name", async ({ status, headers, body, github, retryMs }) => {
+      const { client } = makeFakeGitHub()
+      let attempts = 0
+      const transport = createGitHubClient(
+        { notifications: "tok", read: new Map() },
+        async () => {
+          attempts++
+          return new Response(body ?? "{}", {
+            status,
+            headers: typeof headers === "function" ? headers() : headers,
+          })
+        },
+      )
+      const { inbox, store } = makeInbox(
+        { ...client, write: transport.write },
+        { mode: "live", undoMs: 0 },
+      )
+      await inbox.view()
+      await inbox.idle()
+      const before = Date.now()
+      inbox.act(shown("1"), "done")
+      await expect.poll(() => store.journalFor("1")[0]?.error).toMatch(`GitHub ${status}`)
+      await new Promise((r) => setTimeout(r, 50))
+
+      const [entry] = store.journalFor("1")
+      expect(entry?.github).toBe(github)
+      expect(attempts).toBe(1)
+      if (retryMs) {
+        expect(entry!.sendAt! - before).toBeGreaterThan(retryMs - 2000)
+        expect(entry!.sendAt! - before).toBeLessThan(retryMs + 2000)
+      }
+    })
+  })
+
   test("a failed send is shown and not retried, and a failed unsubscribe stops its done", async () => {
     const { state, client } = makeFakeGitHub()
     const github: GitHubClient = {
@@ -1282,6 +1391,52 @@ describe("Inbox", () => {
       expect(vi.getTimerCount()).toBe(0)
       await after(2 * IDLE)
       expect(listed()).toEqual([0])
+    })
+
+    test("a live send due while a rate-limited listing waits holds until GitHub's retry time", async () => {
+      const { state, inbox, store, after, listed } = start({ mode: "live", undoMs: 10_000 })
+      await inbox.idle()
+      await after(MIN)
+      state.listingError = Object.assign(new Error("GitHub 429 listing notifications"), {
+        rateLimit: { retryAfterMs: 40 * MIN },
+      })
+      await inbox.sync()
+      state.listingError = null
+      inbox.act(shown("1"), "done")
+      await after(10_000)
+      expect(listed()).toEqual([0, MIN])
+      expect(state.writes).toEqual([])
+      expect(store.journalFor("1")[0]).toMatchObject({ github: "waiting" })
+      await after(40 * MIN - 10_001)
+      expect(listed()).toEqual([0, MIN])
+      expect(state.writes).toEqual([])
+      await after(1)
+      expect(listed().slice(0, 3)).toEqual([0, MIN, 41 * MIN])
+      await after(1000)
+      expect(state.writes).toEqual(["done 1"])
+      expect(store.journalFor("1")[0]?.github).toBe("sent")
+    })
+
+    test("a rate-limited sync before a live send holds the send until GitHub's retry time", async () => {
+      const { state, inbox, store, after, listed } = start({ mode: "live", undoMs: 10_000 })
+      await inbox.idle()
+      await after(MIN)
+      state.listingError = Object.assign(new Error("GitHub 429 listing notifications"), {
+        rateLimit: { retryAfterMs: 40 * MIN },
+      })
+      inbox.act(shown("1"), "done")
+      await after(10_000)
+      const sent = MIN + 10_000
+      expect(listed()).toEqual([0, sent])
+      state.listingError = null
+      await after(40 * MIN - 1)
+      expect(listed()).toEqual([0, sent])
+      expect(state.writes).toEqual([])
+      expect(store.journalFor("1")[0]).toMatchObject({ github: "waiting" })
+      await after(1)
+      expect(listed().slice(0, 3)).toEqual([0, sent, sent + 40 * MIN])
+      await after(1000)
+      expect(state.writes).toEqual(["done 1"])
     })
 
     test("in live mode, a send syncs first and that sync replaces the scheduled one", async () => {
