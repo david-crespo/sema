@@ -30,6 +30,14 @@
   --swipe-unsub-soft: light-dark(#fff1e5, #3b1d12);
   --swipe-unsub-soft-ink: light-dark(#9a3412, #f0883e);
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* The space at the left and right of every view */
+  --gutter: 14px;
+}
+
+@media (max-width: 699px) {
+  :root {
+    --gutter: 16px;
+  }
 }
 
 html,
@@ -101,11 +109,10 @@ button {
 /* Top bar */
 .topbar {
   min-height: 48px;
-  padding: 6px 14px;
+  padding: 6px var(--gutter);
   background: var(--page-bg);
   border-bottom: 1px solid var(--border);
   @media (max-width: 699px) {
-    padding: 6px 10px;
     gap: 6px;
   }
 }
@@ -115,7 +122,6 @@ button {
   align-items: baseline;
   gap: 6px;
   margin: 0;
-  padding-left: 2px;
   font-size: 16px;
   font-weight: 600;
   color: var(--ink-strong);
@@ -189,7 +195,7 @@ a.btn {
 .btn-back {
   min-height: 44px;
   border: 0;
-  padding: 0 10px 0 2px;
+  padding: 0 10px 0 0;
   /* A 44px tap target that takes 36px of the bar, the height of the list's controls */
   margin: -4px 0;
   background: transparent;
@@ -198,7 +204,7 @@ a.btn {
 
 .banner-error {
   margin: 0;
-  padding: 8px 14px;
+  padding: 8px var(--gutter);
   overflow-wrap: anywhere;
   font-size: 13px;
   color: var(--danger);
@@ -297,14 +303,11 @@ a.btn {
   align-items: flex-start;
   gap: 10px;
   min-height: 52px;
-  padding: 10px 14px;
+  padding: 10px var(--gutter);
   background: var(--page-bg);
   text-decoration: none;
   color: inherit;
   touch-action: pan-y;
-  @media (max-width: 699px) {
-    padding: 10px 12px;
-  }
   &:hover {
     background: var(--surface);
   }
@@ -323,7 +326,7 @@ a.btn {
   z-index: 2;
   inset: 0 0 0 auto;
   gap: 6px;
-  padding: 0 12px 0 28px;
+  padding: 0 var(--gutter) 0 28px;
   background: linear-gradient(to right, transparent, var(--surface) 20px);
   @media (hover: hover) {
     .row-wrap:hover:not(.committing) & {
@@ -417,13 +420,13 @@ a.btn {
 .thread-head {
   display: flex;
   flex-direction: column;
-  padding: 14px;
+  padding: 14px var(--gutter);
   border-bottom: 1px solid var(--border);
   &.is-solo {
     border-bottom: 0;
   }
   @media (max-width: 699px) {
-    padding: 12px 16px 14px;
+    padding-top: 12px;
     &:has(.body-more) {
       padding-bottom: 6px;
     }
@@ -531,7 +534,7 @@ a.btn {
     right: 0;
     bottom: 0;
     z-index: 12;
-    padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+    padding: 10px var(--gutter) calc(10px + env(safe-area-inset-bottom));
     background: var(--page-bg);
     border-top: 1px solid var(--border);
     .btn {
@@ -603,9 +606,9 @@ a.btn {
 }
 
 .timeline {
-  padding: 0 14px;
+  padding: 0 var(--gutter);
   @media (max-width: 699px) {
-    padding: 0 16px calc(76px + env(safe-area-inset-bottom));
+    padding-bottom: calc(76px + env(safe-area-inset-bottom));
   }
 }
 
@@ -976,7 +979,7 @@ a.btn {
 }
 
 .status-box {
-  padding: 28px 14px;
+  padding: 28px var(--gutter);
   font-size: 14px;
   text-align: center;
   overflow-wrap: anywhere;
