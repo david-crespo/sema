@@ -13,6 +13,7 @@ import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { match } from "ts-pattern"
 import { z } from "zod"
+import { logError } from "./log.ts"
 import {
   CanonicalIso,
   type CallKind,
@@ -320,7 +321,7 @@ const ErrorBody = z.object({ message: z.string() })
  *  Neither has a token, since only the authorization header does. */
 async function failure(res: Response, method: string, url: string, what = "") {
   const body = await res.text()
-  console.error(`GitHub ${res.status} for ${method} ${url}: ${body}`)
+  logError(`GitHub ${res.status} for ${method} ${url}: ${body}`)
   let json: unknown = null
   try {
     json = JSON.parse(body)

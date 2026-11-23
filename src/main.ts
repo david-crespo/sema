@@ -12,8 +12,10 @@ import { fileURLToPath } from "node:url"
 import { loadConfig } from "./config.ts"
 import { createGitHubClient, resolveTokens } from "./github.ts"
 import { Inbox, POLL_MS } from "./inbox.ts"
+import { log, logError } from "./log.ts"
 import { createApp, exitOnSignals } from "./server.ts"
 import { Store } from "./store.ts"
+import { errorMessage } from "./types.ts"
 
 const PAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "dist")
 
@@ -51,26 +53,24 @@ async function main() {
     .with("simulate", () => "simulate (writes simulated locally, no GitHub writes)")
     .exhaustive()
 
-  console.log(`sema listening on http://127.0.0.1:${actualPort}`)
-  console.log(`  mode: ${modeNote}`)
-  console.log(`  tokens: ${summary}`)
-  console.log(`  database: ${config.dbPath}`)
-  console.log(`  filters: ${config.filtersPath}`)
+  log(`sema listening on http://127.0.0.1:${actualPort}`)
+  log(`  mode: ${modeNote}`)
+  log(`  tokens: ${summary}`)
+  log(`  database: ${config.dbPath}`)
+  log(`  filters: ${config.filtersPath}`)
   const idle = config.idleSyncSeconds
     ? `, every ${config.idleSyncSeconds}s otherwise`
     : ", none otherwise"
-  console.log(
+  log(
     `  sync: every ${POLL_MS / 1000}s while a page is open${idle} (at least GitHub's X-Poll-Interval apart)`,
   )
-  if (config.skipRepos.length) console.log(`  skipRepos: ${config.skipRepos.join(", ")}`)
-  if (config.allowedHosts.length) {
-    console.log(`  allowedHosts: ${config.allowedHosts.join(", ")}`)
-  }
+  if (config.skipRepos.length) log(`  skipRepos: ${config.skipRepos.join(", ")}`)
+  if (config.allowedHosts.length) log(`  allowedHosts: ${config.allowedHosts.join(", ")}`)
 
   exitOnSignals(server, inbox)
 }
 
 main().catch((err: unknown) => {
-  console.error(err instanceof Error ? err.message : err)
+  logError(errorMessage(err))
   process.exit(1)
 })

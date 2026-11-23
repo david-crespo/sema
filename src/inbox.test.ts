@@ -7,6 +7,7 @@ import { makeFakeGitHub, makeNotification, PR_URL, T0, T1 } from "./fake-github.
 import { createGitHubClient, type GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
+import { captureLog } from "./test-log.ts"
 import type { ThreadContent, TimelineEvent, Mode } from "./types.ts"
 
 /** Threads as the page shows them at their first sighting */
@@ -1217,7 +1218,7 @@ describe("Inbox", () => {
     })
 
     test("a sweep runs when filters.json changes, judging stored timelines fresh for the newest sighting", async () => {
-      const log = vi.spyOn(console, "log").mockImplementation(() => {})
+      const log = captureLog()
       const { sight, settle, actors, filtersPath, inbox, state } = setup(null)
       expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
 
@@ -1231,10 +1232,9 @@ describe("Inbox", () => {
       expect((await inbox.view()).filterError).toBeNull()
       expect(actors()).toEqual(["filter done sent"])
       expect(state.writes).toEqual(["done t"])
-      expect(log.mock.calls.filter(([l]) => String(l).startsWith("filters.json"))).toEqual([
-        ["filters.json: marking 1 inbox threads done (rules bots)"],
+      expect(log.filter((l) => l.startsWith("filters.json"))).toEqual([
+        "filters.json: marking 1 inbox threads done (rules bots)",
       ])
-      log.mockRestore()
     })
 
     test("a sweep leaves a thread whose stored timeline is behind its newest sighting", async () => {

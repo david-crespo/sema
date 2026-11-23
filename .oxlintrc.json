@@ -3,7 +3,7 @@
   "ignorePatterns": ["web/github-markdown.min.css", "dist"],
   "overrides": [
     {
-      "files": ["src/types.ts"],
+      "files": ["src/types.ts", "src/log.ts"],
       "rules": {
         "no-restricted-imports": [
           "error",
@@ -11,7 +11,7 @@
             "patterns": [
               {
                 "group": ["./*"],
-                "message": "src/types.ts is the bottom layer and must not import local modules"
+                "message": "src/types.ts and src/log.ts are the bottom layer and must not import local modules"
               }
             ]
           }
@@ -19,7 +19,7 @@
       }
     },
     {
-      "files": ["src/github.ts", "src/store.ts", "src/filters.ts", "src/config.ts"],
+      "files": ["src/github.ts"],
       "rules": {
         "no-restricted-imports": [
           "error",
@@ -27,6 +27,30 @@
             "patterns": [
               {
                 "group": [
+                  "./store.ts",
+                  "./filters.ts",
+                  "./config.ts",
+                  "./inbox.ts",
+                  "./server.ts",
+                  "./main.ts"
+                ],
+                "message": "src/github.ts may only import src/types.ts, src/log.ts, and Node built-ins"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/store.ts", "src/filters.ts", "src/config.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "./log.ts",
                   "./github.ts",
                   "./store.ts",
                   "./filters.ts",

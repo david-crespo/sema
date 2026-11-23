@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from "vitest"
+import { describe, expect, test } from "vitest"
 import {
   checkRequest,
   checkToken,
@@ -7,6 +7,7 @@ import {
   type RateLimited,
   type Tokens,
 } from "./github.ts"
+import { captureLog } from "./test-log.ts"
 import type { CallKind } from "./types.ts"
 
 const ONE_TOKEN: Tokens = { notifications: "tok", read: new Map() }
@@ -191,7 +192,7 @@ describe("github client", () => {
 
   test("attaches rateLimit metadata on 429 and never leaks token in errors or the log", async () => {
     const secret = "ghp_super_secret_token_value"
-    const log = vi.spyOn(console, "error").mockImplementation(() => {})
+    const log = captureLog()
     const client = createGitHubClient(
       { notifications: secret, read: new Map() },
       async () =>
@@ -213,9 +214,8 @@ describe("github client", () => {
     expect(caught).not.toBeNull()
     expect(caught!.rateLimit.retryAfterMs).toBe(12_000)
     expect(caught!.message).not.toContain(secret)
-    expect(log).toHaveBeenCalledTimes(4)
-    expect(log.mock.calls.flat().join()).not.toContain(secret)
-    log.mockRestore()
+    expect(log).toHaveLength(4)
+    expect(log.join()).not.toContain(secret)
   })
 
   describe("a failed response", () => {
@@ -226,17 +226,13 @@ describe("github client", () => {
 
     /** The error message of a timeline read answered with `res`, and the log */
     const fail = async (res: () => Response, tokens = TOKENS) => {
-      const log = vi.spyOn(console, "error").mockImplementation(() => {})
-      try {
-        const client = createGitHubClient(tokens, async () => res())
-        const message = await client.getTimeline("oxidecomputer/omicron", 3211).then(
-          () => "loaded",
-          (e: Error) => e.message,
-        )
-        return { message, log: log.mock.calls.map((args) => args.join(" ")) }
-      } finally {
-        log.mockRestore()
-      }
+      const log = captureLog()
+      const client = createGitHubClient(tokens, async () => res())
+      const message = await client.getTimeline("oxidecomputer/omicron", 3211).then(
+        () => "loaded",
+        (e: Error) => e.message,
+      )
+      return { message, log }
     }
 
     test("has GitHub's message from a JSON body, and the log has the whole response", async () => {
@@ -247,7 +243,7 @@ describe("github client", () => {
       })
       const { message, log } = await fail(() => new Response(body, { status: 403 }))
       expect(message).toBe(`GitHub 403: ${SAML}`)
-      expect(log).toEqual([`GitHub 403 for GET ${TIMELINE}?per_page=100: ${body}`])
+      expect(log).toEqual([`stderr: GitHub 403 for GET ${TIMELINE}?per_page=100: ${body}`])
       for (const secret of SECRETS) expect([message, ...log].join()).not.toContain(secret)
     })
 
@@ -274,7 +270,7 @@ describe("github client", () => {
 
     test("says what failed for a listing, and keeps a write's metadata", async () => {
       const body = JSON.stringify({ message: "Bad credentials" })
-      const log = vi.spyOn(console, "error").mockImplementation(() => {})
+      const log = captureLog()
       const listing = createGitHubClient(
         ONE_TOKEN,
         async () => new Response(body, { status: 401 }),
@@ -290,11 +286,10 @@ describe("github client", () => {
         message: "GitHub 502: Bad credentials",
         unknownOutcome: true,
       })
-      expect(log.mock.calls.map((args) => args.join(" "))).toEqual([
-        `GitHub 401 for GET https://api.github.com/notifications?all=true&is_done=false&per_page=50: ${body}`,
-        `GitHub 502 for DELETE https://api.github.com/notifications/threads/42: ${body}`,
+      expect(log).toEqual([
+        `stderr: GitHub 401 for GET https://api.github.com/notifications?all=true&is_done=false&per_page=50: ${body}`,
+        `stderr: GitHub 502 for DELETE https://api.github.com/notifications/threads/42: ${body}`,
       ])
-      log.mockRestore()
     })
   })
 

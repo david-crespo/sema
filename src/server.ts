@@ -16,6 +16,7 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
+import { log } from "./log.ts"
 import { CanonicalIso, USER_ACTS } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
@@ -234,7 +235,7 @@ export function exitOnSignals(server: ServerType, inbox: Inbox) {
   const shutdown = (signal: string) => {
     if (shuttingDown) return
     shuttingDown = true
-    console.log(`sema received ${signal}, shutting down`)
+    log(`sema received ${signal}, shutting down`)
     // close() also closes idle keep-alive connections. Busy ones, such as a
     // long-poll or a proxy's reused connection, get a moment to answer.
     server.close()

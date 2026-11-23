@@ -8,6 +8,7 @@ import { stat } from "node:fs/promises"
 import { match } from "ts-pattern"
 import { evaluateFilters, readFiltersFile, type LoadedFilters } from "./filters.ts"
 import { RequestError, type GitHubClient, type Subject } from "./github.ts"
+import { log, logError } from "./log.ts"
 import {
   Store,
   type FetchedSighting,
@@ -545,7 +546,7 @@ export class Inbox {
     })
     if (!done.length) return
     const ids = [...new Set(done.map((d) => d.why.rule))].join(", ")
-    console.log(`filters.json: marking ${done.length} inbox threads done (rules ${ids})`)
+    log(`filters.json: marking ${done.length} inbox threads done (rules ${ids})`)
     this.#store.markDone("filter", done, this.#undoMs)
   }
 
@@ -705,7 +706,7 @@ export class Inbox {
     this.#sendTimer = setTimeout(
       () => {
         this.#sending ??= this.#sendDue()
-          .catch((err: unknown) => console.error(`Sending stopped: ${errorMessage(err)}`))
+          .catch((err: unknown) => logError(`Sending stopped: ${errorMessage(err)}`))
           .finally(() => {
             this.#sending = null
             this.#scheduleSends()
