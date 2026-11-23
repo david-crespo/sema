@@ -104,6 +104,20 @@ In `live` mode, `sema` sends only two kinds of write request, both to `api.githu
 
 After you choose Done or Unsubscribe, the page shows Undo for about four seconds. Then `sema` sends the action to GitHub in `live` mode, or records it in `simulate` mode, unless the thread has newer activity or its repository is in `skipRepos`.
 
+## Keyboard
+
+In the list, `d`, `u`, and `o` act on the highlighted thread. In a thread, they act on that thread.
+
+| Key      | What it does                                 |
+| -------- | -------------------------------------------- |
+| `j`, `k` | Highlights the next or previous row          |
+| `Enter`  | Opens the highlighted thread                 |
+| `d`      | Marks the thread done                        |
+| `u`      | Unsubscribes from the thread                 |
+| `o`      | Opens the thread on GitHub in a new tab      |
+| `z`      | Undoes the last action while Undo is showing |
+| `?`      | Shows these shortcuts                        |
+
 ## Development
 
 ```bash

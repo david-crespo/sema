@@ -1,7 +1,7 @@
 // Page state and the actions that change it: the inbox view from the
 // long-poll, the route, threads acted on, and navigation between views.
 
-import { signal } from "@preact/signals"
+import { computed, effect, signal } from "@preact/signals"
 import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
@@ -12,6 +12,35 @@ export const loadError = signal("")
 /** Threads acted on that the server may still list, each with the
  *  `updatedAt` of the sighting acted on */
 export const gone = signal<ReadonlyMap<string, string>>(new Map())
+/** The threads the list shows: the view's, less those acted on */
+export const listed = computed(() =>
+  (view.value?.rows ?? []).filter((r) => !gone.value.has(r.id)),
+)
+/** The thread whose row is highlighted from the keyboard, or null */
+export const current = signal<string | null>(null)
+
+/** The thread to highlight when `id` leaves the list, going from the ids
+ *  listed `before` to those listed `after`: the next one still listed, or
+ *  else the previous one */
+export function successor(before: readonly string[], after: readonly string[], id: string) {
+  const i = before.indexOf(id)
+  if (i < 0) return null
+  const still = new Set(after)
+  return (
+    before.slice(i + 1).find((x) => still.has(x)) ??
+    before.slice(0, i).findLast((x) => still.has(x)) ??
+    null
+  )
+}
+
+// When the highlighted thread leaves the list, the highlight moves to its successor
+let order: string[] = []
+effect(() => {
+  const ids = listed.value.map((r) => r.id)
+  const id = current.value
+  if (id !== null && !ids.includes(id)) current.value = successor(order, ids, id)
+  order = ids
+})
 
 /** The thread at a path, `/thread/<id>`, or null for the list at any other */
 function threadAt(path: string) {

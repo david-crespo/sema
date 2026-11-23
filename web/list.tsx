@@ -14,7 +14,8 @@ import {
 import {
   ACT_LABELS,
   commitAction,
-  gone,
+  current,
+  listed,
   load,
   loadError,
   openThread,
@@ -23,7 +24,7 @@ import {
   view,
 } from "./state.ts"
 import { ago, fullTime, Icon, kindInfo, ModePill, Status } from "./parts.tsx"
-import type { ThreadRow } from "../src/types.ts"
+import type { ThreadRow, UserAct } from "../src/types.ts"
 
 /** Touches this close to the screen edge are left to the browser's gestures */
 const SWIPE_EDGE_PX = 22
@@ -39,7 +40,7 @@ const plainClick = (e: MouseEvent) =>
 
 export function ListView() {
   const v = view.value
-  const latest = (v?.rows ?? []).filter((r) => !gone.value.has(r.id))
+  const latest = listed.value
   const rows = useRef(latest)
   if (!busy.value) rows.current = latest
   document.title = v ? `sema · Inbox (${latest.length})` : "sema · Inbox"
@@ -86,7 +87,7 @@ export function ListView() {
       ) : (
         <div class="thread-list">
           {rows.current.map((r) => (
-            <Row key={r.id} row={r} />
+            <Row key={r.id} row={r} highlighted={r.id === current.value} />
           ))}
         </div>
       )}
@@ -124,35 +125,49 @@ function swipe(e: PointerEvent, row: HTMLElement, thread: ThreadRow) {
       if (d.locked !== "x") return
       wrap.classList.remove("swiping")
       const passed = Math.abs(dx) >= width * SWIPE_THRESHOLD || isFlick(dx, d.vx)
-      const act = cancelled || !passed ? null : dx > 0 ? "done" : "unsubscribe"
-      const motion = !prefersReducedMotion()
-      if (!act) {
+      if (!cancelled && passed) await leave(thread, dx > 0 ? "done" : "unsubscribe")
+      else {
         wrap.classList.remove("armed")
-        if (motion) {
+        if (!prefersReducedMotion()) {
           wrap.classList.add("settling")
           row.style.transform = "translate3d(0, 0, 0)"
           await transitionEnd(row, 240)
         }
         wrap.classList.remove("settling", "swiping-right", "swiping-left")
         row.style.transform = ""
-      } else if (motion) {
-        wrap.classList.add("committing", "armed")
-        row.style.transform = `translate3d(${dx > 0 ? 100 : -100}%, 0, 0)`
-        await sleep(150)
-        wrap.style.height = `${wrap.getBoundingClientRect().height}px`
-        void wrap.offsetHeight
-        wrap.classList.add("collapsing")
-        wrap.style.height = "0px"
-        wrap.style.borderBottomWidth = "0px"
-        await sleep(170)
       }
       busy.value--
-      if (act) void commitAction(thread, act, false)
     },
   })
 }
 
-function Row({ row }: { row: ThreadRow }) {
+/** Slide a thread's row out, right for Done and left for Unsubscribe, and
+ *  collapse it, then send the act for `thread` as the row showed it */
+export async function leave(thread: ThreadRow, act: UserAct) {
+  const wrap = document.querySelector(`.row-wrap[data-thread="${CSS.escape(thread.id)}"]`)
+  const row = wrap?.querySelector(".thread-row")
+  busy.value++
+  if (
+    wrap instanceof HTMLElement &&
+    row instanceof HTMLElement &&
+    !prefersReducedMotion()
+  ) {
+    const right = act === "done"
+    wrap.classList.add("committing", "armed", right ? "swiping-right" : "swiping-left")
+    row.style.transform = `translate3d(${right ? 100 : -100}%, 0, 0)`
+    await sleep(150)
+    wrap.style.height = `${wrap.getBoundingClientRect().height}px`
+    void wrap.offsetHeight
+    wrap.classList.add("collapsing")
+    wrap.style.height = "0px"
+    wrap.style.borderBottomWidth = "0px"
+    await sleep(170)
+  }
+  busy.value--
+  void commitAction(thread, act, false)
+}
+
+function Row({ row, highlighted }: { row: ThreadRow; highlighted: boolean }) {
   const k = kindInfo(row)
   return (
     <div class="row-wrap" data-thread={row.id}>
@@ -171,7 +186,7 @@ function Row({ row }: { row: ThreadRow }) {
         </div>
       )}
       <a
-        class="thread-row"
+        class={highlighted ? "thread-row is-current" : "thread-row"}
         href={threadPath(row.id)}
         onPointerDown={(e) => swipe(e, e.currentTarget, row)}
         onClick={(e) => {

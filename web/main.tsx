@@ -1,13 +1,15 @@
 // Browser client for sema: renders the list or thread view for the current
-// route and the toast, starting from the inbox view in the page, and keeps the
-// inbox current with a long-poll.
+// route, the toast, and the shortcuts dialog, starting from the inbox view in
+// the page, listens for keys, and keeps the inbox current with a long-poll.
 
 import { render } from "preact"
 import { useLayoutEffect } from "preact/hooks"
 import { resetClickSuppression } from "./gesture.ts"
+import { KeyHelp, onKey } from "./keys.tsx"
 import { ListView } from "./list.tsx"
 import {
   applyPageView,
+  current,
   nav,
   onRouteChange,
   seenQueue,
@@ -30,6 +32,7 @@ function App() {
         {threadId.value === null ? <ListView /> : <ThreadView id={threadId.value} />}
       </div>
       <UndoBar onUndo={() => void undo()} />
+      <KeyHelp />
     </>
   )
 }
@@ -41,5 +44,8 @@ if (root) {
   render(<App />, root)
 }
 addEventListener("popstate", onRouteChange)
+document.addEventListener("keydown", onKey)
+// A click or touch ends the keyboard's highlight
+document.addEventListener("pointerdown", () => (current.value = null))
 addEventListener("pagehide", () => seenQueue.flush(true))
 void watch()

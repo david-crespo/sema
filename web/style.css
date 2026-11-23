@@ -306,6 +306,11 @@ a.btn {
   &:hover {
     background: var(--surface);
   }
+  /* The row highlighted from the keyboard */
+  &.is-current {
+    background: var(--surface);
+    box-shadow: inset 3px 0 0 var(--link);
+  }
 }
 
 .row-icon {
@@ -926,8 +931,87 @@ a.btn {
   }
 }
 
+/* The keyboard shortcuts, opened with ? */
+.keys {
+  width: 320px;
+  max-width: calc(100vw - 32px);
+  padding: 0;
+  background: var(--page-bg);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+  /* The dialog takes focus itself, having nothing focusable inside */
+  &:focus-visible {
+    outline: none;
+  }
+  &[open] {
+    animation: keys-in 120ms ease-out;
+  }
+  &::backdrop {
+    background: light-dark(rgba(0, 0, 0, 0.2), rgba(0, 0, 0, 0.45));
+    animation: keys-fade 120ms ease-out;
+  }
+  h2 {
+    margin: 0 0 12px;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--ink-strong);
+  }
+  dl {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 8px 14px;
+    align-items: center;
+    margin: 0;
+    > div {
+      display: contents;
+    }
+  }
+  dt {
+    justify-self: end;
+  }
+  dd {
+    margin: 0;
+  }
+}
+
+.keys-body {
+  padding: 16px 18px 18px;
+}
+
+@keyframes keys-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes keys-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+kbd {
+  display: inline-block;
+  min-width: 24px;
+  padding: 1px 6px;
+  font: 12px/18px var(--mono);
+  text-align: center;
+  color: var(--ink-strong);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+}
+
 /* After every transition above, so it wins over each */
 @media (prefers-reduced-motion: reduce) {
+  .keys,
+  .keys::backdrop {
+    animation: none;
+  }
   .event-card-content,
   .event-summary,
   .row-wrap.collapsing,
