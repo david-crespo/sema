@@ -1067,6 +1067,28 @@ describe("Inbox", () => {
     expect((await inbox.view()).failures).toEqual([])
   })
 
+  test("a delivered call whose outcome can't be recorded is unknown and never sent again", async () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const dbPath = join(tmp, "sema.db")
+    const { state, client } = makeFakeGitHub()
+    const { inbox, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
+    await inbox.view()
+    await inbox.idle()
+    vi.spyOn(store, "finish").mockImplementationOnce(() => {
+      throw new Error("database is locked")
+    })
+    inbox.act(shown("1"), "done")
+    await expect.poll(() => state.writes).toEqual(["done 1"])
+    await new Promise((r) => setTimeout(r, 30))
+    expect(store.journalFor("1").map((e) => e.github)).toEqual(["sending"])
+    await inbox.close()
+
+    const { store: reopened } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(reopened.journalFor("1").map((e) => e.github)).toEqual(["unknown"])
+    expect(state.writes).toEqual(["done 1"])
+  })
+
   test("a request that fails without a response has an unknown outcome", async () => {
     const { state, client } = makeFakeGitHub()
     const transport = createGitHubClient(

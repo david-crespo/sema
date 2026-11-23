@@ -760,10 +760,12 @@ export class Inbox {
     if (at === null) return
     this.#sendTimer = setTimeout(
       () => {
-        this.#sending ??= this.#sendDue().finally(() => {
-          this.#sending = null
-          this.#scheduleSends()
-        })
+        this.#sending ??= this.#sendDue()
+          .catch((err: unknown) => console.error(`Sending stopped: ${errorMessage(err)}`))
+          .finally(() => {
+            this.#sending = null
+            this.#scheduleSends()
+          })
       },
       Math.max(0, at - Date.now()),
     )
@@ -802,8 +804,9 @@ export class Inbox {
     for (const e of this.#store.due(this.mode)) {
       if (this.#closed) return
       if (!this.#store.claim(e)) continue
+      let delivered: "sent" | "simulated"
       try {
-        this.#store.finish(e, await this.#deliver(e))
+        delivered = await this.#deliver(e)
       } catch (err) {
         const { message, rateLimit, unknownOutcome } = RequestError.catch({
           message: errorMessage(err),
@@ -819,7 +822,12 @@ export class Inbox {
           github: unknownOutcome ? "unknown" : "failed",
           error: message,
         })
+        this.#changed()
+        continue
       }
+      // An error here ends the drain with the entry still `sending`, which the
+      // next startup records as unknown for a live entry
+      this.#store.finish(e, delivered)
       this.#changed()
     }
   }
