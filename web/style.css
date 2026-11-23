@@ -673,23 +673,20 @@ a.btn {
 }
 
 /* A review thread: its location in the bar, then its diff and its comments,
-   each under a rule. The location breaks only after a slash. Folded, it is
-   one line cut from the left, which keeps the file name and line, and the
-   summary has a second line. */
+   each under a rule. The location is one line cut from the left, which keeps
+   the file name and line. Folded, the summary has a second line. */
 .file-ref {
   display: block;
   padding: 3px 0;
   font: 12px/18px var(--mono);
   color: var(--ink-strong);
+  direction: rtl;
+  text-align: left;
 }
 
 .is-collapsed > .event-card-head {
   .event-chevron::before {
     transform: translateX(-2px) rotate(-45deg);
-  }
-  .file-ref {
-    direction: rtl;
-    text-align: left;
   }
 }
 

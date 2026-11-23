@@ -287,9 +287,7 @@ function CommentThread({ t }: { t: ReviewThread }) {
           <span class="event-desc">
             <code class="file-ref truncate">
               <bdi>
-                {(root.path ?? "code")
-                  .split("/")
-                  .map((part, i) => [i > 0 && ["/", !collapsed && <wbr />], part])}
+                {root.path ?? "code"}
                 {root.line ? `:${root.line}` : ""}
               </bdi>
             </code>
@@ -299,7 +297,7 @@ function CommentThread({ t }: { t: ReviewThread }) {
               </span>
             )}
           </span>
-          {collapsed && <When at={last.at} />}
+          <When at={last.at} />
           <span class="event-chevron row" aria-hidden="true"></span>
         </button>
       </div>
