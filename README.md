@@ -14,6 +14,8 @@ npm start
 
 By default, `sema` binds to `127.0.0.1:7440`, stores state in `~/.local/state/sema/`, and runs in `simulate` mode (reads from GitHub, never sends writes).
 
+The database, `sema.db` in the state directory, has a schema version. `sema` creates a new database when there is none and refuses to open one with a different version. There are no upgrades: move the old file aside, and `sema` starts with an empty database and fills it from GitHub at the next sync.
+
 ## Configuration
 
 `sema` reads `$SEMA_CONFIG` (default: `<stateDir>/config.json`) if present, then overrides any field with environment variables:

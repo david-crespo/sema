@@ -42,7 +42,7 @@ import {
 export const SCHEMA_VERSION = 2
 
 const TABLES = `
-  CREATE TABLE IF NOT EXISTS threads (
+  CREATE TABLE threads (
     id TEXT PRIMARY KEY,
     subject_api_url TEXT,
     repo TEXT NOT NULL,
@@ -68,7 +68,7 @@ const TABLES = `
     subscribed INTEGER,
     done_through TEXT
   );
-  CREATE TABLE IF NOT EXISTS notifications (
+  CREATE TABLE notifications (
     id INTEGER PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads (id),
     updated_at TEXT NOT NULL,
@@ -80,8 +80,8 @@ const TABLES = `
     own INTEGER,
     UNIQUE (thread_id, updated_at)
   );
-  CREATE INDEX IF NOT EXISTS notifications_thread ON notifications (thread_id, updated_at);
-  CREATE TABLE IF NOT EXISTS journal (
+  CREATE INDEX notifications_thread ON notifications (thread_id, updated_at);
+  CREATE TABLE journal (
     id INTEGER PRIMARY KEY,
     batch INTEGER NOT NULL,
     thread_id TEXT NOT NULL REFERENCES threads (id),
@@ -97,30 +97,30 @@ const TABLES = `
     sent_at TEXT,
     error TEXT
   );
-  CREATE INDEX IF NOT EXISTS journal_thread ON journal (thread_id);
-  CREATE INDEX IF NOT EXISTS journal_github ON journal (github);
-  CREATE INDEX IF NOT EXISTS journal_batch ON journal (batch);
-  CREATE TABLE IF NOT EXISTS seen_items (
+  CREATE INDEX journal_thread ON journal (thread_id);
+  CREATE INDEX journal_github ON journal (github);
+  CREATE INDEX journal_batch ON journal (batch);
+  CREATE TABLE seen_items (
     thread_id TEXT NOT NULL REFERENCES threads (id),
     item_key TEXT NOT NULL,
     seen_at TEXT NOT NULL,
     PRIMARY KEY (thread_id, item_key)
   );
-  CREATE TABLE IF NOT EXISTS opens (
+  CREATE TABLE opens (
     id INTEGER PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads (id),
     at TEXT NOT NULL,
     what TEXT NOT NULL,
     item_key TEXT
   );
-  CREATE INDEX IF NOT EXISTS opens_thread ON opens (thread_id);
-  CREATE TABLE IF NOT EXISTS timelines (
+  CREATE INDEX opens_thread ON opens (thread_id);
+  CREATE TABLE timelines (
     thread_id TEXT PRIMARY KEY REFERENCES threads (id),
     updated_at TEXT NOT NULL,
     fetched_at TEXT NOT NULL,
     events_json TEXT NOT NULL
   );
-  CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+  CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 `
 
 const NEWEST_NOTE =
@@ -240,11 +240,9 @@ const clears = (actor: Actor): boolean =>
 export class Store {
   #db: DatabaseSync
   #lock: DatabaseSync | null = null
-  #path: string
   #timelines = new Map<string, { updatedAt: string; events: TimelineEvent[] }>()
 
   constructor(path: string) {
-    this.#path = path
     if (path !== ":memory:") {
       mkdirSync(dirname(path), { recursive: true })
       // Hold an exclusive lock on a sibling file for the life of this store, so
@@ -262,37 +260,18 @@ export class Store {
     this.#db.exec("PRAGMA foreign_keys = ON")
     this.#db.exec("PRAGMA journal_mode = WAL")
     const version = Number(this.#db.prepare("PRAGMA user_version").get()?.user_version)
-    if (version > SCHEMA_VERSION) {
-      throw new Error(`${path} is from a newer sema (schema ${version})`)
+    if (version === 0) {
+      this.#tx(() => this.#db.exec(`${TABLES} PRAGMA user_version = ${SCHEMA_VERSION};`))
+    } else if (version !== SCHEMA_VERSION) {
+      throw new Error(
+        `${path} has schema ${version}, and this sema uses schema ${SCHEMA_VERSION}. Move the file aside to start with a new database.`,
+      )
     }
-    if (version > 0 && version < SCHEMA_VERSION) {
-      this.backup(`schema-${version}`)
-    }
-    // Schema 1 had no origin. Every entry it holds came from the import or a
-    // simulate run, so none is live, and a `sent` there was only simulated.
-    if (version === 1) {
-      this.#tx(() => {
-        this.#db.exec(`
-          ALTER TABLE journal ADD COLUMN origin TEXT NOT NULL DEFAULT 'simulate';
-          UPDATE journal SET github = 'simulated' WHERE github = 'sent';
-          UPDATE journal SET github = 'none', call = NULL, send_at = NULL WHERE github = 'held';
-          PRAGMA user_version = ${SCHEMA_VERSION};`)
-        this.#refreshAll()
-      })
-    }
-    this.#db.exec(`${TABLES} PRAGMA user_version = ${SCHEMA_VERSION};`)
     // A live send interrupted by a crash may or may not have reached GitHub,
     // so it is never sent again. An interrupted simulation can simply rerun.
     this.#db
       .exec(`UPDATE journal SET github = 'unknown' WHERE github = 'sending' AND origin = 'live';
       UPDATE journal SET github = 'waiting' WHERE github = 'sending'`)
-  }
-
-  /** Create a point-in-time SQLite backup next to the database file */
-  backup(change: string) {
-    if (this.#path === ":memory:") return
-    const time = new Date().toISOString().replace(/[:.]/g, "-")
-    this.#db.prepare("VACUUM INTO ?").run(`${this.#path}.pre-${change}-${time}`)
   }
 
   #tx<T>(f: () => T): T {

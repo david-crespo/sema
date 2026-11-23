@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -263,16 +263,11 @@ describe("Store", () => {
       expect(s1.claim(e)).toBe(true)
     // r-2 is undone while its request is in flight
     s1.undo(r2!, LIVE)
-    s1.backup("test")
 
     // A second store on the same file is refused before it can recover anything
     expect(() => new Store(dbPath)).toThrow(/locked/)
     expect(s1.journalFor("r-1")[0]?.github).toBe("sending")
     s1.close()
-
-    const backups = readdirSync(tmp).filter((f) => f.startsWith("sema.db.pre-test-"))
-    expect(backups).toHaveLength(1)
-    expect(existsSync(join(tmp, backups[0]!))).toBe(true)
 
     const s2 = makeStore(dbPath)
     expect(["r-1", "r-2", "r-3"].map((id) => s2.journalFor(id)[0]?.github)).toEqual([
@@ -313,50 +308,20 @@ describe("Store", () => {
     expect(store.timeline("t-1", "2026-11-20T11:00:00Z")).toBeNull()
   })
 
-  test("migrating from schema 1 backs up and marks every entry as not live", () => {
+  test("refuses a database with another schema version and leaves it as it is", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
-    const s1 = new Store(dbPath)
-    for (const id of ["1", "2", "3"]) {
-      const n = makeNotification({ id })
-      s1.record(n, makeSighting(n), LIVE)
-    }
-    s1.act(shown("1"), "unsubscribe", LIVE)
-    s1.act(shown("2", "3"), "done", LIVE)
-    s1.close()
-    // Rewrite the file into its schema 1 shape: no origin column, simulated
-    // completions recorded as sent, and a held entry.
-    const raw = new DatabaseSync(dbPath)
-    raw.exec(`UPDATE journal SET github = 'sent' WHERE thread_id = '1';
-      UPDATE journal SET github = 'held', send_at = NULL WHERE thread_id = '3';
-      UPDATE threads SET subscribed = 0, done_through = updated_at WHERE id = '1';
-      ALTER TABLE journal DROP COLUMN origin;
-      PRAGMA user_version = 1`)
-    raw.close()
-
-    const s2 = makeStore(dbPath)
-    expect(
-      readdirSync(tmp).filter((f) => f.startsWith("sema.db.pre-schema-1-")),
-    ).toHaveLength(1)
-    const rows = ["1", "2", "3"].flatMap((id) =>
-      s2.journalFor(id).map((e) => [id, e.origin, e.call, e.github]),
+    const old = new DatabaseSync(dbPath)
+    old.exec(`CREATE TABLE threads (id TEXT); PRAGMA user_version = ${SCHEMA_VERSION - 1}`)
+    old.close()
+    expect(() => makeStore(dbPath)).toThrow(
+      `${dbPath} has schema ${SCHEMA_VERSION - 1}, and this sema uses schema ${SCHEMA_VERSION}. Move the file aside to start with a new database.`,
     )
-    expect(rows).toEqual([
-      ["1", "simulate", "unsubscribe", "simulated"],
-      ["1", "simulate", "done", "simulated"],
-      ["2", "simulate", "done", "waiting"],
-      ["3", "simulate", null, "none"],
+    const raw = new DatabaseSync(dbPath, { readOnly: true })
+    expect(raw.prepare("PRAGMA user_version").get()?.user_version).toBe(SCHEMA_VERSION - 1)
+    expect(raw.prepare("SELECT name FROM sqlite_master").all()).toEqual([
+      { name: "threads" },
     ])
-    expect(s2.due("live")).toEqual([])
-    // Undoing the migrated unsubscribe queues no subscribe
-    const undoOpts = { delayMs: 0, origin: "live" } as const
-    s2.undo(s2.journalFor("1")[0]!.batch, undoOpts)
-    expect(
-      s2
-        .journalFor("1")
-        .slice(2)
-        .map((e) => e.call),
-    ).toEqual([null, null])
-    expect(s2.due("live")).toEqual([])
+    raw.close()
   })
 })
