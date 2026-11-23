@@ -42,7 +42,7 @@ export function ListView() {
   const latest = (v?.rows ?? []).filter((r) => !gone.value.has(r.id))
   const rows = useRef(latest)
   if (!busy.value) rows.current = latest
-  document.title = v ? `Inbox (${latest.length})` : "Inbox"
+  document.title = v ? `sema · Inbox (${latest.length})` : "sema · Inbox"
   const error = loadError.value || v?.error || v?.filterError
   const status = !v
     ? loadError.value

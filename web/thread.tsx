@@ -77,7 +77,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   )
   // The content once it loads, and the row until then
   const thread = data ?? row
-  document.title = `${thread?.title ?? "Loading…"} · Inbox`
+  document.title = `sema · ${thread?.title ?? "Loading…"}`
   const failed = typeof content === "string" && (
     <Status
       error
