@@ -159,27 +159,17 @@ export function createApp(options: ServerOptions) {
       const { threads, act } = c.req.valid("json")
       const acted = inbox.act(threads, act)
       if ("unknown" in acted) return c.json({ ok: false, unknown: acted.unknown }, 400)
-      const { batch, stale, undoMs } = acted
-      return stale.length
-        ? c.json({ ok: false, stale }, 409)
-        : c.json({ ok: true, batch, undoMs }, 200)
+      if ("stale" in acted) return c.json({ ok: false, stale: acted.stale }, 409)
+      return c.json({ ok: true, batch: acted.batch, undoMs: acted.undoMs }, 200)
     })
     .post(
       "/api/undo",
       valid("json", z.object({ batch: z.int("batch must be an integer") })),
-      (c) => c.json({ ok: true, threads: inbox.undo(c.req.valid("json").batch) }, 200),
-    )
-    .post(
-      "/api/retry",
-      valid("json", z.object({ call: z.int("call must be an integer") })),
       (c) => {
-        const outcome = inbox.retry(c.req.valid("json").call)
-        return outcome === "unknown"
-          ? c.text(
-              "Not sent again: it may have reached GitHub, so check the thread there",
-              409,
-            )
-          : c.json({ ok: true, outcome }, 200)
+        const threads = inbox.undo(c.req.valid("json").batch)
+        return threads
+          ? c.json({ ok: true, threads }, 200)
+          : c.text("Too late to undo: it is past its deadline", 409)
       },
     )
     .post("/api/refresh", (c) => {
@@ -251,8 +241,9 @@ export function exitOnSignals(server: ServerType, inbox: Inbox) {
     setTimeout(() => {
       if ("closeAllConnections" in server) server.closeAllConnections()
     }, SHUTDOWN_GRACE_MS).unref()
-    // Exit once any in-flight GitHub request is recorded. If that takes too
-    // long, exit anyway: the next startup records the send as unknown.
+    // Exit once a GitHub request in flight is written. If that takes too
+    // long, exit anyway: a request whose action isn't written is one sema
+    // doesn't know about, and acting on the thread again repeats it.
     setTimeout(() => process.exit(0), 30_000).unref()
     void inbox.close().finally(() => process.exit(0))
   }

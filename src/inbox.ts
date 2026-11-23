@@ -1,8 +1,10 @@
 // Inbox coordinator: syncs GitHub notifications into Store and judges them
 // for the automatic rules (a thread the user merged or closed, unsubscribed
 // non-addressed, own-activity-only, and filters.json), sweeps the inbox with
-// the filter rules when they change, assembles thread content, and drains the
-// delayed send queue according to the configured write mode.
+// the filter rules at each sync, holds each user action in memory until its
+// undo window ends, and assembles thread content. One queue runs the syncs
+// and the sends of held actions one at a time, and in live mode a request
+// is written as an action only once GitHub accepts it.
 
 import { stat } from "node:fs/promises"
 import { match } from "ts-pattern"
@@ -11,9 +13,8 @@ import { RequestError, type GitHubClient, type Subject } from "./github.ts"
 import { log, logError } from "./log.ts"
 import {
   Store,
-  type EndedCall,
   type FetchedSighting,
-  type Recorded,
+  type RuleDone,
   type ThreadDetail,
   type ThreadRef,
   type TimelineTarget,
@@ -28,12 +29,13 @@ import {
   threadViewItems,
   toThreadItem,
   whyOf,
+  type ActionKind,
   type ClearActor,
   type InboxView,
   type Mode,
   type NewsItem,
-  type RetryOutcome,
   type RuleMatch,
+  type SendError,
   type ShownThread,
   type ThreadComment,
   type ThreadContent,
@@ -43,16 +45,18 @@ import {
   type ThreadState,
   type TimelineEvent,
   type UserAct,
-  type Why,
 } from "./types.ts"
 
-export const UNDO_MS = 4000
+/** How long after a user action its requests are sent */
+export const UNDO_MS = 5000
+/** How long before the send the page stops offering Undo, so that a tap on a
+ *  visible Undo arrives in time */
+const UNDO_GRACE_MS = 1000
 /** How often to sync while a page is open, unless GitHub's X-Poll-Interval is longer */
 export const POLL_MS = 60_000
 const RATE_LIMIT_MS = 60_000
 const OPEN_MS = 90_000
 const WAIT_MS = 25_000
-const SIMULATED_MS = 50
 
 const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
   t.number !== null && (t.kind === "Issue" || t.kind === "PullRequest")
@@ -62,23 +66,6 @@ const subjectLogin = (s: Subject | null): string | null =>
 
 /** A thread as the log names it: owner/repo#number, or its id when it has no number */
 const nameOf = (t: ThreadRef) => (t.number === null ? t.id : `${t.repo}#${t.number}`)
-
-/** Log a call that reached an end state, to standard error when it failed or
- *  may have reached GitHub */
-function logCall(c: EndedCall) {
-  const line = `call ${c.kind} ${nameOf(c.thread)} ${c.state}${c.error ? `: ${c.error}` : ""}`
-  if (c.state === "failed" || c.state === "unknown") logError(line)
-  else log(line)
-}
-
-/** Log each action and the calls it ended. A rule's sweep logs its own line
- *  for all its actions instead of one per action. */
-function logActions(recorded: Recorded[], sweep = false) {
-  for (const r of recorded) {
-    if (!sweep) log(`action ${r.actor} ${r.kind} ${nameOf(r.thread)}`)
-    r.ended.forEach(logCall)
-  }
-}
 
 async function pool<T>(
   items: T[],
@@ -265,12 +252,24 @@ export interface InboxOptions {
   github: GitHubClient
   skipRepos?: string[]
   filtersPath?: string | null
+  /** How long after a user action its requests are sent. The page offers
+   *  Undo until UNDO_GRACE_MS before then. */
   undoMs?: number
-  simulatedMs?: number
   waitMs?: number
   /** How often to sync while no page has requested the inbox recently. With 0,
    *  the default, the inbox syncs only while a page is open. */
   idleSyncMs?: number
+}
+
+/** A user action held in memory until its requests are sent: the threads not
+ *  yet sent, each with the sighting it was made for (its newest when the user
+ *  acted), and its timer */
+interface Held {
+  act: UserAct
+  threads: { id: string; updatedAt: string }[]
+  /** Whether Undo can still drop it, which ends at its deadline */
+  undoable: boolean
+  timer: ReturnType<typeof setTimeout> | undefined
 }
 
 export class Inbox {
@@ -283,22 +282,29 @@ export class Inbox {
   /** filters.json's modification time when it was loaded, null when it was
    *  absent, and undefined before the first load */
   #filtersMtime: number | null | undefined
-  #sweepDue = false
   #undoMs: number
-  #simulatedMs: number
   #waitMs: number
   #idleSyncMs: number
   #version = 0
   #waiters = new Set<() => void>()
-  #syncing: Promise<boolean> | null = null
+  /** The end of the queue, which runs syncs and the sends of held actions one
+   *  at a time */
+  #queue: Promise<void> = Promise.resolve()
+  /** A sync that sync() queued and that hasn't started */
+  #nextSync: Promise<boolean> | null = null
+  /** Whether a sync is running */
+  #syncing = false
   #syncTimer: ReturnType<typeof setTimeout> | undefined
   #pollMs = POLL_MS
   #lastAsked = 0
   #syncedAt = 0
+  /** Until when GitHub throttles requests: no sync or send starts before then */
   #notBefore = 0
   #error: string | null = null
-  #sendTimer: ReturnType<typeof setTimeout> | undefined
-  #sending: Promise<void> | null = null
+  #held = new Map<number, Held>()
+  #batches = 0
+  /** Each thread's last failed user request, until the user acts on it again */
+  #errors = new Map<string, SendError>()
   #closed = false
   #boot = `${Date.now()}`
   #me: Promise<Me> | null = null
@@ -317,10 +323,8 @@ export class Inbox {
     this.#skipRepos = new Set((options.skipRepos ?? []).map((r) => r.toLowerCase()))
     this.#filtersPath = options.filtersPath ?? null
     this.#undoMs = options.undoMs ?? UNDO_MS
-    this.#simulatedMs = options.simulatedMs ?? SIMULATED_MS
     this.#waitMs = options.waitMs ?? WAIT_MS
     this.#idleSyncMs = options.idleSyncMs ?? 0
-    options.store.recovered.forEach(logCall)
     this.#scheduleSync()
   }
 
@@ -329,8 +333,7 @@ export class Inbox {
     for (const wake of this.#waiters) wake()
   }
 
-  /** Load filters.json when it is new or its modification time changed, and
-   *  then sweep the inbox with it once the sync has recorded the listing */
+  /** Load filters.json when it is new or its modification time changed */
   async #loadFilters() {
     if (!this.#filtersPath) return
     const mtime = await stat(this.#filtersPath).then(
@@ -340,7 +343,6 @@ export class Inbox {
     if (this.#filtersMtime !== undefined && mtime === this.#filtersMtime) return
     this.#filtersMtime = mtime
     this.#filters = await readFiltersFile(this.#filtersPath)
-    this.#sweepDue = true
   }
 
   /** Return the current inbox view. When `since` matches the current version,
@@ -362,7 +364,8 @@ export class Inbox {
     }
     this.#lastAsked = Date.now()
 
-    const rows = this.#store.inboxRows()
+    const hidden = this.#hidden()
+    const rows = this.#store.inboxRows().filter((r) => !hidden.has(r.id))
     if (!this.#syncing) this.#backfillTimelines()
 
     return {
@@ -370,12 +373,17 @@ export class Inbox {
       version: this.#version,
       mode: this.mode,
       rows,
-      syncing: this.#syncing !== null,
+      syncing: this.#syncing || this.#nextSync !== null,
       syncedAt: this.#store.meta("synced_at"),
       error: this.#error,
       filterError: this.#filters.error,
-      failures: this.#store.failures(),
+      failures: [...this.#errors.values()],
     }
+  }
+
+  /** The threads of held actions, which the view leaves out */
+  #hidden(): Set<string> {
+    return new Set([...this.#held.values()].flatMap((h) => h.threads.map((t) => t.id)))
   }
 
   /** Full thread content for the thread detail view in one call, or null for
@@ -411,14 +419,29 @@ export class Inbox {
     return { ...d, cleared, items }
   }
 
-  /** Trigger a GitHub inbox sync if none is running. `force` bypasses
-   *  If-Modified-Since. Resolves to whether the sync fetched everything. */
+  /** Queue a GitHub inbox sync, unless one is queued and hasn't started.
+   *  `force` bypasses If-Modified-Since. Resolves to whether the sync fetched
+   *  everything. */
   sync(force = false): Promise<boolean> {
     if (this.#closed) return Promise.resolve(false)
     if (force) this.#backfillTried.clear()
     clearTimeout(this.#syncTimer)
+    this.#nextSync ??= this.#run(() => {
+      this.#nextSync = null
+      return this.#sync(force)
+    })
+    this.#changed()
+    return this.#nextSync
+  }
+
+  /** Sync, as a task in the queue, and resolve to whether it fetched
+   *  everything. A failure is the view's error, and a throttle holds back
+   *  every sync and send until GitHub's retry time. */
+  #sync(force = false): Promise<boolean> {
     const started = performance.now()
-    this.#syncing ??= this.#sync(force, started)
+    this.#syncing = true
+    this.#changed()
+    return this.#pull(force, started)
       .catch((e: unknown) => {
         const { message, rateLimit } = RequestError.catch({
           message: errorMessage(e),
@@ -431,14 +454,12 @@ export class Inbox {
         return false
       })
       .finally(() => {
-        this.#syncing = null
+        this.#syncing = false
         this.#syncedAt = Date.now()
         if (this.#closed) return
         this.#changed()
         this.#scheduleSync()
       })
-    this.#changed()
-    return this.#syncing
   }
 
   /** Sync now if a sync is due, or set the timer for when it will be. A sync
@@ -447,7 +468,7 @@ export class Inbox {
    *  is never due before GitHub's poll interval or a rate limit's retry time. */
   #scheduleSync() {
     clearTimeout(this.#syncTimer)
-    if (this.#closed || this.#syncing) return
+    if (this.#closed || this.#syncing || this.#nextSync) return
     const open = Date.now() - this.#lastAsked < OPEN_MS
     const every = open ? this.#pollMs : this.#idleSyncMs
     if (!every) return
@@ -456,23 +477,24 @@ export class Inbox {
     else this.#syncTimer = setTimeout(() => this.#scheduleSync(), at - Date.now())
   }
 
-  /** Sync, and log what the sync did: how many notifications GitHub listed
-   *  and how many were new sightings, what the rules marked done, and how long
-   *  it took since `started` */
-  async #sync(force: boolean, started: number): Promise<boolean> {
+  /** List and record the inbox, mark done what the rules decide (see
+   *  #markDone), and log what the sync did: how many notifications GitHub
+   *  listed and how many were new sightings, what the rules marked done, and
+   *  how long it took since `started` */
+  async #pull(force: boolean, started: number): Promise<boolean> {
     const db = this.#store
     await this.#loadFilters()
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: string[] = []
     const fetchedIds = new Set<string>()
     let newSightings = 0
-    const ruled: Recorded[] = []
+    const decided: RuleDone[] = []
 
     if (listing) {
       this.#pollMs = listing.pollSeconds * 1000
       if (this.#closed) return false
-      // Every listed thread, including those in skipped repos, so that a call
-      // for a thread now listed in a skipped repo is not sent
+      // Every listed thread, including those in skipped repos, so that a
+      // request for a thread now listed in a skipped repo is not sent
       db.setListedRepos(listing.threads)
       const threads = this.#skipRepos.size
         ? listing.threads.filter((n) => !this.#skipRepos.has(n.repo.toLowerCase()))
@@ -481,6 +503,7 @@ export class Inbox {
       const changed = threads.filter((n) => known.get(n.id) !== n.updatedAt)
 
       await pool(changed, 8, async (n) => {
+        if (this.#closed) return
         fetchedIds.add(n.id)
         try {
           const stored = db.threadData(n.id)
@@ -503,10 +526,9 @@ export class Inbox {
           })
           if (!this.#closed) {
             const fetched = { ...subject, ...judged, filter }
-            const { sighted, recorded } = db.record(n, fetched, this.#undoMs)
+            const { sighted, rule } = db.record(n, fetched)
             if (sighted) newSightings++
-            logActions(recorded)
-            ruled.push(...recorded)
+            if (rule) decided.push(rule)
           }
         } catch (e) {
           failed.push(errorMessage(e))
@@ -514,7 +536,6 @@ export class Inbox {
       })
 
       if (this.#closed) return false
-      if (!failed.length) db.setMeta("last_modified", listing.lastModified)
 
       // Retry the merged rule on closed inbox issues and PRs it hasn't judged
       // at their newest sighting, when this listing still has that
@@ -530,7 +551,6 @@ export class Inbox {
         )
       const me = candidates.length ? await this.#who().catch(() => null) : null
       if (me && !this.#closed) {
-        const done: { id: string; updatedAt: string; why: Why }[] = []
         await pool(candidates, 4, async (c) => {
           const n = listed.get(c.id)!
           const events = await this.#fetchEvents(c, latestCommentOf(n)).catch(() => null)
@@ -540,53 +560,79 @@ export class Inbox {
           if (!closed) return
           const news = newsOf(events, db.previousSeen(c.id, c.updatedAt), me.login)
           const why = whyOf(closed, { reason: n.reason, title: n.subject.title }, news)
-          done.push({ ...c, why })
+          decided.push({ actor: "merged", id: c.id, updatedAt: c.updatedAt, why })
         })
-        if (!this.#closed && done.length) {
-          const recorded = db.markDone("merged", done, this.#undoMs)
-          const n = recorded.length
-          if (n) log(`action merged done on ${n} closed inbox thread${n === 1 ? "" : "s"}`)
-          logActions(recorded, true)
-          ruled.push(...recorded)
-        }
       }
     }
 
-    if (this.#sweepDue && !this.#closed) ruled.push(...(await this.#sweepFilters()))
+    if (!this.#closed) decided.push(...(await this.#sweepFilters()))
+    const { marked, retry } = await this.#markDone(decided)
 
     if (this.#closed) return false
+    // A full listing next time when the merged rule is to judge a thread again
+    if (listing && !failed.length && !retry) {
+      db.setMeta("last_modified", listing.lastModified)
+    }
     db.setMeta("synced_at", new Date().toISOString())
     this.#error = failed.length
       ? `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
       : null
-    const rules = Object.entries(Object.groupBy(ruled, (r) => r.actor)).map(
+    const rules = Object.entries(Object.groupBy(marked, (r) => r.actor)).map(
       ([actor, dones]) => `${actor} ${dones?.length}`,
     )
     const parts = [
       listing ? `${listing.threads.length} listed, ${newSightings} new` : "not modified",
-      ...(ruled.length ? [`rules marked ${ruled.length} done (${rules.join(", ")})`] : []),
+      ...(marked.length
+        ? [`rules marked ${marked.length} done (${rules.join(", ")})`]
+        : []),
       ...(this.#error ? [this.#error] : []),
     ]
     const line = `sync ${Math.round(performance.now() - started)}ms: ${parts.join(", ")}`
     if (this.#error) logError(line)
     else log(line)
-    this.#scheduleSends()
     this.#backfillTimelines()
     return !failed.length
   }
 
+  /** Mark done what the rules decided, one thread at a time: send each done
+   *  that may still stand (see Store.mayMark), and write it once GitHub
+   *  accepts it, or at once in simulate. A failed done leaves the thread in
+   *  the inbox, and a throttle stops the rest. A merged rule's done that
+   *  wasn't sent is judged again by the next sync, which then needs a full
+   *  listing (`retry`). Returns the dones written. */
+  async #markDone(decided: RuleDone[]): Promise<{ marked: RuleDone[]; retry: boolean }> {
+    const marked: RuleDone[] = []
+    const tried = new Set<string>()
+    let retry = false
+    for (const d of decided) {
+      if (this.#closed || tried.has(d.id) || !this.#store.mayMark(d)) continue
+      tried.add(d.id)
+      const t = this.#store.threadData(d.id)!.detail
+      const unsent =
+        Date.now() < this.#notBefore ||
+        (this.mode === "live" && (await this.#request("done", t)) !== null)
+      if (unsent && d.actor === "merged") {
+        this.#checkedClosed.delete(`${d.id}@${d.updatedAt}`)
+        retry = true
+      }
+      if (!unsent && this.#store.write(d)) {
+        log(`action ${d.actor} done ${nameOf(t)}`)
+        marked.push(d)
+      }
+    }
+    return { marked, retry }
+  }
+
   /** Judge each inbox thread's newest sighting against the filter rules, as on
-   *  arrival, and mark the matches done as one batch. The items an issue or
-   *  pull request is judged on come from a timeline stored fresh for that
-   *  sighting, with its latest comment; a thread without one is left as it is.
-   *  Returns the dones. */
-  async #sweepFilters(): Promise<Recorded[]> {
-    const me = await this.#who().catch(() => null)
-    if (!me || this.#closed) return []
-    this.#sweepDue = false
+   *  arrival. The items an issue or pull request is judged on come from a
+   *  timeline stored fresh for that sighting, with its latest comment; a
+   *  thread without one is left as it is. Returns the dones the rules decide. */
+  async #sweepFilters(): Promise<RuleDone[]> {
     const { rules } = this.#filters
     if (!rules.length) return []
-    const done = this.#store.filterTargets().flatMap((t) => {
+    const me = await this.#who().catch(() => null)
+    if (!me || this.#closed) return []
+    return this.#store.filterTargets().flatMap((t): RuleDone[] => {
       if (this.#skipRepos.has(t.repo.toLowerCase())) return []
       const complete =
         !!t.events &&
@@ -595,16 +641,17 @@ export class Inbox {
       const previous = this.#store.previousSeen(t.id, t.updatedAt)
       const news = t.events ? newsOf(t.events, previous, me.login) : []
       const match = evaluateFilters(rules, { ...t, items: news })
-      return match ? [{ id: t.id, updatedAt: t.updatedAt, why: whyOf(match, t, news) }] : []
+      return match
+        ? [
+            {
+              actor: "filter",
+              id: t.id,
+              updatedAt: t.updatedAt,
+              why: whyOf(match, t, news),
+            },
+          ]
+        : []
     })
-    if (!done.length) return []
-    const ids = [...new Set(done.map((d) => d.why.rule))].join(", ")
-    const recorded = this.#store.markDone("filter", done, this.#undoMs)
-    const n = recorded.length
-    if (n)
-      log(`action filter done on ${n} inbox thread${n === 1 ? "" : "s"} (rules ${ids})`)
-    logActions(recorded, true)
-    return recorded
   }
 
   #who() {
@@ -715,142 +762,158 @@ export class Inbox {
     }
   }
 
-  /** Record a user action. `undoMs` is how long it can be undone before a
-   *  call it queued may start to go out. */
+  /** Hold a user action on threads as the page showed them, to be sent at
+   *  its deadline unless it is undone first. Refuses it when a thread is
+   *  unknown, or stale: its current sighting isn't the one shown, or it has
+   *  a held action already. */
   act(shown: ShownThread[], act: UserAct) {
     if (this.#closed) throw new Error("Inbox is closed")
-    const { batch, stale, unknown, recorded } = this.#store.act(shown, act, this.#undoMs)
-    logActions(recorded)
+    const { threads, stale, unknown } = this.#store.current(shown)
     if (unknown.length) return { unknown }
-    if (batch === null) return { batch, stale, undoMs: 0 }
-    this.#didWrite()
-    const at = this.#store.sendAt(batch)
-    return {
-      batch,
-      stale,
-      undoMs: at === null ? this.#undoMs : Math.max(0, at - Date.now()),
-    }
+    const hidden = this.#hidden()
+    stale.push(...threads.flatMap((t) => (hidden.has(t.id) ? [t.id] : [])))
+    if (stale.length) return { stale }
+    const batch = ++this.#batches
+    const held: Held = { act, threads, undoable: true, timer: undefined }
+    held.timer = setTimeout(() => this.#due(batch, held), this.#undoMs)
+    this.#held.set(batch, held)
+    for (const t of threads) this.#errors.delete(t.id)
+    this.#changed()
+    return { batch, undoMs: Math.max(0, this.#undoMs - UNDO_GRACE_MS) }
   }
 
-  undo(batch: number) {
+  /** Drop a held action before its deadline. Returns its threads, or null
+   *  when it is past its deadline or unknown. */
+  undo(batch: number): string[] | null {
     if (this.#closed) throw new Error("Inbox is closed")
-    const { threads, recorded } = this.#store.undo(batch, this.#undoMs)
-    logActions(recorded)
-    this.#didWrite()
-    return threads
-  }
-
-  /** Send a listed failure's calls again (see Store.retry) */
-  retry(callId: number): RetryOutcome {
-    if (this.#closed) throw new Error("Inbox is closed")
-    const outcome = this.#store.retry(callId)
-    if (outcome === "queued") this.#didWrite()
-    return outcome
+    const held = this.#held.get(batch)
+    if (!held?.undoable) return null
+    clearTimeout(held.timer)
+    this.#held.delete(batch)
+    this.#changed()
+    return held.threads.map((t) => t.id)
   }
 
   markSeen(threadId: string, keys: string[]): boolean {
     return this.#store.markSeen(threadId, keys)
   }
 
-  #didWrite() {
-    this.#changed()
-    this.#scheduleSends()
-  }
-
-  #scheduleSends() {
-    clearTimeout(this.#sendTimer)
-    if (this.#closed) return
-    const at = this.#store.nextSendAt()
-    if (at === null) return
-    this.#sendTimer = setTimeout(
-      () => {
-        this.#sending ??= this.#sendDue()
-          .catch((err: unknown) => logError(`Sending stopped: ${errorMessage(err)}`))
-          .finally(() => {
-            this.#sending = null
-            this.#scheduleSends()
-          })
-      },
-      Math.max(0, at - Date.now()),
+  /** Run `task` once every task queued before it has ended, so that no sync
+   *  and send overlap */
+  #run<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.#queue.then(task)
+    this.#queue = run.then(
+      () => {},
+      () => {},
     )
+    return run
   }
 
-  async #sendDue() {
-    // A live send first syncs, so that claim() can see newer activity on
-    // GitHub. While a rate limit holds syncs back, or when the sync fails,
-    // sends wait for the next poll or the rate limit's retry time if later.
-    if (this.mode === "live" && this.#store.due().length) {
-      await this.#syncing
-      if (Date.now() < this.#notBefore || !(await this.sync())) {
-        this.#store.postpone(Math.max(Date.now() + this.#pollMs, this.#notBefore))
-        return
-      }
+  /** At a held action's deadline, queue its send, or wait until GitHub's
+   *  throttle ends */
+  #due(batch: number, held: Held) {
+    held.undoable = false
+    const wait = this.#notBefore - Date.now()
+    if (wait > 0) {
+      held.timer = setTimeout(() => this.#due(batch, held), wait)
+      return
     }
-    for (const call of this.#store.due()) {
-      if (this.#closed) return
-      const detail = this.#store.threadData(call.threadId)?.detail
-      const repo = detail?.repo.toLowerCase()
-      const skipped = !repo || this.#skipRepos.has(repo)
-      const claimed = this.#store.claim(
-        call,
-        skipped ? `Not sent: ${repo} is in skipRepos` : null,
-      )
-      const ending = {
-        thread: detail ?? { id: call.threadId, repo: "", number: null },
-        kind: call.kind,
-      }
-      if (claimed && claimed.state !== "sending") logCall({ ...ending, ...claimed })
-      if (claimed?.state === "simulated" && this.#simulatedMs > 0) {
-        await new Promise<void>((resolve) => setTimeout(resolve, this.#simulatedMs))
-      }
-      if (claimed?.state !== "sending") {
-        if (claimed) this.#changed()
-        continue
-      }
-      try {
-        await this.#github.write(call.kind, call.threadId)
-      } catch (err) {
-        const { message, rateLimit, unknownOutcome } = RequestError.catch({
-          message: errorMessage(err),
-        }).parse(err)
-        if (rateLimit) {
-          // Retry when GitHub says to, holding back the rest of the queue
-          const wait = Math.max(rateLimit.retryAfterMs ?? RATE_LIMIT_MS, 1000)
-          this.#store.throttle(call, Date.now() + wait, message)
-          logCall({ ...ending, state: "throttled", error: message })
-          this.#changed()
-          return
+    void this.#run(() => this.#send(batch, held)).catch((e: unknown) => {
+      logError(`Sending stopped: ${errorMessage(e)}`)
+      this.#held.delete(batch)
+      this.#changed()
+    })
+  }
+
+  /** Send a held action's requests after a sync, thread by thread: each
+   *  thread's only while the sighting it was made for is still its newest,
+   *  and for Unsubscribe, the subscription before the done. Each request
+   *  GitHub accepts is written as an action at once. A failed one stops the
+   *  rest of its thread's, and the thread has the error. A throttle holds the
+   *  threads not yet sent until GitHub's time. In simulate, nothing is synced
+   *  or sent, and the actions are written. */
+  async #send(batch: number, held: Held) {
+    if (this.#closed) return
+    const live = this.mode === "live"
+    const synced = !live || (await this.#sync())
+    for (let next = held.threads[0]; next && !this.#closed; next = held.threads[0]) {
+      if (Date.now() < this.#notBefore) return this.#due(batch, held)
+      const { detail, newestUpdatedAt } = this.#store.threadData(next.id)!
+      const name = `user ${held.act} ${nameOf(detail)}`
+      const kinds: ActionKind[] =
+        held.act === "unsubscribe" && detail.kind !== "Release"
+          ? ["unsubscribe", "done"]
+          : ["done"]
+      const repo = detail.repo.toLowerCase()
+      const drop = !synced
+        ? `the sync failed: ${this.#error}`
+        : newestUpdatedAt !== next.updatedAt
+          ? "newer activity"
+          : this.#skipRepos.has(repo)
+            ? `${repo} is in skipRepos`
+            : null
+      const fail = (kind: ActionKind, error: string) =>
+        this.#errors.set(next.id, { threadId: next.id, title: detail.title, kind, error })
+      if (drop) log(`dropped ${name}: ${drop}`)
+      if (!synced) fail(kinds[0]!, this.#error ?? "the sync failed")
+      for (const kind of drop ? [] : kinds) {
+        if (this.#closed) break
+        const error = live ? await this.#request(kind, detail) : null
+        if (error) {
+          fail(kind, error)
+          break
         }
-        const state = unknownOutcome ? "unknown" : "failed"
-        this.#store.finish(call, { state, error: message })
-        logCall({ ...ending, state, error: message })
-        this.#changed()
-        continue
+        if (
+          this.#store.write({ actor: "user", id: next.id, updatedAt: next.updatedAt, kind })
+        )
+          log(`action user ${kind} ${nameOf(detail)}`)
       }
-      // An error here ends the drain with the call still `sending`, which the
-      // next startup records as unknown
-      this.#store.finish(call, "sent")
-      logCall({ ...ending, state: "sent", error: null })
+      held.threads.shift()
       this.#changed()
     }
+    this.#held.delete(batch)
+    this.#changed()
   }
 
-  /** Wait until no background sync or backfill is running */
-  async idle(): Promise<void> {
-    while (this.#syncing || this.#backfilling) {
-      await Promise.allSettled([this.#syncing, this.#backfilling])
+  /** Send one request, log how it ended, and hold back every later sync and
+   *  send for a throttle. Returns its error, or null when GitHub accepted it. */
+  async #request(kind: ActionKind, thread: ThreadRef): Promise<string | null> {
+    const line = `request ${kind} ${nameOf(thread)}`
+    try {
+      await this.#github.write(kind, thread.id)
+      log(`${line} accepted`)
+      return null
+    } catch (e) {
+      const { message, rateLimit } = RequestError.catch({ message: errorMessage(e) }).parse(
+        e,
+      )
+      if (rateLimit) {
+        const wait = Math.max(rateLimit.retryAfterMs ?? RATE_LIMIT_MS, 1000)
+        this.#notBefore = Math.max(this.#notBefore, Date.now() + wait)
+      }
+      logError(`${line} ${rateLimit ? "throttled" : "failed"}: ${message}`)
+      return message
     }
   }
 
-  /** Stop syncing and sending, wait for an in-flight send to be recorded,
-   *  and close the store. */
+  /** Wait until the queue is empty and no backfill is running */
+  async idle(): Promise<void> {
+    for (let tail; tail !== this.#queue || this.#backfilling;) {
+      tail = this.#queue
+      await Promise.allSettled([tail, this.#backfilling])
+    }
+  }
+
+  /** Stop syncing and sending, drop the held actions, wait for a request in
+   *  flight to be written, and close the store */
   async close() {
     if (this.#closed) return
     this.#closed = true
     clearTimeout(this.#syncTimer)
-    clearTimeout(this.#sendTimer)
+    for (const held of this.#held.values()) clearTimeout(held.timer)
+    this.#held.clear()
     for (const wake of this.#waiters) wake()
-    await this.#sending
+    await this.#queue
     this.#store.close()
   }
 }

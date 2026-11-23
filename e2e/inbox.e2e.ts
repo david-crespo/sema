@@ -649,6 +649,7 @@ test.describe("seen and new activity", () => {
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(row(page, "Crash on save")).toHaveCount(0)
     await gone
+    await sema.settle()
 
     addEvents(github, "x", [comment("carol", "Still happens on 2.1", 1)])
     await sema.sync()
@@ -716,20 +717,18 @@ test.describe("acting on threads", () => {
     await expect(row(page, "Release checklist")).toHaveCount(0)
     await expect(inboxCount(page)).toHaveText("1")
 
-    expect(actions(sema, "a")).toEqual([["done", "user"]])
-    expect(actions(sema, "b")).toEqual([["unsubscribe", "user"]])
-    expect(actions(sema, "c")).toEqual([["done", "user"]])
-    expect(actions(sema, "d")).toEqual([])
-
     await toast(page).getByRole("button", { name: /undo/i }).click()
     await expect(toast(page)).toContainText(/undone/i)
     await expect(row(page, "Release checklist")).toBeVisible()
     await expect(row(page, "Crash on save")).toHaveCount(0)
     await expect(row(page, "Add caching")).toHaveCount(0)
-    expect(actions(sema, "c")).toEqual([
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
+    expect(await actions(sema, "b")).toEqual([
+      ["unsubscribe", "user"],
       ["done", "user"],
-      ["undo", "user"],
     ])
+    expect(await actions(sema, "c")).toEqual([])
+    expect(await actions(sema, "d")).toEqual([])
   })
 
   test("Undo is offered until just before the server's send deadline, and no later", async ({
@@ -762,13 +761,15 @@ test.describe("acting on threads", () => {
     expect(offeredMs).toBeGreaterThan(undoMs - 1000)
   })
 
-  test("Undo after the call already went out restores the thread in sema only", async ({
+  test("Undo after the deadline says it is too late, and the thread stays done", async ({
     page,
     github,
     start,
+    allowErrors,
   }) => {
+    allowErrors(/status of 409/)
     putThread(github, { id: "a", title: "Crash on save" })
-    const sema = await start({ undoMs: 1000 })
+    const sema = await start()
     await page.clock.install()
     await page.goto(sema.url)
     await openThread(page, "Crash on save")
@@ -776,10 +777,11 @@ test.describe("acting on threads", () => {
     // The page's timers stall, as in a background tab, while sema sends
     await page.clock.pauseAt(Date.now() + 1000)
     await page.getByRole("button", { name: "Done", exact: true }).click()
-    await expect.poll(() => sema.store.callsFor("a")[0]?.state).toBe("simulated")
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
     await toast(page).getByRole("button", { name: /undo/i }).click()
-    await expect(toast(page)).toContainText(/restored in sema only/i)
-    await expect(row(page, "Crash on save")).toBeVisible()
+    await expect(toast(page)).toContainText(/too late to undo: already recorded/i)
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
   })
 
   test("Undo after Done while new activity arrives lists the thread once, with the new activity", async ({
@@ -809,10 +811,7 @@ test.describe("acting on threads", () => {
     updates.resume()
 
     await expect(row(page, "Crash on save")).toHaveCount(1)
-    expect(actions(sema, "x")).toEqual([
-      ["done", "user"],
-      ["undo", "user"],
-    ])
+    expect(await actions(sema, "x")).toEqual([])
     await openThread(page, "Crash on save")
     await expect(page.getByText("Still happens on 2.1")).toBeVisible()
   })
@@ -835,7 +834,7 @@ test.describe("acting on threads", () => {
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(toast(page)).toContainText(/couldn't mark done/i)
     await expect(row(page, "Crash on save")).toBeVisible()
-    expect(actions(sema, "a")).toEqual([])
+    expect(await actions(sema, "a")).toEqual([])
   })
 
   test("an action sema refuses leaves the thread in the list and says so plainly", async ({
@@ -857,7 +856,7 @@ test.describe("acting on threads", () => {
     await expect(toast(page)).toContainText(/couldn't mark done/i)
     await expect(toast(page)).not.toContainText("{")
     await expect(row(page, "Crash on save")).toBeVisible()
-    expect(actions(sema, "a")).toEqual([])
+    expect(await actions(sema, "a")).toEqual([])
   })
 
   test("threads acted on stay out of the list while sema is slow to record them, as other threads arrive", async ({
@@ -891,8 +890,11 @@ test.describe("acting on threads", () => {
     await expect(row(page, "Crash on save")).toHaveCount(0)
     await expect(row(page, "Add caching")).toHaveCount(0)
     await expect(row(page, "Release checklist")).toBeVisible()
-    expect(actions(sema, "a")).toEqual([["done", "user"]])
-    expect(actions(sema, "b")).toEqual([["unsubscribe", "user"]])
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
+    expect(await actions(sema, "b")).toEqual([
+      ["unsubscribe", "user"],
+      ["done", "user"],
+    ])
   })
 
   test("acting on a thread that changed since it was shown doesn't go through, and shows the new activity", async ({
@@ -921,12 +923,12 @@ test.describe("acting on threads", () => {
     await expect(toast(page)).toContainText(/new activity/i)
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
     await expect(page.getByText("It also loses the file name")).toBeVisible()
-    expect(actions(sema, "s")).toEqual([])
+    expect(await actions(sema, "s")).toEqual([])
 
     // Now that the user has seen it, Done goes through
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(row(page, "Crash on save")).toHaveCount(0)
-    expect(actions(sema, "s")).toEqual([["done", "user"]])
+    expect(await actions(sema, "s")).toEqual([["done", "user"]])
   })
 
   test("an unsubscribed thread stays out on quiet activity and comes back when I'm mentioned", async ({
@@ -945,10 +947,11 @@ test.describe("acting on threads", () => {
     const gone = heardGone(page, "u")
     await page.getByRole("button", { name: "Unsubscribe", exact: true }).click()
     await gone
+    await sema.settle()
 
     addEvents(github, "u", [comment("dave", "Small typo fix", 3)], "subscribed")
     await sema.sync()
-    expect(actions(sema, "u")).toContainEqual(["done", "unsubscribed"])
+    expect(await actions(sema, "u")).toContainEqual(["done", "unsubscribed"])
     await expect(row(page, "Plugin API proposal")).toHaveCount(0)
 
     addEvents(
@@ -990,8 +993,8 @@ test.describe("sema's own rules and state", () => {
     await expect(inboxCount(page)).toHaveText("1")
     await expect(row(page, "My refactor")).toHaveCount(0)
     await expect(row(page, "Fix the build")).toHaveCount(0)
-    expect(actions(sema, "own")).toEqual([["done", "own"]])
-    expect(actions(sema, "merged")).toEqual([["done", "merged"]])
+    expect(await actions(sema, "own")).toEqual([["done", "own"]])
+    expect(await actions(sema, "merged")).toEqual([["done", "merged"]])
 
     addEvents(github, "own", [comment("bob", "Why this change?", 1)], "comment")
     await sema.sync()
@@ -1019,29 +1022,27 @@ test.describe("sema's own rules and state", () => {
     await expect(inboxCount(page)).toHaveText("3")
   })
 
-  test("failed and unknown sends, and a failed sync, are listed at the top", async ({
+  test("a failed Done brings the thread back with its error, and a failed sync is listed too", async ({
     page,
     github,
     start,
   }) => {
     putThread(github, { id: "f", title: "Crash on save" })
-    putThread(github, { id: "u", title: "Add caching" })
-    // Live, with the fake GitHub client, so a send can fail. The outcomes are
-    // recorded directly, before the sender sees the calls.
+    putThread(github, { id: "a", title: "Add caching" })
+    // Live, with the fake GitHub client, so a request can fail
     const sema = await start({ mode: "live" })
-    for (const [id, state, error] of [
-      ["f", "failed", "GitHub 422: nope"],
-      ["u", "unknown", "no response"],
-    ] as const) {
-      const n = github.state.inbox.find((t) => t.id === id)!
-      sema.store.act([{ id, updatedAt: n.updatedAt }], "done", 0)
-      const [call] = sema.store.callsFor(id)
-      sema.store.claim(call!, null)
-      sema.store.finish(call!, { state, error })
+    const write = github.client.write
+    github.client.write = async () => {
+      throw new Error("GitHub 422: nope")
     }
     await page.goto(sema.url)
-    await expect(page.getByText(/failed.*crash on save.*422/i)).toBeVisible()
-    await expect(page.getByText(/unknown.*add caching/i)).toBeVisible()
+    await openThread(page, "Crash on save")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    const failed = page.locator(".banner-error").filter({ hasText: /crash on save/i })
+    await expect(failed).toHaveText("Couldn't mark done: Crash on save (GitHub 422: nope)")
+    await expect(row(page, "Crash on save")).toBeVisible()
+    expect(await actions(sema, "f")).toEqual([])
 
     const listInbox = github.client.listInbox
     github.client.listInbox = () =>
@@ -1051,38 +1052,14 @@ test.describe("sema's own rules and state", () => {
     github.client.listInbox = listInbox
     await page.getByRole("button", { name: /refresh/i }).click()
     await expect(page.getByText(/GitHub 502/)).toBeHidden()
-  })
 
-  test("Retry sends a failed call again, and an unknown one has no Retry", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, { id: "f", title: "Crash on save" })
-    putThread(github, { id: "u", title: "Add caching" })
-    // Live, with the fake GitHub client, as above
-    const sema = await start({ mode: "live" })
-    for (const [id, state] of [
-      ["f", "failed"],
-      ["u", "unknown"],
-    ] as const) {
-      const n = github.state.inbox.find((t) => t.id === id)!
-      sema.store.act([{ id, updatedAt: n.updatedAt }], "done", 0)
-      const [call] = sema.store.callsFor(id)
-      sema.store.claim(call!, null)
-      sema.store.finish(call!, { state, error: "GitHub 422: nope" })
-    }
-    await page.goto(sema.url)
-    const failed = page.locator(".banner-error").filter({ hasText: /crash on save/i })
-    const unknown = page.locator(".banner-error").filter({ hasText: /add caching/i })
-    await expect(unknown).toBeVisible()
-    await expect(unknown.getByRole("button")).toHaveCount(0)
-
-    await failed.getByRole("button", { name: "Retry" }).click()
-    await expect(toast(page)).toContainText(/sending again: done on crash on save/i)
+    // Done again clears the error, and goes through
+    github.client.write = write
+    await openThread(page, "Crash on save")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(failed).toBeHidden()
-    await expect.poll(() => github.state.writes).toEqual(["done f"])
-    await expect(unknown).toBeVisible()
+    expect(await actions(sema, "f")).toEqual([["done", "user"]])
+    await expect(row(page, "Crash on save")).toHaveCount(0)
   })
 
   test("a long error with no spaces doesn't widen the page at phone width", async ({
@@ -1097,16 +1074,17 @@ test.describe("sema's own rules and state", () => {
     putThread(github, { id: "a", title: "Add caching" })
     const long = `GitHub 403: ${"x".repeat(400)}`
     const sema = await start({ mode: "live" })
-    const n = github.state.inbox.find((t) => t.id === "f")!
-    sema.store.act([{ id: "f", updatedAt: n.updatedAt }], "done", 0)
-    const [call] = sema.store.callsFor("f")
-    sema.store.claim(call!, null)
-    sema.store.finish(call!, { state: "failed", error: long })
+    github.client.write = async () => {
+      throw new Error(long)
+    }
     /** How far the page is wider than the screen */
     const overflow = () =>
       page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
 
     await page.goto(sema.url)
+    await openThread(page, "Crash on save")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(page.locator(".banner-error")).toHaveCount(1, { timeout: 10_000 })
     github.client.listInbox = () => Promise.reject(new Error(long))
     await page.getByRole("button", { name: /refresh/i }).click()
     // The sync error and the failed send

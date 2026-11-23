@@ -6,7 +6,7 @@
 // without it SEMA_GITHUB_TOKEN or `gh auth token`. Tokens are never logged.
 // Every request passes checkRequest and checkToken just before the
 // authenticated fetch: reads may only go to the API origin, the only requests
-// that change anything are the three notification-thread writes, and a
+// that change anything are the two notification-thread writes, and a
 // request other than a GET carries only the notifications token.
 
 import { execFile } from "node:child_process"
@@ -16,7 +16,7 @@ import { z } from "zod"
 import { logError } from "./log.ts"
 import {
   CanonicalIso,
-  type CallKind,
+  type ActionKind,
   type ThreadNotification,
   type TimelineEvent,
   type Mode,
@@ -54,13 +54,10 @@ export interface Listing {
 export type RateLimited = Error & { rateLimit: { retryAfterMs: number | null } }
 
 /** A failed request. `rateLimit` is set when GitHub asked for a retry later,
- *  and for a write only when GitHub refused it. `unknownOutcome` is set when
- *  no response came back or GitHub answered with a server error, so a write
- *  may have landed. */
+ *  and for a write only when GitHub refused it. */
 export const RequestError = z.object({
   message: z.string(),
   rateLimit: z.object({ retryAfterMs: z.number().nullable() }).optional(),
-  unknownOutcome: z.boolean().optional(),
 })
 
 /** The notifications token, and read-only tokens by lowercase repository owner */
@@ -75,14 +72,14 @@ export interface GitHubClient {
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
   viewer(): Promise<{ login: string; name: string | null }>
-  write(op: CallKind, threadId: string): Promise<void>
+  write(op: ActionKind, threadId: string): Promise<void>
 }
 
 const DONE_PATH = /^\/notifications\/threads\/[0-9]+$/
 const SUBSCRIPTION_PATH = /^\/notifications\/threads\/[0-9]+\/subscription$/
-const IGNORED_BODIES = ['{"ignored":true}', '{"ignored":false}']
+const IGNORED_BODY = '{"ignored":true}'
 
-/** Throw unless the request is a GET to the API origin or one of the three
+/** Throw unless the request is a GET to the API origin or one of the two
  *  notification-thread writes, with no query, fragment, or other body. */
 export function checkRequest(method: string, url: string, body: string | undefined) {
   const u = new URL(url)
@@ -94,9 +91,7 @@ export function checkRequest(method: string, url: string, body: string | undefin
   const allowed =
     exact &&
     ((method === "DELETE" && DONE_PATH.test(u.pathname) && body === undefined) ||
-      (method === "PUT" &&
-        SUBSCRIPTION_PATH.test(u.pathname) &&
-        IGNORED_BODIES.includes(body!)))
+      (method === "PUT" && SUBSCRIPTION_PATH.test(u.pathname) && body === IGNORED_BODY))
   if (!allowed) throw new Error(`Refusing GitHub write ${method} ${u.pathname}`)
 }
 
@@ -108,15 +103,16 @@ export function checkToken(method: string, token: string, tokens: Tokens) {
 }
 
 /** Method, URL, and body for one notification-thread write */
-function writeRequest(op: CallKind, threadId: string) {
+function writeRequest(op: ActionKind, threadId: string) {
   if (!/^[0-9]+$/.test(threadId)) throw new Error("Refusing write: bad thread ID")
   const thread = `${API}/notifications/threads/${threadId}`
   return match(op)
     .with("done", () => ({ method: "DELETE", url: thread, body: undefined }))
-    .with("unsubscribe", "subscribe", (op) => {
-      const body = JSON.stringify({ ignored: op === "unsubscribe" })
-      return { method: "PUT", url: `${thread}/subscription`, body }
-    })
+    .with("unsubscribe", () => ({
+      method: "PUT",
+      url: `${thread}/subscription`,
+      body: IGNORED_BODY,
+    }))
     .exhaustive((op) => {
       throw new Error(`Refusing write: unknown operation ${String(op)}`)
     })
@@ -303,9 +299,7 @@ function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
       headers,
       ...(method !== "GET" && { redirect: "manual" }),
     }).catch((e: Error) => {
-      throw Object.assign(new Error(`GitHub request failed: ${e.message}`), {
-        unknownOutcome: true,
-      })
+      throw new Error(`GitHub request failed: ${e.message}`)
     })
   }
 }
@@ -390,7 +384,7 @@ export function createGitHubClient(
     return items
   }
 
-  async function write(op: CallKind, threadId: string): Promise<void> {
+  async function write(op: ActionKind, threadId: string): Promise<void> {
     const { method, url, body } = writeRequest(op, threadId)
     const res = await ghFetch(url, {
       method,
@@ -399,12 +393,11 @@ export function createGitHubClient(
     })
     if (res.ok) return
     const { error, throttle } = await failure(res, method, url)
-    // Only a throttle that refused the write (a 429 or a 403) makes it safe to
-    // send again. A server error may come after the write took effect.
+    // Only a throttle that refused the write (a 429 or a 403) holds back later
+    // sends. A server error with a Retry-After is a failure like any other.
     if (throttle && (res.status === 429 || res.status === 403)) {
       throw Object.assign(error, { rateLimit: throttle })
     }
-    if (res.status >= 500) throw Object.assign(error, { unknownOutcome: true })
     throw error
   }
 

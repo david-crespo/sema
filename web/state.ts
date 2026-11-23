@@ -2,11 +2,10 @@
 // long-poll, the route, threads acted on, and navigation between views.
 
 import { signal } from "@preact/signals"
-import { match } from "ts-pattern"
 import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
-import type { InboxView, SendFailure, ThreadRow, UserAct } from "../src/types.ts"
+import type { InboxView, ThreadRow, UserAct } from "../src/types.ts"
 
 export const view = signal<InboxView | null>(null)
 export const loadError = signal("")
@@ -142,24 +141,7 @@ export async function refresh() {
   }
 }
 
-/** Send a listed failure's calls again */
-export async function retry(f: SendFailure) {
-  try {
-    const res = await serial(() => api.retry.$post({ json: { call: f.id } }))
-    if (!res.ok) throw await httpError(res)
-    const { outcome } = checked((s) => s.Retried, await res.json())
-    await load().catch(() => {})
-    const text = match(outcome)
-      .with("queued", () => "Sending again")
-      .with("nothing", () => "Nothing to send")
-      .exhaustive()
-    showToast(`${text}: ${f.call} on ${f.title}`, { ms: 4000 })
-  } catch (e) {
-    showToast(`Couldn't retry: ${errorText(e)}`, { ms: 5000 })
-  }
-}
-
-const ACT_LABELS: Record<UserAct, { past: string; verb: string }> = {
+export const ACT_LABELS: Record<UserAct, { past: string; verb: string }> = {
   done: { past: "Marked done", verb: "mark done" },
   unsubscribe: { past: "Unsubscribed", verb: "unsubscribe" },
 }
@@ -182,8 +164,8 @@ export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: b
     if (!res.ok) throw await httpError(res)
     const { batch, undoMs } = checked((s) => s.Acted, await res.json())
     if (toastGen() !== g) return
-    // Offer Undo until the server may start sending, less the round trip and
-    // 300 ms for an undo request to arrive
+    // Offer Undo until the server's deadline, less the round trip and 300 ms
+    // for an undo request to arrive
     const ms = undoMs - (Date.now() - started) - 300
     showToast(text, ms > 0 ? { ms, batch } : {})
   } catch (e) {
@@ -209,17 +191,15 @@ export async function undo() {
   showToast("Undoing…", { ms: 0 })
   try {
     const res = await serial(() => api.undo.$post({ json: { batch } }))
+    if (res.status === 409) {
+      const sent = view.value?.mode === "simulate" ? "recorded" : "sent to GitHub"
+      return showToast(`Too late to undo: already ${sent}`, { ms: 4000 })
+    }
     if (!res.ok) throw await httpError(res)
     const { threads } = checked((s) => s.Undone, await res.json())
-    for (const thread of threads) setGone(thread.id, null)
+    for (const id of threads) setGone(id, null)
     await load().catch(() => {})
-    const simulated = view.value?.mode === "simulate"
-    const text = threads.some((t) => t.outcome === "alreadySent")
-      ? `Already ${simulated ? "simulated" : "sent to GitHub"}, restored in sema only`
-      : threads.every((t) => t.outcome === "nothing")
-        ? "Nothing to undo"
-        : "Undone"
-    showToast(text, { ms: 2500 })
+    showToast("Undone", { ms: 2500 })
   } catch (e) {
     showToast(`Couldn't undo: ${errorText(e)}`, { ms: 5000 })
   }

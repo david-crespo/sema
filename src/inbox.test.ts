@@ -19,7 +19,23 @@ const storedWhy = (store: Store, id: string, i = 0) => {
   return a && "why" in a ? a.why : null
 }
 
-const PAST = "1970-01-01T00:00:00.000Z"
+/** Each of a thread's actions, as its actor and kind */
+const kinds = (store: Store, id: string) =>
+  store.actionsFor(id).map((a) => [a.actor, a.kind])
+
+const batchOf = (acted: ReturnType<Inbox["act"]>) => {
+  if (acted.batch === undefined) throw new Error(`refused: ${JSON.stringify(acted)}`)
+  return acted.batch
+}
+
+/** The test inboxes' undo window */
+const UNDO_MS = 20
+
+/** Wait until past the deadline of the actions taken so far, and their sends */
+const pastDeadline = async (inbox: Inbox) => {
+  await new Promise((r) => setTimeout(r, UNDO_MS + 10))
+  await inbox.idle()
+}
 
 describe("Inbox", () => {
   let tmp: string | null = null
@@ -42,8 +58,7 @@ describe("Inbox", () => {
       github,
       skipRepos: opts.skipRepos,
       filtersPath: opts.filtersPath,
-      undoMs: opts.undoMs ?? 20,
-      simulatedMs: 0,
+      undoMs: opts.undoMs ?? UNDO_MS,
       idleSyncMs: opts.idleSyncMs,
     })
     openInboxes.push(inbox)
@@ -162,7 +177,7 @@ describe("Inbox", () => {
     await inbox.view()
     await inbox.idle()
     inbox.act(shown("1"), "done")
-    await expect.poll(async () => (await inbox.view()).rows).toEqual([])
+    await pastDeadline(inbox)
 
     // carol replies in bob's thread after the user cleared it
     const after = { who: "carol", at: "2026-11-20T10:30:00.000Z" }
@@ -185,47 +200,6 @@ describe("Inbox", () => {
       ["reviewed:60", false],
       ["review_comment:6", false],
     ])
-  })
-
-  test("simulate mode completes queue locally without sending GitHub writes; live mode sends writes", async () => {
-    const { state, client } = makeFakeGitHub()
-    const { inbox: sim, store: simStore } = makeInbox(client, {
-      mode: "simulate",
-      undoMs: 15,
-    })
-    await sim.view()
-    await sim.idle()
-    const { batch: simBatch } = sim.act(shown("1"), "unsubscribe")
-    await expect
-      .poll(() => simStore.callsFor("1").every((c) => c.state === "simulated"))
-      .toBe(true)
-    // An undo after the unsubscribe was simulated rehearses the subscribe that
-    // live would send
-    expect(sim.undo(simBatch!)).toEqual([{ id: "1", outcome: "alreadySent" }])
-    await expect
-      .poll(() => simStore.callsFor("1").map((c) => [c.kind, c.state]))
-      .toEqual([
-        ["unsubscribe", "simulated"],
-        ["done", "simulated"],
-        ["subscribe", "simulated"],
-      ])
-    expect(state.writes).toEqual([])
-
-    const { inbox: live, store: liveStore } = makeInbox(client, {
-      mode: "live",
-      undoMs: 15,
-    })
-    await live.view()
-    await live.idle()
-    const { batch } = live.act(shown("1"), "unsubscribe")
-    await expect
-      .poll(() => liveStore.callsFor("1").every((c) => c.state === "sent"))
-      .toBe(true)
-    expect(state.writes).toEqual(["unsubscribe 1", "done 1"])
-
-    expect(live.undo(batch!)).toEqual([{ id: "1", outcome: "alreadySent" }])
-    await expect.poll(() => liveStore.callsFor("1").at(-1)?.state).toBe("sent")
-    expect(state.writes).toEqual(["unsubscribe 1", "done 1", "subscribe 1"])
   })
 
   test("automatic rules archive own-activity-only and user-merged PRs", async () => {
@@ -434,10 +408,9 @@ describe("Inbox", () => {
         }
       })
 
-      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+      const { inbox } = makeInbox(client, { mode: "live", undoMs: 5 })
       await inbox.view()
       await inbox.idle()
-      await expect.poll(() => store.nextSendAt()).toBeNull()
 
       const rows = new Set((await inbox.view()).rows.map((r) => r.id))
       const result = cases.map((c, i) => [c.name, !rows.has(`c${i}`)])
@@ -472,29 +445,6 @@ describe("Inbox", () => {
       const row = raw.prepare("SELECT own FROM sightings").get()!
       raw.close()
       expect(row.own).toBeNull()
-    })
-
-    test("undoing an own-activity done brings the thread back", async () => {
-      const { state, client } = makeFakeGitHub()
-      state.inbox = [
-        {
-          ...makeNotification("o", at(10), "author"),
-          subject: { title: "o", kind: "PullRequest", url: PR_URL, latestCommentUrl: null },
-        },
-      ]
-      state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
-      state.timelines["o/r#7"] = [comment(1, "me", 5)]
-
-      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
-      await inbox.view()
-      await inbox.idle()
-      await expect.poll(() => store.nextSendAt()).toBeNull()
-      expect((await inbox.view()).rows).toEqual([])
-      expect(state.writes).toEqual(["done o"])
-
-      inbox.undo(store.actionsFor("o")[0]!.batch)
-      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["o"])
-      expect(state.writes).toEqual(["done o"])
     })
   })
 
@@ -606,7 +556,6 @@ describe("Inbox", () => {
       state.unchanged = unchanged
       inbox.sync()
       await inbox.idle()
-      await expect.poll(() => store.nextSendAt()).toBeNull()
 
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["p"])
       expect(state.writes).toEqual(cleared ? ["done p"] : [])
@@ -664,7 +613,6 @@ describe("Inbox", () => {
           state.timelineError = null
           await sync()
         }
-        await expect.poll(() => store.nextSendAt()).toBeNull()
 
         expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["p"])
         expect(state.writes).toEqual(cleared ? ["done p"] : [])
@@ -759,7 +707,6 @@ describe("Inbox", () => {
       const sync = async () => {
         await inbox.sync()
         await inbox.idle()
-        await expect.poll(() => store.nextSendAt()).toBeNull()
       }
       const rows = async () => (await inbox.view()).rows.map((r) => r.id)
       const conditions = () =>
@@ -795,22 +742,6 @@ describe("Inbox", () => {
           c.cleared ? ["merged"] : [],
         )
       })
-    })
-
-    test("after an undo of its done, the rule leaves the thread for the same close", async () => {
-      const t = start("Issue")
-      t.subject("closed")
-      t.state.timelines["o/r#7"] = [{ ...event("commented", "bob", 0), body: "x" }, closed]
-      t.list(10)
-      await t.sync()
-      expect(await t.rows()).toEqual([])
-      t.inbox.undo(t.store.actionsFor("c")[0]!.batch)
-      // The user comments on the closed issue
-      t.state.timelines["o/r#7"].push({ ...event("commented", "me", 20), body: "note" })
-      t.list(20)
-      await t.sync()
-      expect(await t.rows()).toEqual(["c"])
-      expect(t.conditions()).toEqual(["closedByYou", "undo"])
     })
 
     test("a close after someone else reopened the thread clears it again", async () => {
@@ -901,14 +832,10 @@ describe("Inbox", () => {
       }
       sight(0, "subscribed")
       const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
-      const settle = async () => {
-        await inbox.idle()
-        await expect.poll(() => store.nextSendAt()).toBeNull()
-      }
       await inbox.view()
-      await settle()
+      await inbox.idle()
       inbox.act([{ id: "m", updatedAt: at(0) }], "unsubscribe")
-      await settle()
+      await expect.poll(() => store.actionsFor("m")).toHaveLength(2)
 
       for (const s of sightings) {
         state.timelines["o/r#7"] = [
@@ -918,7 +845,7 @@ describe("Inbox", () => {
         state.timelineError = s.timelineFails ? new Error("GitHub 403: rate limit") : null
         sight(s.minute, s.reason)
         inbox.sync()
-        await settle()
+        await inbox.idle()
       }
 
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["m"])
@@ -957,7 +884,6 @@ describe("Inbox", () => {
         fake.state.timelines["o/r#7"]!.push(...events)
         await inbox.sync()
         await inbox.idle()
-        await expect.poll(() => store.nextSendAt()).toBeNull()
         return (await inbox.view()).rows.map((r) => r.id)
       }
       return { ...fake, inbox, store, sight }
@@ -967,10 +893,11 @@ describe("Inbox", () => {
       const { state, inbox, store, sight } = setup("alice")
       expect(await sight(0, "subscribed", [])).toEqual(["t"])
       inbox.act([{ id: "t", updatedAt: at(0) }], "unsubscribe")
-      await expect.poll(() => state.writes).toEqual(["unsubscribe t", "done t"])
+      await expect.poll(() => store.actionsFor("t")).toHaveLength(2)
       expect(await sight(10, "team_mention", [comment(1, "bob", 10)])).toEqual(["t"])
       expect(store.actionsFor("t").map((a) => [a.actor, a.kind])).toEqual([
         ["user", "unsubscribe"],
+        ["user", "done"],
       ])
       expect(state.writes).toEqual(["unsubscribe t", "done t"])
     })
@@ -1047,7 +974,6 @@ describe("Inbox", () => {
       const settle = async () => {
         await inbox.sync()
         await inbox.idle()
-        await expect.poll(() => store.nextSendAt()).toBeNull()
         return (await inbox.view()).rows.map((r) => r.id)
       }
       const sight = async (
@@ -1060,14 +986,8 @@ describe("Inbox", () => {
         timeline.push(...events)
         return settle()
       }
-      /** Each action and the states of its calls */
-      const actors = () => {
-        const calls = store.callsFor("t")
-        return store.actionsFor("t").map((a) => {
-          const states = calls.filter((c) => c.actionId === a.id).map((c) => c.state)
-          return `${a.actor} ${a.kind} ${states.join(" ") || "none"}`
-        })
-      }
+      /** Each action's actor and kind */
+      const actors = () => store.actionsFor("t").map((a) => `${a.actor} ${a.kind}`)
       return { ...fake, timeline, inbox, store, filtersPath, list, settle, sight, actors }
     }
 
@@ -1075,7 +995,7 @@ describe("Inbox", () => {
       const title = setup([{ id: "bumps", name: "bumps", title: ["bump"] }])
       title.state.timelineError = new Error("GitHub 502")
       expect(await title.sight(0, [], "subscribed", "Bump foo")).toEqual([])
-      expect(title.actors()).toEqual(["filter done sent"])
+      expect(title.actors()).toEqual(["filter done"])
       expect(storedWhy(title.store, "t")).toEqual({
         rule: "bumps",
         name: "bumps",
@@ -1141,9 +1061,9 @@ describe("Inbox", () => {
       expect(actors()).toEqual([])
 
       inbox.act([{ id: "t", updatedAt: at(5) }], "done")
-      await expect.poll(() => actors()).toEqual(["user done sent"])
+      await expect.poll(() => actors()).toEqual(["user done"])
       expect(await sight(10, [comment(3, "ci[bot]", 10)])).toEqual([])
-      expect(actors()).toEqual(["user done sent", "filter done sent"])
+      expect(actors()).toEqual(["user done", "filter done"])
     })
 
     test("a rule that skips addressed threads keeps a mention and a team mention", async () => {
@@ -1167,7 +1087,7 @@ describe("Inbox", () => {
       await expect.poll(() => state.writes).toEqual(["done t"])
       expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
       expect(await sight(10, [comment(3, "carol", 10)])).toEqual(["t"])
-      expect(actors()).toEqual(["user done sent", "filter done sent"])
+      expect(actors()).toEqual(["user done", "filter done"])
       const content = await inbox.thread("t")
       expect(content!.items.map((e) => [e.key, e.who])).toEqual([
         ["commented:2", "ci[bot]"],
@@ -1178,7 +1098,7 @@ describe("Inbox", () => {
     test("the earlier rules come first: merged, unsubscribed, own, and then filters", async () => {
       const own = setup([BOTS, { id: "all", name: "all", repo: "o/r" }], { author: "me" })
       expect(await own.sight(0, [comment(1, "me", 0)])).toEqual([])
-      expect(own.actors()).toEqual(["own done sent"])
+      expect(own.actors()).toEqual(["own done"])
       expect(storedWhy(own.store, "t")).toMatchObject({
         rule: "own",
         condition: "onlyYou",
@@ -1189,32 +1109,7 @@ describe("Inbox", () => {
       unsub.inbox.act([{ id: "t", updatedAt: at(0) }], "unsubscribe")
       await expect.poll(() => unsub.state.writes).toEqual(["unsubscribe t", "done t"])
       expect(await unsub.sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
-      expect(unsub.actors()).toEqual([
-        "user unsubscribe sent sent",
-        "unsubscribed done sent",
-      ])
-    })
-
-    test("undoing a filter's done brings the thread back", async () => {
-      const { sight, inbox, store, actors } = setup([BOTS])
-      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([])
-      inbox.undo(store.actionsFor("t")[0]!.batch)
-      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["t"])
-      expect(actors()).toEqual(["filter done sent", "user undo none"])
-    })
-
-    test("a done that newer activity overtakes before it is sent goes stale", async () => {
-      const { list, actors, inbox, state, timeline } = setup([BOTS], { undoMs: 300 })
-      list(0)
-      timeline.push(comment(1, "ci[bot]", 0))
-      await inbox.sync()
-      await inbox.idle()
-      expect(actors()).toEqual(["filter done waiting"])
-      // The sender's sync before sending sees the newer sighting
-      list(5)
-      timeline.push(comment(2, "bob", 5))
-      await expect.poll(() => actors()).toEqual(["filter done stale"])
-      expect(state.writes).toEqual([])
+      expect(unsub.actors()).toEqual(["user unsubscribe", "user done", "unsubscribed done"])
     })
 
     test("a sweep runs when filters.json changes, judging stored timelines fresh for the newest sighting", async () => {
@@ -1230,11 +1125,12 @@ describe("Inbox", () => {
       writeRules(filtersPath, [BOTS])
       expect(await settle()).toEqual([])
       expect((await inbox.view()).filterError).toBeNull()
-      expect(actors()).toEqual(["filter done sent"])
+      expect(actors()).toEqual(["filter done"])
       expect(state.writes).toEqual(["done t"])
-      // The sweep has one line for its dones, and the sync counts them
-      expect(log.filter((l) => l.startsWith("action"))).toEqual([
-        "action filter done on 1 inbox thread (rules bots)",
+      // The done has its request's line and its action's, and the sync counts it
+      expect(log.filter((l) => /^(request|action) /.test(l))).toEqual([
+        "request done o/r#7 accepted",
+        "action filter done o/r#7",
       ])
       expect(log).toContainEqual(
         expect.stringMatching(
@@ -1254,7 +1150,7 @@ describe("Inbox", () => {
       // with a fresh timeline
       writeRules(filtersPath, [{ id: "all", name: "all", title: ["thread"] }])
       expect(await settle()).toEqual(["t"])
-      expect(actors()).toEqual(["user done sent"])
+      expect(actors()).toEqual(["user done"])
     })
 
     test("a sweep leaves threads in skipped repos, and nothing is sent for them", async () => {
@@ -1301,668 +1197,537 @@ describe("Inbox", () => {
     await second.close()
   })
 
-  test("a bad thread ID fails without reaching GitHub, and the schema refuses a bad call", async () => {
-    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-    const dbPath = join(tmp, "sema.db")
-    const id = "1/../../../user"
-    const { state, client } = makeFakeGitHub()
-    state.inbox = [makeNotification(id)]
-    const sent: string[] = []
-    const transport = createGitHubClient(
-      { notifications: "tok", read: new Map() },
-      async (input, init) => {
-        sent.push(`${init?.method} ${String(input)}`)
-        return new Response(null, { status: 204 })
-      },
-    )
-
-    const { inbox, store } = makeInbox(
-      { ...client, write: transport.write },
-      { dbPath, mode: "live", undoMs: 60_000 },
-    )
-    await inbox.view()
-    await inbox.idle()
-    inbox.act(shown(id), "done")
-    const raw = new DatabaseSync(dbPath)
-    expect(() => raw.exec("UPDATE calls SET kind = NULL")).toThrow(/NOT NULL constraint/)
-    expect(() => raw.exec("UPDATE calls SET kind = 'bogus'")).toThrow(/CHECK constraint/)
-    raw.exec(`UPDATE calls SET send_at = '${PAST}'`)
-    raw.close()
-    // The sync's end schedules the call that is now due
-    await inbox.sync()
-    await expect
-      .poll(() => store.callsFor(id).map((c) => [c.state, c.error]))
-      .toEqual([["failed", "Refusing write: bad thread ID"]])
-    expect(sent).toEqual([])
-    expect(state.writes).toEqual([])
-  })
-
-  test("calls left waiting by an earlier run expire, are never sent, and are listed", async () => {
-    for (const mode of ["simulate", "live"] as const) {
-      tmp ??= mkdtempSync(join(tmpdir(), "sema-inbox-"))
-      const dbPath = join(tmp, `${mode}.db`)
-      const { client } = makeFakeGitHub()
-      // Write attempts in order
-      const attempts: string[] = []
-      const github: GitHubClient = {
-        ...client,
+  describe("a user action", () => {
+    type FakeState = ReturnType<typeof makeFakeGitHub>["state"]
+    /** A synced inbox, live unless `mode` says otherwise, whose writes throw
+     *  the error set in `errors` for a request's next attempt, such as
+     *  "done 1". `wrap` changes the fake client. */
+    const start = async (
+      opts: {
+        mode?: Mode
+        dbPath?: string
+        skipRepos?: string[]
+        wrap?: (client: GitHubClient, state: FakeState) => GitHubClient
+      } = {},
+    ) => {
+      const fake = makeFakeGitHub()
+      const errors = new Map<string, Error>()
+      const client: GitHubClient = {
+        ...fake.client,
         async write(op, id) {
-          attempts.push(`${op} ${id}`)
+          const key = `${op} ${id}`
+          fake.state.writes.push(key)
+          const error = errors.get(key)
+          errors.delete(key)
+          if (error) throw error
         },
       }
-      const { inbox: first } = makeInbox(github, { dbPath, mode, undoMs: 60_000 })
-      await first.view()
-      await first.idle()
-      first.act(shown("1"), "done")
-      first.act(shown("2"), "unsubscribe")
-      await first.close()
-      // Their undo delay has passed by the next run
-      new DatabaseSync(dbPath).exec(`UPDATE calls SET send_at = '${PAST}'`)
-
-      const { inbox, store } = makeInbox(github, { dbPath, mode, undoMs: 0 })
-      await new Promise((r) => setTimeout(r, 30))
-      const error = "Not sent: sema stopped before sending it"
-      expect(attempts, mode).toEqual([])
-      expect(
-        ["1", "2"].flatMap((id) => store.callsFor(id).map((c) => [c.kind, c.state])),
-      ).toEqual([
-        ["done", "expired"],
-        ["unsubscribe", "expired"],
-        ["done", "expired"],
-      ])
-      expect((await inbox.view()).failures).toEqual([
-        { id: 1, threadId: "1", title: "Thread 1", call: "done", github: "expired", error },
-        {
-          id: 2,
-          threadId: "2",
-          title: "Thread 2",
-          call: "unsubscribe",
-          github: "expired",
-          error,
-        },
-        { id: 3, threadId: "2", title: "Thread 2", call: "done", github: "expired", error },
-      ])
+      const { inbox, store } = makeInbox(opts.wrap?.(client, fake.state) ?? client, {
+        mode: opts.mode ?? "live",
+        dbPath: opts.dbPath,
+        skipRepos: opts.skipRepos,
+      })
+      await inbox.sync()
+      const rows = async () => (await inbox.view()).rows.map((r) => r.id)
+      const failures = async () => (await inbox.view()).failures
+      return { state: fake.state, errors, inbox, store, rows, failures }
     }
-  })
+    /** A client whose writes go through the real transport, to `respond` */
+    const transported =
+      (respond: (url: string) => Response | Promise<Response>) =>
+      (client: GitHubClient) => ({
+        ...client,
+        write: createGitHubClient(
+          { notifications: "tok", read: new Map() },
+          async (input) => respond(String(input)),
+        ).write,
+      })
 
-  test("a live send interrupted by a crash is never sent again", async () => {
-    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-    const dbPath = join(tmp, "sema.db")
-    const { state, client } = makeFakeGitHub()
-    const { inbox: first } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
-    await first.view()
-    await first.idle()
-    first.act(shown("1"), "done")
-    first.act(shown("2"), "unsubscribe")
-    await first.close()
-    // The process died after claiming both threads' first calls
-    const raw = new DatabaseSync(dbPath)
-    raw.exec(`UPDATE calls SET send_at = '${PAST}';
-      UPDATE calls SET state = 'sending', claimed_at = '${new Date().toISOString()}'
-        WHERE id IN (SELECT min(id) FROM calls GROUP BY thread_id)`)
-    raw.close()
-
-    const { inbox, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
-    await new Promise((r) => setTimeout(r, 30))
-    expect(state.writes).toEqual([])
-    expect(store.callsFor("1").map((c) => c.state)).toEqual(["unknown"])
-    // The done paired with an unsubscribe of unknown outcome is not sent either
-    expect(store.callsFor("2").map((c) => [c.kind, c.state, c.error])).toEqual([
-      ["unsubscribe", "unknown", null],
-      ["done", "expired", "Not sent: sema stopped before sending it"],
-    ])
-
-    // Undoing the unsubscribe that may have reached GitHub restores the subscription
-    inbox.undo(store.actionsFor("2")[0]!.batch)
-    await expect.poll(() => state.writes).toEqual(["subscribe 2"])
-  })
-
-  test("an action on a sighting older than the stored one does nothing", async () => {
-    const { state, client } = makeFakeGitHub()
-    const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 0 })
-    await inbox.view()
-    await inbox.idle()
-    // The page shows thread 1 at T0, then a sync stores T1
-    state.inbox = [makeNotification("1", T1), makeNotification("2")]
-    inbox.sync()
-    await inbox.idle()
-
-    expect(inbox.act(shown("1", "2"), "done")).toEqual({
-      batch: null,
-      stale: ["1"],
-      undoMs: 0,
-    })
-    expect(store.actionsFor("1")).toEqual([])
-    expect(store.actionsFor("2")).toEqual([])
-    inbox.act([{ id: "1", updatedAt: T1 }], "done")
-    await expect.poll(() => state.writes).toEqual(["done 1"])
-  })
-
-  test("undo reverses the batch it is given and reports each thread's outcome", async () => {
-    const { state, client } = makeFakeGitHub()
-    const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 60_000 })
-    await inbox.view()
-    await inbox.idle()
-    // Two devices act on different threads; the first one's undo comes last
-    const first = inbox.act(shown("1"), "done")
-    const second = inbox.act(shown("2"), "unsubscribe")
-    expect(first.undoMs).toBeGreaterThan(59_000)
-    expect(first.undoMs).toBeLessThanOrEqual(60_000)
-
-    expect(inbox.undo(first.batch!)).toEqual([{ id: "1", outcome: "undone" }])
-    expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["1"])
-    expect(store.callsFor("2").map((c) => c.state)).toEqual(["waiting", "waiting"])
-    expect(inbox.undo(first.batch!)).toEqual([{ id: "1", outcome: "nothing" }])
-    expect(inbox.undo(second.batch!)).toEqual([{ id: "2", outcome: "undone" }])
-    await new Promise((r) => setTimeout(r, 20))
-    expect(state.writes).toEqual([])
-  })
-
-  test("before sending, the sender syncs and drops a done that newer activity made stale", async () => {
-    const { state, client } = makeFakeGitHub()
-    const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 30 })
-    await inbox.view()
-    await inbox.idle()
-    inbox.act(shown("1"), "done")
-    // GitHub has a newer sighting that sema has not synced yet
-    state.inbox = [makeNotification("1", T1), makeNotification("2")]
-    await expect.poll(() => store.callsFor("1")[0]?.state).toBe("stale")
-    expect(state.writes).toEqual([])
-    expect((await inbox.view()).rows.map((r) => [r.id, r.updatedAt])).toContainEqual([
-      "1",
-      T1,
-    ])
-  })
-
-  test("a sync error before sending defers the send", async () => {
-    const { state, client } = makeFakeGitHub()
-    let failListing = false
-    const github: GitHubClient = {
-      ...client,
-      async listInbox(since) {
-        if (failListing) throw new Error("GitHub 502 listing notifications")
-        return client.listInbox(since)
-      },
-    }
-    const { inbox, store } = makeInbox(github, { mode: "live", undoMs: 10 })
-    await inbox.view()
-    await inbox.idle()
-    failListing = true
-    const before = Date.now()
-    inbox.act(shown("1"), "done")
-    await new Promise((r) => setTimeout(r, 60))
-    expect(state.writes).toEqual([])
-    const [call] = store.callsFor("1")
-    expect(call?.state).toBe("waiting")
-    expect(Date.parse(call!.sendAt) - before).toBeGreaterThan(30_000)
-  })
-
-  test("a write is not sent once the listing shows its thread in a skipped repo", async () => {
-    const { state, client } = makeFakeGitHub()
-    const { inbox, store } = makeInbox(client, {
-      mode: "live",
-      skipRepos: ["o/secret"],
-      undoMs: 30,
-    })
-    await inbox.view()
-    await inbox.idle()
-    inbox.act(shown("1"), "done")
-    // The same thread, at the same sighting, now listed under a skipped repo
-    state.inbox = [
-      makeNotification("1", T0, "subscribed", "o/secret"),
-      makeNotification("2"),
-    ]
-    await expect.poll(() => store.callsFor("1")[0]?.state).toBe("refused")
-    expect(store.callsFor("1")[0]?.error).toBe("Not sent: o/secret is in skipRepos")
-    expect(state.writes).toEqual([])
-  })
-
-  test("a rate-limited send is retried after Retry-After", async () => {
-    const { state, client } = makeFakeGitHub()
-    const github: GitHubClient = {
-      ...client,
-      async write(op, id) {
-        state.writes.push(`${op} ${id}`)
-        if (state.writes.length === 1) {
-          throw Object.assign(new Error("GitHub 429 for done 1"), {
-            rateLimit: { retryAfterMs: 50 },
-          })
-        }
-      },
-    }
-    const { inbox, store } = makeInbox(github, { mode: "live", undoMs: 0 })
-    await inbox.view()
-    await inbox.idle()
-    inbox.act(shown("1"), "done")
-    await expect.poll(() => state.writes).toEqual(["done 1"])
-    // Retries are at least a second apart
-    expect(store.callsFor("1")).toMatchObject([
-      { state: "throttled", error: "GitHub 429 for done 1" },
-      { state: "waiting", error: null },
-    ])
-    await expect
-      .poll(() => store.callsFor("1").map((c) => c.state), { timeout: 3000 })
-      .toEqual(["throttled", "sent"])
-    expect(state.writes).toEqual(["done 1", "done 1"])
-  })
-
-  describe("a write is sent again only when GitHub throttled it", () => {
-    const MIN = 60_000
-    /** Rate limit headers whose reset is `seconds` from when they are made */
-    const exhausted = (seconds: number) => () => ({
-      "x-ratelimit-remaining": "0",
-      "x-ratelimit-reset": `${Math.floor(Date.now() / 1000) + seconds}`,
-    })
-    const cases: {
-      name: string
-      status: number
-      headers?: Record<string, string> | (() => Record<string, string>)
-      body?: string
-      state: "throttled" | "failed" | "unknown"
-      /** For a retry, how long after the attempt it is due */
-      retryMs?: number
-    }[] = [
-      {
-        name: "a 429 with Retry-After",
-        status: 429,
-        headers: { "retry-after": "120" },
-        state: "throttled",
-        retryMs: 2 * MIN,
-      },
-      { name: "a 429 with no delay header", status: 429, state: "throttled", retryMs: MIN },
-      {
-        name: "a 429 with a malformed Retry-After",
-        status: 429,
-        headers: { "retry-after": "soon" },
-        state: "throttled",
-        retryMs: MIN,
-      },
-      {
-        name: "a rate-limit 403 until the reset time",
-        status: 403,
-        headers: exhausted(600),
-        body: "API rate limit exceeded",
-        state: "throttled",
-        retryMs: 10 * MIN,
-      },
-      {
-        name: "a rate-limit 403 whose reset time is past",
-        status: 403,
-        headers: exhausted(-600),
-        body: "API rate limit exceeded",
-        state: "throttled",
-        retryMs: MIN,
-      },
-      {
-        name: "a secondary rate-limit 403",
-        status: 403,
-        body: "You have exceeded a secondary rate limit",
-        state: "throttled",
-        retryMs: MIN,
-      },
-      {
-        name: "an unrelated 403",
-        status: 403,
-        body: "Resource not accessible by personal access token",
-        state: "failed",
-      },
-      {
-        name: "a 422 with Retry-After",
-        status: 422,
-        headers: { "retry-after": "5" },
-        state: "failed",
-      },
-      {
-        name: "a 503 with Retry-After",
-        status: 503,
-        headers: { "retry-after": "5" },
-        state: "unknown",
-      },
-      { name: "a 500", status: 500, state: "unknown" },
-    ]
-
-    test.each(cases)("$name", async ({ status, headers, body, state, retryMs }) => {
-      const { client } = makeFakeGitHub()
-      let attempts = 0
-      const transport = createGitHubClient(
-        { notifications: "tok", read: new Map() },
-        async () => {
-          attempts++
-          return new Response(body ?? "{}", {
-            status,
-            headers: typeof headers === "function" ? headers() : headers,
-          })
-        },
-      )
-      const { inbox, store } = makeInbox(
-        { ...client, write: transport.write },
-        { mode: "live", undoMs: 0 },
-      )
-      await inbox.view()
-      await inbox.idle()
-      const before = Date.now()
+    test("Done sends nothing and writes nothing before its deadline, and then one done and its action", async () => {
+      const { state, inbox, store, rows } = await start()
       inbox.act(shown("1"), "done")
-      await expect.poll(() => store.callsFor("1")[0]?.error).toMatch(`GitHub ${status}`)
-      await new Promise((r) => setTimeout(r, 50))
+      expect(state.writes).toEqual([])
+      expect(store.actionsFor("1")).toEqual([])
+      expect(await rows()).toEqual(["2"])
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["done 1"])
+      expect(kinds(store, "1")).toEqual([["user", "done"]])
+      expect(await rows()).toEqual(["2"])
+    })
 
-      const [call, retry] = store.callsFor("1")
-      expect(call?.state).toBe(state)
-      expect(attempts).toBe(1)
-      // Only a throttled call has a new call that retries it
-      expect(retry?.state).toBe(retryMs ? "waiting" : undefined)
-      if (retryMs) {
-        expect(Date.parse(retry!.sendAt) - before).toBeGreaterThan(retryMs - 2000)
-        expect(Date.parse(retry!.sendAt) - before).toBeLessThan(retryMs + 2000)
+    test("Unsubscribe sends the subscription request and then the done, each an action", async () => {
+      const { state, inbox, store } = await start()
+      inbox.act(shown("1"), "unsubscribe")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["unsubscribe 1", "done 1"])
+      expect(kinds(store, "1")).toEqual([
+        ["user", "unsubscribe"],
+        ["user", "done"],
+      ])
+      expect(await inbox.thread("1")).toMatchObject({ unsubscribed: true, inbox: false })
+    })
+
+    test("Undo in the window sends and writes nothing, and after the deadline is refused", async () => {
+      const { state, inbox, store, rows } = await start()
+      const batch = batchOf(inbox.act(shown("1"), "done"))
+      expect(inbox.undo(batch)).toEqual(["1"])
+      expect(await rows()).toEqual(["1", "2"])
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual([])
+      expect(store.actionsFor("1")).toEqual([])
+
+      const late = batchOf(inbox.act(shown("1"), "done"))
+      await pastDeadline(inbox)
+      expect(inbox.undo(late)).toBeNull()
+      expect(state.writes).toEqual(["done 1"])
+      expect(kinds(store, "1")).toEqual([["user", "done"]])
+    })
+
+    test("an undo drops only its own batch", async () => {
+      const { state, inbox, rows } = await start()
+      // Two devices act on different threads; the first one's undo comes last
+      const first = batchOf(inbox.act(shown("1"), "done"))
+      const second = batchOf(inbox.act(shown("2"), "unsubscribe"))
+      expect(inbox.undo(first)).toEqual(["1"])
+      expect(await rows()).toEqual(["1"])
+      expect(inbox.undo(first)).toBeNull()
+      expect(inbox.undo(second)).toEqual(["2"])
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual([])
+    })
+
+    test("the page is told to stop offering Undo a second before the deadline", async () => {
+      const { inbox } = makeInbox(makeFakeGitHub().client, { undoMs: 5000 })
+      await inbox.sync()
+      expect(inbox.act(shown("1"), "done")).toEqual({ batch: 1, undoMs: 4000 })
+    })
+
+    test("a failed done writes nothing and brings the thread back with the error, until it is acted on again", async () => {
+      const { state, errors, inbox, store, rows, failures } = await start()
+      errors.set("done 1", new Error("GitHub 422: nope"))
+      inbox.act(shown("1"), "done")
+      await pastDeadline(inbox)
+      expect(store.actionsFor("1")).toEqual([])
+      expect(await rows()).toEqual(["1", "2"])
+      expect(await failures()).toEqual([
+        { threadId: "1", title: "Thread 1", kind: "done", error: "GitHub 422: nope" },
+      ])
+
+      inbox.act(shown("1"), "done")
+      expect(await failures()).toEqual([])
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["done 1", "done 1"])
+      expect(kinds(store, "1")).toEqual([["user", "done"]])
+    })
+
+    test("an Unsubscribe whose subscription request fails sends no done and writes nothing", async () => {
+      const { state, errors, inbox, store, rows, failures } = await start()
+      errors.set("unsubscribe 1", new Error("GitHub 422: nope"))
+      inbox.act(shown("1"), "unsubscribe")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["unsubscribe 1"])
+      expect(store.actionsFor("1")).toEqual([])
+      expect(await rows()).toEqual(["1", "2"])
+      expect(await failures()).toMatchObject([{ threadId: "1", kind: "unsubscribe" }])
+    })
+
+    test("an Unsubscribe whose done fails leaves the thread back and unsubscribed, with the error", async () => {
+      const { state, errors, inbox, store, failures } = await start()
+      errors.set("done 1", new Error("GitHub 422: nope"))
+      inbox.act(shown("1"), "unsubscribe")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["unsubscribe 1", "done 1"])
+      expect(kinds(store, "1")).toEqual([["user", "unsubscribe"]])
+      expect((await inbox.view()).rows.find((r) => r.id === "1")?.unsubscribed).toBe(true)
+      expect(await failures()).toMatchObject([{ threadId: "1", kind: "done" }])
+    })
+
+    test.each([
+      {
+        name: "a timeout",
+        respond: (): Response => {
+          throw new TypeError("fetch failed")
+        },
+      },
+      { name: "a 502", respond: () => new Response("{}", { status: 502 }) },
+    ])(
+      "$name on a done writes nothing, and Done again sends again",
+      async ({ respond }) => {
+        let attempts = 0
+        const { inbox, store, rows, failures } = await start({
+          wrap: transported(() =>
+            attempts++ ? new Response(null, { status: 205 }) : respond(),
+          ),
+        })
+        inbox.act(shown("1"), "done")
+        await pastDeadline(inbox)
+        expect(attempts).toBe(1)
+        expect(store.actionsFor("1")).toEqual([])
+        expect(await rows()).toEqual(["1", "2"])
+        expect(await failures()).toMatchObject([{ threadId: "1", kind: "done" }])
+
+        inbox.act(shown("1"), "done")
+        await pastDeadline(inbox)
+        expect(attempts).toBe(2)
+        expect(kinds(store, "1")).toEqual([["user", "done"]])
+      },
+    )
+
+    test("newer activity before the deadline drops it, with no error, and the thread is back with the activity", async () => {
+      const log = captureLog()
+      const { state, inbox, store, failures } = await start()
+      inbox.act(shown("1"), "done")
+      // GitHub has a newer sighting that sema has not synced yet
+      state.inbox = [makeNotification("1", T1), makeNotification("2")]
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual([])
+      expect(store.actionsFor("1")).toEqual([])
+      expect(await failures()).toEqual([])
+      expect((await inbox.view()).rows.map((r) => [r.id, r.updatedAt])).toContainEqual([
+        "1",
+        T1,
+      ])
+      expect(log).toContain("dropped user done o/r#7: newer activity")
+    })
+
+    test("a sync running at the deadline holds the send, which uses what it recorded", async () => {
+      const gate = Promise.withResolvers<void>()
+      let listings = 0
+      const { state, inbox, store, rows } = await start({
+        // The second listing waits for the gate, and the later ones have
+        // nothing new
+        wrap: (client) => ({
+          ...client,
+          async listInbox(since) {
+            const n = listings++
+            if (n === 1) await gate.promise
+            return n > 1 ? null : client.listInbox(since)
+          },
+        }),
+      })
+      inbox.act(shown("1"), "done")
+      const syncing = inbox.sync()
+      state.inbox = [makeNotification("1", T1), makeNotification("2")]
+      await new Promise((r) => setTimeout(r, UNDO_MS + 10))
+      expect(listings).toBe(2)
+      gate.resolve()
+      await syncing
+      await inbox.idle()
+      expect(listings).toBe(3)
+      expect(state.writes).toEqual([])
+      expect(store.actionsFor("1")).toEqual([])
+      expect(await rows()).toEqual(["1", "2"])
+    })
+
+    test("an action during a sync's fetches is sent after the sync, whose rules judge without it", async () => {
+      const comment = (id: number, who: string, at: string): TimelineEvent => ({
+        event: "commented",
+        id,
+        who,
+        at,
+        body: "text",
+      })
+      const sighting = (id: string, at: string) => {
+        const n = makeNotification(id, at)
+        return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
       }
+      const fetching = Promise.withResolvers<void>()
+      const fetched = Promise.withResolvers<void>()
+      let holding = false
+      const { state, inbox, store, rows } = await start({
+        wrap: (client, state) => {
+          state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
+          state.inbox = [sighting("1", T0), sighting("2", T0)]
+          state.timelines["o/r#7"] = [comment(1, "bob", T0)]
+          return {
+            ...client,
+            async getSubject(url) {
+              if (holding) {
+                fetched.resolve()
+                await fetching.promise
+              }
+              return client.getSubject(url)
+            },
+          }
+        },
+      })
+      expect(await rows()).toEqual(["1", "2"])
+
+      // Thread 1's next sighting is only the user's own activity
+      holding = true
+      state.inbox = [sighting("1", T1), sighting("2", T0)]
+      state.timelines["o/r#7"]!.push(comment(2, "me", T1))
+      const syncing = inbox.sync()
+      await fetched.promise
+      inbox.act(shown("1", "2"), "done")
+      await new Promise((r) => setTimeout(r, UNDO_MS + 10))
+      expect(state.writes).toEqual([])
+      fetching.resolve()
+      await syncing
+      await inbox.idle()
+
+      // With thread 1's first sighting not done, the own rule leaves the
+      // second, and the user's done of the first is dropped for it
+      expect(store.actionsFor("1")).toEqual([])
+      expect(state.writes).toEqual(["done 2"])
+      expect(kinds(store, "2")).toEqual([["user", "done"]])
+      expect(await rows()).toEqual(["1"])
+    })
+
+    test("a second action on a thread with a held action is refused as stale", async () => {
+      const { state, inbox } = await start()
+      inbox.act(shown("1"), "done")
+      expect(inbox.act(shown("1", "2"), "unsubscribe")).toEqual({ stale: ["1"] })
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["done 1"])
+    })
+
+    test("an action on a sighting older than the stored one does nothing", async () => {
+      const { state, inbox } = await start()
+      // The page shows thread 1 at T0, then a sync stores T1
+      state.inbox = [makeNotification("1", T1), makeNotification("2")]
+      await inbox.sync()
+      expect(inbox.act(shown("1", "2"), "done")).toEqual({ stale: ["1"] })
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual([])
+      inbox.act([{ id: "1", updatedAt: T1 }], "done")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["done 1"])
+    })
+
+    test("a request is not sent once the listing shows its thread in a skipped repo", async () => {
+      const log = captureLog()
+      const { state, inbox, store } = await start({ skipRepos: ["o/secret"] })
+      inbox.act(shown("1"), "done")
+      // The same thread, at the same sighting, now listed under a skipped repo
+      state.inbox = [
+        makeNotification("1", T0, "subscribed", "o/secret"),
+        makeNotification("2"),
+      ]
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual([])
+      expect(store.actionsFor("1")).toEqual([])
+      expect(log).toContain("dropped user done o/secret#7: o/secret is in skipRepos")
+    })
+
+    test("a bad thread ID fails without reaching GitHub", async () => {
+      const id = "1/../../../user"
+      const sent: string[] = []
+      const { inbox, store, failures } = await start({
+        wrap: (client, state) => {
+          state.inbox = [makeNotification(id)]
+          return transported((url) => {
+            sent.push(url)
+            return new Response(null, { status: 205 })
+          })(client)
+        },
+      })
+      inbox.act(shown(id), "done")
+      await pastDeadline(inbox)
+      expect(await failures()).toMatchObject([{ error: "Refusing write: bad thread ID" }])
+      expect(store.actionsFor(id)).toEqual([])
+      expect(sent).toEqual([])
+    })
+
+    test("a sync that fails before the send drops it with the sync's error", async () => {
+      const { state, inbox, store, rows, failures } = await start()
+      inbox.act(shown("1"), "unsubscribe")
+      state.listingError = new Error("GitHub 502 listing notifications")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual([])
+      expect(store.actionsFor("1")).toEqual([])
+      expect(await rows()).toEqual(["1", "2"])
+      expect(await failures()).toMatchObject([
+        { threadId: "1", kind: "unsubscribe", error: "GitHub 502 listing notifications" },
+      ])
+    })
+
+    test("shutdown drops a held action, and lets a request in flight finish and be written", async () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const held = await start({ dbPath })
+      held.inbox.act(shown("1"), "done")
+      await held.inbox.close()
+      await new Promise((r) => setTimeout(r, UNDO_MS + 10))
+      expect(held.state.writes).toEqual([])
+
+      const gate = Promise.withResolvers<void>()
+      const { state, inbox } = await start({
+        dbPath,
+        wrap: (client) => ({
+          ...client,
+          async write(op, id) {
+            await client.write(op, id)
+            await gate.promise
+          },
+        }),
+      })
+      inbox.act(shown("1"), "unsubscribe")
+      await expect.poll(() => state.writes).toEqual(["unsubscribe 1"])
+      let closed = false
+      const closing = inbox.close().then(() => (closed = true))
+      await new Promise((r) => setTimeout(r, 20))
+      expect(closed).toBe(false)
+      gate.resolve()
+      await closing
+      expect(state.writes).toEqual(["unsubscribe 1"])
+
+      const { store } = makeInbox(makeFakeGitHub().client, { dbPath, mode: "live" })
+      expect(kinds(store, "1")).toEqual([["user", "unsubscribe"]])
+    })
+
+    test("in simulate, nothing is sent, and the action is written at its deadline", async () => {
+      const { state, inbox, store } = await start({ mode: "simulate" })
+      inbox.act(shown("1"), "unsubscribe")
+      expect(store.actionsFor("1")).toEqual([])
+      await pastDeadline(inbox)
+      expect(kinds(store, "1")).toEqual([
+        ["user", "unsubscribe"],
+        ["user", "done"],
+      ])
+      expect(state.writes).toEqual([])
+    })
+
+    test("a restart sends nothing", async () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const first = await start({ dbPath })
+      first.inbox.act(shown("1", "2"), "done")
+      await first.inbox.close()
+
+      const { state, inbox, store, failures } = await start({ dbPath })
+      await pastDeadline(inbox)
+      expect([...first.state.writes, ...state.writes]).toEqual([])
+      expect([...store.actionsFor("1"), ...store.actionsFor("2")]).toEqual([])
+      expect(await failures()).toEqual([])
     })
   })
 
-  test("a failed send is shown and not retried, and a failed unsubscribe stops its done", async () => {
-    const { state, client } = makeFakeGitHub()
-    const github: GitHubClient = {
-      ...client,
-      async write(op, id) {
-        state.writes.push(`${op} ${id}`)
-        throw new Error(`GitHub 422 for ${op} ${id}: nope`)
-      },
+  describe("a rule's done", () => {
+    const prUrl = (n: number) => `https://api.github.com/repos/o/r/pulls/${n}`
+    /** Threads that the own rule, the merged rule, and a title filter each
+     *  clear on arrival. Returns the filters file. */
+    const setup = (state: ReturnType<typeof makeFakeGitHub>["state"]) => {
+      tmp ??= mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const filtersPath = join(tmp, "filters.json")
+      writeFileSync(
+        filtersPath,
+        JSON.stringify({ rules: [{ id: "bumps", name: "bumps", title: ["bump"] }] }),
+      )
+      const threads = [
+        { id: "own", author: "me", title: "Mine", event: "commented" },
+        { id: "merged", author: "alice", title: "Merged", event: "merged" },
+        { id: "filter", author: "alice", title: "Bump foo", event: "commented" },
+      ]
+      state.inbox = threads.map((t, i) => {
+        const n = makeNotification(t.id, T0, t.id === "own" ? "author" : "subscribed")
+        const subject = { ...n.subject, title: t.title, url: prUrl(i + 1) }
+        return { ...n, subject: { ...subject, latestCommentUrl: null } }
+      })
+      threads.forEach((t, i) => {
+        state.subjects[prUrl(i + 1)] = {
+          html_url: `https://github.com/o/r/pull/${i + 1}`,
+          user: { login: t.author },
+          state: t.id === "merged" ? "closed" : "open",
+          merged: t.id === "merged",
+        }
+        const who = t.id === "filter" ? "bob" : "me"
+        state.timelines[`o/r#${i + 1}`] = [{ event: t.event, id: i, who, at: T0 }]
+      })
+      return filtersPath
     }
-    const { inbox, store } = makeInbox(github, { mode: "live", undoMs: 0 })
-    await inbox.view()
-    await inbox.idle()
-    inbox.act(shown("1"), "unsubscribe")
-    await expect.poll(() => store.callsFor("1")[1]?.state).toBe("blocked")
-    await new Promise((r) => setTimeout(r, 30))
-    expect(state.writes).toEqual(["unsubscribe 1"])
-    expect((await inbox.view()).failures).toEqual([
-      {
-        id: 1,
-        threadId: "1",
-        title: "Thread 1",
-        call: "unsubscribe",
-        github: "failed",
-        error: "GitHub 422 for unsubscribe 1: nope",
-      },
-      {
-        id: 2,
-        threadId: "1",
-        title: "Thread 1",
-        call: "done",
-        github: "blocked",
-        error: "Not sent: the unsubscribe before it is failed",
-      },
-    ])
 
-    // Undoing the batch takes its failures off the list
-    inbox.undo(store.actionsFor("1")[0]!.batch)
-    expect((await inbox.view()).failures).toEqual([])
-  })
-
-  describe("Retry", () => {
-    /** A live inbox whose writes fail with the errors in `errors`, in order,
-     *  and then succeed */
-    const start = async (errors: Error[] = [], dbPath?: string) => {
+    test("is sent in the sync that decides it and written once GitHub accepts it", async () => {
       const { state, client } = makeFakeGitHub()
+      const filtersPath = setup(state)
+      const { inbox, store } = makeInbox(client, { mode: "live", filtersPath })
+      await inbox.sync()
+      expect(state.writes.toSorted()).toEqual(["done filter", "done merged", "done own"])
+      expect(["own", "merged", "filter"].map((id) => kinds(store, id))).toEqual([
+        [["own", "done"]],
+        [["merged", "done"]],
+        [["filter", "done"]],
+      ])
+      expect((await inbox.view()).rows).toEqual([])
+    })
+
+    test("that fails writes nothing, and the next sync tries again for the merged rule and a filter", async () => {
+      const { state, client } = makeFakeGitHub()
+      const filtersPath = setup(state)
+      let failing = true
       const github: GitHubClient = {
         ...client,
         async write(op, id) {
           state.writes.push(`${op} ${id}`)
-          const error = errors.shift()
-          if (error) throw error
+          if (failing) throw new Error("GitHub 422: nope")
         },
       }
-      const { inbox, store } = makeInbox(github, { dbPath, mode: "live", undoMs: 0 })
-      await inbox.view()
-      await inbox.idle()
-      const failures = async () => (await inbox.view()).failures
-      const calls = (id: string) =>
-        store.callsFor(id).map((c) => [c.actionId, c.kind, c.state])
-      return { state, inbox, store, failures, calls }
-    }
+      const { inbox, store } = makeInbox(github, { mode: "live", filtersPath })
+      await inbox.sync()
+      expect(state.writes).toHaveLength(3)
+      const view = await inbox.view()
+      expect(view.rows.map((r) => r.id).toSorted()).toEqual(["filter", "merged", "own"])
+      expect(view.failures).toEqual([])
 
-    /** A database whose calls for `act` on thread `id` expired */
-    const expired = async (id: string, act: "done" | "unsubscribe") => {
-      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-      const dbPath = join(tmp, "sema.db")
-      const first = makeInbox(makeFakeGitHub().client, {
-        dbPath,
-        mode: "live",
-        undoMs: 60_000,
-      })
-      await first.inbox.view()
-      await first.inbox.idle()
-      first.inbox.act(shown(id), act)
-      await first.inbox.close()
-      return dbPath
-    }
-
-    test("of a failed done sends it once, as a new call of the same action, and the failure goes away", async () => {
-      const t = await start([new Error("GitHub 422: nope")])
-      t.inbox.act(shown("1"), "done")
-      await expect.poll(t.failures).toMatchObject([{ call: "done", github: "failed" }])
-      const [failure] = await t.failures()
-      expect(t.inbox.retry(failure!.id)).toBe("queued")
-      // A second request for the same failure does nothing
-      expect(t.inbox.retry(failure!.id)).toBe("nothing")
-      await expect.poll(() => t.state.writes).toEqual(["done 1", "done 1"])
-      await expect.poll(t.failures).toEqual([])
-      const [action] = t.store.actionsFor("1")
-      expect(t.store.actionsFor("1")).toHaveLength(1)
-      expect(t.calls("1")).toEqual([
-        [action!.id, "done", "failed"],
-        [action!.id, "done", "sent"],
-      ])
-      await new Promise((r) => setTimeout(r, 30))
-      expect(t.state.writes).toEqual(["done 1", "done 1"])
+      failing = false
+      state.writes = []
+      // GitHub has nothing new
+      state.unchanged = true
+      await inbox.sync()
+      expect(state.writes.toSorted()).toEqual(["done filter", "done merged"])
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["own"])
+      expect(store.actionsFor("own")).toEqual([])
     })
 
-    test("of an expired unsubscribe sends the unsubscribe and then the done", async () => {
-      const t = await start([], await expired("2", "unsubscribe"))
-      const listed = await t.failures()
-      expect(listed.map((f) => [f.call, f.github])).toEqual([
-        ["unsubscribe", "expired"],
-        ["done", "expired"],
-      ])
-      expect(t.inbox.retry(listed[1]!.id)).toBe("queued")
-      expect(t.inbox.retry(listed[0]!.id)).toBe("nothing")
-      await expect.poll(() => t.state.writes).toEqual(["unsubscribe 2", "done 2"])
-      await expect.poll(t.failures).toEqual([])
-    })
+    describe("throttled", () => {
+      beforeEach(() => vi.useFakeTimers())
+      afterEach(() => vi.useRealTimers())
 
-    test("of a done whose sighting is no longer the newest ends stale and sends nothing", async () => {
-      const t = await start([], await expired("1", "done"))
-      const [failure] = await t.failures()
-      // GitHub has newer activity that sema has not synced yet
-      t.state.inbox = [makeNotification("1", T1), makeNotification("2")]
-      expect(t.inbox.retry(failure!.id)).toBe("queued")
-      await expect.poll(() => t.store.callsFor("1").at(-1)?.state).toBe("stale")
-      expect(t.state.writes).toEqual([])
-      expect(await t.failures()).toEqual([])
-    })
-
-    test("of a call whose outcome is unknown is refused and sends nothing", async () => {
-      const t = await start([
-        Object.assign(new Error("GitHub 502"), { unknownOutcome: true }),
-      ])
-      t.inbox.act(shown("1"), "done")
-      await expect.poll(t.failures).toMatchObject([{ github: "unknown" }])
-      const [failure] = await t.failures()
-      expect(t.inbox.retry(failure!.id)).toBe("unknown")
-      await new Promise((r) => setTimeout(r, 30))
-      expect(t.state.writes).toEqual(["done 1"])
-      expect(await t.failures()).toEqual([failure])
-    })
-  })
-
-  describe("an undo while its unsubscribe is in flight", () => {
-    const cases: {
-      name: string
-      /** How the unsubscribe ends: sent, or the error it fails with */
-      error: Error | null
-      unsubscribe: string
-      subscribe: string
-      writes: string[]
-      failures: { github: string; error: string }[]
-    }[] = [
-      {
-        name: "sends the subscribe once the unsubscribe is sent",
-        error: null,
-        unsubscribe: "sent",
-        subscribe: "sent",
-        writes: ["unsubscribe 1", "subscribe 1"],
-        failures: [],
-      },
-      {
-        name: "sends no subscribe and lists nothing when the unsubscribe failed, since GitHub kept the subscription",
-        error: new Error("GitHub 422 for unsubscribe 1: nope"),
-        unsubscribe: "failed",
-        subscribe: "blocked",
-        writes: ["unsubscribe 1"],
-        failures: [],
-      },
-      {
-        name: "blocks the subscribe and lists it when the unsubscribe's outcome is unknown",
-        error: Object.assign(new Error("GitHub 502 for unsubscribe 1"), {
-          unknownOutcome: true,
-        }),
-        unsubscribe: "unknown",
-        subscribe: "blocked",
-        writes: ["unsubscribe 1"],
-        failures: [
-          { github: "blocked", error: "Not sent: the unsubscribe before it is unknown" },
-        ],
-      },
-      {
-        // The subscribe holds the channel's one waiting call, so the throttled
-        // unsubscribe gets no retry, and GitHub refused it
-        name: "sends nothing more and lists nothing when the unsubscribe was throttled, since GitHub kept the subscription",
-        error: Object.assign(new Error("GitHub 429 for unsubscribe 1"), {
-          rateLimit: { retryAfterMs: 0 },
-        }),
-        unsubscribe: "throttled",
-        subscribe: "blocked",
-        writes: ["unsubscribe 1"],
-        failures: [],
-      },
-    ]
-
-    test.each(cases)(
-      "$name",
-      async ({ error, unsubscribe, subscribe, writes, failures }) => {
+      test("stops the sync's other dones, and holds every send until GitHub's time", async () => {
         const { state, client } = makeFakeGitHub()
-        const unsubscribed = Promise.withResolvers<void>()
+        const filtersPath = setup(state)
+        state.inbox.push(makeNotification("1"))
         const github: GitHubClient = {
           ...client,
           async write(op, id) {
             state.writes.push(`${op} ${id}`)
-            // GitHub holds the unsubscribe until the test lets it end
-            if (op === "unsubscribe") await unsubscribed.promise
+            if (state.writes.length === 1) {
+              throw Object.assign(new Error("GitHub 429"), {
+                rateLimit: { retryAfterMs: 60_000 },
+              })
+            }
           },
         }
-        const { inbox, store } = makeInbox(github, { mode: "live", undoMs: 20 })
-        await inbox.view()
+        const { inbox, store } = makeInbox(github, {
+          mode: "live",
+          filtersPath,
+          undoMs: 10_000,
+        })
+        await inbox.sync()
+        expect(state.writes).toHaveLength(1)
+        expect(store.inboxRows()).toHaveLength(4)
+
+        // A user action whose deadline falls inside the hold
+        inbox.act(shown("1"), "done")
+        await vi.advanceTimersByTimeAsync(60_000 - 1)
         await inbox.idle()
-        const { batch } = inbox.act(shown("1"), "unsubscribe")
-        await expect.poll(() => state.writes).toEqual(["unsubscribe 1"])
-
-        expect(inbox.undo(batch!)).toEqual([{ id: "1", outcome: "alreadySent" }])
-        if (error) unsubscribed.reject(error)
-        else unsubscribed.resolve()
-        await expect
-          .poll(() => store.callsFor("1").map((c) => [c.kind, c.state]), {
-            timeout: 3000,
-          })
-          .toEqual([
-            ["unsubscribe", unsubscribe],
-            ["done", "cancelled"],
-            ["subscribe", subscribe],
-          ])
-        await new Promise((r) => setTimeout(r, 50))
-        expect(state.writes).toEqual(writes)
-        expect((await inbox.view()).failures).toEqual(
-          failures.map((f) => ({
-            id: 3,
-            threadId: "1",
-            title: "Thread 1",
-            call: "subscribe",
-            ...f,
-          })),
-        )
-      },
-    )
-  })
-
-  test("a delivered call whose outcome can't be recorded is unknown and never sent again", async () => {
-    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-    const dbPath = join(tmp, "sema.db")
-    const { state, client } = makeFakeGitHub()
-    const { inbox, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
-    await inbox.view()
-    await inbox.idle()
-    vi.spyOn(store, "finish").mockImplementationOnce(() => {
-      throw new Error("database is locked")
+        expect(state.writes).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(1)
+        await inbox.idle()
+        expect(state.writes).toContain("done 1")
+        expect(kinds(store, "1")).toEqual([["user", "done"]])
+      })
     })
-    inbox.act(shown("1"), "done")
-    await expect.poll(() => state.writes).toEqual(["done 1"])
-    await new Promise((r) => setTimeout(r, 30))
-    expect(store.callsFor("1").map((c) => c.state)).toEqual(["sending"])
-    await inbox.close()
 
-    const { store: reopened } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
-    await new Promise((r) => setTimeout(r, 30))
-    expect(reopened.callsFor("1").map((c) => c.state)).toEqual(["unknown"])
-    expect(state.writes).toEqual(["done 1"])
-  })
-
-  test("a request that fails without a response has an unknown outcome", async () => {
-    const { state, client } = makeFakeGitHub()
-    const transport = createGitHubClient(
-      { notifications: "tok", read: new Map() },
-      async () => {
-        state.writes.push("request")
-        throw new TypeError("fetch failed")
-      },
-    )
-    const { inbox, store } = makeInbox(
-      { ...client, write: transport.write },
-      { mode: "live", undoMs: 0 },
-    )
-    await inbox.view()
-    await inbox.idle()
-    inbox.act(shown("1"), "done")
-    await expect.poll(() => store.callsFor("1")[0]?.state).toBe("unknown")
-    await new Promise((r) => setTimeout(r, 30))
-    expect(state.writes).toEqual(["request"])
-  })
-
-  test("close waits for an in-flight write and records its outcome", async () => {
-    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-    const dbPath = join(tmp, "sema.db")
-    const { state, client } = makeFakeGitHub()
-    let release = () => {}
-    const gate = new Promise<void>((r) => (release = r))
-    const github: GitHubClient = {
-      ...client,
-      async write(op, id) {
-        state.writes.push(`${op} ${id}`)
-        await gate
-      },
-    }
-    const { inbox } = makeInbox(github, { dbPath, mode: "live", undoMs: 0 })
-    await inbox.view()
-    await inbox.idle()
-    inbox.act(shown("1"), "done")
-    await expect.poll(() => state.writes).toEqual(["done 1"])
-
-    let closed = false
-    const closing = inbox.close().then(() => (closed = true))
-    await new Promise((r) => setTimeout(r, 20))
-    expect(closed).toBe(false)
-    release()
-    await closing
-
-    const { store } = makeInbox(client, { dbPath, mode: "live" })
-    expect(store.callsFor("1").map((c) => c.state)).toEqual(["sent"])
-    expect(state.writes).toEqual(["done 1"])
+    test("in simulate is written at once, with nothing sent", async () => {
+      const { state, client } = makeFakeGitHub()
+      const filtersPath = setup(state)
+      const { inbox, store } = makeInbox(client, { filtersPath })
+      await inbox.sync()
+      expect(kinds(store, "own")).toEqual([["own", "done"]])
+      expect((await inbox.view()).rows).toEqual([])
+      expect(state.writes).toEqual([])
+    })
   })
 
   describe("background sync", () => {
@@ -2121,7 +1886,7 @@ describe("Inbox", () => {
       await after(10_000)
       expect(listed()).toEqual([0, MIN])
       expect(state.writes).toEqual([])
-      expect(store.callsFor("1")[0]).toMatchObject({ state: "waiting" })
+      expect(store.actionsFor("1")).toEqual([])
       await after(40 * MIN - 10_001)
       expect(listed()).toEqual([0, MIN])
       expect(state.writes).toEqual([])
@@ -2129,7 +1894,7 @@ describe("Inbox", () => {
       expect(listed().slice(0, 3)).toEqual([0, MIN, 41 * MIN])
       await after(1000)
       expect(state.writes).toEqual(["done 1"])
-      expect(store.callsFor("1")[0]?.state).toBe("sent")
+      expect(kinds(store, "1")).toEqual([["user", "done"]])
     })
 
     test("a rate-limited sync before a live send holds the send until GitHub's retry time", async () => {
@@ -2147,7 +1912,7 @@ describe("Inbox", () => {
       await after(40 * MIN - 1)
       expect(listed()).toEqual([0, sent])
       expect(state.writes).toEqual([])
-      expect(store.callsFor("1")[0]).toMatchObject({ state: "waiting" })
+      expect(store.actionsFor("1")).toEqual([])
       await after(1)
       expect(listed().slice(0, 3)).toEqual([0, sent, sent + 40 * MIN])
       await after(1000)
@@ -2210,61 +1975,6 @@ describe("Inbox", () => {
         expect.stringMatching(
           /^stderr: sync \d+ms failed: GitHub 401 listing notifications: Bad credentials$/,
         ),
-      ])
-    })
-
-    test("has one line per action and per call an action ends", async () => {
-      const log = captureLog()
-      const { state, client } = makeFakeGitHub()
-      state.inbox = [makeNotification("1"), discussion("d")]
-      const { inbox } = makeInbox(client, { undoMs: 1000 })
-      await inbox.sync()
-      const { batch } = inbox.act(shown("1", "d"), "unsubscribe")
-      inbox.undo(batch!)
-      expect(only(log, /^(action|call) /)).toEqual([
-        "action user unsubscribe o/r#7",
-        "action user unsubscribe d",
-        "action user undo o/r#7",
-        "call unsubscribe o/r#7 cancelled",
-        "call done o/r#7 cancelled",
-        "action user undo d",
-        "call unsubscribe d cancelled",
-        "call done d cancelled",
-      ])
-    })
-
-    test("has one line per call that ends: sent, failed with its error, expired, and simulated", async () => {
-      const log = captureLog()
-      const { state, client } = makeFakeGitHub()
-      state.inbox = [makeNotification("1"), discussion("2")]
-      const github: GitHubClient = {
-        ...client,
-        async write(op, id) {
-          if (id === "2") throw new Error("GitHub 422: nope")
-          state.writes.push(`${op} ${id}`)
-        },
-      }
-      const live = makeInbox(github, { mode: "live", undoMs: 0 })
-      await live.inbox.sync()
-      live.inbox.act(shown("1", "2"), "done")
-      await expect.poll(() => live.store.callsFor("2")[0]?.state).toBe("failed")
-
-      // A call still waiting when sema stops expires when the database opens again
-      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-      const dbPath = join(tmp, "sema.db")
-      const stopped = makeInbox(client, { dbPath, undoMs: 60_000 })
-      await stopped.inbox.sync()
-      stopped.inbox.act(shown("1"), "done")
-      await stopped.inbox.close()
-      const reopened = makeInbox(client, { dbPath, undoMs: 0 })
-      reopened.inbox.act(shown("2"), "done")
-      await expect.poll(() => reopened.store.callsFor("2")[0]?.state).toBe("simulated")
-
-      expect(only(log, /^(stderr: )?call /)).toEqual([
-        "call done o/r#7 sent",
-        "stderr: call done 2 failed: GitHub 422: nope",
-        "call done o/r#7 expired: Not sent: sema stopped before sending it",
-        "call done 2 simulated",
       ])
     })
   })

@@ -12,7 +12,7 @@ import { Inbox } from "./inbox.ts"
 import { createApp } from "./server.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
-import type { CallKind } from "./types.ts"
+import type { ActionKind } from "./types.ts"
 
 const ONE_TOKEN: Tokens = { notifications: "tok", read: new Map() }
 
@@ -114,13 +114,11 @@ describe("github client", () => {
     await client.viewer()
     await client.write("done", "42")
     await client.write("unsubscribe", "42")
-    await client.write("subscribe", "42")
 
     expect(seen.map((s) => [s.method, new URL(s.url).pathname, s.auth])).toEqual([
       ["GET", "/notifications", "Bearer tok"],
       ["GET", "/user", "Bearer tok"],
       ["DELETE", "/notifications/threads/42", "Bearer tok"],
-      ["PUT", "/notifications/threads/42/subscription", "Bearer tok"],
       ["PUT", "/notifications/threads/42/subscription", "Bearer tok"],
     ])
   })
@@ -261,7 +259,7 @@ describe("github client", () => {
       await request("/api/thread?id=1")
       const threads = [{ id: "1", updatedAt: "2026-11-20T10:00:00.000Z" }]
       await request("/api/act", { act: "done", threads })
-      await expect.poll(() => store.callsFor("1")[0]?.state).toBe("failed")
+      await expect.poll(async () => (await inbox.view()).failures).toHaveLength(1)
     } finally {
       await inbox.close()
     }
@@ -270,8 +268,7 @@ describe("github client", () => {
       /^sync \d+ms: 1 listed, 1 new$/,
       /^stderr: GitHub 401 for GET https:\/\/api.github.com\/repos\/oxidecomputer\/omicron\/issues\/5\/timeline/,
       /^POST \/api\/act 200 \d+ms$/,
-      /^action user done oxidecomputer\/omicron#5$/,
-      /^stderr: call done oxidecomputer\/omicron#5 failed: GitHub 401: Bad credentials$/,
+      /^stderr: request done oxidecomputer\/omicron#5 failed: GitHub 401: Bad credentials$/,
     ]) {
       expect(log).toContainEqual(expect.stringMatching(line))
     }
@@ -342,10 +339,9 @@ describe("github client", () => {
         ONE_TOKEN,
         async () => new Response(body, { status: 502 }),
       )
-      await expect(write.write("done", "42")).rejects.toMatchObject({
-        message: "GitHub 502: Bad credentials",
-        unknownOutcome: true,
-      })
+      await expect(write.write("done", "42")).rejects.toThrow(
+        /^GitHub 502: Bad credentials$/,
+      )
       expect(log).toEqual([
         `stderr: GitHub 401 for GET https://api.github.com/notifications?all=true&is_done=false&per_page=50: ${body}`,
         `stderr: GitHub 502 for DELETE https://api.github.com/notifications/threads/42: ${body}`,
@@ -491,11 +487,10 @@ describe("github client", () => {
     ])
   })
 
-  test("writes send exactly the three notification requests without following redirects", async () => {
+  test("writes send exactly the two notification requests without following redirects", async () => {
     const { client, sent } = recordingClient()
     await client.write("done", "42")
     await client.write("unsubscribe", "42")
-    await client.write("subscribe", "42")
     expect(sent).toEqual([
       {
         method: "DELETE",
@@ -507,12 +502,6 @@ describe("github client", () => {
         method: "PUT",
         url: "https://api.github.com/notifications/threads/42/subscription",
         body: '{"ignored":true}',
-        redirect: "manual",
-      },
-      {
-        method: "PUT",
-        url: "https://api.github.com/notifications/threads/42/subscription",
-        body: '{"ignored":false}',
         redirect: "manual",
       },
     ])
@@ -541,13 +530,14 @@ describe("github client", () => {
       null,
       undefined,
       "",
+      "subscribe",
       "subscribe ",
       "delete",
       "constructor",
       "__proto__",
     ]) {
       await expect(
-        client.write(op as unknown as CallKind, "1"),
+        client.write(op as unknown as ActionKind, "1"),
         String(op),
       ).rejects.toThrow(/operation/)
     }
@@ -562,7 +552,7 @@ describe("github client", () => {
     expect(sent).toHaveLength(1)
   })
 
-  test("checkRequest allows only GETs to the API origin and the three writes", () => {
+  test("checkRequest allows only GETs to the API origin and the two writes", () => {
     const ok: [string, string, string | undefined][] = [
       ["GET", "https://api.github.com/repos/o/r/pulls/1", undefined],
       ["DELETE", "https://api.github.com/notifications/threads/1", undefined],
@@ -570,11 +560,6 @@ describe("github client", () => {
         "PUT",
         "https://api.github.com/notifications/threads/1/subscription",
         '{"ignored":true}',
-      ],
-      [
-        "PUT",
-        "https://api.github.com/notifications/threads/1/subscription",
-        '{"ignored":false}',
       ],
     ]
     for (const [method, url, body] of ok) {
@@ -601,6 +586,12 @@ describe("github client", () => {
       ["DELETE", "https://api.github.com/notifications/threads/1", "{}"],
       ["DELETE", "https://api.github.com/repos/o/r", undefined],
       ["PUT", "https://api.github.com/notifications/threads/1/subscription", undefined],
+      // Resubscribing
+      [
+        "PUT",
+        "https://api.github.com/notifications/threads/1/subscription",
+        '{"ignored":false}',
+      ],
       [
         "PUT",
         "https://api.github.com/notifications/threads/1/subscription",
@@ -651,11 +642,9 @@ describe("tokens", () => {
     await client.getSubject("https://api.github.com/repos/oxidecomputer/omicron/issues/1")
     await client.write("done", "42")
     await client.write("unsubscribe", "42")
-    await client.write("subscribe", "42")
     expect(sent).toEqual([
       `GET /repos/oxidecomputer/omicron/issues/1 Bearer ${OXIDE}`,
       `DELETE /notifications/threads/42 Bearer ${NOTIFICATIONS}`,
-      `PUT /notifications/threads/42/subscription Bearer ${NOTIFICATIONS}`,
       `PUT /notifications/threads/42/subscription Bearer ${NOTIFICATIONS}`,
     ])
   })

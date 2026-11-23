@@ -30,18 +30,20 @@ test.describe("swiping @touch", () => {
     await swipe(page, row(page, "Crash on save"), 250)
     await expect(row(page, "Crash on save")).toHaveCount(0)
     await expect(toast(page)).toContainText(/done/i)
-    expect(actions(sema, "a")).toEqual([["done", "user"]])
 
     await swipe(page, row(page, "Add caching"), -250)
     await expect(row(page, "Add caching")).toHaveCount(0)
     await expect(toast(page)).toContainText(/unsubscribed/i)
-    expect(actions(sema, "b")).toEqual([["unsubscribe", "user"]])
     await expect(row(page, "Release checklist")).toBeVisible()
-    expect(actions(sema, "c")).toEqual([])
 
     await swipe(page, toast(page), 150)
     await expect(toast(page)).toBeHidden()
-    expect(actions(sema, "b")).toHaveLength(1)
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
+    expect(await actions(sema, "b")).toEqual([
+      ["unsubscribe", "user"],
+      ["done", "user"],
+    ])
+    expect(await actions(sema, "c")).toEqual([])
   })
 
   test("Undo goes away at the server's deadline while a finger is on the toast, and the toast goes when it lifts", async ({
@@ -78,7 +80,7 @@ test.describe("swiping @touch", () => {
     await swipe(page, target, 40)
     await expect.poll(async () => (await target.boundingBox())!.x).toBe(x)
     await expect(toast(page)).toBeHidden()
-    for (const id of ["a", "b", "c"]) expect(actions(sema, id)).toEqual([])
+    for (const id of ["a", "b", "c"]) expect(await actions(sema, id)).toEqual([])
     await expect(page.getByRole("link", { name: /thread/i })).toHaveCount(3)
   })
 
@@ -106,7 +108,7 @@ test.describe("swiping @touch", () => {
 
     await expect(toast(page)).toContainText(/new activity/i)
     await expect(row(page, "Crash on save")).toBeVisible()
-    expect(actions(sema, "s")).toEqual([])
+    expect(await actions(sema, "s")).toEqual([])
   })
 
   test("new activity that the page hears of during a swipe keeps the swipe from acting on it", async ({
@@ -147,7 +149,7 @@ test.describe("swiping @touch", () => {
     expect(response.status()).toBe(409)
     await expect(toast(page)).toContainText(/new activity/i)
     await expect(row(page, "Crash on save")).toBeVisible()
-    expect(actions(sema, "s")).toEqual([])
+    expect(await actions(sema, "s")).toEqual([])
   })
 
   test("a row swiped done just before new activity arrives comes back when the page hears of it", async ({

@@ -17,7 +17,7 @@ import type { Mode } from "../src/types.ts"
 export interface SemaOptions {
   /** Contents of filters.json */
   filters?: unknown
-  /** How long an action can be undone before its calls go out */
+  /** How long after an action its requests are sent */
   undoMs?: number
   /** The write mode, which with the fake GitHub client sends nothing anywhere */
   mode?: Mode
@@ -28,12 +28,15 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
   const filtersPath = join(dir, "filters.json")
   if (options.filters) writeFileSync(filtersPath, JSON.stringify(options.filters))
   const store = new Store(":memory:", options.mode ?? "simulate")
-  const inbox = new Inbox({
-    store,
-    github,
-    filtersPath,
-    undoMs: options.undoMs,
-  })
+  const undoMs = options.undoMs ?? 2500
+  const inbox = new Inbox({ store, github, filtersPath, undoMs })
+  // When the last action was taken, for settle()
+  let actedAt = 0
+  const act = inbox.act.bind(inbox)
+  inbox.act = (shown, kind) => {
+    actedAt = Date.now()
+    return act(shown, kind)
+  }
   await inbox.sync()
   await inbox.idle()
 
@@ -49,6 +52,12 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
   return {
     url: `http://127.0.0.1:${port}/`,
     store,
+    /** Wait until every action taken so far is past its deadline and sent */
+    async settle() {
+      const wait = actedAt + undoMs + 100 - Date.now()
+      await new Promise((r) => setTimeout(r, Math.max(0, wait)))
+      await inbox.idle()
+    },
     /** Sync with the fake GitHub and wait for it to finish */
     async sync() {
       await inbox.idle()

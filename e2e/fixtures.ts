@@ -295,9 +295,12 @@ export async function pauseLiveUpdates(page: Page) {
   }
 }
 
-/** A thread's actions as [kind, actor] pairs */
-export const actions = (sema: Sema, id: string) =>
-  sema.store.actionsFor(id).map((a) => [a.kind, a.actor])
+/** A thread's actions as [kind, actor] pairs, once every action taken so far
+ *  is sent */
+export async function actions(sema: Sema, id: string) {
+  await sema.settle()
+  return sema.store.actionsFor(id).map((a) => [a.kind, a.actor])
+}
 
 /** Put a touch point down on `target`, away from the screen edges, and drag it
  *  by (dx, dy) through the browser's own touch input. Returns a function that

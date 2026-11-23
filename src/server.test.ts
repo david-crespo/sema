@@ -152,6 +152,9 @@ function rawRequest(
   })
 }
 
+/** The server tests' undo window: the page is told a second less */
+const UNDO_MS = 1100
+
 describe("HTTP server", () => {
   let server: ServerType | null = null
   let inbox: Inbox | null = null
@@ -162,8 +165,7 @@ describe("HTTP server", () => {
     inbox = new Inbox({
       store,
       github,
-      undoMs: 50,
-      simulatedMs: 0,
+      undoMs: UNDO_MS,
     })
     const app = createApp({ inbox, staticDir: STATIC_DIR, allowedHosts })
     const { port } = await new Promise<AddressInfo>((r) => {
@@ -294,8 +296,7 @@ describe("HTTP server", () => {
     const actRes = await act("2026-11-20T10:00:00Z")
     expect(actRes.status).toBe(200)
     const { batch, undoMs } = (await actRes.json()) as { batch: number; undoMs: number }
-    expect(undoMs).toBeGreaterThan(0)
-    expect(undoMs).toBeLessThanOrEqual(50)
+    expect(undoMs).toBe(UNDO_MS - 1000)
     expect(
       ((await (await fetch(`${base}/api/inbox`)).json()) as { rows: unknown[] }).rows,
     ).toEqual([])
@@ -308,15 +309,12 @@ describe("HTTP server", () => {
       })
     const undoRes = await undo()
     expect(undoRes.status).toBe(200)
-    expect(await undoRes.json()).toEqual({
-      ok: true,
-      threads: [{ id: "t1", outcome: "undone" }],
-    })
-    // A second undo of the batch finds nothing left to reverse
+    expect(await undoRes.json()).toEqual({ ok: true, threads: ["t1"] })
+    // A second undo of the batch finds nothing held, as after its deadline
     const again = await undo()
-    expect([again.status, await again.json()]).toEqual([
-      200,
-      { ok: true, threads: [{ id: "t1", outcome: "nothing" }] },
+    expect([again.status, await again.text()]).toEqual([
+      409,
+      "Too late to undo: it is past its deadline",
     ])
     expect(
       (
@@ -435,27 +433,6 @@ describe("HTTP server", () => {
     expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=t1`)).json())
   })
 
-  test("a retry says what it did, and refuses a call whose outcome is unknown", async () => {
-    const { port } = await start()
-    const retry = vi.spyOn(inbox!, "retry")
-    const post = async () => {
-      const res = await fetch(`http://127.0.0.1:${port}/api/retry`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ call: 7 }),
-      })
-      return [res.status, await res.text()]
-    }
-    retry.mockReturnValueOnce("queued")
-    expect(await post()).toEqual([200, '{"ok":true,"outcome":"queued"}'])
-    retry.mockReturnValueOnce("unknown")
-    expect(await post()).toEqual([
-      409,
-      "Not sent again: it may have reached GitHub, so check the thread there",
-    ])
-    expect(retry.mock.calls).toEqual([[7], [7]])
-  })
-
   test("refuses an action naming an unknown thread and records nothing, and acts once on a repeated one", async () => {
     const { port, store } = await start()
     const base = `http://127.0.0.1:${port}`
@@ -485,8 +462,9 @@ describe("HTTP server", () => {
 
     const res = await act(["t1", "t1"])
     expect(res.status).toBe(200)
-    expect(store.actionsFor("t1").map((a) => a.kind)).toEqual(["unsubscribe"])
-    expect(store.callsFor("t1").map((c) => c.kind)).toEqual(["unsubscribe", "done"])
+    await expect
+      .poll(() => store.actionsFor("t1").map((a) => a.kind), { timeout: 3000 })
+      .toEqual(["unsubscribe", "done"])
   })
 
   test("refuses a body over 1 MiB with 413, with or without a length, and records nothing", async () => {
@@ -532,7 +510,7 @@ describe("HTTP server", () => {
     const fits = body(1024 * 1024 - body(0).length)
     expect(fits.length).toBe(1024 * 1024)
     expect((await post(fits, fits.length)).status).toBe(200)
-    expect(store.actionsFor("t1").map((a) => a.kind)).toEqual(["done"])
+    expect((await inbox!.view()).rows).toEqual([])
   })
 
   test("refuses bad input with 400 and a message, and sets cache headers", async () => {

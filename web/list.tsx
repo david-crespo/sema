@@ -3,7 +3,6 @@
 
 import { signal } from "@preact/signals"
 import { useRef } from "preact/hooks"
-import { match } from "ts-pattern"
 import {
   drag,
   isFlick,
@@ -13,13 +12,13 @@ import {
   transitionEnd,
 } from "./gesture.ts"
 import {
+  ACT_LABELS,
   commitAction,
   gone,
   load,
   loadError,
   openThread,
   refresh,
-  retry,
   threadPath,
   view,
 } from "./state.ts"
@@ -77,23 +76,11 @@ export function ListView() {
           </button>
         </div>
       )}
-      {v?.failures.map((f) => {
-        // Only a call known not to have reached GitHub is sent again
-        const [label, retryable] = match(f.github)
-          .with("unknown", () => ["Outcome unknown", false] as const)
-          .with("failed", "blocked", "refused", "expired", () => ["Failed", true] as const)
-          .exhaustive()
-        return (
-          <div key={f.id} class="banner-error row">
-            <span>{`${label}: ${f.call} on ${f.title}${f.error ? ` (${f.error})` : ""}`}</span>
-            {retryable && (
-              <button type="button" class="btn" onClick={() => void retry(f)}>
-                Retry
-              </button>
-            )}
-          </div>
-        )
-      })}
+      {v?.failures.map((f) => (
+        <div key={f.threadId} class="banner-error row">
+          <span>{`Couldn't ${ACT_LABELS[f.kind].verb}: ${f.title} (${f.error})`}</span>
+        </div>
+      ))}
       {status ? (
         <Status text={status} error={!v && Boolean(loadError.value)} />
       ) : (

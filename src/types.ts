@@ -47,7 +47,7 @@ export const UNADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReas
 ])
 
 /** The write mode of a process and of the database it created: `simulate`
- *  completes calls locally, and `live` sends them to GitHub */
+ *  records actions without sending them, and `live` sends them to GitHub */
 export const Mode = z.enum(["simulate", "live"])
 export type Mode = z.infer<typeof Mode>
 
@@ -75,58 +75,19 @@ export interface ShownThread {
   updatedAt: string
 }
 
-/** What undoing a batch did for one of its threads: stopped its calls before
- *  any was sent, restored only sema's state because a call had already gone
- *  out (or been simulated), or found nothing left to undo */
-export const UndoOutcome = z.enum(["undone", "alreadySent", "nothing"])
-export type UndoOutcome = z.infer<typeof UndoOutcome>
-
-/** What POST /api/undo reports for each thread of the batch */
-export const UndoResult = z.object({ id: z.string(), outcome: UndoOutcome })
-export type UndoResult = z.infer<typeof UndoResult>
-
-/** Responses to POST /api/act and POST /api/undo */
+/** Responses to POST /api/act and POST /api/undo. `undoMs` is how long the
+ *  page may offer Undo, and an undo returns the threads it brought back. */
 export const Acted = z.object({
   ok: z.literal(true),
   batch: z.number(),
   undoMs: z.number(),
 })
-export const Undone = z.object({ ok: z.literal(true), threads: z.array(UndoResult) })
+export const Undone = z.object({ ok: z.literal(true), threads: z.array(z.string()) })
 
-/** What an action does: mark done, unsubscribe and mark done, or reverse an
- *  earlier action */
-export const ActionKind = z.enum([...USER_ACTS, "undo"])
+/** What an action is: one GitHub request that GitHub accepted, to mark a
+ *  thread done or to set its subscription to ignored */
+export const ActionKind = z.enum(USER_ACTS)
 export type ActionKind = z.infer<typeof ActionKind>
-
-/** Outbound GitHub API write calls */
-export const CallKind = z.enum(["done", "unsubscribe", "subscribe"])
-export type CallKind = z.infer<typeof CallKind>
-
-/** Where a call is. It starts `waiting` and only moves forward. From
- *  `waiting`, the sender claims it as `sending` (live) or `simulated`
- *  (simulate), or it ends without being sent: `cancelled` by an undo or
- *  `replaced` by a later action first, `stale` when a newer sighting arrived
- *  before a done was sent, `blocked` when the call it follows did not go out,
- *  `refused` when its repo is in skipRepos, or `expired` when an earlier run
- *  of the process left it waiting. A `sending` call ends `sent`, `failed`,
- *  `unknown` (its request may have reached GitHub), or `throttled` (GitHub
- *  refused it for a rate limit, and a new call for the same action retries it). */
-export const CallState = z.enum([
-  "waiting",
-  "sending",
-  "sent",
-  "simulated",
-  "failed",
-  "unknown",
-  "throttled",
-  "cancelled",
-  "replaced",
-  "stale",
-  "blocked",
-  "refused",
-  "expired",
-])
-export type CallState = z.infer<typeof CallState>
 
 export type ThreadKind =
   | "PullRequest"
@@ -264,26 +225,17 @@ export type Why = z.infer<typeof Why>
 
 const ActionBase = {
   id: z.number(),
-  batch: z.number(),
   threadId: z.string(),
-  /** The thread's newest sighting when the action was taken */
+  /** The sighting it was made for, the thread's newest when it was written */
   sightingId: z.number(),
   at: z.string(),
 }
 
-/** A decision by the user or a rule, which is never changed. A user's
- *  unsubscribe also marks the thread done. An undo reverses one earlier
- *  action on the same thread, and an undo of an undo restores that action. A
- *  rule's done has why it acted, or null when that can't be read, since it is
- *  only for auditing. */
+/** A request that GitHub accepted for the user or a rule, which is never
+ *  changed. A rule's done has why it acted, or null when that can't be read,
+ *  since it is only for auditing. */
 export const Action = z.union([
-  z.object({ ...ActionBase, actor: z.literal("user"), kind: z.enum(USER_ACTS) }),
-  z.object({
-    ...ActionBase,
-    actor: z.literal("user"),
-    kind: z.literal("undo"),
-    reverses: z.number(),
-  }),
+  z.object({ ...ActionBase, actor: z.literal("user"), kind: ActionKind }),
   z.object({
     ...ActionBase,
     actor: RuleActor,
@@ -296,46 +248,6 @@ export const Action = z.union([
   }),
 ])
 export type Action = z.infer<typeof Action>
-
-const CallBase = {
-  id: z.number(),
-  /** The action whose call it is */
-  actionId: z.number(),
-  threadId: z.string(),
-  kind: CallKind,
-  /** For a done, the sighting it marks done through */
-  sightingId: z.number().nullable(),
-  /** The call that must be sent before this one */
-  afterCall: z.number().nullable(),
-  /** The earliest time it may be sent */
-  sendAt: z.string(),
-  error: z.string().nullable(),
-}
-
-/** An intended GitHub request, with the times its state implies */
-export const Call = z.discriminatedUnion("state", [
-  z.object({ ...CallBase, state: z.literal("waiting") }),
-  z.object({ ...CallBase, state: z.literal("sending"), claimedAt: z.string() }),
-  z.object({
-    ...CallBase,
-    state: CallState.extract(["sent", "failed", "unknown", "throttled"]),
-    claimedAt: z.string(),
-    endedAt: z.string(),
-  }),
-  z.object({
-    ...CallBase,
-    state: CallState.extract(["simulated", "stale", "blocked", "refused", "expired"]),
-    endedAt: z.string(),
-  }),
-  z.object({
-    ...CallBase,
-    state: CallState.extract(["cancelled", "replaced"]),
-    endedAt: z.string(),
-    /** The action that cancelled or replaced it */
-    endedBy: z.number(),
-  }),
-])
-export type Call = z.infer<typeof Call>
 
 export const MERGED: RuleMatch = { rule: "merged", condition: "mergedByYou" }
 export const CLOSED: RuleMatch = { rule: "merged", condition: "closedByYou" }
@@ -409,31 +321,16 @@ export const ThreadContent = ThreadRow.extend({
 })
 export type ThreadContent = z.infer<typeof ThreadContent>
 
-/** A GitHub call that did not go out or whose outcome is unknown, listed
- *  until a later action on the thread affects the call's channel (the done,
- *  or the subscription), a later call on that channel replaces it, or, for
- *  one that did not go out, GitHub has been told what the user wants on that
- *  channel. `id` is the call's. */
-export const SendFailure = z.object({
-  id: z.number(),
+/** A user action's request that failed, or a user action dropped because
+ *  the sync before it failed, kept for the thread until the user acts on it
+ *  again or sema restarts. `kind` is the request it tried. */
+export const SendError = z.object({
   threadId: z.string(),
   title: z.string(),
-  call: CallKind,
-  github: CallState.extract(["failed", "unknown", "blocked", "refused", "expired"]),
-  error: z.string().nullable(),
+  kind: ActionKind,
+  error: z.string(),
 })
-export type SendFailure = z.infer<typeof SendFailure>
-
-/** What a retry of a failure did: queued calls for its action again, found
- *  nothing to send, or refused one whose outcome is unknown */
-export const RetryOutcome = z.enum(["queued", "nothing", "unknown"])
-export type RetryOutcome = z.infer<typeof RetryOutcome>
-
-/** Response to POST /api/retry */
-export const Retried = z.object({
-  ok: z.literal(true),
-  outcome: RetryOutcome.exclude(["unknown"]),
-})
+export type SendError = z.infer<typeof SendError>
 
 /** Response payload for GET /api/inbox */
 export const InboxView = z.object({
@@ -446,7 +343,7 @@ export const InboxView = z.object({
   error: z.string().nullable(),
   /** Why filters.json couldn't be loaded, while no filter acts */
   filterError: z.string().nullable(),
-  failures: z.array(SendFailure),
+  failures: z.array(SendError),
 })
 export type InboxView = z.infer<typeof InboxView>
 
