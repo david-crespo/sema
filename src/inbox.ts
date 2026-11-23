@@ -25,7 +25,6 @@ import {
   whyOf,
   type ClearActor,
   type InboxView,
-  type JournalEntry,
   type Mode,
   type NewsItem,
   type ShownThread,
@@ -692,25 +691,6 @@ export class Inbox {
     )
   }
 
-  /** Send a claimed entry, or simulate it in simulate mode */
-  async #deliver(e: JournalEntry): Promise<"sent" | "simulated"> {
-    const repo = this.#store.threadData(e.threadId)?.detail.repo.toLowerCase()
-    if (!repo || this.#skipRepos.has(repo))
-      throw new Error(`Not sent: ${repo} is in skipRepos`)
-    return match<Mode, Promise<"sent" | "simulated">>(this.mode)
-      .with("live", async () => {
-        await this.#github.write(e.call!, e.threadId)
-        return "sent"
-      })
-      .with("simulate", async () => {
-        if (this.#simulatedMs > 0) {
-          await new Promise<void>((resolve) => setTimeout(resolve, this.#simulatedMs))
-        }
-        return "simulated"
-      })
-      .exhaustive()
-  }
-
   async #sendDue() {
     // A live send first syncs, so that claim() can see newer activity on
     // GitHub. While a rate limit holds syncs back, or when the sync fails,
@@ -722,12 +702,23 @@ export class Inbox {
         return
       }
     }
-    for (const e of this.#store.due()) {
+    for (const call of this.#store.due()) {
       if (this.#closed) return
-      if (!this.#store.claim(e)) continue
-      let delivered: "sent" | "simulated"
+      const repo = this.#store.threadData(call.threadId)?.detail.repo.toLowerCase()
+      const skipped = !repo || this.#skipRepos.has(repo)
+      const claimed = this.#store.claim(
+        call,
+        skipped ? `Not sent: ${repo} is in skipRepos` : null,
+      )
+      if (claimed === "simulated" && this.#simulatedMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, this.#simulatedMs))
+      }
+      if (claimed !== "sending") {
+        if (claimed) this.#changed()
+        continue
+      }
       try {
-        delivered = await this.#deliver(e)
+        await this.#github.write(call.kind, call.threadId)
       } catch (err) {
         const { message, rateLimit, unknownOutcome } = RequestError.catch({
           message: errorMessage(err),
@@ -735,20 +726,20 @@ export class Inbox {
         if (rateLimit) {
           // Retry when GitHub says to, holding back the rest of the queue
           const wait = Math.max(rateLimit.retryAfterMs ?? RATE_LIMIT_MS, 1000)
-          this.#store.retry(e, Date.now() + wait, message)
+          this.#store.retry(call, Date.now() + wait, message)
           this.#changed()
           return
         }
-        this.#store.finish(e, {
-          github: unknownOutcome ? "unknown" : "failed",
+        this.#store.finish(call, {
+          state: unknownOutcome ? "unknown" : "failed",
           error: message,
         })
         this.#changed()
         continue
       }
-      // An error here ends the drain with the entry still `sending`, which the
-      // next startup records as unknown in live mode
-      this.#store.finish(e, delivered)
+      // An error here ends the drain with the call still `sending`, which the
+      // next startup records as unknown
+      this.#store.finish(call, "sent")
       this.#changed()
     }
   }

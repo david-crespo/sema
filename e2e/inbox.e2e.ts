@@ -2,13 +2,13 @@
 // fake GitHub, the user reads and acts on them, and the page responds.
 
 import {
+  actions,
   addEvents,
   comment,
   event,
   expect,
   holdLiveUpdates,
   inboxCount,
-  journal,
   openThread,
   pauseLiveUpdates,
   putThread,
@@ -716,20 +716,17 @@ test.describe("acting on threads", () => {
     await expect(row(page, "Release checklist")).toHaveCount(0)
     await expect(inboxCount(page)).toHaveText("1")
 
-    expect(journal(sema, "a")).toEqual([["done", "user"]])
-    expect(journal(sema, "b")).toEqual([
-      ["unsubscribe", "user"],
-      ["done", "user"],
-    ])
-    expect(journal(sema, "c")).toEqual([["done", "user"]])
-    expect(journal(sema, "d")).toEqual([])
+    expect(actions(sema, "a")).toEqual([["done", "user"]])
+    expect(actions(sema, "b")).toEqual([["unsubscribe", "user"]])
+    expect(actions(sema, "c")).toEqual([["done", "user"]])
+    expect(actions(sema, "d")).toEqual([])
 
     await toast(page).getByRole("button", { name: /undo/i }).click()
     await expect(toast(page)).toContainText(/undone/i)
     await expect(row(page, "Release checklist")).toBeVisible()
     await expect(row(page, "Crash on save")).toHaveCount(0)
     await expect(row(page, "Add caching")).toHaveCount(0)
-    expect(journal(sema, "c")).toEqual([
+    expect(actions(sema, "c")).toEqual([
       ["done", "user"],
       ["undo", "user"],
     ])
@@ -779,7 +776,7 @@ test.describe("acting on threads", () => {
     // The page's timers stall, as in a background tab, while sema sends
     await page.clock.pauseAt(Date.now() + 1000)
     await page.getByRole("button", { name: "Done", exact: true }).click()
-    await expect.poll(() => sema.store.journalFor("a")[0]?.github).toBe("simulated")
+    await expect.poll(() => sema.store.callsFor("a")[0]?.state).toBe("simulated")
     await toast(page).getByRole("button", { name: /undo/i }).click()
     await expect(toast(page)).toContainText(/restored in sema only/i)
     await expect(row(page, "Crash on save")).toBeVisible()
@@ -812,7 +809,7 @@ test.describe("acting on threads", () => {
     updates.resume()
 
     await expect(row(page, "Crash on save")).toHaveCount(1)
-    expect(journal(sema, "x")).toEqual([
+    expect(actions(sema, "x")).toEqual([
       ["done", "user"],
       ["undo", "user"],
     ])
@@ -838,7 +835,7 @@ test.describe("acting on threads", () => {
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(toast(page)).toContainText(/couldn't mark done/i)
     await expect(row(page, "Crash on save")).toBeVisible()
-    expect(journal(sema, "a")).toEqual([])
+    expect(actions(sema, "a")).toEqual([])
   })
 
   test("an action sema refuses leaves the thread in the list and says so plainly", async ({
@@ -860,7 +857,7 @@ test.describe("acting on threads", () => {
     await expect(toast(page)).toContainText(/couldn't mark done/i)
     await expect(toast(page)).not.toContainText("{")
     await expect(row(page, "Crash on save")).toBeVisible()
-    expect(journal(sema, "a")).toEqual([])
+    expect(actions(sema, "a")).toEqual([])
   })
 
   test("threads acted on stay out of the list while sema is slow to record them, as other threads arrive", async ({
@@ -894,11 +891,8 @@ test.describe("acting on threads", () => {
     await expect(row(page, "Crash on save")).toHaveCount(0)
     await expect(row(page, "Add caching")).toHaveCount(0)
     await expect(row(page, "Release checklist")).toBeVisible()
-    expect(journal(sema, "a")).toEqual([["done", "user"]])
-    expect(journal(sema, "b")).toEqual([
-      ["unsubscribe", "user"],
-      ["done", "user"],
-    ])
+    expect(actions(sema, "a")).toEqual([["done", "user"]])
+    expect(actions(sema, "b")).toEqual([["unsubscribe", "user"]])
   })
 
   test("acting on a thread that changed since it was shown doesn't go through, and shows the new activity", async ({
@@ -927,12 +921,12 @@ test.describe("acting on threads", () => {
     await expect(toast(page)).toContainText(/new activity/i)
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
     await expect(page.getByText("It also loses the file name")).toBeVisible()
-    expect(journal(sema, "s")).toEqual([])
+    expect(actions(sema, "s")).toEqual([])
 
     // Now that the user has seen it, Done goes through
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(row(page, "Crash on save")).toHaveCount(0)
-    expect(journal(sema, "s")).toEqual([["done", "user"]])
+    expect(actions(sema, "s")).toEqual([["done", "user"]])
   })
 
   test("an unsubscribed thread stays out on quiet activity and comes back when I'm mentioned", async ({
@@ -954,7 +948,7 @@ test.describe("acting on threads", () => {
 
     addEvents(github, "u", [comment("dave", "Small typo fix", 3)], "subscribed")
     await sema.sync()
-    expect(journal(sema, "u")).toContainEqual(["done", "unsubscribed"])
+    expect(actions(sema, "u")).toContainEqual(["done", "unsubscribed"])
     await expect(row(page, "Plugin API proposal")).toHaveCount(0)
 
     addEvents(
@@ -996,8 +990,8 @@ test.describe("sema's own rules and state", () => {
     await expect(inboxCount(page)).toHaveText("1")
     await expect(row(page, "My refactor")).toHaveCount(0)
     await expect(row(page, "Fix the build")).toHaveCount(0)
-    expect(journal(sema, "own")).toEqual([["done", "own"]])
-    expect(journal(sema, "merged")).toEqual([["done", "merged"]])
+    expect(actions(sema, "own")).toEqual([["done", "own"]])
+    expect(actions(sema, "merged")).toEqual([["done", "merged"]])
 
     addEvents(github, "own", [comment("bob", "Why this change?", 1)], "comment")
     await sema.sync()
@@ -1032,17 +1026,18 @@ test.describe("sema's own rules and state", () => {
   }) => {
     putThread(github, { id: "f", title: "Crash on save" })
     putThread(github, { id: "u", title: "Add caching" })
-    const sema = await start()
-    // Simulate mode never fails a send, so record the outcomes directly
-    for (const [id, github_, error] of [
+    // Live, with the fake GitHub client, so a send can fail. The outcomes are
+    // recorded directly, before the sender sees the calls.
+    const sema = await start({ mode: "live" })
+    for (const [id, state, error] of [
       ["f", "failed", "GitHub 422: nope"],
       ["u", "unknown", "no response"],
     ] as const) {
       const n = github.state.inbox.find((t) => t.id === id)!
-      sema.store.act([{ id, updatedAt: n.updatedAt }], "done", 60_000)
-      const [entry] = sema.store.journalFor(id)
-      sema.store.claim(entry!)
-      sema.store.finish(entry!, { github: github_, error })
+      sema.store.act([{ id, updatedAt: n.updatedAt }], "done", 0)
+      const [call] = sema.store.callsFor(id)
+      sema.store.claim(call!, null)
+      sema.store.finish(call!, { state, error })
     }
     await page.goto(sema.url)
     await expect(page.getByText(/failed.*crash on save.*422/i)).toBeVisible()

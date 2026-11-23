@@ -1,6 +1,6 @@
 // A scripted history in live mode against the fake GitHub client, recording
-// every outbound write attempt in order and every journal entry. Its expected
-// output stays the same across refactors of the store and the inbox.
+// every outbound write attempt in order and every action with its calls. Its
+// expected output stays the same across refactors of the store and the inbox.
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -35,7 +35,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-test("a scripted history sends exactly these calls and journals exactly these entries", async () => {
+test("a scripted history sends exactly these calls and records exactly these actions", async () => {
   const { state, client } = makeFakeGitHub()
   const prUrl = (n: number) => `https://api.github.com/repos/o/r/pulls/${n}`
   const sighting = (
@@ -104,15 +104,15 @@ test("a scripted history sends exactly these calls and journals exactly these en
     await expect
       .poll(
         () =>
-          IDS.flatMap((id) => store.journalFor(id)).filter((e) =>
-            ["waiting", "sending"].includes(e.github),
+          IDS.flatMap((id) => store.callsFor(id)).filter((c) =>
+            ["waiting", "sending"].includes(c.state),
           ),
         { timeout: 3000 },
       )
       .toEqual([])
     await inbox.idle()
   }
-  const lastBatch = (id: string) => store.journalFor(id).at(-1)!.batch
+  const lastBatch = (id: string) => store.actionsFor(id).at(-1)!.batch
 
   // The own, merged, and filter rules act on the first sync
   await inbox.sync()
@@ -176,13 +176,39 @@ test("a scripted history sends exactly these calls and journals exactly these en
   inbox.act([{ id: "replaced", updatedAt: T0 }], "unsubscribe")
   await settle()
 
-  const journal = IDS.flatMap((id) =>
-    store
-      .journalFor(id)
-      .map((e) => `${id}: ${e.actor} ${e.what} ${e.call ?? "-"} ${e.github}`),
-  )
-  expect({ attempts, journal }).toMatchInlineSnapshot(`
+  // Each action, with its calls in the order they are sent
+  const actions = IDS.flatMap((id) => {
+    const calls = store.callsFor(id)
+    return store.actionsFor(id).map((a) => {
+      const own = calls
+        .filter((c) => c.actionId === a.id)
+        .map((c) => `${c.kind} ${c.state}`)
+      return `${id}: ${a.actor} ${a.kind}${own.length ? `: ${own.join(", ")}` : ""}`
+    })
+  })
+  expect({ attempts, actions }).toMatchInlineSnapshot(`
     {
+      "actions": [
+        "own: own done: done sent",
+        "merged: merged done: done sent",
+        "done: user done: done sent",
+        "undone: user done: done cancelled",
+        "undone: user undo",
+        "unsub: user unsubscribe: unsubscribe sent, done sent",
+        "unsub: user undo: subscribe sent",
+        "unsub: user undo: unsubscribe sent",
+        "rate: user done: done throttled, done sent",
+        "fail: user unsubscribe: unsubscribe failed, done blocked",
+        "unknown: user done: done unknown",
+        "stale: user done: done stale",
+        "muted: user unsubscribe: unsubscribe sent, done sent",
+        "muted: unsubscribed done: done sent",
+        "filtered: filter done: done sent",
+        "unsubUndone: user unsubscribe: unsubscribe cancelled, done cancelled",
+        "unsubUndone: user undo",
+        "replaced: user done: done replaced",
+        "replaced: user unsubscribe: unsubscribe sent, done sent",
+      ],
       "attempts": [
         "done own",
         "done merged",
@@ -201,35 +227,6 @@ test("a scripted history sends exactly these calls and journals exactly these en
         "done muted",
         "unsubscribe replaced",
         "done replaced",
-      ],
-      "journal": [
-        "own: own done done sent",
-        "merged: merged done done sent",
-        "done: user done done sent",
-        "undone: user done done superseded",
-        "undone: user undo - none",
-        "unsub: user unsubscribe unsubscribe sent",
-        "unsub: user done done sent",
-        "unsub: user undo subscribe sent",
-        "unsub: user undo - none",
-        "unsub: user undo unsubscribe sent",
-        "unsub: user undo - none",
-        "rate: user done done sent",
-        "fail: user unsubscribe unsubscribe failed",
-        "fail: user done done failed",
-        "unknown: user done done unknown",
-        "stale: user done done stale",
-        "muted: user unsubscribe unsubscribe sent",
-        "muted: user done done sent",
-        "muted: unsubscribed done done sent",
-        "filtered: filter done done sent",
-        "unsubUndone: user unsubscribe unsubscribe superseded",
-        "unsubUndone: user done done superseded",
-        "unsubUndone: user undo - none",
-        "unsubUndone: user undo - none",
-        "replaced: user done done superseded",
-        "replaced: user unsubscribe unsubscribe sent",
-        "replaced: user done done sent",
       ],
     }
   `)

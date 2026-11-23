@@ -79,11 +79,7 @@ describe("Store", () => {
 
   test("standingIds resolves nested reversals", () => {
     expect(
-      standingIds([
-        { id: 1, reverses: null },
-        { id: 2, reverses: 1 },
-        { id: 3, reverses: 2 },
-      ]),
+      standingIds([{ id: 1 }, { id: 2, reverses: 1 }, { id: 3, reverses: 2 }]),
     ).toEqual(new Set([1, 3]))
   })
 
@@ -103,30 +99,41 @@ describe("Store", () => {
     expect(store.threadData("1")?.detail.unsubscribed).toBe(true)
     expect(store.threadData("1")?.detail.inbox).toBe(false)
 
-    // Undo before send supersedes waiting calls without queueing subscribe
+    // Undo before send cancels the waiting calls without queueing subscribe
     const undone = store.undo(batch!, 5000)
     expect(undone).toEqual([{ id: "1", outcome: "undone" }])
     expect(store.undo(batch!, 0)).toEqual([{ id: "1", outcome: "nothing" }])
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
     expect(store.threadData("1")?.detail.unsubscribed).toBe(false)
-    expect(store.journalFor("1").map((e) => [e.what, e.call, e.github])).toEqual([
-      ["unsubscribe", "unsubscribe", "superseded"],
-      ["done", "done", "superseded"],
-      ["undo", null, "none"],
-      ["undo", null, "none"],
+    const [unsubscribe, undo] = store.actionsFor("1")
+    expect([unsubscribe?.kind, undo?.kind]).toEqual(["unsubscribe", "undo"])
+    expect(store.callsFor("1").map((c) => [c.actionId, c.kind, c.state])).toEqual([
+      [unsubscribe!.id, "unsubscribe", "cancelled"],
+      [unsubscribe!.id, "done", "cancelled"],
     ])
 
-    // Unsubscribe again, simulate send completing, then undo -> queues subscribe
+    // Unsubscribe again, send its calls, then undo -> queues subscribe
     const again = store.act(shown("1"), "unsubscribe", 0).batch!
-    for (const e of store.due()) {
-      expect(store.claim(e)).toBe(true)
-      store.finish(e, "sent")
+    for (const c of store.due()) {
+      expect(store.claim(c, null)).toBe("sending")
+      store.finish(c, "sent")
     }
     expect(store.undo(again, 0)).toEqual([{ id: "1", outcome: "alreadySent" }])
-    const tail = store.journalFor("1").slice(-2)
-    expect(tail.map((e) => [e.what, e.call, e.github])).toEqual([
-      ["undo", "subscribe", "waiting"],
-      ["undo", null, "none"],
+    expect(store.actionsFor("1").map((a) => a.kind)).toEqual([
+      "unsubscribe",
+      "undo",
+      "unsubscribe",
+      "undo",
+    ])
+    expect(
+      store
+        .callsFor("1")
+        .map((c) => [c.kind, c.state])
+        .slice(2),
+    ).toEqual([
+      ["unsubscribe", "sent"],
+      ["done", "sent"],
+      ["subscribe", "waiting"],
     ])
   })
 
@@ -143,9 +150,9 @@ describe("Store", () => {
     })
     store.record(rel, makeSighting(rel, { kind: "Release", number: null }), 0)
     store.act(shown("rel-1"), "unsubscribe", 0)
-    expect(store.journalFor("rel-1").map((e) => [e.what, e.call, e.github])).toEqual([
-      ["unsubscribe", null, "none"],
-      ["done", "done", "waiting"],
+    expect(store.actionsFor("rel-1").map((a) => a.kind)).toEqual(["unsubscribe"])
+    expect(store.callsFor("rel-1").map((c) => [c.kind, c.state])).toEqual([
+      ["done", "waiting"],
     ])
   })
 
@@ -156,18 +163,19 @@ describe("Store", () => {
     const ownN = makeNotification({ id: "own-1" })
     store.record(ownN, makeSighting(ownN, { own: true }), 0)
     expect(store.inboxRows()).toEqual([])
-    expect(store.journalFor("own-1").map((e) => [e.actor, e.what, e.call])).toEqual([
-      ["own", "done", "done"],
+    expect(store.actionsFor("own-1").map((a) => [a.actor, a.kind])).toEqual([
+      ["own", "done"],
     ])
+    expect(store.callsFor("own-1").map((c) => c.kind)).toEqual(["done"])
 
     // 2. Merged PR by user records merged:done once (even if later undone)
     const m1 = makeNotification({ id: "m-1", updatedAt: "2026-11-20T10:00:00.000Z" })
     store.record(m1, makeSighting(m1, { state: "merged", mergedOwn: true }), 0)
     expect(store.inboxRows()).toEqual([])
-    expect(store.journalFor("m-1").map((e) => [e.actor, e.what])).toEqual([
+    expect(store.actionsFor("m-1").map((a) => [a.actor, a.kind])).toEqual([
       ["merged", "done"],
     ])
-    store.undo(store.journalFor("m-1")[0]!.batch, 0)
+    store.undo(store.actionsFor("m-1")[0]!.batch, 0)
     const m2 = makeNotification({ id: "m-1", updatedAt: "2026-11-20T11:00:00.000Z" })
     store.record(m2, makeSighting(m2, { state: "merged", mergedOwn: true }), 0)
     expect(store.inboxRows().map((r) => r.id)).toEqual(["m-1"])
@@ -183,7 +191,7 @@ describe("Store", () => {
     })
     store.record(u2, makeSighting(u2), 0)
     expect(store.threadData("u-1")?.detail.inbox).toBe(false)
-    expect(store.journalFor("u-1").at(-1)?.actor).toBe("unsubscribed")
+    expect(store.actionsFor("u-1").at(-1)?.actor).toBe("unsubscribed")
 
     const u3 = makeNotification({
       id: "u-1",
@@ -212,9 +220,9 @@ describe("Store", () => {
     expect(cleared()).toEqual([at(10), "user"])
     sight(11, { own: true })
     expect(cleared()).toEqual([at(11), "own"])
-    store.undo(store.journalFor("c").at(-1)!.batch, 0)
+    store.undo(store.actionsFor("c").at(-1)!.batch, 0)
     expect(cleared()).toEqual([at(10), "user"])
-    store.undo(store.journalFor("c").at(-1)!.batch, 0)
+    store.undo(store.actionsFor("c").at(-1)!.batch, 0)
     expect(cleared()).toEqual([at(11), "own"])
     sight(12, { mergedOwn: true })
     expect(cleared()).toEqual([at(12), "merged"])
@@ -238,14 +246,14 @@ describe("Store", () => {
     const n1 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T10:00:00.000Z" })
     store.record(n1, makeSighting(n1), 0)
     store.act(shown("s-1"), "done", 0)
-    const [entry] = store.due()
-    expect(entry).toBeDefined()
+    const [call] = store.due()
+    expect(call).toBeDefined()
 
     const n2 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T11:00:00.000Z" })
     store.record(n2, makeSighting(n2), 0)
 
-    expect(store.claim(entry!)).toBe(false)
-    expect(store.journalFor("s-1")[0]?.github).toBe("stale")
+    expect(store.claim(call!, null)).toBe("stale")
+    expect(store.callsFor("s-1")[0]?.state).toBe("stale")
   })
 
   test("startup marks interrupted live sends unknown, even undone ones, and never resends them", () => {
@@ -259,17 +267,17 @@ describe("Store", () => {
     }
     s1.act(shown("r-1"), "done", 0)
     const { batch: r2 } = s1.act(shown("r-2"), "done", 0)
-    for (const e of s1.due()) expect(s1.claim(e)).toBe(true)
+    for (const c of s1.due()) expect(s1.claim(c, null)).toBe("sending")
     // r-2 is undone while its request is in flight
     s1.undo(r2!, 0)
 
     // A second store on the same file is refused before it can recover anything
     expect(() => new Store(dbPath, "live")).toThrow(/locked/)
-    expect(s1.journalFor("r-1")[0]?.github).toBe("sending")
+    expect(s1.callsFor("r-1")[0]?.state).toBe("sending")
     s1.close()
 
     const s2 = makeStore(dbPath)
-    expect(["r-1", "r-2"].map((id) => s2.journalFor(id)[0]?.github)).toEqual([
+    expect(["r-1", "r-2"].map((id) => s2.callsFor(id)[0]?.state)).toEqual([
       "unknown",
       "unknown",
     ])
@@ -283,17 +291,22 @@ describe("Store", () => {
     expect(user_version).toBe(SCHEMA_VERSION)
   })
 
-  test("startup expires an interrupted simulation", () => {
+  test("a simulation completes when claimed, and startup expires one left waiting", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
     const s1 = new Store(dbPath, "simulate")
-    const n = makeNotification({ id: "r" })
-    s1.record(n, makeSighting(n), 0)
-    s1.act(shown("r"), "done", 0)
-    expect(s1.claim(s1.due()[0]!)).toBe(true)
+    for (const id of ["r-1", "r-2"]) {
+      const n = makeNotification({ id })
+      s1.record(n, makeSighting(n), 0)
+    }
+    s1.act(shown("r-1", "r-2"), "done", 0)
+    expect(s1.claim(s1.due()[0]!, null)).toBe("simulated")
     s1.close()
     const s2 = makeStore(dbPath, "simulate")
-    expect(s2.journalFor("r").map((e) => e.github)).toEqual(["expired"])
+    expect(["r-1", "r-2"].map((id) => s2.callsFor(id)[0]?.state)).toEqual([
+      "simulated",
+      "expired",
+    ])
     expect(s2.due()).toEqual([])
   })
 
@@ -305,14 +318,181 @@ describe("Store", () => {
     store.record(n, makeSighting(n), 0)
     store.act(shown("x"), "unsubscribe", 0)
     const raw = new DatabaseSync(dbPath)
-    raw.exec("UPDATE journal SET github = 'expired' WHERE call = 'unsubscribe'")
+    raw.exec(`UPDATE calls SET state = 'expired', ended_at = '${new Date().toISOString()}'
+      WHERE kind = 'unsubscribe'`)
     raw.close()
     const [done] = store.due()
-    expect(store.claim(done!)).toBe(false)
-    expect(store.journalFor("x").map((e) => [e.github, e.error])).toEqual([
+    expect(store.claim(done!, null)).toBe("blocked")
+    expect(store.callsFor("x").map((c) => [c.state, c.error])).toEqual([
       ["expired", null],
-      ["failed", "Not sent: the unsubscribe before it is expired"],
+      ["blocked", "Not sent: the unsubscribe before it is expired"],
     ])
+  })
+
+  test("a second undo of a batch finds nothing, and an action restored by an undo of its undo can be undone again", () => {
+    const store = makeStore()
+    const n = makeNotification({ id: "u" })
+    store.record(n, makeSighting(n), 0)
+    const { batch } = store.act(shown("u"), "unsubscribe", 0)
+    for (const c of store.due()) {
+      store.claim(c, null)
+      store.finish(c, "sent")
+    }
+    expect(store.undo(batch!, 0)).toEqual([{ id: "u", outcome: "alreadySent" }])
+    expect(store.undo(batch!, 0)).toEqual([{ id: "u", outcome: "nothing" }])
+    const subscribes = () => store.callsFor("u").filter((c) => c.kind === "subscribe")
+    expect(subscribes()).toHaveLength(1)
+
+    // Undo the undo, which restores the unsubscribe, then undo the first batch again
+    store.undo(store.actionsFor("u").at(-1)!.batch, 0)
+    expect(store.threadData("u")?.detail.unsubscribed).toBe(true)
+    expect(store.undo(batch!, 0)).toEqual([{ id: "u", outcome: "alreadySent" }])
+    expect(store.threadData("u")?.detail.unsubscribed).toBe(false)
+    const [first, , restore, again] = store.actionsFor("u")
+    expect(again).toMatchObject({ kind: "undo", reverses: restore!.id })
+    expect(first?.kind).toBe("unsubscribe")
+  })
+
+  describe("the schema refuses", () => {
+    /** A store in `mode` with two threads, thread 1 acted on with `act`,
+     *  and a raw connection to its file */
+    const setup = (mode: Mode, act: "done" | "unsubscribe" = "done") => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+      const dbPath = join(tmp, "sema.db")
+      const store = makeStore(dbPath, mode)
+      for (const id of ["1", "2"]) {
+        const n = makeNotification({ id })
+        store.record(n, makeSighting(n), 0)
+      }
+      store.act(shown("1"), act, 0)
+      const raw = new DatabaseSync(dbPath)
+      raw.exec("PRAGMA foreign_keys = ON")
+      openRaw.push(raw)
+      const now = new Date().toISOString()
+      return { store, raw, now }
+    }
+    const openRaw: DatabaseSync[] = []
+    afterEach(() => {
+      for (const raw of openRaw.splice(0)) raw.close()
+    })
+
+    test("a call moving backward, or changing once it ended", () => {
+      const { store, raw, now } = setup("live")
+      const [call] = store.due()
+      expect(store.claim(call!, null)).toBe("sending")
+      expect(() =>
+        raw.exec("UPDATE calls SET state = 'waiting', claimed_at = NULL"),
+      ).toThrow("A call can't move from sending to waiting")
+      store.finish(call!, "sent")
+      expect(() => raw.exec("UPDATE calls SET state = 'sending'")).toThrow(
+        "A call can't move from sent to sending",
+      )
+      expect(() => raw.exec("UPDATE calls SET error = 'edited'")).toThrow(
+        "A call can't move from sent to sent",
+      )
+      expect(() =>
+        raw.exec(`UPDATE calls SET state = 'failed', ended_at = '${now}'`),
+      ).toThrow("A call can't move from sent to failed")
+      expect(() => raw.exec("DELETE FROM calls")).toThrow("A call is never deleted")
+      expect(store.callsFor("1").map((c) => c.state)).toEqual(["sent"])
+    })
+
+    test("a call starting anywhere but waiting, or skipping sending", () => {
+      const { store, raw, now } = setup("live")
+      const [call] = store.callsFor("1")
+      expect(() =>
+        raw.exec(
+          `INSERT INTO calls (action_id, thread_id, kind, sighting_id, send_at, state, ended_at)
+           VALUES (${call!.actionId}, '1', 'done', ${call!.sightingId}, '${now}', 'sent', '${now}')`,
+        ),
+      ).toThrow("A call starts waiting")
+      expect(() =>
+        raw.exec(
+          `UPDATE calls SET state = 'sent', claimed_at = '${now}', ended_at = '${now}'`,
+        ),
+      ).toThrow("A call can't move from waiting to sent")
+    })
+
+    test("a simulated call in a live database, and a sent or sending one in a simulate database", () => {
+      const live = setup("live")
+      expect(() =>
+        live.raw.exec(`UPDATE calls SET state = 'simulated', ended_at = '${live.now}'`),
+      ).toThrow("A call can't move from waiting to simulated")
+      const sim = setup("simulate")
+      expect(() =>
+        sim.raw.exec(`UPDATE calls SET state = 'sending', claimed_at = '${sim.now}'`),
+      ).toThrow("A call can't move from waiting to sending")
+      expect(() =>
+        sim.raw.exec(
+          `UPDATE calls SET state = 'sent', claimed_at = '${sim.now}', ended_at = '${sim.now}'`,
+        ),
+      ).toThrow("A call can't move from waiting to sent")
+      expect(sim.store.callsFor("1").map((c) => c.state)).toEqual(["waiting"])
+    })
+
+    test("a second waiting call on a channel", () => {
+      const { store, raw, now } = setup("live", "unsubscribe")
+      const [unsubscribe, done] = store.callsFor("1")
+      const insert = (kind: string, sighting: number | null) =>
+        raw.exec(
+          `INSERT INTO calls (action_id, thread_id, kind, sighting_id, send_at)
+           VALUES (${done!.actionId}, '1', '${kind}', ${sighting}, '${now}')`,
+        )
+      expect(() => insert("done", done!.sightingId)).toThrow(/UNIQUE constraint failed/)
+      expect(() => insert("subscribe", null)).toThrow(/UNIQUE constraint failed/)
+      expect(unsubscribe?.state).toBe("waiting")
+    })
+
+    test("changing or deleting an action", () => {
+      const { raw } = setup("live")
+      expect(() => raw.exec("UPDATE actions SET kind = 'unsubscribe'")).toThrow(
+        "An action is never changed",
+      )
+      expect(() => raw.exec("DELETE FROM actions")).toThrow("An action is never deleted")
+    })
+
+    test("an undo without what it reverses, a second reversal, and other invalid actions", () => {
+      const { store, raw, now } = setup("live")
+      const [done] = store.actionsFor("1")
+      const insert = (columns: string) =>
+        raw.exec(
+          `INSERT INTO actions (batch, thread_id, sighting_id, at, actor, kind, reverses, why)
+           VALUES (99, ${columns})`,
+        )
+      const sighting = done!.sightingId
+      expect(() =>
+        insert(`'1', ${sighting}, '${now}', 'user', 'undo', NULL, NULL`),
+      ).toThrow(/CHECK constraint failed/)
+      expect(() =>
+        insert(`'1', ${sighting}, '${now}', 'user', 'done', ${done!.id}, NULL`),
+      ).toThrow(/CHECK constraint failed/)
+      // Another thread's sighting, and an undo of another thread's action
+      expect(() =>
+        insert(`'2', ${sighting}, '${now}', 'user', 'done', NULL, NULL`),
+      ).toThrow(/FOREIGN KEY constraint failed/)
+      const other = raw.prepare("SELECT id FROM sightings WHERE thread_id = '2'").get()!.id
+      expect(() =>
+        insert(`'2', ${Number(other)}, '${now}', 'user', 'undo', ${done!.id}, NULL`),
+      ).toThrow(/FOREIGN KEY constraint failed/)
+      insert(`'1', ${sighting}, '${now}', 'user', 'undo', ${done!.id}, NULL`)
+      expect(() =>
+        insert(`'1', ${sighting}, '${now}', 'user', 'undo', ${done!.id}, NULL`),
+      ).toThrow(/UNIQUE constraint failed: actions.reverses/)
+      // A rule that unsubscribes, a rule with no why, and a user with one
+      expect(() =>
+        insert(`'1', ${sighting}, '${now}', 'filter', 'unsubscribe', NULL, '{}'`),
+      ).toThrow(/CHECK constraint failed/)
+      expect(() => insert(`'1', ${sighting}, '${now}', 'own', 'done', NULL, NULL`)).toThrow(
+        /CHECK constraint failed/,
+      )
+      expect(() =>
+        insert(`'1', ${sighting}, '${now}', 'user', 'done', NULL, '{}'`),
+      ).toThrow(/CHECK constraint failed/)
+      // An actor or kind sema doesn't know
+      expect(() => insert(`'1', ${sighting}, '${now}', 'bot', 'done', NULL, '{}'`)).toThrow(
+        /CHECK constraint failed/,
+      )
+    })
   })
 
   test("persists seen_items and timelines with staleness invalidation", () => {
@@ -361,11 +541,13 @@ describe("Store", () => {
       }
       s1.act(shown("1", "2"), "done", 0)
       // One call is in flight and one is waiting when the process stops
-      expect(s1.claim(s1.due()[0]!)).toBe(true)
+      expect(s1.claim(s1.due()[0]!, null)).toBeTruthy()
       s1.close()
       const contents = () => {
         const raw = new DatabaseSync(dbPath, { readOnly: true })
-        const rows = ["journal", "meta"].map((t) => raw.prepare(`SELECT * FROM ${t}`).all())
+        const rows = ["actions", "calls", "meta"].map((t) =>
+          raw.prepare(`SELECT * FROM ${t}`).all(),
+        )
         raw.close()
         return rows
       }

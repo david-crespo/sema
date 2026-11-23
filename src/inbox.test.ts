@@ -12,6 +12,14 @@ import type { ThreadContent, TimelineEvent, Mode } from "./types.ts"
 /** Threads as the page shows them at their first sighting */
 const shown = (...ids: string[]) => ids.map((id) => ({ id, updatedAt: T0 }))
 
+/** Why the rule that took a thread's `i`th action acted */
+const storedWhy = (store: Store, id: string, i = 0) => {
+  const a = store.actionsFor(id).at(i)
+  return a && "why" in a ? a.why : null
+}
+
+const PAST = "1970-01-01T00:00:00.000Z"
+
 describe("Inbox", () => {
   let tmp: string | null = null
   const openInboxes: Inbox[] = []
@@ -186,10 +194,20 @@ describe("Inbox", () => {
     })
     await sim.view()
     await sim.idle()
-    sim.act(shown("1"), "unsubscribe")
+    const { batch: simBatch } = sim.act(shown("1"), "unsubscribe")
     await expect
-      .poll(() => simStore.journalFor("1").every((e) => e.github === "simulated"))
+      .poll(() => simStore.callsFor("1").every((c) => c.state === "simulated"))
       .toBe(true)
+    // An undo after the unsubscribe was simulated rehearses the subscribe that
+    // live would send
+    expect(sim.undo(simBatch!)).toEqual([{ id: "1", outcome: "alreadySent" }])
+    await expect
+      .poll(() => simStore.callsFor("1").map((c) => [c.kind, c.state]))
+      .toEqual([
+        ["unsubscribe", "simulated"],
+        ["done", "simulated"],
+        ["subscribe", "simulated"],
+      ])
     expect(state.writes).toEqual([])
 
     const { inbox: live, store: liveStore } = makeInbox(client, {
@@ -200,12 +218,12 @@ describe("Inbox", () => {
     await live.idle()
     const { batch } = live.act(shown("1"), "unsubscribe")
     await expect
-      .poll(() => liveStore.journalFor("1").every((e) => e.github === "sent"))
+      .poll(() => liveStore.callsFor("1").every((c) => c.state === "sent"))
       .toBe(true)
     expect(state.writes).toEqual(["unsubscribe 1", "done 1"])
 
     expect(live.undo(batch!)).toEqual([{ id: "1", outcome: "alreadySent" }])
-    await expect.poll(() => liveStore.journalFor("1").at(-2)?.github).toBe("sent")
+    await expect.poll(() => liveStore.callsFor("1").at(-1)?.state).toBe("sent")
     expect(state.writes).toEqual(["unsubscribe 1", "done 1", "subscribe 1"])
   })
 
@@ -257,8 +275,8 @@ describe("Inbox", () => {
     await inbox.idle()
 
     expect((await inbox.view()).rows).toEqual([])
-    expect(store.journalFor("own")[0]?.actor).toBe("own")
-    expect(store.journalFor("merged")[0]?.actor).toBe("merged")
+    expect(store.actionsFor("own")[0]?.actor).toBe("own")
+    expect(store.actionsFor("merged")[0]?.actor).toBe("merged")
   })
 
   test("the own rule keeps a thread whose reason just became a direct address", async () => {
@@ -298,7 +316,7 @@ describe("Inbox", () => {
     // unresolved, so the thread stays.
     const r3 = await sync(T2, "mention", 3)
     expect(r3).toEqual(["1"])
-    expect(store.journalFor("1").map((e) => e.actor)).toEqual(["own"])
+    expect(store.actionsFor("1").map((a) => a.actor)).toEqual(["own"])
   })
 
   describe("own-activity and merge rules clear only on complete evidence", () => {
@@ -448,7 +466,7 @@ describe("Inbox", () => {
 
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["e"])
       expect(state.writes).toEqual([])
-      expect(store.journalFor("e")).toEqual([])
+      expect(store.actionsFor("e")).toEqual([])
       const raw = new DatabaseSync(dbPath, { readOnly: true })
       const row = raw.prepare("SELECT own FROM sightings").get()!
       raw.close()
@@ -473,7 +491,7 @@ describe("Inbox", () => {
       expect((await inbox.view()).rows).toEqual([])
       expect(state.writes).toEqual(["done o"])
 
-      inbox.undo(store.journalFor("o")[0]!.batch)
+      inbox.undo(store.actionsFor("o")[0]!.batch)
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["o"])
       expect(state.writes).toEqual(["done o"])
     })
@@ -591,7 +609,7 @@ describe("Inbox", () => {
 
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["p"])
       expect(state.writes).toEqual(cleared ? ["done p"] : [])
-      expect(store.journalFor("p").map((e) => e.actor)).toEqual(cleared ? ["merged"] : [])
+      expect(store.actionsFor("p").map((a) => a.actor)).toEqual(cleared ? ["merged"] : [])
     })
   })
 
@@ -641,7 +659,7 @@ describe("Inbox", () => {
         if (sweep) state.timelineError = new Error("GitHub 502")
         await sync()
         if (sweep) {
-          expect(store.journalFor("p")).toEqual([])
+          expect(store.actionsFor("p")).toEqual([])
           state.timelineError = null
           await sync()
         }
@@ -745,7 +763,7 @@ describe("Inbox", () => {
         "done m",
         ...(cleared ? ["done m"] : []),
       ])
-      expect(store.journalFor("m").filter((e) => e.actor === "unsubscribed")).toHaveLength(
+      expect(store.actionsFor("m").filter((a) => a.actor === "unsubscribed")).toHaveLength(
         cleared ? 1 : 0,
       )
     })
@@ -787,19 +805,21 @@ describe("Inbox", () => {
       inbox.act([{ id: "t", updatedAt: at(0) }], "unsubscribe")
       await expect.poll(() => state.writes).toEqual(["unsubscribe t", "done t"])
       expect(await sight(10, "team_mention", [comment(1, "bob", 10)])).toEqual(["t"])
-      expect(store.journalFor("t").map((e) => e.actor)).toEqual(["user", "user"])
+      expect(store.actionsFor("t").map((a) => [a.actor, a.kind])).toEqual([
+        ["user", "unsubscribe"],
+      ])
       expect(state.writes).toEqual(["unsubscribe t", "done t"])
     })
 
     test("the own rule, on a first sighting or a later one", async () => {
       const first = setup("me")
       expect(await first.sight(5, "team_mention", [comment(1, "me", 5)])).toEqual(["t"])
-      expect(first.store.journalFor("t")).toEqual([])
+      expect(first.store.actionsFor("t")).toEqual([])
 
       const later = setup("me")
       expect(await later.sight(5, "author", [comment(1, "me", 5)])).toEqual([])
       expect(await later.sight(10, "team_mention", [comment(2, "me", 10)])).toEqual(["t"])
-      expect(later.store.journalFor("t").map((e) => e.actor)).toEqual(["own"])
+      expect(later.store.actionsFor("t").map((a) => a.actor)).toEqual(["own"])
       expect(later.state.writes).toEqual(["done t"])
     })
   })
@@ -876,8 +896,14 @@ describe("Inbox", () => {
         timeline.push(...events)
         return settle()
       }
-      const actors = () =>
-        store.journalFor("t").map((e) => `${e.actor} ${e.what} ${e.github}`)
+      /** Each action and the states of its calls */
+      const actors = () => {
+        const calls = store.callsFor("t")
+        return store.actionsFor("t").map((a) => {
+          const states = calls.filter((c) => c.actionId === a.id).map((c) => c.state)
+          return `${a.actor} ${a.kind} ${states.join(" ") || "none"}`
+        })
+      }
       return { ...fake, timeline, inbox, store, filtersPath, list, settle, sight, actors }
     }
 
@@ -886,7 +912,7 @@ describe("Inbox", () => {
       title.state.timelineError = new Error("GitHub 502")
       expect(await title.sight(0, [], "subscribed", "Bump foo")).toEqual([])
       expect(title.actors()).toEqual(["filter done sent"])
-      expect(title.store.journalFor("t")[0]!.why).toEqual({
+      expect(storedWhy(title.store, "t")).toEqual({
         rule: "bumps",
         name: "bumps",
         condition: "title",
@@ -912,7 +938,7 @@ describe("Inbox", () => {
       await expect.poll(() => state.writes).toEqual(["done t"])
       expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
       expect(state.writes).toEqual(["done t", "done t"])
-      expect(store.journalFor("t").at(-1)!.why).toEqual({
+      expect(storedWhy(store, "t", -1)).toEqual({
         rule: "bots",
         name: "bots",
         condition: "itemActors",
@@ -927,7 +953,7 @@ describe("Inbox", () => {
       const bots = Array.from({ length: 30 }, (_, i) => comment(i + 1, "ci[bot]", i))
       const all = setup([BOTS])
       expect(await all.sight(29, bots)).toEqual([])
-      expect(all.store.journalFor("t")[0]!.why).toEqual({
+      expect(storedWhy(all.store, "t")).toEqual({
         rule: "bots",
         name: "bots",
         condition: "itemActors",
@@ -989,7 +1015,7 @@ describe("Inbox", () => {
       const own = setup([BOTS, { id: "all", name: "all", repo: "o/r" }], { author: "me" })
       expect(await own.sight(0, [comment(1, "me", 0)])).toEqual([])
       expect(own.actors()).toEqual(["own done sent"])
-      expect(own.store.journalFor("t")[0]!.why).toMatchObject({
+      expect(storedWhy(own.store, "t")).toMatchObject({
         rule: "own",
         condition: "onlyYou",
       })
@@ -1000,8 +1026,7 @@ describe("Inbox", () => {
       await expect.poll(() => unsub.state.writes).toEqual(["unsubscribe t", "done t"])
       expect(await unsub.sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
       expect(unsub.actors()).toEqual([
-        "user unsubscribe sent",
-        "user done sent",
+        "user unsubscribe sent sent",
         "unsubscribed done sent",
       ])
     })
@@ -1009,7 +1034,7 @@ describe("Inbox", () => {
     test("undoing a filter's done brings the thread back", async () => {
       const { sight, inbox, store, actors } = setup([BOTS])
       expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([])
-      inbox.undo(store.journalFor("t")[0]!.batch)
+      inbox.undo(store.actionsFor("t")[0]!.batch)
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["t"])
       expect(actors()).toEqual(["filter done sent", "user undo none"])
     })
@@ -1107,12 +1132,12 @@ describe("Inbox", () => {
     await second.close()
   })
 
-  test("a bad thread ID or call in the journal fails without reaching GitHub", async () => {
+  test("a bad thread ID fails without reaching GitHub, and the schema refuses a bad call", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
     const dbPath = join(tmp, "sema.db")
-    const ids = ["1/../../../user", "2", "3"]
+    const id = "1/../../../user"
     const { state, client } = makeFakeGitHub()
-    state.inbox = ids.map((id) => makeNotification(id))
+    state.inbox = [makeNotification(id)]
     const sent: string[] = []
     const transport = createGitHubClient(
       { notifications: "tok", read: new Map() },
@@ -1128,17 +1153,17 @@ describe("Inbox", () => {
     )
     await inbox.view()
     await inbox.idle()
-    inbox.act(shown(...ids), "done")
+    inbox.act(shown(id), "done")
     const raw = new DatabaseSync(dbPath)
-    raw.exec(`UPDATE journal SET send_at = 0;
-      UPDATE journal SET call = NULL WHERE thread_id = '2';
-      UPDATE journal SET call = 'bogus' WHERE thread_id = '3'`)
+    expect(() => raw.exec("UPDATE calls SET kind = NULL")).toThrow(/NOT NULL constraint/)
+    expect(() => raw.exec("UPDATE calls SET kind = 'bogus'")).toThrow(/CHECK constraint/)
+    raw.exec(`UPDATE calls SET send_at = '${PAST}'`)
     raw.close()
-    // The sync's end schedules the calls that are now due
+    // The sync's end schedules the call that is now due
     await inbox.sync()
     await expect
-      .poll(() => ids.map((id) => store.journalFor(id).at(-1)?.github))
-      .toEqual(["failed", "failed", "failed"])
+      .poll(() => store.callsFor(id).map((c) => [c.state, c.error]))
+      .toEqual([["failed", "Refusing write: bad thread ID"]])
     expect(sent).toEqual([])
     expect(state.writes).toEqual([])
   })
@@ -1163,14 +1188,14 @@ describe("Inbox", () => {
       first.act(shown("2"), "unsubscribe")
       await first.close()
       // Their undo delay has passed by the next run
-      new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
+      new DatabaseSync(dbPath).exec(`UPDATE calls SET send_at = '${PAST}'`)
 
       const { inbox, store } = makeInbox(github, { dbPath, mode, undoMs: 0 })
       await new Promise((r) => setTimeout(r, 30))
       const error = "Not sent: sema stopped before sending it"
       expect(attempts, mode).toEqual([])
       expect(
-        ["1", "2"].flatMap((id) => store.journalFor(id).map((e) => [e.call, e.github])),
+        ["1", "2"].flatMap((id) => store.callsFor(id).map((c) => [c.kind, c.state])),
       ).toEqual([
         ["done", "expired"],
         ["unsubscribe", "expired"],
@@ -1196,23 +1221,23 @@ describe("Inbox", () => {
     await first.close()
     // The process died after claiming both threads' first calls
     const raw = new DatabaseSync(dbPath)
-    raw.exec(`UPDATE journal SET send_at = 0;
-      UPDATE journal SET github = 'sending' WHERE call IN ('done', 'unsubscribe') AND id IN
-        (SELECT min(id) FROM journal GROUP BY thread_id)`)
+    raw.exec(`UPDATE calls SET send_at = '${PAST}';
+      UPDATE calls SET state = 'sending', claimed_at = '${new Date().toISOString()}'
+        WHERE id IN (SELECT min(id) FROM calls GROUP BY thread_id)`)
     raw.close()
 
     const { inbox, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
     await new Promise((r) => setTimeout(r, 30))
     expect(state.writes).toEqual([])
-    expect(store.journalFor("1").map((e) => e.github)).toEqual(["unknown"])
+    expect(store.callsFor("1").map((c) => c.state)).toEqual(["unknown"])
     // The done paired with an unsubscribe of unknown outcome is not sent either
-    expect(store.journalFor("2").map((e) => [e.github, e.error])).toEqual([
-      ["unknown", null],
-      ["expired", "Not sent: sema stopped before sending it"],
+    expect(store.callsFor("2").map((c) => [c.kind, c.state, c.error])).toEqual([
+      ["unsubscribe", "unknown", null],
+      ["done", "expired", "Not sent: sema stopped before sending it"],
     ])
 
     // Undoing the unsubscribe that may have reached GitHub restores the subscription
-    inbox.undo(store.journalFor("2")[0]!.batch)
+    inbox.undo(store.actionsFor("2")[0]!.batch)
     await expect.poll(() => state.writes).toEqual(["subscribe 2"])
   })
 
@@ -1231,8 +1256,8 @@ describe("Inbox", () => {
       stale: ["1"],
       undoMs: 0,
     })
-    expect(store.journalFor("1")).toEqual([])
-    expect(store.journalFor("2")).toEqual([])
+    expect(store.actionsFor("1")).toEqual([])
+    expect(store.actionsFor("2")).toEqual([])
     inbox.act([{ id: "1", updatedAt: T1 }], "done")
     await expect.poll(() => state.writes).toEqual(["done 1"])
   })
@@ -1250,7 +1275,7 @@ describe("Inbox", () => {
 
     expect(inbox.undo(first.batch!)).toEqual([{ id: "1", outcome: "undone" }])
     expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["1"])
-    expect(store.journalFor("2").map((e) => e.github)).toEqual(["waiting", "waiting"])
+    expect(store.callsFor("2").map((c) => c.state)).toEqual(["waiting", "waiting"])
     expect(inbox.undo(first.batch!)).toEqual([{ id: "1", outcome: "nothing" }])
     expect(inbox.undo(second.batch!)).toEqual([{ id: "2", outcome: "undone" }])
     await new Promise((r) => setTimeout(r, 20))
@@ -1265,7 +1290,7 @@ describe("Inbox", () => {
     inbox.act(shown("1"), "done")
     // GitHub has a newer sighting that sema has not synced yet
     state.inbox = [makeNotification("1", T1), makeNotification("2")]
-    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("stale")
+    await expect.poll(() => store.callsFor("1")[0]?.state).toBe("stale")
     expect(state.writes).toEqual([])
     expect((await inbox.view()).rows.map((r) => [r.id, r.updatedAt])).toContainEqual([
       "1",
@@ -1291,9 +1316,9 @@ describe("Inbox", () => {
     inbox.act(shown("1"), "done")
     await new Promise((r) => setTimeout(r, 60))
     expect(state.writes).toEqual([])
-    const [entry] = store.journalFor("1")
-    expect(entry?.github).toBe("waiting")
-    expect(entry!.sendAt! - before).toBeGreaterThan(30_000)
+    const [call] = store.callsFor("1")
+    expect(call?.state).toBe("waiting")
+    expect(Date.parse(call!.sendAt) - before).toBeGreaterThan(30_000)
   })
 
   test("a write is not sent once the listing shows its thread in a skipped repo", async () => {
@@ -1311,8 +1336,8 @@ describe("Inbox", () => {
       makeNotification("1", T0, "subscribed", "o/secret"),
       makeNotification("2"),
     ]
-    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("failed")
-    expect(store.journalFor("1")[0]?.error).toBe("Not sent: o/secret is in skipRepos")
+    await expect.poll(() => store.callsFor("1")[0]?.state).toBe("refused")
+    expect(store.callsFor("1")[0]?.error).toBe("Not sent: o/secret is in skipRepos")
     expect(state.writes).toEqual([])
   })
 
@@ -1335,13 +1360,13 @@ describe("Inbox", () => {
     inbox.act(shown("1"), "done")
     await expect.poll(() => state.writes).toEqual(["done 1"])
     // Retries are at least a second apart
-    expect(store.journalFor("1")[0]).toMatchObject({
-      github: "waiting",
-      error: "GitHub 429 for done 1",
-    })
+    expect(store.callsFor("1")).toMatchObject([
+      { state: "throttled", error: "GitHub 429 for done 1" },
+      { state: "waiting", error: null },
+    ])
     await expect
-      .poll(() => store.journalFor("1")[0]?.github, { timeout: 3000 })
-      .toBe("sent")
+      .poll(() => store.callsFor("1").map((c) => c.state), { timeout: 3000 })
+      .toEqual(["throttled", "sent"])
     expect(state.writes).toEqual(["done 1", "done 1"])
   })
 
@@ -1357,7 +1382,7 @@ describe("Inbox", () => {
       status: number
       headers?: Record<string, string> | (() => Record<string, string>)
       body?: string
-      github: "waiting" | "failed" | "unknown"
+      state: "throttled" | "failed" | "unknown"
       /** For a retry, how long after the attempt it is due */
       retryMs?: number
     }[] = [
@@ -1365,15 +1390,15 @@ describe("Inbox", () => {
         name: "a 429 with Retry-After",
         status: 429,
         headers: { "retry-after": "120" },
-        github: "waiting",
+        state: "throttled",
         retryMs: 2 * MIN,
       },
-      { name: "a 429 with no delay header", status: 429, github: "waiting", retryMs: MIN },
+      { name: "a 429 with no delay header", status: 429, state: "throttled", retryMs: MIN },
       {
         name: "a 429 with a malformed Retry-After",
         status: 429,
         headers: { "retry-after": "soon" },
-        github: "waiting",
+        state: "throttled",
         retryMs: MIN,
       },
       {
@@ -1381,7 +1406,7 @@ describe("Inbox", () => {
         status: 403,
         headers: exhausted(600),
         body: "API rate limit exceeded",
-        github: "waiting",
+        state: "throttled",
         retryMs: 10 * MIN,
       },
       {
@@ -1389,38 +1414,38 @@ describe("Inbox", () => {
         status: 403,
         headers: exhausted(-600),
         body: "API rate limit exceeded",
-        github: "waiting",
+        state: "throttled",
         retryMs: MIN,
       },
       {
         name: "a secondary rate-limit 403",
         status: 403,
         body: "You have exceeded a secondary rate limit",
-        github: "waiting",
+        state: "throttled",
         retryMs: MIN,
       },
       {
         name: "an unrelated 403",
         status: 403,
         body: "Resource not accessible by personal access token",
-        github: "failed",
+        state: "failed",
       },
       {
         name: "a 422 with Retry-After",
         status: 422,
         headers: { "retry-after": "5" },
-        github: "failed",
+        state: "failed",
       },
       {
         name: "a 503 with Retry-After",
         status: 503,
         headers: { "retry-after": "5" },
-        github: "unknown",
+        state: "unknown",
       },
-      { name: "a 500", status: 500, github: "unknown" },
+      { name: "a 500", status: 500, state: "unknown" },
     ]
 
-    test.each(cases)("$name", async ({ status, headers, body, github, retryMs }) => {
+    test.each(cases)("$name", async ({ status, headers, body, state, retryMs }) => {
       const { client } = makeFakeGitHub()
       let attempts = 0
       const transport = createGitHubClient(
@@ -1441,15 +1466,17 @@ describe("Inbox", () => {
       await inbox.idle()
       const before = Date.now()
       inbox.act(shown("1"), "done")
-      await expect.poll(() => store.journalFor("1")[0]?.error).toMatch(`GitHub ${status}`)
+      await expect.poll(() => store.callsFor("1")[0]?.error).toMatch(`GitHub ${status}`)
       await new Promise((r) => setTimeout(r, 50))
 
-      const [entry] = store.journalFor("1")
-      expect(entry?.github).toBe(github)
+      const [call, retry] = store.callsFor("1")
+      expect(call?.state).toBe(state)
       expect(attempts).toBe(1)
+      // Only a throttled call has a new call that retries it
+      expect(retry?.state).toBe(retryMs ? "waiting" : undefined)
       if (retryMs) {
-        expect(entry!.sendAt! - before).toBeGreaterThan(retryMs - 2000)
-        expect(entry!.sendAt! - before).toBeLessThan(retryMs + 2000)
+        expect(Date.parse(retry!.sendAt) - before).toBeGreaterThan(retryMs - 2000)
+        expect(Date.parse(retry!.sendAt) - before).toBeLessThan(retryMs + 2000)
       }
     })
   })
@@ -1467,7 +1494,7 @@ describe("Inbox", () => {
     await inbox.view()
     await inbox.idle()
     inbox.act(shown("1"), "unsubscribe")
-    await expect.poll(() => store.journalFor("1")[1]?.github).toBe("failed")
+    await expect.poll(() => store.callsFor("1")[1]?.state).toBe("blocked")
     await new Promise((r) => setTimeout(r, 30))
     expect(state.writes).toEqual(["unsubscribe 1"])
     expect((await inbox.view()).failures).toEqual([
@@ -1482,13 +1509,13 @@ describe("Inbox", () => {
         threadId: "1",
         title: "Thread 1",
         call: "done",
-        github: "failed",
+        github: "blocked",
         error: "Not sent: the unsubscribe before it is failed",
       },
     ])
 
     // Undoing the batch takes its failures off the list
-    inbox.undo(store.journalFor("1")[0]!.batch)
+    inbox.undo(store.actionsFor("1")[0]!.batch)
     expect((await inbox.view()).failures).toEqual([])
   })
 
@@ -1505,12 +1532,12 @@ describe("Inbox", () => {
     inbox.act(shown("1"), "done")
     await expect.poll(() => state.writes).toEqual(["done 1"])
     await new Promise((r) => setTimeout(r, 30))
-    expect(store.journalFor("1").map((e) => e.github)).toEqual(["sending"])
+    expect(store.callsFor("1").map((c) => c.state)).toEqual(["sending"])
     await inbox.close()
 
     const { store: reopened } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
     await new Promise((r) => setTimeout(r, 30))
-    expect(reopened.journalFor("1").map((e) => e.github)).toEqual(["unknown"])
+    expect(reopened.callsFor("1").map((c) => c.state)).toEqual(["unknown"])
     expect(state.writes).toEqual(["done 1"])
   })
 
@@ -1530,7 +1557,7 @@ describe("Inbox", () => {
     await inbox.view()
     await inbox.idle()
     inbox.act(shown("1"), "done")
-    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("unknown")
+    await expect.poll(() => store.callsFor("1")[0]?.state).toBe("unknown")
     await new Promise((r) => setTimeout(r, 30))
     expect(state.writes).toEqual(["request"])
   })
@@ -1562,7 +1589,7 @@ describe("Inbox", () => {
     await closing
 
     const { store } = makeInbox(client, { dbPath, mode: "live" })
-    expect(store.journalFor("1").map((e) => e.github)).toEqual(["sent"])
+    expect(store.callsFor("1").map((c) => c.state)).toEqual(["sent"])
     expect(state.writes).toEqual(["done 1"])
   })
 
@@ -1722,7 +1749,7 @@ describe("Inbox", () => {
       await after(10_000)
       expect(listed()).toEqual([0, MIN])
       expect(state.writes).toEqual([])
-      expect(store.journalFor("1")[0]).toMatchObject({ github: "waiting" })
+      expect(store.callsFor("1")[0]).toMatchObject({ state: "waiting" })
       await after(40 * MIN - 10_001)
       expect(listed()).toEqual([0, MIN])
       expect(state.writes).toEqual([])
@@ -1730,7 +1757,7 @@ describe("Inbox", () => {
       expect(listed().slice(0, 3)).toEqual([0, MIN, 41 * MIN])
       await after(1000)
       expect(state.writes).toEqual(["done 1"])
-      expect(store.journalFor("1")[0]?.github).toBe("sent")
+      expect(store.callsFor("1")[0]?.state).toBe("sent")
     })
 
     test("a rate-limited sync before a live send holds the send until GitHub's retry time", async () => {
@@ -1748,7 +1775,7 @@ describe("Inbox", () => {
       await after(40 * MIN - 1)
       expect(listed()).toEqual([0, sent])
       expect(state.writes).toEqual([])
-      expect(store.journalFor("1")[0]).toMatchObject({ github: "waiting" })
+      expect(store.callsFor("1")[0]).toMatchObject({ state: "waiting" })
       await after(1)
       expect(listed().slice(0, 3)).toEqual([0, sent, sent + 40 * MIN])
       await after(1000)

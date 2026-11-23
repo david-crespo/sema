@@ -281,13 +281,13 @@ describe("HTTP server", () => {
     const staleRes = await act("2026-11-19T10:00:00.000Z")
     expect(staleRes.status).toBe(409)
     expect(await staleRes.json()).toEqual({ ok: false, stale: ["t1"] })
-    expect(store.journalFor("t1")).toEqual([])
+    expect(store.actionsFor("t1")).toEqual([])
 
     // An act on a sighting that isn't a date is refused
     const badRes = await act("yesterday-ish")
     expect(badRes.status).toBe(400)
     expect(await badRes.text()).toBe("Expected an ISO-8601 timestamp")
-    expect(store.journalFor("t1")).toEqual([])
+    expect(store.actionsFor("t1")).toEqual([])
 
     // Act (done) on the current sighting, written another way, and undo
     const actRes = await act("2026-11-20T10:00:00Z")
@@ -299,16 +299,24 @@ describe("HTTP server", () => {
       ((await (await fetch(`${base}/api/inbox`)).json()) as { rows: unknown[] }).rows,
     ).toEqual([])
 
-    const undoRes = await fetch(`${base}/api/undo`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ batch }),
-    })
+    const undo = () =>
+      fetch(`${base}/api/undo`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ batch }),
+      })
+    const undoRes = await undo()
     expect(undoRes.status).toBe(200)
     expect(await undoRes.json()).toEqual({
       ok: true,
       threads: [{ id: "t1", outcome: "undone" }],
     })
+    // A second undo of the batch finds nothing left to reverse
+    const again = await undo()
+    expect([again.status, await again.json()]).toEqual([
+      200,
+      { ok: true, threads: [{ id: "t1", outcome: "nothing" }] },
+    ])
     expect(
       (
         (await (await fetch(`${base}/api/inbox`)).json()) as { rows: { id: string }[] }
@@ -450,15 +458,13 @@ describe("HTTP server", () => {
       400,
       { ok: false, unknown: ["nope", "gone"] },
     ])
-    expect(store.journalFor("t1")).toEqual([])
-    expect(store.journalFor("nope")).toEqual([])
+    expect(store.actionsFor("t1")).toEqual([])
+    expect(store.actionsFor("nope")).toEqual([])
 
     const res = await act(["t1", "t1"])
     expect(res.status).toBe(200)
-    expect(store.journalFor("t1").map((e) => [e.what, e.call])).toEqual([
-      ["unsubscribe", "unsubscribe"],
-      ["done", "done"],
-    ])
+    expect(store.actionsFor("t1").map((a) => a.kind)).toEqual(["unsubscribe"])
+    expect(store.callsFor("t1").map((c) => c.kind)).toEqual(["unsubscribe", "done"])
   })
 
   test("refuses a body over 1 MiB with 413, with or without a length, and records nothing", async () => {
@@ -498,13 +504,13 @@ describe("HTTP server", () => {
     for (const res of [await post(big, big.length), await post(stream(big))]) {
       expect([res.status, await res.text()]).toEqual([413, "Request body too large"])
     }
-    expect(store.journalFor("t1")).toEqual([])
+    expect(store.actionsFor("t1")).toEqual([])
 
     // A body just under the limit is read
     const fits = body(1024 * 1024 - body(0).length)
     expect(fits.length).toBe(1024 * 1024)
     expect((await post(fits, fits.length)).status).toBe(200)
-    expect(store.journalFor("t1").map((e) => e.what)).toEqual(["done"])
+    expect(store.actionsFor("t1").map((a) => a.kind)).toEqual(["done"])
   })
 
   test("refuses bad input with 400 and a message, and sets cache headers", async () => {

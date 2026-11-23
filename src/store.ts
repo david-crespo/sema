@@ -1,9 +1,11 @@
 // SQLite store (node:sqlite) for sema.
 //
-// Notifications are kept as sightings, one per (thread_id, updated_at), and
-// every user or rule action is appended to the journal so any action can be
-// reversed via standingIds. Thread state (inbox membership, the sighting a row
-// shows, and unsubscribed) is derived from sightings and journal entries by
+// Notifications are kept as sightings, one per (thread_id, updated_at). Every
+// user or rule decision is an action, which is never changed, and any action
+// can be reversed by a later undo action (see standingIds). Each action may
+// own calls: the GitHub requests it needs, whose state only moves forward.
+// The schema holds these rules. Thread state (inbox membership, the sighting a
+// row shows, and unsubscribed) is derived from sightings and actions by
 // #refresh into thread_state, so threads has only what GitHub says about each
 // thread's subject.
 
@@ -13,12 +15,14 @@ import { DatabaseSync, type SQLOutputValue } from "node:sqlite"
 import { match, P } from "ts-pattern"
 import { z } from "zod"
 import {
+  Action,
   ActionKind,
   Actor,
+  Call,
   CallKind,
+  CallState,
   ClearActor,
   DIRECT_REASONS,
-  GithubState,
   MERGED,
   OWN,
   SendFailure,
@@ -32,7 +36,6 @@ import {
   errorMessage,
   latestCommentOf,
   whyOf,
-  type JournalEntry,
   type Mode,
   type NewsItem,
   type RuleMatch,
@@ -46,7 +49,15 @@ import {
   type UserAct,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 4
+export const SCHEMA_VERSION = 5
+
+/** A list of SQL string literals */
+const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
+
+/** States of a call the sender claimed for a live send */
+const CLAIMED = list(["sending", "sent", "failed", "unknown", "throttled"])
+/** States of a call that reached GitHub or may have, or was simulated */
+const TOLD = list(["sending", "sent", "unknown", "simulated"])
 
 const TABLES = `
   -- What GitHub says about each thread's subject
@@ -57,14 +68,14 @@ const TABLES = `
     number INTEGER,
     url TEXT NOT NULL,
     title TEXT NOT NULL,
-    state TEXT,
+    state TEXT CHECK (state IN (${list(ThreadState.options)})),
     author TEXT,
     labels_json TEXT NOT NULL,
     size_json TEXT,
     body TEXT,
     body_html TEXT,
     comment_json TEXT
-  );
+  ) STRICT;
   CREATE TABLE sightings (
     id INTEGER PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES threads (id),
@@ -75,10 +86,11 @@ const TABLES = `
     latest_comment_url TEXT,
     -- 1 when everything since the thread's previous notification was only the
     -- user's own activity; 0 when someone else acted; null when not judged
-    own INTEGER,
-    UNIQUE (thread_id, updated_at)
-  );
-  -- Derived from sightings + journal by Store.#refresh, which alone writes it
+    own INTEGER CHECK (own IN (0, 1)),
+    UNIQUE (thread_id, updated_at),
+    UNIQUE (id, thread_id)
+  ) STRICT;
+  -- Derived from sightings + actions by Store.#refresh, which alone writes it
   CREATE TABLE thread_state (
     thread_id TEXT PRIMARY KEY REFERENCES threads (id),
     -- The sighting a row shows and its time, and the newest sighting's time.
@@ -88,53 +100,108 @@ const TABLES = `
     shown_sighting_id INTEGER NOT NULL REFERENCES sightings (id),
     shown_at TEXT NOT NULL,
     newest_at TEXT NOT NULL,
-    inbox INTEGER NOT NULL,
-    unsubscribed INTEGER NOT NULL,
+    inbox INTEGER NOT NULL CHECK (inbox IN (0, 1)),
+    unsubscribed INTEGER NOT NULL CHECK (unsubscribed IN (0, 1)),
     -- Where the user last cleared the thread: the sighting and actor of the
-    -- last standing done by the user or by a rule that clears for them
+    -- last standing done or unsubscribe by the user, or done by a rule that
+    -- clears for them
     cleared_through TEXT,
-    cleared_by TEXT
-  );
-  CREATE TABLE journal (
+    cleared_by TEXT CHECK (cleared_by IN (${list(ClearActor.options)}))
+  ) STRICT;
+  -- Decisions by the user or a rule, never changed or deleted
+  CREATE TABLE actions (
     id INTEGER PRIMARY KEY,
     batch INTEGER NOT NULL,
-    thread_id TEXT NOT NULL REFERENCES threads (id),
+    thread_id TEXT NOT NULL,
+    -- The thread's newest sighting when the action was taken
+    sighting_id INTEGER NOT NULL,
     at TEXT NOT NULL,
-    actor TEXT NOT NULL,
-    what TEXT NOT NULL,
-    sighting_id INTEGER NOT NULL REFERENCES sightings (id),
-    reverses INTEGER REFERENCES journal (id),
-    call TEXT,
-    github TEXT NOT NULL,
-    send_at INTEGER,
-    sent_at TEXT,
+    actor TEXT NOT NULL CHECK (actor IN (${list(Actor.options)})),
+    kind TEXT NOT NULL CHECK (kind IN (${list(ActionKind.options)})),
+    -- For an undo, the action it reverses, which no other undo reverses
+    reverses INTEGER UNIQUE,
+    -- For a rule's done, why it acted (a Why as JSON)
+    why TEXT,
+    UNIQUE (id, thread_id),
+    FOREIGN KEY (sighting_id, thread_id) REFERENCES sightings (id, thread_id),
+    FOREIGN KEY (reverses, thread_id) REFERENCES actions (id, thread_id),
+    CHECK ((kind = 'undo') = (reverses IS NOT NULL)),
+    -- A rule only marks done, and says why; the user never has a why
+    CHECK (iif(actor = 'user', why IS NULL, kind = 'done' AND why IS NOT NULL))
+  ) STRICT;
+  CREATE INDEX actions_thread ON actions (thread_id);
+  CREATE INDEX actions_batch ON actions (batch);
+  CREATE TRIGGER actions_unchanged BEFORE UPDATE ON actions
+  BEGIN SELECT RAISE(ABORT, 'An action is never changed'); END;
+  CREATE TRIGGER actions_kept BEFORE DELETE ON actions
+  BEGIN SELECT RAISE(ABORT, 'An action is never deleted'); END;
+  -- GitHub requests that actions need, never deleted
+  CREATE TABLE calls (
+    id INTEGER PRIMARY KEY,
+    action_id INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN (${list(CallKind.options)})),
+    -- For a done, the sighting it marks done through
+    sighting_id INTEGER,
+    -- A call that must be sent first
+    after_call INTEGER REFERENCES calls (id),
+    -- The earliest time it may be sent
+    send_at TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'waiting' CHECK (state IN (${list(CallState.options)})),
+    -- When the sender claimed it for a live send
+    claimed_at TEXT,
+    ended_at TEXT,
+    -- The action that cancelled or replaced it
+    ended_by INTEGER REFERENCES actions (id),
     error TEXT,
-    -- For an automatic rule's done, why it acted (a Why as JSON)
-    why TEXT
-  );
-  CREATE INDEX journal_thread ON journal (thread_id);
-  CREATE INDEX journal_github ON journal (github);
-  CREATE INDEX journal_batch ON journal (batch);
+    FOREIGN KEY (action_id, thread_id) REFERENCES actions (id, thread_id),
+    FOREIGN KEY (sighting_id, thread_id) REFERENCES sightings (id, thread_id),
+    CHECK ((kind = 'done') = (sighting_id IS NOT NULL)),
+    CHECK ((claimed_at IS NOT NULL) = (state IN (${CLAIMED}))),
+    CHECK ((ended_at IS NULL) = (state IN ('waiting', 'sending'))),
+    CHECK ((ended_by IS NOT NULL) = (state IN ('cancelled', 'replaced')))
+  ) STRICT;
+  -- One waiting call per thread and channel (the done, or the subscription)
+  CREATE UNIQUE INDEX calls_waiting ON calls (thread_id, kind = 'done')
+    WHERE state = 'waiting';
+  CREATE INDEX calls_thread ON calls (thread_id);
+  CREATE INDEX calls_action ON calls (action_id);
+  CREATE TRIGGER calls_kept BEFORE DELETE ON calls
+  BEGIN SELECT RAISE(ABORT, 'A call is never deleted'); END;
+  CREATE TRIGGER calls_start_waiting BEFORE INSERT ON calls WHEN NEW.state != 'waiting'
+  BEGIN SELECT RAISE(ABORT, 'A call starts waiting'); END;
+  -- A call's state moves only forward, through the states of the database's
+  -- mode, and an ended call never changes
+  CREATE TRIGGER calls_forward BEFORE UPDATE ON calls
+  WHEN NOT (
+      OLD.state = 'waiting' AND NEW.state IN ('waiting', 'sending', 'simulated',
+        'cancelled', 'replaced', 'stale', 'blocked', 'refused', 'expired')
+      OR OLD.state = 'sending' AND NEW.state IN ('sent', 'failed', 'unknown', 'throttled')
+    )
+    OR (SELECT value FROM meta WHERE key = 'mode') = CASE
+      WHEN NEW.state = 'simulated' THEN 'live'
+      WHEN NEW.state IN (${CLAIMED}) THEN 'simulate'
+    END
+  BEGIN
+    SELECT RAISE(ABORT, 'A call can''t move from ' || OLD.state || ' to ' || NEW.state);
+  END;
   CREATE TABLE seen_items (
     thread_id TEXT NOT NULL REFERENCES threads (id),
     item_key TEXT NOT NULL,
     seen_at TEXT NOT NULL,
     PRIMARY KEY (thread_id, item_key)
-  );
+  ) STRICT;
   CREATE TABLE timelines (
     thread_id TEXT PRIMARY KEY REFERENCES threads (id),
     updated_at TEXT NOT NULL,
     events_json TEXT NOT NULL
-  );
-  CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+  ) STRICT;
+  CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) STRICT;
 `
 
-const NEWEST_SIGHTING =
-  "(SELECT id FROM sightings WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1)"
-
-/** Calls that reached GitHub or may have */
-const GONE: readonly GithubState[] = ["sending", "sent", "unknown"]
-const GONE_OR_SIMULATED: readonly GithubState[] = [...GONE, "simulated"]
+/** The newest sighting of the thread `thread` (an SQL expression) */
+const newestSighting = (thread: string) =>
+  `(SELECT id FROM sightings WHERE thread_id = ${thread} ORDER BY updated_at DESC LIMIT 1)`
 
 export interface FetchedSighting {
   repo: string
@@ -237,40 +304,33 @@ function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
   }
 }
 
-/** A stored why, or null when there is none or it can't be read, since it is
- *  only for auditing */
-function readWhy(v: Value): Why | null {
-  try {
-    return Why.parse(JSON.parse(text(v)))
-  } catch {
-    return null
-  }
-}
-
-/** Return IDs of entries not reversed by another standing entry. Entries must be
- *  ordered ascending by ID so each entry's reversers appear after it. */
+/** Return IDs of actions not reversed by another standing action. Actions
+ *  must be ordered ascending by ID so each action's reversers appear after it. */
 export function standingIds(
-  entries: readonly { id: number; reverses: number | null }[],
+  actions: readonly { id: number; reverses?: number }[],
 ): Set<number> {
   const standing = new Set<number>()
   const reversed = new Set<number>()
-  for (const e of entries.toReversed()) {
-    if (reversed.has(e.id)) continue
-    standing.add(e.id)
-    if (e.reverses !== null) reversed.add(e.reverses)
+  for (const a of actions.toReversed()) {
+    if (reversed.has(a.id)) continue
+    standing.add(a.id)
+    if (a.reverses !== undefined) reversed.add(a.reverses)
   }
   return standing
 }
 
-function channelOf(e: JournalEntry, byId: Map<number, JournalEntry>): Channel {
-  return match<ActionKind, Channel>(e.what)
-    .with("undo", () => channelOf(byId.get(e.reverses!)!, byId))
-    .with("done", () => "done")
-    .with("unsubscribe", () => "subscription")
+/** The channels an action affects: an undo affects those of what it reverses,
+ *  and an unsubscribe affects the subscription before the done */
+function channelsOf(a: Action, byId: Map<number, Action>): Channel[] {
+  return match(a)
+    .with({ kind: "undo" }, (u) => channelsOf(byId.get(u.reverses)!, byId))
+    .with({ kind: "done" }, () => ["done" as const])
+    .with({ kind: "unsubscribe" }, () => ["subscription" as const, "done" as const])
     .exhaustive()
 }
 
-/** Whether a standing done by `actor` is where the user last cleared the thread */
+/** Whether a standing done or unsubscribe by `actor` is where the user last
+ *  cleared the thread */
 const clears = (actor: Actor): boolean =>
   match(actor)
     .with("user", "own", "merged", () => true)
@@ -322,15 +382,16 @@ export class Store {
     }
     // A call from an earlier run is never sent. A live send it interrupted
     // may or may not have reached GitHub, so its outcome is unknown. Every
-    // other call it left unsent, simulations included, expires.
-    if (mode === "live") {
-      this.#db.exec("UPDATE journal SET github = 'unknown' WHERE github = 'sending'")
-    }
+    // call it left waiting expires.
+    const now = new Date().toISOString()
+    this.#db
+      .prepare("UPDATE calls SET state = 'unknown', ended_at = ? WHERE state = 'sending'")
+      .run(now)
     this.#db
       .prepare(
-        "UPDATE journal SET github = 'expired', error = ? WHERE github IN ('waiting', 'sending')",
+        "UPDATE calls SET state = 'expired', ended_at = ?, error = ? WHERE state = 'waiting'",
       )
-      .run("Not sent: sema stopped before sending it")
+      .run(now, "Not sent: sema stopped before sending it")
   }
 
   #tx<T>(f: () => T): T {
@@ -347,36 +408,39 @@ export class Store {
 
   #nextBatch(): number {
     return Number(
-      this.#db.prepare("SELECT coalesce(max(id), 0) + 1 AS id FROM journal").get()!.id,
+      this.#db.prepare("SELECT coalesce(max(batch), 0) + 1 AS id FROM actions").get()!.id,
     )
   }
 
-  #entries(where: string, ...params: (string | number)[]): JournalEntry[] {
+  #actions(where: string, ...params: (string | number)[]): Action[] {
     return this.#db
-      .prepare(`SELECT * FROM journal WHERE ${where} ORDER BY id`)
+      .prepare(
+        `SELECT id, batch, thread_id AS threadId, sighting_id AS sightingId, at, actor,
+           kind, reverses, why
+         FROM actions WHERE ${where} ORDER BY id`,
+      )
       .all(...params)
-      .map((r) => ({
-        id: Number(r.id),
-        batch: Number(r.batch),
-        threadId: text(r.thread_id),
-        at: text(r.at),
-        actor: Actor.parse(r.actor),
-        what: ActionKind.parse(r.what),
-        sightingId: Number(r.sighting_id),
-        reverses: r.reverses === null ? null : Number(r.reverses),
-        // A call sema doesn't know reads as no call, which write() refuses
-        call: CallKind.nullable().catch(null).parse(r.call),
-        github: GithubState.parse(r.github),
-        sendAt: r.send_at === null ? null : Number(r.send_at),
-        sentAt: str(r.sent_at),
-        error: str(r.error),
-        why: readWhy(r.why),
-      }))
+      .map((r) => Action.parse(r))
   }
 
-  /** Recompute derived columns for one thread; if `added` is given, also
-   *  compute its outbound GitHub call and supersede older unsent calls on the
-   *  same channel. */
+  /** Calls in the order their actions were taken, each action's done after
+   *  the subscription call it follows */
+  #calls(where: string, ...params: (string | number)[]): Call[] {
+    return this.#db
+      .prepare(
+        `SELECT id, action_id AS actionId, thread_id AS threadId, kind,
+           sighting_id AS sightingId, after_call AS afterCall, send_at AS sendAt, state,
+           claimed_at AS claimedAt, ended_at AS endedAt, ended_by AS endedBy, error
+         FROM calls WHERE ${where} ORDER BY action_id, kind = 'done', id`,
+      )
+      .all(...params)
+      .map((r) => Call.parse(r))
+  }
+
+  /** Recompute derived columns for one thread. With `added`, an action just
+   *  appended, also queue the calls it needs: on each channel the action
+   *  affects, end the waiting call, and add a call where what the user wants
+   *  differs from what GitHub has been told. */
   #refresh(threadId: string, added?: { id: number; delayMs: number }) {
     const db = this.#db
     const sightings = db
@@ -388,71 +452,80 @@ export class Store {
 
     const updatedAtById = new Map(sightings.map((n) => [Number(n.id), text(n.updated_at)]))
 
-    const entries = this.#entries("thread_id = ?", threadId)
-    const byId = new Map(entries.map((e) => [e.id, e]))
-    const standing = standingIds(entries)
+    const actions = this.#actions("thread_id = ?", threadId)
+    const standingSet = standingIds(actions)
+    const standing = actions.filter((a) => standingSet.has(a.id))
 
-    const done = entries.findLast((e) => standing.has(e.id) && e.what === "done")
-    const clearedThrough = done ? updatedAtById.get(done.sightingId)! : null
-    // Every sighting after the last standing done is in the inbox, own activity
-    // included: the own rule's done is what clears it, so undoing that done
-    // brings the thread back.
+    // A standing unsubscribe is also the user's clear at its sighting
+    const cleared = standing.findLast((a) => a.kind !== "undo")
+    const clearedThrough = cleared ? updatedAtById.get(cleared.sightingId)! : null
+    // Every sighting after the last standing clear is in the inbox, own
+    // activity included: the own rule's done is what clears it, so undoing
+    // that done brings the thread back.
     const unresolved = sightings.filter((n) => text(n.updated_at) > (clearedThrough ?? ""))
     const inbox = unresolved.length > 0
     // The row shows the newest sighting caused by someone else, among the
     // unresolved ones when the thread is in the inbox.
     const candidates = inbox ? unresolved : sightings
     const shown = candidates.findLast((n) => n.own !== 1) ?? candidates.at(-1)!
-    const unsubscribed = entries.some((e) => standing.has(e.id) && e.what === "unsubscribe")
-    const userDone = entries.findLast(
-      (e) => standing.has(e.id) && e.what === "done" && clears(e.actor),
-    )
-
-    const gone = entries.filter((e) => GONE.includes(e.github))
-    const subscription = gone.findLast(
-      (e) => e.call === "subscribe" || e.call === "unsubscribe",
-    )?.call
-    const doneThrough =
-      gone
-        .filter((e) => e.call === "done")
-        .map((e) => updatedAtById.get(e.sightingId)!)
-        .sort()
-        .at(-1) ?? null
+    const unsubscribed = standing.some((a) => a.kind === "unsubscribe")
+    const userClear = standing.findLast((a) => a.kind !== "undo" && clears(a.actor))
 
     if (added) {
-      const e = byId.get(added.id)!
-      const channel = channelOf(e, byId)
+      const action = actions.find((a) => a.id === added.id)!
+      const byId = new Map(actions.map((a) => [a.id, a]))
+      const told = this.#calls(`thread_id = ? AND state IN (${TOLD})`, threadId)
+      const subscription = told.findLast((c) => c.kind !== "done")?.kind
+      const doneThrough =
+        told
+          .flatMap((c) => (c.sightingId === null ? [] : [updatedAtById.get(c.sightingId)!]))
+          .sort()
+          .at(-1) ?? ""
       const { kind } = db.prepare("SELECT kind FROM threads WHERE id = ?").get(threadId)!
-      e.call = match<Channel, CallKind | null>(channel)
-        .with("subscription", () =>
-          kind === "Release" || unsubscribed === (subscription === "unsubscribe")
-            ? null
-            : unsubscribed
-              ? "unsubscribe"
-              : "subscribe",
-        )
-        .with("done", () =>
-          !inbox && clearedThrough !== null && clearedThrough > (doneThrough ?? "")
-            ? "done"
-            : null,
-        )
-        .exhaustive()
-      e.github = e.call ? "waiting" : "none"
-      e.sendAt = e.call ? Date.now() + added.delayMs : null
-      db.prepare("UPDATE journal SET call = ?, github = ?, send_at = ? WHERE id = ?").run(
-        e.call,
-        e.github,
-        e.sendAt,
-        e.id,
+      const now = new Date().toISOString()
+      const end = db.prepare(
+        `UPDATE calls SET state = ?, ended_at = ?, ended_by = ?
+         WHERE thread_id = ? AND state = 'waiting' AND (kind = 'done') = ?`,
       )
-    }
-
-    const lastByChannel = new Map<Channel, number>()
-    for (const e of entries) lastByChannel.set(channelOf(e, byId), e.id)
-    const supersede = db.prepare("UPDATE journal SET github = 'superseded' WHERE id = ?")
-    for (const e of entries) {
-      if (e.github === "waiting" && e.id !== lastByChannel.get(channelOf(e, byId))) {
-        supersede.run(e.id)
+      const put = db.prepare(
+        `INSERT INTO calls (action_id, thread_id, kind, sighting_id, after_call, send_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      // An unsubscribe's done follows the subscription call it adds
+      let after: number | null = null
+      for (const channel of channelsOf(action, byId)) {
+        end.run(
+          action.kind === "undo" ? "cancelled" : "replaced",
+          now,
+          action.id,
+          threadId,
+          channel === "done" ? 1 : 0,
+        )
+        const call = match<Channel, CallKind | null>(channel)
+          .with("subscription", () =>
+            kind === "Release" || unsubscribed === (subscription === "unsubscribe")
+              ? null
+              : unsubscribed
+                ? "unsubscribe"
+                : "subscribe",
+          )
+          .with("done", () =>
+            !inbox && clearedThrough !== null && clearedThrough > doneThrough
+              ? "done"
+              : null,
+          )
+          .exhaustive()
+        if (!call) continue
+        after = Number(
+          put.run(
+            action.id,
+            threadId,
+            call,
+            call === "done" ? cleared!.sightingId : null,
+            after,
+            new Date(Date.now() + added.delayMs).toISOString(),
+          ).lastInsertRowid,
+        )
       }
     }
 
@@ -467,8 +540,8 @@ export class Store {
       text(sightings.at(-1)!.updated_at),
       inbox ? 1 : 0,
       unsubscribed ? 1 : 0,
-      userDone ? updatedAtById.get(userDone.sightingId)! : null,
-      userDone?.actor ?? null,
+      userClear ? updatedAtById.get(userClear.sightingId)! : null,
+      userClear?.actor ?? null,
     )
 
     return { unsubscribed, unresolved: unresolved.map((n) => text(n.updated_at)) }
@@ -476,26 +549,26 @@ export class Store {
 
   #append(
     actor: Actor,
-    entries: { threadId: string; what: ActionKind; reverses?: number; why?: Why }[],
+    actions: { threadId: string; kind: ActionKind; reverses?: number; why?: Why }[],
     delayMs: number,
   ): number {
     const batch = this.#nextBatch()
     const put = this.#db.prepare(
-      `INSERT INTO journal (batch, thread_id, at, actor, what, sighting_id, reverses, github, why)
-       VALUES (?, ?, ?, ?, ?, ${NEWEST_SIGHTING}, ?, 'none', ?)`,
+      `INSERT INTO actions (batch, thread_id, sighting_id, at, actor, kind, reverses, why)
+       VALUES (?, ?, ${newestSighting("?")}, ?, ?, ?, ?, ?)`,
     )
-    for (const e of entries) {
+    for (const a of actions) {
       const { lastInsertRowid } = put.run(
         batch,
-        e.threadId,
+        a.threadId,
+        a.threadId,
         new Date().toISOString(),
         actor,
-        e.what,
-        e.threadId,
-        e.reverses ?? null,
-        e.why ? JSON.stringify(e.why) : null,
+        a.kind,
+        a.reverses ?? null,
+        a.why ? JSON.stringify(a.why) : null,
       )
-      this.#refresh(e.threadId, { id: Number(lastInsertRowid), delayMs })
+      this.#refresh(a.threadId, { id: Number(lastInsertRowid), delayMs })
     }
     return batch
   }
@@ -609,7 +682,7 @@ export class Store {
                 : [null, null]
       if (!actor) return
       const why = whyOf(ruleMatch, { reason: n.reason, title: fetched.title }, news)
-      this.#append(actor, [{ threadId: n.id, what: "done", why }], delayMs)
+      this.#append(actor, [{ threadId: n.id, kind: "done", why }], delayMs)
     })
   }
 
@@ -634,9 +707,7 @@ export class Store {
 
   #hasMergedDone(threadId: string): boolean {
     return !!this.#db
-      .prepare(
-        "SELECT 1 FROM journal WHERE thread_id = ? AND actor = 'merged' AND what = 'done'",
-      )
+      .prepare("SELECT 1 FROM actions WHERE thread_id = ? AND actor = 'merged'")
       .get(threadId)
   }
 
@@ -652,8 +723,7 @@ export class Store {
            AND t.number IS NOT NULL
            AND t.state = 'merged'
            AND NOT EXISTS (
-             SELECT 1 FROM journal j
-             WHERE j.thread_id = t.id AND j.actor = 'merged' AND j.what = 'done'
+             SELECT 1 FROM actions a WHERE a.thread_id = t.id AND a.actor = 'merged'
            )
          ORDER BY ts.shown_at`,
       )
@@ -694,7 +764,7 @@ export class Store {
       if (todo.length) {
         this.#append(
           actor,
-          todo.map((t) => ({ threadId: t.id, what: "done" as const, why: t.why })),
+          todo.map((t) => ({ threadId: t.id, kind: "done" as const, why: t.why })),
           delayMs,
         )
       }
@@ -828,7 +898,7 @@ export class Store {
       }))
   }
 
-  /** Record a user action (`done` or `unsubscribe`, which also marks `done`)
+  /** Record a user action (`done`, or `unsubscribe`, which also marks done)
    *  on one or more threads as a single undoable batch, once for a thread
    *  listed more than once. When a thread is unknown, or its current sighting
    *  is not the one the user was shown, records nothing and returns those
@@ -852,60 +922,65 @@ export class Store {
         else stale.push(id)
       }
       if (stale.length || unknown.length) return { batch: null, stale, unknown }
-      const acts = match<UserAct, ActionKind[]>(act)
-        .with("unsubscribe", () => ["unsubscribe", "done"])
-        .with("done", () => ["done"])
-        .exhaustive()
-      const entries = [...ids].flatMap((threadId) =>
-        acts.map((what) => ({ threadId, what })),
-      )
       return {
-        batch: entries.length ? this.#append("user", entries, delayMs) : null,
+        batch: ids.size
+          ? this.#append(
+              "user",
+              [...ids].map((threadId) => ({ threadId, kind: act })),
+              delayMs,
+            )
+          : null,
         stale,
         unknown,
       }
     })
   }
 
-  /** Reverse the standing entries of `batch` and say what that did per thread */
+  /** Reverse the standing actions of `batch` and say what that did per thread */
   undo(batch: number, delayMs: number): UndoResult[] {
     return this.#tx(() => {
-      const threadIds = new Set(this.#entries("batch = ?", batch).map((e) => e.threadId))
+      const told = this.#db.prepare(
+        `SELECT 1 FROM calls WHERE action_id = ? AND state IN (${TOLD})`,
+      )
+      const threadIds = new Set(this.#actions("batch = ?", batch).map((a) => a.threadId))
       const results = [...threadIds].map((id) => {
-        const entries = this.#entries("thread_id = ?", id)
-        const standing = standingIds(entries)
-        const targets = entries.filter((e) => e.batch === batch && standing.has(e.id))
+        const actions = this.#actions("thread_id = ?", id)
+        const standing = standingIds(actions)
+        const reversedBy = new Map(
+          actions.flatMap((a) => (a.kind === "undo" ? [[a.reverses, a.id] as const] : [])),
+        )
+        const targets = actions.filter((a) => a.batch === batch && standing.has(a.id))
         const outcome: UndoOutcome = !targets.length
           ? "nothing"
-          : targets.some((e) => GONE_OR_SIMULATED.includes(e.github))
+          : targets.some((a) => told.get(a.id))
             ? "alreadySent"
             : "undone"
-        return { id, outcome, targets }
+        // An action is reversed at most once, so a target that an undo of its
+        // undo restored is reversed through the last undo of that chain
+        const reverses = targets.map((a) => {
+          let last = a.id
+          while (reversedBy.has(last)) last = reversedBy.get(last)!
+          return last
+        })
+        return { id, outcome, reverses }
       })
-      const targets = results.flatMap((r) => r.targets)
-      if (targets.length) {
-        this.#append(
-          "user",
-          targets.map((e) => ({
-            threadId: e.threadId,
-            what: "undo" as const,
-            reverses: e.id,
-          })),
-          delayMs,
-        )
-      }
+      const undos = results.flatMap((r) =>
+        r.reverses.map((reverses) => ({ threadId: r.id, kind: "undo" as const, reverses })),
+      )
+      if (undos.length) this.#append("user", undos, delayMs)
       return results.map(({ id, outcome }) => ({ id, outcome }))
     })
   }
 
-  /** When the first of `batch`'s waiting calls is due, or null if none is */
+  /** When the first of `batch`'s waiting calls is due (ms), or null if none is */
   sendAt(batch: number): number | null {
     const { at } = this.#db
       .prepare(
-        "SELECT min(send_at) AS at FROM journal WHERE batch = ? AND github = 'waiting'",
+        `SELECT min(c.send_at) AS at FROM calls c JOIN actions a ON a.id = c.action_id
+         WHERE a.batch = ? AND c.state = 'waiting'`,
       )
       .get(batch)!
-    return at === null ? null : Number(at)
+    return at === null ? null : Date.parse(text(at))
   }
 
   /** Record timeline item keys the user has seen in a thread (local only) */
@@ -931,107 +1006,141 @@ export class Store {
     return new Set(rows.map((r) => text(r.item_key)))
   }
 
-  /** Waiting entries whose delay has elapsed */
-  due(): JournalEntry[] {
-    return this.#entries("github = 'waiting' AND send_at <= ?", Date.now())
+  /** Waiting calls whose send time has passed */
+  due(): Call[] {
+    return this.#calls("state = 'waiting' AND send_at <= ?", new Date().toISOString())
   }
 
-  /** Earliest send timestamp in ms of waiting entries */
+  /** Earliest send time in ms of waiting calls */
   nextSendAt(): number | null {
     const { at } = this.#db
-      .prepare("SELECT min(send_at) AS at FROM journal WHERE github = 'waiting'")
+      .prepare("SELECT min(send_at) AS at FROM calls WHERE state = 'waiting'")
       .get()!
-    return at === null ? null : Number(at)
+    return at === null ? null : Date.parse(text(at))
   }
 
-  /** Delay waiting entries until at least `until` (ms) */
+  /** Delay waiting calls until at least `until` (ms) */
   postpone(until: number) {
     this.#db
-      .prepare("UPDATE journal SET send_at = max(send_at, ?) WHERE github = 'waiting'")
-      .run(until)
+      .prepare("UPDATE calls SET send_at = max(send_at, ?) WHERE state = 'waiting'")
+      .run(new Date(until).toISOString())
   }
 
-  /** Transition a waiting entry to `sending`. A `done` whose thread has since
-   *  received a newer sighting is marked `stale` instead, and an entry after a
-   *  call in its batch that failed, expired, or has an unknown outcome is
-   *  marked `failed`; both return false. */
-  claim(e: JournalEntry): boolean {
-    const db = this.#db
-    const { id } = db.prepare(`SELECT ${NEWEST_SIGHTING} AS id`).get(e.threadId)!
-    const blocker = db
+  /** The only way to start a send: move a waiting call whose send time has
+   *  passed to `sending` (live) or `simulated` (simulate), and return the new
+   *  state. A call that follows another that did not go out is `blocked`
+   *  instead, a done whose thread has since received a newer sighting is
+   *  `stale`, and with a `refusal` the call is `refused`. A call whose
+   *  predecessor is still waiting or sending stays waiting, and null is
+   *  returned. */
+  claim(call: Call, refusal: string | null): CallState | null {
+    const row = this.#db
       .prepare(
-        `SELECT call, github FROM journal
-         WHERE batch = ? AND thread_id = ? AND id < ? AND github IN ('failed', 'expired', 'unknown')`,
+        `WITH next AS (
+           SELECT c.id, CASE
+               WHEN p.state NOT IN ('sent', 'simulated') THEN 'blocked'
+               WHEN c.kind = 'done' AND c.sighting_id != ${newestSighting("c.thread_id")}
+                 THEN 'stale'
+               WHEN :refusal IS NOT NULL THEN 'refused'
+               ELSE :claimed
+             END AS state,
+             'Not sent: the ' || p.kind || ' before it is ' || p.state AS blocker
+           FROM calls c LEFT JOIN calls p ON p.id = c.after_call
+           WHERE c.id = :id AND c.state = 'waiting' AND c.send_at <= :now
+             AND coalesce(p.state NOT IN ('waiting', 'sending'), true)
+         )
+         UPDATE calls SET
+           state = next.state,
+           claimed_at = iif(next.state = 'sending', :now, NULL),
+           ended_at = iif(next.state = 'sending', NULL, :now),
+           error = CASE next.state WHEN 'blocked' THEN next.blocker
+             WHEN 'refused' THEN :refusal END
+         FROM next WHERE calls.id = next.id
+         RETURNING calls.state`,
       )
-      .get(e.batch, e.threadId, e.id)
-    const [github, error]: [GithubState, string | null] = blocker
-      ? ["failed", `Not sent: the ${blocker.call} before it is ${blocker.github}`]
-      : e.call === "done" && Number(id) !== e.sightingId
-        ? ["stale", null]
-        : ["sending", null]
-    const { changes } = db
-      .prepare(
-        "UPDATE journal SET github = ?, error = ? WHERE id = ? AND github = 'waiting'",
-      )
-      .run(github, error, e.id)
-    return github === "sending" && Number(changes) > 0
+      .get({
+        id: call.id,
+        now: new Date().toISOString(),
+        refusal,
+        claimed: this.mode === "live" ? "sending" : "simulated",
+      })
+    return row ? CallState.parse(row.state) : null
   }
 
-  /** Record a claimed entry's outcome and refresh derived thread state */
-  finish(
-    e: JournalEntry,
-    outcome: "sent" | "simulated" | { github: "failed" | "unknown"; error: string },
-  ) {
-    const [github, error] = match<typeof outcome, [GithubState, string | null]>(outcome)
-      .with("sent", "simulated", (o) => [o, null])
-      .with({ github: P._ }, (o) => [o.github, o.error])
+  /** Record a live send's outcome */
+  finish(call: Call, outcome: "sent" | { state: "failed" | "unknown"; error: string }) {
+    const [state, error] = match<typeof outcome, [CallState, string | null]>(outcome)
+      .with("sent", () => ["sent", null])
+      .with({ state: P._ }, (o) => [o.state, o.error])
       .exhaustive()
-    this.#tx(() => {
-      this.#db
-        .prepare("UPDATE journal SET github = ?, sent_at = ?, error = ? WHERE id = ?")
-        .run(github, new Date().toISOString(), error, e.id)
-      this.#refresh(e.threadId)
-    })
+    this.#db
+      .prepare("UPDATE calls SET state = ?, ended_at = ?, error = ? WHERE id = ?")
+      .run(state, new Date().toISOString(), error, call.id)
   }
 
-  /** Return a claimed entry to waiting until `at` (ms), and hold back the
-   *  other waiting entries until then too */
-  retry(e: JournalEntry, at: number, error: string) {
+  /** Record that GitHub throttled a live send, and retry it with a new call
+   *  for the same action at `at` (ms), which the calls that followed it then
+   *  follow. A later action that put a waiting call on the same channel while
+   *  it was sending has already taken its place, so it gets no retry. Holds
+   *  back the other waiting calls until `at` too. */
+  retry(call: Call, at: number, error: string) {
     this.#tx(() => {
       this.#db
         .prepare(
-          "UPDATE journal SET github = 'waiting', send_at = ?, error = ? WHERE id = ?",
+          "UPDATE calls SET state = 'throttled', ended_at = ?, error = ? WHERE id = ?",
         )
-        .run(at, error, e.id)
+        .run(new Date().toISOString(), error, call.id)
+      const retried = this.#db
+        .prepare(
+          `INSERT INTO calls (action_id, thread_id, kind, sighting_id, after_call, send_at)
+           SELECT action_id, thread_id, kind, sighting_id, after_call, ? FROM calls WHERE id = ?
+           ON CONFLICT DO NOTHING
+           RETURNING id`,
+        )
+        .get(new Date(at).toISOString(), call.id)
+      if (retried) {
+        this.#db
+          .prepare(
+            "UPDATE calls SET after_call = ? WHERE after_call = ? AND state = 'waiting'",
+          )
+          .run(Number(retried.id), call.id)
+      }
       this.postpone(at)
-      this.#refresh(e.threadId)
     })
   }
 
-  /** Calls that failed, expired, or have an unknown outcome, except those that
-   *  a later entry on the same thread and channel (an undo or a new action)
-   *  replaced */
+  /** Calls that did not go out or have an unknown outcome, except those on a
+   *  channel that a later action on the thread affects (an undo or a new
+   *  action) */
   failures(): SendFailure[] {
     const title = this.#db.prepare("SELECT title FROM threads WHERE id = ?")
-    return this.#entries("github IN ('failed', 'expired', 'unknown')")
-      .filter((e) => {
-        const entries = this.#entries("thread_id = ?", e.threadId)
-        const byId = new Map(entries.map((x) => [x.id, x]))
-        const channel = channelOf(e, byId)
-        return !entries.some((x) => x.id > e.id && channelOf(x, byId) === channel)
+    return this.#calls(`state IN (${list(SendFailure.shape.github.options)})`)
+      .filter((c) => {
+        const actions = this.#actions("thread_id = ?", c.threadId)
+        const byId = new Map(actions.map((a) => [a.id, a]))
+        return !actions.some(
+          (a) =>
+            a.id > c.actionId &&
+            channelsOf(a, byId).includes(c.kind === "done" ? "done" : "subscription"),
+        )
       })
-      .map((e) => ({
-        threadId: e.threadId,
-        title: text(title.get(e.threadId)?.title),
-        call: e.call,
-        github: SendFailure.shape.github.parse(e.github),
-        error: e.error,
+      .map((c) => ({
+        threadId: c.threadId,
+        title: text(title.get(c.threadId)?.title),
+        call: c.kind,
+        github: SendFailure.shape.github.parse(c.state),
+        error: c.error,
       }))
   }
 
-  /** All journal entries for a thread (oldest first), primarily for inspection and tests */
-  journalFor(threadId: string): JournalEntry[] {
-    return this.#entries("thread_id = ?", threadId)
+  /** A thread's actions (oldest first), for inspection and tests */
+  actionsFor(threadId: string): Action[] {
+    return this.#actions("thread_id = ?", threadId)
+  }
+
+  /** A thread's calls in the order they are sent, for inspection and tests */
+  callsFor(threadId: string): Call[] {
+    return this.#calls("thread_id = ?", threadId)
   }
 
   close() {

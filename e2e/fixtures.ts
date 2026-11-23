@@ -295,9 +295,9 @@ export async function pauseLiveUpdates(page: Page) {
   }
 }
 
-/** Journal entries for a thread as [what, actor] pairs */
-export const journal = (sema: Sema, id: string) =>
-  sema.store.journalFor(id).map((e) => [e.what, e.actor])
+/** A thread's actions as [kind, actor] pairs */
+export const actions = (sema: Sema, id: string) =>
+  sema.store.actionsFor(id).map((a) => [a.kind, a.actor])
 
 /** Put a touch point down on `target`, away from the screen edges, and drag it
  *  by (dx, dy) through the browser's own touch input. Returns a function that

@@ -1,5 +1,6 @@
 // Starts a sema for one end-to-end test: an in-memory store, the given GitHub
-// client, simulate mode, and the real server on a free port on 127.0.0.1.
+// client, simulate mode unless told otherwise, and the real server on a free
+// port on 127.0.0.1.
 // This is the one place that knows how the server is constructed.
 
 import { serve } from "@hono/node-server"
@@ -11,19 +12,22 @@ import type { GitHubClient } from "../src/github.ts"
 import { Inbox } from "../src/inbox.ts"
 import { createApp } from "../src/server.ts"
 import { Store } from "../src/store.ts"
+import type { Mode } from "../src/types.ts"
 
 export interface SemaOptions {
   /** Contents of filters.json */
   filters?: unknown
   /** How long an action can be undone before its calls go out */
   undoMs?: number
+  /** The write mode, which with the fake GitHub client sends nothing anywhere */
+  mode?: Mode
 }
 
 export async function startSema(github: GitHubClient, options: SemaOptions = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sema-e2e-"))
   const filtersPath = join(dir, "filters.json")
   if (options.filters) writeFileSync(filtersPath, JSON.stringify(options.filters))
-  const store = new Store(":memory:", "simulate")
+  const store = new Store(":memory:", options.mode ?? "simulate")
   const inbox = new Inbox({
     store,
     github,

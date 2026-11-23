@@ -51,9 +51,13 @@ export const UNADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReas
 export const Mode = z.enum(["simulate", "live"])
 export type Mode = z.infer<typeof Mode>
 
-/** Who recorded a journal entry: the user, or an automatic rule */
+/** Who decided an action: the user, or an automatic rule */
 export const Actor = z.enum(["user", "own", "merged", "unsubscribed", "filter"])
 export type Actor = z.infer<typeof Actor>
+
+/** The automatic rules, each of which only marks a thread done */
+export const RuleActor = Actor.exclude(["user"])
+export type RuleActor = z.infer<typeof RuleActor>
 
 /** Actors whose done is where the user last cleared a thread, so that what is
  *  new is shown since then. A done by the unsubscribed rule or a filter isn't:
@@ -89,7 +93,8 @@ export const Acted = z.object({
 })
 export const Undone = z.object({ ok: z.literal(true), threads: z.array(UndoResult) })
 
-/** Journal action kinds */
+/** What an action does: mark done, unsubscribe and mark done, or reverse an
+ *  earlier action */
 export const ActionKind = z.enum([...USER_ACTS, "undo"])
 export type ActionKind = z.infer<typeof ActionKind>
 
@@ -97,23 +102,31 @@ export type ActionKind = z.infer<typeof ActionKind>
 export const CallKind = z.enum(["done", "unsubscribe", "subscribe"])
 export type CallKind = z.infer<typeof CallKind>
 
-/** Delivery state for a journal entry's GitHub call. `simulated` is a call
- *  completed locally without any GitHub delivery; `sent` is a confirmed one;
- *  `unknown` is a live send interrupted before its outcome was recorded;
- *  `expired` is a call an earlier run of the process left unsent. */
-export const GithubState = z.enum([
-  "none",
+/** Where a call is. It starts `waiting` and only moves forward. From
+ *  `waiting`, the sender claims it as `sending` (live) or `simulated`
+ *  (simulate), or it ends without being sent: `cancelled` by an undo or
+ *  `replaced` by a later action first, `stale` when a newer sighting arrived
+ *  before a done was sent, `blocked` when the call it follows did not go out,
+ *  `refused` when its repo is in skipRepos, or `expired` when an earlier run
+ *  of the process left it waiting. A `sending` call ends `sent`, `failed`,
+ *  `unknown` (its request may have reached GitHub), or `throttled` (GitHub
+ *  refused it for a rate limit, and a new call for the same action retries it). */
+export const CallState = z.enum([
   "waiting",
   "sending",
   "sent",
   "simulated",
-  "unknown",
   "failed",
-  "expired",
-  "superseded",
+  "unknown",
+  "throttled",
+  "cancelled",
+  "replaced",
   "stale",
+  "blocked",
+  "refused",
+  "expired",
 ])
-export type GithubState = z.infer<typeof GithubState>
+export type CallState = z.infer<typeof CallState>
 
 export type ThreadKind =
   | "PullRequest"
@@ -151,24 +164,6 @@ export const NewsEventKind = z.enum([
 ])
 export type NewsEventKind = z.infer<typeof NewsEventKind>
 const NEWS_EVENTS: ReadonlySet<string> = new Set(NewsEventKind.options)
-
-/** Append-only journal record */
-export interface JournalEntry {
-  id: number
-  batch: number
-  threadId: string
-  at: string
-  actor: Actor
-  what: ActionKind
-  sightingId: number
-  reverses: number | null
-  call: CallKind | null
-  github: GithubState
-  sendAt: number | null
-  sentAt: string | null
-  error: string | null
-  why: Why | null
-}
 
 /** A notification as GitHub's listing has it, normalized at the GitHub
  *  boundary. GitHub lists notifications as threads, so its `id` is the thread
@@ -252,8 +247,8 @@ export type RuleMatch = z.infer<typeof RuleMatch>
 /** How many of the new items a why keeps */
 const WHY_NEWS = 10
 
-/** Why an automatic rule marked a notification done, as its journal entry
- *  keeps it: the match, and what the rule looked at. `news` is the newest of
+/** Why an automatic rule marked a notification done, as its action keeps
+ *  it: the match, and what the rule looked at. `news` is the newest of
  *  the new items since the previous sighting, at most WHY_NEWS of them, or
  *  null without a timeline. `newsTotal` is how many there were, when some are
  *  left out. */
@@ -266,6 +261,81 @@ export const Why = RuleMatch.extend({
   newsTotal: z.number().optional(),
 })
 export type Why = z.infer<typeof Why>
+
+const ActionBase = {
+  id: z.number(),
+  batch: z.number(),
+  threadId: z.string(),
+  /** The thread's newest sighting when the action was taken */
+  sightingId: z.number(),
+  at: z.string(),
+}
+
+/** A decision by the user or a rule, which is never changed. A user's
+ *  unsubscribe also marks the thread done. An undo reverses one earlier
+ *  action on the same thread, and an undo of an undo restores that action. A
+ *  rule's done has why it acted, or null when that can't be read, since it is
+ *  only for auditing. */
+export const Action = z.union([
+  z.object({ ...ActionBase, actor: z.literal("user"), kind: z.enum(USER_ACTS) }),
+  z.object({
+    ...ActionBase,
+    actor: z.literal("user"),
+    kind: z.literal("undo"),
+    reverses: z.number(),
+  }),
+  z.object({
+    ...ActionBase,
+    actor: RuleActor,
+    kind: z.literal("done"),
+    why: z
+      .string()
+      .transform((s): unknown => JSON.parse(s))
+      .pipe(Why.nullable())
+      .catch(null),
+  }),
+])
+export type Action = z.infer<typeof Action>
+
+const CallBase = {
+  id: z.number(),
+  /** The action whose call it is */
+  actionId: z.number(),
+  threadId: z.string(),
+  kind: CallKind,
+  /** For a done, the sighting it marks done through */
+  sightingId: z.number().nullable(),
+  /** The call that must be sent before this one */
+  afterCall: z.number().nullable(),
+  /** The earliest time it may be sent */
+  sendAt: z.string(),
+  error: z.string().nullable(),
+}
+
+/** An intended GitHub request, with the times its state implies */
+export const Call = z.discriminatedUnion("state", [
+  z.object({ ...CallBase, state: z.literal("waiting") }),
+  z.object({ ...CallBase, state: z.literal("sending"), claimedAt: z.string() }),
+  z.object({
+    ...CallBase,
+    state: CallState.extract(["sent", "failed", "unknown", "throttled"]),
+    claimedAt: z.string(),
+    endedAt: z.string(),
+  }),
+  z.object({
+    ...CallBase,
+    state: CallState.extract(["simulated", "stale", "blocked", "refused", "expired"]),
+    endedAt: z.string(),
+  }),
+  z.object({
+    ...CallBase,
+    state: CallState.extract(["cancelled", "replaced"]),
+    endedAt: z.string(),
+    /** The action that cancelled or replaced it */
+    endedBy: z.number(),
+  }),
+])
+export type Call = z.infer<typeof Call>
 
 export const MERGED: RuleMatch = { rule: "merged", condition: "mergedByYou" }
 export const UNSUBSCRIBED: RuleMatch = { rule: "unsubscribed", condition: "unaddressed" }
@@ -338,13 +408,14 @@ export const ThreadContent = ThreadRow.extend({
 })
 export type ThreadContent = z.infer<typeof ThreadContent>
 
-/** A GitHub call that failed, expired, or whose outcome is unknown, listed
- *  until a later action on the thread replaces it */
+/** A GitHub call that did not go out or whose outcome is unknown, listed
+ *  until a later action on the thread affects the call's channel (the done,
+ *  or the subscription) */
 export const SendFailure = z.object({
   threadId: z.string(),
   title: z.string(),
-  call: CallKind.nullable(),
-  github: GithubState.extract(["failed", "expired", "unknown"]),
+  call: CallKind,
+  github: CallState.extract(["failed", "unknown", "blocked", "refused", "expired"]),
   error: z.string().nullable(),
 })
 export type SendFailure = z.infer<typeof SendFailure>
