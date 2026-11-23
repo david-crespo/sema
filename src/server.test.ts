@@ -416,6 +416,22 @@ describe("HTTP server", () => {
     expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=t1`)).json())
   })
 
+  test("puts replacement patterns in a thread's text into the page as they are", async () => {
+    const text = "a $& b $$ c $` d $' e $1 f"
+    const { port } = await start([], text, text)
+    const base = `http://127.0.0.1:${port}`
+    await (await fetch(`${base}/api/inbox`)).text()
+    await inbox!.idle()
+
+    const html = await (await fetch(`${base}/thread/t1`)).text()
+    const view = pageView(html).view
+    expect(view.rows.map((r) => r.title)).toEqual([text])
+    expect(view).toEqual(await (await fetch(`${base}/api/inbox`)).json())
+    const thread = pageThread(html)
+    expect(thread?.content).toMatchObject({ title: text, body: text, bodyHtml: text })
+    expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=t1`)).json())
+  })
+
   test("refuses bad input with 400 and a message, and sets cache headers", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`

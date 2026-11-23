@@ -203,7 +203,8 @@ export function createApp(options: ServerOptions) {
       const blocks = thread ? view + dataBlock("thread-content", thread) : view
       c.header("content-security-policy", PAGE_CSP)
       c.header("referrer-policy", "no-referrer")
-      return c.html(page.replace("</body>", `${blocks}</body>`))
+      // A function as the replacement, so `$` patterns in the data stay as they are
+      return c.html(page.replace("</body>", () => `${blocks}</body>`))
     })
     .get("/index.html", (c) =>
       // The built page goes out only with the view in it, at the paths above
