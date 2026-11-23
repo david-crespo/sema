@@ -106,13 +106,14 @@ describe("second review", () => {
   })
 
   // Finding 4, attribution by git author name. Known: the timeline has no
-  // pusher for a commit, and the README says a commit with the user's profile
-  // name counts as the user's.
+  // pusher or login for a commit, so a new head whose git author name is the
+  // user's profile name counts as the user's push.
   test.fails("4: a commit known only by its author name, which may be someone else's, keeps the thread", async () => {
     const h = setup()
     expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
     await h.done(0)
     const commit = { event: "committed", sha: "abc", who: "Me Myself", at: at(5) }
+    h.state.subjects[PR_URL] = { ...h.state.subjects[PR_URL], head: { sha: "abc" } }
     expect(await h.sight(5, [commit])).toEqual(["t"])
   })
 

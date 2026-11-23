@@ -50,6 +50,7 @@ export function makeFakeGitHub() {
         additions: 120,
         deletions: 30,
         changed_files: 4,
+        head: { sha: "c0ffee" },
       },
       [COMMENT_URL]: {
         html_url: "https://github.com/o/r/pull/7#c99",

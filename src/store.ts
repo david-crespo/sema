@@ -42,7 +42,7 @@ import {
   type ThreadRow,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 7
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -75,6 +75,9 @@ const TABLES = `
     -- 1 when everything since the thread's previous notification was only the
     -- user's own activity; 0 when someone else acted; null when not judged
     own INTEGER CHECK (own IN (0, 1)),
+    -- A pull request's head commit when its subject was fetched; null for
+    -- anything else and when the subject couldn't be fetched
+    head_sha TEXT,
     UNIQUE (thread_id, updated_at),
     UNIQUE (id, thread_id)
   ) STRICT;
@@ -154,6 +157,9 @@ export interface FetchedSighting {
   body: string | null
   bodyHtml: string | null
   comment: ThreadComment | null
+  /** A pull request's head commit, or null for anything else and when the
+   *  subject couldn't be fetched */
+  headSha: string | null
   /** New items since the previous sighting, or null when the timeline was
    *  unavailable or behind the notification */
   news: NewsItem[] | null
@@ -195,6 +201,14 @@ export interface FilterTarget {
   latestCommentUrl: string | null
   /** The stored timeline, when fresh for this sighting */
   events: TimelineEvent[] | null
+}
+
+/** A thread's sighting before a new one, as the own rule compares them */
+export interface PreviousSighting {
+  updatedAt: string
+  /** When the poller first saw it, which is after its head was fetched */
+  polledAt: string
+  headSha: string | null
 }
 
 export interface TimelineTarget {
@@ -398,14 +412,26 @@ export class Store {
       .run(key, value)
   }
 
-  /** Previous sighting timestamp strictly before `updatedAt`, or null for first sighting */
-  previousSeen(threadId: string, updatedAt: string): string | null {
+  /** A thread's sighting just before `updatedAt`, or null for its first */
+  previousSighting(threadId: string, updatedAt: string): PreviousSighting | null {
     const row = this.#db
       .prepare(
-        "SELECT max(updated_at) AS at FROM sightings WHERE thread_id = ? AND updated_at < ?",
+        `SELECT updated_at, polled_at, head_sha FROM sightings
+         WHERE thread_id = ? AND updated_at < ? ORDER BY updated_at DESC LIMIT 1`,
       )
       .get(threadId, updatedAt)
-    return str(row?.at)
+    return row
+      ? {
+          updatedAt: text(row.updated_at),
+          polledAt: text(row.polled_at),
+          headSha: str(row.head_sha),
+        }
+      : null
+  }
+
+  /** Previous sighting timestamp strictly before `updatedAt`, or null for first sighting */
+  previousSeen(threadId: string, updatedAt: string): string | null {
+    return this.previousSighting(threadId, updatedAt)?.updatedAt ?? null
   }
 
   /** The latest comment URL of a thread's sighting at `updatedAt`, or null
@@ -481,8 +507,8 @@ export class Store {
 
       const { changes } = this.#db
         .prepare(
-          `INSERT INTO sightings (thread_id, updated_at, polled_at, reason, latest_comment_url, own)
-           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+          `INSERT INTO sightings (thread_id, updated_at, polled_at, reason, latest_comment_url, own, head_sha)
+           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
         )
         .run(
           n.id,
@@ -491,6 +517,7 @@ export class Store {
           n.reason,
           latestCommentOf(n),
           fetched.own === null ? null : Number(fetched.own),
+          fetched.headSha,
         )
 
       const { unsubscribed, unresolved } = this.#refresh(n.id)

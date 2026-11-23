@@ -21,6 +21,7 @@ import {
   SCHEMA_VERSION,
   Store,
   type FetchedSighting,
+  type PreviousSighting,
   type RuleDone,
   type ThreadDetail,
   type ThreadRef,
@@ -162,18 +163,33 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
   return merged ? MERGED : CLOSED
 }
 
-/** True when the timeline shows `me` acting between `previous` and `updatedAt`
- *  and nobody else since `previous`: no other actor in that window or after
- *  it, since a done would clear that too, no undated event by someone else,
- *  and, on a first sighting (`previous` null), `me` opened the thread. */
+/** True when the timeline shows `me` acting between the `previous` sighting
+ *  and `updatedAt` and nobody else since `previous`: no other actor in that
+ *  window or after it, since a done would clear that too, no undated event by
+ *  someone else, and, on a first sighting (`previous` null), `me` opened the
+ *  thread. A commit is dated when it was written, not pushed, so a later
+ *  sighting of a pull request needs both sightings' heads. With the same head,
+ *  commits dated after the previous sighting was polled weren't pushed since,
+ *  so they are left out. With a new head, it must be `me`'s commit. It shows
+ *  only who pushed last, so the commits dated since still count. */
 export function onlyOwn(
   events: readonly TimelineEvent[],
-  t: { author: string | null; updatedAt: string },
-  previous: string | null,
+  t: { kind: string; author: string | null; updatedAt: string; headSha: string | null },
+  previous: PreviousSighting | null,
   me: Me,
 ): boolean {
   if (!previous && t.author !== me.login) return false
-  const since = events.filter((e) => !e.at || e.at > (previous ?? ""))
+  const pr = t.kind === "PullRequest" && previous
+  if (pr && (!pr.headSha || !t.headSha)) return false
+  const head = events.find((e) => e.event === "committed" && e.sha === t.headSha)
+  const pushed = pr && pr.headSha !== t.headSha
+  if (pushed && !(head && byMe(head, me))) return false
+  const unpushed = pr && !pushed ? pr.polledAt : null
+  const since = events.filter(
+    (e) =>
+      (!e.at || e.at > (previous?.updatedAt ?? "")) &&
+      !(unpushed && e.event === "committed" && e.at && e.at > unpushed),
+  )
   return (
     since.some((e) => e.at && e.at <= t.updatedAt && byMe(e, me)) &&
     since.every((e) => byMe(e, me))
@@ -263,6 +279,7 @@ export async function fetchThreadSubject(
     title: subject.title,
     ...detail,
     comment: c || !commentUrl || !stored ? comment : stored.comment,
+    headSha: s?.head?.sha ?? null,
   }
 }
 
@@ -609,6 +626,7 @@ export class Inbox {
             author: subject.author,
             updatedAt: n.updatedAt,
             latestCommentUrl: latestCommentOf(n),
+            headSha: subject.headSha,
           })
           const filter = await this.#filter({
             ...subject,
@@ -880,6 +898,7 @@ export class Inbox {
     author: string | null
     updatedAt: string
     latestCommentUrl: string | null
+    headSha: string | null
   }): Promise<{
     news: NewsItem[] | null
     own: boolean | null
@@ -888,7 +907,7 @@ export class Inbox {
   }> {
     if (!isIssueOrPr(t))
       return { news: newsWithoutTimeline(t.kind), own: null, closedOwn: null }
-    const previous = this.#store.previousSeen(t.id, t.updatedAt)
+    const previous = this.#store.previousSighting(t.id, t.updatedAt)
     try {
       const [me, events] = await Promise.all([
         this.#who(),
@@ -897,7 +916,7 @@ export class Inbox {
       // The closed-thread sweep retries only a sighting that couldn't be judged here.
       this.#checkedClosed.add(`${t.id}@${t.updatedAt}`)
       return {
-        news: newsOf(events, previous, me.login),
+        news: newsOf(events, previous?.updatedAt ?? null, me.login),
         own: onlyOwn(events, t, previous, me),
         closedOwn: closedByOwn(events, me),
         events,

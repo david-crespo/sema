@@ -498,9 +498,9 @@ describe("Inbox", () => {
 
   describe("a commit by someone else", () => {
     const me = { login: "me", name: "Me Myself" }
-    const commit = (who: string, at: string): TimelineEvent => ({
+    const commit = (who: string, at: string, sha = who): TimelineEvent => ({
       event: "committed",
-      sha: who,
+      sha,
       who,
       at,
     })
@@ -513,17 +513,92 @@ describe("Inbox", () => {
     }
     const closed: TimelineEvent = { ...comment, event: "closed", body: null }
     const before = "2026-11-19T10:00:00.000Z"
+    const late = "2026-11-20T10:45:00.000Z"
+    /** The own rule on the user's comment and `events`, at a sighting of a
+     *  pull request at T1 with `head`, after one at T0 with `previousHead`
+     *  that was polled at 10:01 */
+    const own = (
+      events: TimelineEvent[],
+      head: string | null,
+      previousHead: string | null = "a",
+    ) =>
+      onlyOwn(
+        [comment, ...events],
+        { kind: "PullRequest", author: "me", updatedAt: T1, headSha: head },
+        { updatedAt: T0, polledAt: "2026-11-20T10:01:00.000Z", headSha: previousHead },
+        me,
+      )
 
-    // A commit's push time isn't known, so the gap is recorded
-    test.fails("pushed since the previous notification stops the own rule, whatever its author date", () => {
-      expect(
-        onlyOwn(
-          [comment, commit("Alice Smith", before)],
-          { author: "me", updatedAt: T1 },
-          T0,
-          me,
-        ),
-      ).toBe(false)
+    test("pushed since the previous notification stops the own rule, whatever its author date", () => {
+      expect(own([commit("Alice Smith", before, "b")], "b")).toBe(false)
+    })
+
+    test("doesn't stop the own rule when the head is the same, whatever its author date", () => {
+      expect(own([commit("Alice Smith", late)], "a")).toBe(true)
+    })
+
+    test("with the same head, stops the own rule when dated between the previous sighting and its poll", () => {
+      expect(own([commit("Alice Smith", "2026-11-20T10:00:30.000Z")], "a")).toBe(false)
+    })
+
+    test("the user's new head and comment pass the own rule, whatever the head's author date", () => {
+      expect(own([commit("Me Myself", before, "b")], "b")).toBe(true)
+    })
+
+    test("before the user's new head, stops the own rule when dated since the previous sighting", () => {
+      expect(own([commit("Alice Smith", late), commit("Me Myself", late, "b")], "b")).toBe(
+        false,
+      )
+    })
+
+    test("a head unknown at either sighting stops the own rule", () => {
+      expect([own([], null), own([], "a", null), own([], null, null)]).toEqual([
+        false,
+        false,
+        false,
+      ])
+    })
+
+    test("a force push by someone else stops the own rule", () => {
+      const forced: TimelineEvent = {
+        event: "head_ref_force_pushed",
+        who: "alice",
+        at: late,
+      }
+      expect(own([commit("Me Myself", before, "b"), forced], "b")).toBe(false)
+    })
+
+    test("on an issue, the own rule has no heads to compare", () => {
+      const issue = { kind: "Issue", author: "alice", updatedAt: T1, headSha: null }
+      const previous = { updatedAt: T0, polledAt: T0, headSha: null }
+      expect([
+        onlyOwn([comment], issue, previous, me),
+        onlyOwn([comment, { ...comment, id: 2, who: "bob" }], issue, previous, me),
+      ]).toEqual([true, false])
+    })
+
+    test("a sighting after someone else's push stays, and after the user's push is marked done", async () => {
+      const kept = async (who: string) => {
+        const { state, client } = makeFakeGitHub()
+        const sighting = (updatedAt: string) => {
+          const n = makeNotification("1", updatedAt)
+          return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
+        }
+        state.inbox = [sighting(T0)]
+        state.timelines["o/r#7"] = [{ event: "commented", id: 2, who: "bob", at: T0 }]
+        const { inbox } = makeInbox(client)
+        await inbox.sync()
+        inbox.act(shown("1"), "done")
+        await pastDeadline(inbox)
+        // A commit written the day before is pushed, and the user comments
+        state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "b" } }
+        state.timelines["o/r#7"].push(commit(who, before, "b"), comment)
+        state.inbox = [sighting(T1)]
+        await inbox.sync()
+        await inbox.idle()
+        return (await inbox.view()).rows.length === 1
+      }
+      expect([await kept("Alice Smith"), await kept("Me Myself")]).toEqual([true, false])
     })
 
     test("doesn't stop the merged rule, whatever its date", () => {

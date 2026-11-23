@@ -42,6 +42,7 @@ const Subject = z.object({
   additions: z.number().optional(),
   deletions: z.number().nullish(),
   changed_files: z.number().nullish(),
+  head: z.object({ sha: z.string() }).nullish(),
 })
 export type Subject = z.infer<typeof Subject>
 
