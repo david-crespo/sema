@@ -1,3 +1,6 @@
+/* GitHub's Markdown styles, in a layer under all of these */
+@import "./github-markdown.min.css" layer(github);
+
 :root {
   color-scheme: light dark;
   --page-bg: light-dark(#ffffff, #0d1117);
@@ -51,18 +54,17 @@ body {
   padding: 0 0 calc(24px + env(safe-area-inset-bottom));
 }
 
-#inbox-app *,
-#inbox-app *::before,
-#inbox-app *::after {
+*,
+::before,
+::after {
   box-sizing: border-box;
 }
 
-#inbox-app a,
-#inbox-app a:visited {
+a {
   color: var(--link);
 }
 
-#inbox-app button {
+button {
   font: inherit;
   color: inherit;
   cursor: pointer;
@@ -128,11 +130,14 @@ body {
   background: var(--page-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--ink);
   white-space: nowrap;
   touch-action: manipulation;
+}
+
+@media (max-width: 480px) {
+  .btn {
+    padding: 0 9px;
+  }
 }
 
 .btn:hover {
@@ -144,25 +149,27 @@ body {
   cursor: default;
 }
 
-#inbox-app .btn-primary {
+.btn-primary {
   background: var(--inverse);
   border-color: var(--inverse);
   color: var(--page-bg);
   font-weight: 600;
 }
 
-#inbox-app .btn-primary:hover {
+.btn-primary:hover {
   background: var(--inverse);
   opacity: 0.9;
 }
 
-#inbox-app a.btn,
-#inbox-app a.btn:visited {
+/* A button's text is the page's, and a link's is a little smaller */
+a.btn {
+  font-size: 13.5px;
+  font-weight: 500;
   color: var(--ink);
   text-decoration: none;
 }
 
-#inbox-app .btn-back {
+.btn-back {
   min-height: 44px;
   border: 0;
   padding: 0 10px 0 2px;
@@ -170,10 +177,6 @@ body {
   margin: -4px 0;
   background: transparent;
   font-weight: 500;
-}
-
-#inbox-app .btn-back:hover {
-  background: var(--surface);
 }
 
 .banner-error {
@@ -275,7 +278,7 @@ body {
   flex-shrink: 0;
 }
 
-#inbox-app .thread-row {
+.thread-row {
   position: relative;
   z-index: 1;
   display: flex;
@@ -303,7 +306,7 @@ body {
   transition: transform 160ms ease-out;
 }
 
-#inbox-app .thread-row:hover {
+.thread-row:hover {
   background: var(--surface);
 }
 
@@ -455,7 +458,7 @@ body {
   margin-top: 12px;
 }
 
-#inbox-app .thread-actions .btn {
+.thread-actions .btn {
   min-height: 44px;
   padding: 0 14px;
 }
@@ -648,7 +651,7 @@ body {
   touch-action: manipulation;
 }
 
-#inbox-app .event-link {
+.event-link {
   grid-column: 3;
   grid-row: 1;
   z-index: 1;
@@ -706,21 +709,21 @@ body {
 }
 
 .diff-hunk .add,
-#inbox-app .markdown-body .blob-code-addition {
+.markdown-body .blob-code-addition {
   background: var(--diff-add);
 }
 
 .diff-hunk .del,
-#inbox-app .markdown-body .blob-code-deletion {
+.markdown-body .blob-code-deletion {
   background: var(--diff-del);
 }
 
-#inbox-app .review-thread :is(.event-card, .body-more) {
+.review-thread :is(.event-card, .body-more) {
   margin: 0;
   border-top: 1px solid var(--border);
 }
 
-#inbox-app .review-thread .body-more {
+.review-thread .body-more {
   min-height: 44px;
   padding: 0 8px;
 }
@@ -730,7 +733,7 @@ body {
 }
 
 /* Markdown body */
-#inbox-app .markdown-body {
+.markdown-body {
   background: transparent;
   color: var(--ink);
   font-size: 14px;
@@ -739,33 +742,33 @@ body {
   overflow-wrap: break-word;
 }
 
-#inbox-app .markdown-body > :first-child {
+.markdown-body > :first-child {
   margin-top: 0;
 }
 
-#inbox-app .markdown-body > :last-child {
+.markdown-body > :last-child {
   margin-bottom: 0;
 }
 
-#inbox-app .markdown-body pre,
-#inbox-app .markdown-body table {
+.markdown-body pre,
+.markdown-body table {
   max-width: 100%;
   overflow-x: auto;
 }
 
-#inbox-app .markdown-body pre {
+.markdown-body pre {
   padding: 10px 12px;
   background: var(--surface);
   border-radius: 6px;
   font-size: 12.5px;
 }
 
-#inbox-app .markdown-body code {
+.markdown-body code {
   font-family: var(--mono);
   font-size: 0.9em;
 }
 
-#inbox-app .markdown-body blockquote {
+.markdown-body blockquote {
   margin: 8px 0;
   padding: 0 12px;
   border-left: 3px solid var(--border);
@@ -773,7 +776,7 @@ body {
 }
 
 /* GitHub's suggested change: the old text and the new, each on its diff color */
-#inbox-app .markdown-body .js-suggested-changes-blob {
+.markdown-body .js-suggested-changes-blob {
   margin: 8px 0;
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -782,21 +785,21 @@ body {
   color: var(--muted);
 }
 
-#inbox-app .markdown-body .js-suggested-changes-blob > :first-child {
+.markdown-body .js-suggested-changes-blob > :first-child {
   padding: 4px 8px;
 }
 
-#inbox-app .markdown-body .js-suggested-changes-blob table {
+.markdown-body .js-suggested-changes-blob table {
   display: table;
   width: 100%;
   margin: 0;
 }
 
-#inbox-app .markdown-body .blob-num {
+.markdown-body .blob-num {
   display: none;
 }
 
-#inbox-app .markdown-body .blob-code-inner {
+.markdown-body .blob-code-inner {
   padding: 4px 8px;
   border: 0;
   font: 12px/18px var(--mono);
@@ -804,8 +807,8 @@ body {
   white-space: pre-wrap;
 }
 
-#inbox-app .markdown-body img,
-#inbox-app .markdown-body video {
+.markdown-body img,
+.markdown-body video {
   max-width: 100%;
   height: auto;
 }
@@ -874,19 +877,18 @@ body {
   white-space: nowrap;
 }
 
-#inbox-app .undo-btn {
+.undo-btn {
   min-height: 32px;
   padding: 0 10px;
   border-radius: 5px;
   border: 1px solid currentColor;
   background: transparent;
-  color: inherit;
   font-size: 13px;
   font-weight: 600;
   flex-shrink: 0;
 }
 
-#inbox-app .undo-btn:hover {
+.undo-btn:hover {
   opacity: 0.85;
 }
 
@@ -904,7 +906,7 @@ body {
     flex-wrap: nowrap;
     gap: 8px;
   }
-  #inbox-app .thread-actions .btn {
+  .thread-actions .btn {
     padding: 0 12px;
   }
   .thread-actions .btn-external {
@@ -947,11 +949,10 @@ body {
     padding: 6px 10px;
     gap: 6px;
   }
-  .btn {
-    padding: 0 9px;
+  a.btn {
     font-size: 13px;
   }
-  #inbox-app .thread-row {
+  .thread-row {
     padding: 10px 12px;
   }
   .thread-head {
@@ -970,14 +971,14 @@ body {
   min-width: 0;
 }
 
-#inbox-app .body-preview.is-clamped .event-body {
+.body-preview.is-clamped .event-body {
   max-height: 96px;
   overflow: hidden;
   mask-image: linear-gradient(to bottom, #000 58%, transparent);
   -webkit-mask-image: linear-gradient(to bottom, #000 58%, transparent);
 }
 
-#inbox-app .body-more {
+.body-more {
   display: block;
   width: 100%;
   min-height: 36px;
@@ -986,13 +987,12 @@ body {
   background: transparent;
   border: 0;
   color: var(--muted);
-  font: inherit;
   font-size: 13px;
   font-weight: 500;
   text-align: left;
   touch-action: manipulation;
 }
 
-#inbox-app .body-more:hover {
+.body-more:hover {
   color: var(--ink);
 }
