@@ -40,12 +40,12 @@ Scheduled syncs are never closer together than GitHub's `X-Poll-Interval`, even 
 
 When a new notification arrives, `sema` may mark it done by itself, judging from the thread's timeline fetched fresh from GitHub. When the timeline can't be fetched, or doesn't have the comment the notification points to yet, no rule acts.
 
-- merged: you merged the pull request and nobody acted after the merge.
+- merged: you merged the pull request, nobody acted after the merge, and the notification doesn't newly address you.
 - unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed`, `state_change`, or `ci_activity`, and nothing new mentions you.
 - own: everything since the previous notification is your own activity.
 - filter: a rule in `filtersPath` matches (see below).
 
-When more than one applies, the first in this list marks the notification done. The unsubscribed, own, and filter rules act only when the notification is the thread's only one you haven't dealt with. A new mention, team mention, review request, or assignment is never cleared by the own rule or by a filter rule with `skipIfAddressed`. Team mentions are recognized by the notification's reason. Each rule's done is undoable and is sent in `live` mode like your own. A thread a rule marked done comes back with the next notification the rules don't clear, showing everything since you last cleared it yourself.
+When more than one applies, the first in this list marks the notification done. The unsubscribed, own, and filter rules act only when the notification is the thread's only one you haven't dealt with. A new mention, team mention, review request, or assignment is never cleared by the merged rule, the own rule, or a filter rule with `skipIfAddressed`. Team mentions are recognized by the notification's reason. Each rule's done is undoable and is sent in `live` mode like your own. A thread a rule marked done comes back with the next notification the rules don't clear, showing everything since you last cleared it yourself.
 
 `filters.json` has a list of rules, and the first that matches marks the notification done. A rule that looks at new items (`itemActors`, `body`, `excludeBody`, or `skipIfAddressed`) needs the timeline. One that looks only at the repo, title, author, or reason can match without it. `sema` loads the file at startup and again when its modification time changes, checked at each sync. Each load also checks every thread in the inbox against the new rules, using the timeline stored for its newest notification and leaving any thread that has none, and logs how many threads it marked done. While the file can't be read or parsed, no filter rule acts and the inbox shows the error.
 

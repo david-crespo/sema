@@ -600,6 +600,64 @@ describe("Inbox", () => {
     })
   })
 
+  describe("the merged rule keeps a PR whose notification newly addresses the user", () => {
+    const at = (minute: number) =>
+      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
+    const merge: TimelineEvent = { event: "merged", id: 900, who: "me", at: at(5) }
+
+    // Thread "p" is an open PR seen at 10:00 with the reason `before` (not
+    // seen then when null), merged by the user at 10:05, and seen again at
+    // 10:10 with `reason`
+    const cases = [
+      { before: "author", reason: "review_requested", cleared: false },
+      { before: "author", reason: "mention", cleared: false },
+      { before: "review_requested", reason: "review_requested", cleared: true },
+      { before: null, reason: "review_requested", cleared: false },
+    ]
+
+    describe.each([
+      { judged: "on arrival", sweep: false },
+      { judged: "by the sweep", sweep: true },
+    ])("$judged", ({ sweep }) => {
+      test.each(cases)("$before, then $reason", async ({ before, reason, cleared }) => {
+        const { state, client } = makeFakeGitHub()
+        const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+        const sync = async () => {
+          await inbox.sync()
+          await inbox.idle()
+        }
+        const list = (minute: number, reason: string) => {
+          const n = makeNotification("p", at(minute), reason)
+          state.inbox = [{ ...n, subject: { ...n.subject, latestCommentUrl: null } }]
+        }
+        state.timelines["o/r#7"] = []
+        if (before) {
+          list(0, before)
+          await sync()
+        }
+        state.subjects[PR_URL] = {
+          ...state.subjects[PR_URL],
+          state: "closed",
+          merged: true,
+        }
+        state.timelines["o/r#7"] = [merge]
+        list(10, reason)
+        // Without a timeline on arrival, the sweep in the next sync judges it
+        if (sweep) state.timelineError = new Error("GitHub 502")
+        await sync()
+        if (sweep) {
+          expect(store.journalFor("p")).toEqual([])
+          state.timelineError = null
+          await sync()
+        }
+        await expect.poll(() => store.nextSendAt("live")).toBeNull()
+
+        expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["p"])
+        expect(state.writes).toEqual(cleared ? ["done p"] : [])
+      })
+    })
+  })
+
   describe("unsubscribed rule clears only quiet activity it judged", () => {
     const at = (minute: number) =>
       `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`

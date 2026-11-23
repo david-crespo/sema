@@ -546,17 +546,6 @@ export class Store {
 
       if (fetched.events) this.saveTimeline(n.id, updatedAt, fetched.events)
 
-      const previous = this.#db
-        .prepare(
-          `SELECT reason FROM notifications WHERE thread_id = ? AND updated_at < ?
-           ORDER BY updated_at DESC LIMIT 1`,
-        )
-        .get(n.id, updatedAt)
-      // GitHub repeats a direct-address reason on later notifications, so only
-      // a first one or a change to one means a new address, which may have no
-      // timeline event
-      const addressed = DIRECT_REASONS.has(n.reason) && previous?.reason !== n.reason
-
       const { changes } = this.#db
         .prepare(
           `INSERT INTO notifications (thread_id, updated_at, seen_at, reason, latest_comment_url, own)
@@ -579,11 +568,12 @@ export class Store {
       // is the thread's sole unresolved one, so they never clear an earlier
       // sighting.
       const sole = unresolved.length === 1
+      const addressed = this.#addressed(n.id, updatedAt)
       const { news, filter } = fetched
       const quiet =
         UNADDRESSED_REASONS.has(n.reason) && !!news && news.every((e) => !e.mentionsYou)
       const [actor, ruleMatch]: [Actor, RuleMatch] | [null, null] =
-        fetched.mergedOwn && !this.#hasMergedDone(n.id)
+        fetched.mergedOwn && !addressed && !this.#hasMergedDone(n.id)
           ? ["merged", MERGED]
           : sole && unsubscribed && quiet
             ? ["rule", UNSUBSCRIBED]
@@ -596,6 +586,25 @@ export class Store {
       const why = whyOf(ruleMatch, { reason: n.reason, title: fetched.title }, news)
       this.#append(actor, [{ threadId: n.id, what: "done", why }], options)
     })
+  }
+
+  /** Whether a sighting newly addresses the user: its reason is a direct one,
+   *  and the thread's previous sighting has another reason or there is none.
+   *  GitHub repeats a direct reason on later notifications, so only a first
+   *  one or a change to one means a new address, which may have no timeline
+   *  event. */
+  #addressed(threadId: string, updatedAt: string): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT reason, (
+           SELECT p.reason FROM notifications p
+           WHERE p.thread_id = n.thread_id AND p.updated_at < n.updated_at
+           ORDER BY p.updated_at DESC LIMIT 1
+         ) AS previous
+         FROM notifications n WHERE thread_id = ? AND updated_at = ?`,
+      )
+      .get(threadId, updatedAt)
+    return !!row && DIRECT_REASONS.has(text(row.reason)) && row.previous !== row.reason
   }
 
   #hasMergedDone(threadId: string): boolean {
@@ -635,9 +644,9 @@ export class Store {
 
   /** Mark inbox threads done as one batch for a rule's sweep, each only while
    *  `updatedAt` is still its newest sighting and unresolved: for the merged
-   *  rule, unless that rule marked the thread done before, and for a filter,
-   *  only while that sighting is the thread's sole unresolved one. Returns the
-   *  count. */
+   *  rule, unless that rule marked the thread done before or that sighting
+   *  newly addresses the user, and for a filter, only while that sighting is
+   *  the thread's sole unresolved one. Returns the count. */
   markDone(
     actor: "merged" | "filter",
     threads: { id: string; updatedAt: string; why: Why }[],
@@ -649,7 +658,10 @@ export class Store {
         return (
           unresolved.at(-1) === t.updatedAt &&
           match(actor)
-            .with("merged", () => !this.#hasMergedDone(t.id))
+            .with(
+              "merged",
+              () => !this.#hasMergedDone(t.id) && !this.#addressed(t.id, t.updatedAt),
+            )
             .with("filter", () => unresolved.length === 1)
             .exhaustive()
         )
