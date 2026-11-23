@@ -1,103 +1,10 @@
-// Page logic with no DOM or network access: routes, labels, timeline layout,
-// undo timing, and swipe thresholds.
+// How a thread's activity is laid out, with no DOM or network access: items
+// grouped into units with review threads, the words and look of each item,
+// and diff hunks.
 
 import { match } from "ts-pattern"
 import type { IconName } from "./icons.ts"
-import type {
-  ThreadItem,
-  ThreadRow,
-  ThreadState,
-  UndoResult,
-  WriteMode,
-} from "../src/types.ts"
-
-export type Route = { kind: "inbox" } | { kind: "thread"; id: string }
-
-export function parseHash(hash: string): Route {
-  const m = /^#thread\/(.+)$/.exec(hash)
-  if (m?.[1]) return { kind: "thread", id: decodeURIComponent(m[1]) }
-  return { kind: "inbox" }
-}
-
-export const sameRoute = (a: Route, b: Route) =>
-  a.kind === b.kind && (a.kind !== "thread" || (b.kind === "thread" && a.id === b.id))
-
-export const shortRepo = (repo: string) => repo.split("/").pop() || repo
-
-export function ago(iso: string | null): string {
-  if (!iso) return ""
-  const mins = Math.round((Date.now() - Date.parse(iso)) / 60_000)
-  if (mins < 1) return "now"
-  if (mins < 60) return `${mins}m`
-  if (mins < 24 * 60) return `${Math.round(mins / 60)}h`
-  if (mins < 7 * 24 * 60) return `${Math.round(mins / 1440)}d`
-  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" })
-}
-
-const recent = (iso: string) => Date.now() - Date.parse(iso) < 24 * 60 * 60_000
-
-/** The local date of a time more than a day ago, like "Nov 19" (with the year
- *  when it isn't this one), and "" for a later time */
-export function dayOf(iso: string | null | undefined): string {
-  if (!iso || recent(iso)) return ""
-  const date = new Date(iso)
-  const sameYear = date.getFullYear() === new Date().getFullYear()
-  return date.toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-    ...(!sameYear && { year: "numeric" }),
-  })
-}
-
-/** How long ago within the last day, and after that the local time of day,
- *  like "2:30pm" */
-export function timeOf(iso: string | null): string {
-  if (!iso || recent(iso)) return ago(iso)
-  return new Date(iso)
-    .toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
-    .replace(/\s+/g, "")
-    .toLowerCase()
-}
-
-/** The date and time together, like "Nov 19, 2:30pm" */
-export const when = (iso: string | null) =>
-  [dayOf(iso), timeOf(iso)].filter(Boolean).join(", ")
-
-export function fullTime(iso: string | null): string {
-  if (!iso) return ""
-  return new Date(iso).toLocaleString(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  })
-}
-
-type Color = "open" | "done" | "closed" | "gray"
-const STATES: Record<
-  ThreadState,
-  { color: Color; word: string; pr: IconName; issue: IconName }
-> = {
-  open: { color: "open", word: "open", pr: "pr-open", issue: "issue-open" },
-  draft: { color: "gray", word: "draft", pr: "pr-draft", issue: "issue-open" },
-  merged: { color: "done", word: "merged", pr: "pr-merged", issue: "issue-open" },
-  closed: { color: "closed", word: "closed", pr: "pr-closed", issue: "issue-open" },
-  completed: { color: "done", word: "closed", pr: "pr-open", issue: "issue-closed" },
-  "not planned": { color: "gray", word: "closed", pr: "pr-open", issue: "issue-skip" },
-}
-const NO_STATE = { color: "gray", word: "", pr: "pr-open", issue: "issue-open" } as const
-
-/** Icon, color, and words for a thread's kind and state */
-export function kindInfo(row: Pick<ThreadRow, "kind" | "state">) {
-  const s = row.state ? STATES[row.state] : NO_STATE
-  const icon = match<string, IconName | null>(row.kind)
-    .with("PullRequest", () => s.pr)
-    .with("Issue", () => s.issue)
-    .with("Discussion", () => "discussion")
-    .with("Release", () => "release")
-    .otherwise(() => null)
-  const kindWord = row.kind === "PullRequest" ? "PR" : row.kind
-  const label = [s.word, kindWord].filter(Boolean).join(" ")
-  return { icon, color: s.color, stateWord: s.word, kindWord, label }
-}
+import type { ThreadItem } from "../src/types.ts"
 
 const MESSAGE_EVENTS = new Set(["commented", "review_comment", "reviewed"])
 
@@ -263,17 +170,4 @@ export function hunkLines(hunk: string) {
     cls: l[0] === "+" ? "add" : l[0] === "-" ? "del" : "",
     text: `${l[0]} ${l.slice(1 + indent)}`,
   }))
-}
-
-/** How long to offer Undo after an act: until the server may start sending,
- *  less the round trip and 300 ms for an undo request to arrive */
-export const undoWindowMs = (undoMs: number, roundTripMs: number) =>
-  undoMs - roundTripMs - 300
-
-export function undoMessage(threads: UndoResult[], mode: WriteMode | undefined): string {
-  if (threads.some((t) => t.outcome === "alreadySent")) {
-    return `Already ${mode === "simulate" ? "simulated" : "sent to GitHub"}, restored in sema only`
-  }
-  if (threads.every((t) => t.outcome === "nothing")) return "Nothing to undo"
-  return "Undone"
 }

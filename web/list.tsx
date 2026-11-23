@@ -12,7 +12,6 @@ import {
   swallowSwipeClick,
   transitionEnd,
 } from "./gesture.ts"
-import { ago, fullTime, kindInfo, shortRepo } from "./logic.ts"
 import {
   commitAction,
   gone,
@@ -23,7 +22,7 @@ import {
   routePath,
   view,
 } from "./state.ts"
-import { Icon, ModePill, Status, SwipeIcon } from "./parts.tsx"
+import { ago, fullTime, Icon, kindInfo, ModePill, Status, SwipeIcon } from "./parts.tsx"
 import type { ThreadRow } from "../src/types.ts"
 
 /** Touches this close to the screen edge are left to the browser's gestures */
@@ -64,7 +63,7 @@ export function ListView() {
         </h1>
         <span class="topbar-spacer"></span>
         {v?.syncing && <span class="sync-note">Syncing…</span>}
-        <ModePill />
+        <ModePill mode={v?.mode} />
         <button type="button" class="btn" disabled={v?.syncing} onClick={refresh}>
           Refresh
         </button>
@@ -187,7 +186,7 @@ function Row({ row }: { row: ThreadRow }) {
         <span class="row-main">
           <span class="row-top">
             <span class="row-repo" title={row.repo}>
-              {shortRepo(row.repo)}
+              {row.repo.split("/").at(-1)}
             </span>
             <span class="row-num">
               {row.number ? `#${row.number}` : k.kindWord.toLowerCase()}

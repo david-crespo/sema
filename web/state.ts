@@ -4,7 +4,6 @@
 import { signal } from "@preact/signals"
 import { match } from "ts-pattern"
 import { checked, errorText, api, httpError, serial, HttpError } from "./api.ts"
-import { parseHash, sameRoute, undoMessage, undoWindowMs, type Route } from "./logic.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
 import type { InboxView, ThreadRow, UserAct } from "../src/types.ts"
@@ -14,6 +13,8 @@ export const loadError = signal("")
 /** Threads acted on that the server may still list, each with the
  *  `updatedAt` of the sighting acted on */
 export const gone = signal<ReadonlyMap<string, string>>(new Map())
+
+type Route = { kind: "inbox" } | { kind: "thread"; id: string }
 
 /** The route at a path: `/thread/<id>`, or else the inbox */
 function routeAt(path: string): Route {
@@ -27,9 +28,10 @@ export const routePath = (r: Route) =>
     .with({ kind: "inbox" }, () => "/")
     .exhaustive()
 
-// A hash route, `#thread/<id>`, is replaced by its path
-const linked = parseHash(location.hash)
-if (linked.kind !== "inbox") history.replaceState(null, "", routePath(linked))
+// A link from before paths, `#thread/<id>`, is replaced by its path
+if (location.hash.startsWith("#thread/")) {
+  history.replaceState(null, "", `/${location.hash.slice(1)}`)
+}
 export const route = signal(routeAt(location.pathname))
 
 interface Nav {
@@ -64,7 +66,7 @@ export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
 
 export function onRouteChange() {
   const next = routeAt(location.pathname)
-  if (sameRoute(next, route.value)) return
+  if (routePath(next) === routePath(route.value)) return
   if (toast.value && !toast.value.canUndo) hideToast()
   if (route.value.kind === "inbox") nav.scrollY = scrollY
   nav.pendingScroll = next.kind === "thread" ? 0 : nav.scrollY
@@ -176,7 +178,9 @@ export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: b
     if (!res.ok) throw await httpError(res)
     const { batch, undoMs } = checked((s) => s.Acted, await res.json())
     if (toastGen() !== g) return
-    const ms = undoWindowMs(undoMs, Date.now() - started)
+    // Offer Undo until the server may start sending, less the round trip and
+    // 300 ms for an undo request to arrive
+    const ms = undoMs - (Date.now() - started) - 300
     showToast(text, ms > 0 ? { canUndo: true, ms, batch } : {})
   } catch (e) {
     setGone(id, null)
@@ -205,7 +209,13 @@ export async function undo() {
     const { threads } = checked((s) => s.Undone, await res.json())
     for (const thread of threads) setGone(thread.id, null)
     await load().catch(() => {})
-    showToast(undoMessage(threads, view.value?.mode), { ms: 2500 })
+    const simulated = view.value?.mode === "simulate"
+    const text = threads.some((t) => t.outcome === "alreadySent")
+      ? `Already ${simulated ? "simulated" : "sent to GitHub"}, restored in sema only`
+      : threads.every((t) => t.outcome === "nothing")
+        ? "Nothing to undo"
+        : "Undone"
+    showToast(text, { ms: 2500 })
   } catch (e) {
     showToast(`Couldn't undo: ${errorText(e)}`, { ms: 5000 })
   }

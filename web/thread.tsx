@@ -7,18 +7,13 @@ import { api, checked, errorText, httpError } from "./api.ts"
 import {
   dayOf,
   fullTime,
-  hasText,
-  hunkLines,
-  itemLook,
+  Icon,
   kindInfo,
-  oneLineDesc,
-  timeline,
-  type ReviewThread,
-  type TimelineEntry,
+  ModePill,
+  Status,
   timeOf,
   when,
-} from "./logic.ts"
-import { Icon, ModePill, Status } from "./parts.tsx"
+} from "./parts.tsx"
 import { watchSeen } from "./seen.ts"
 import {
   commitAction,
@@ -30,6 +25,15 @@ import {
   seenQueue,
   view,
 } from "./state.ts"
+import {
+  hasText,
+  hunkLines,
+  itemLook,
+  oneLineDesc,
+  timeline,
+  type ReviewThread,
+  type TimelineEntry,
+} from "./timeline.ts"
 import type { ThreadComment, ThreadContent, ThreadItem, ThreadRow } from "../src/types.ts"
 
 export function ThreadView({ id }: { id: string }) {
@@ -96,7 +100,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
         ← Inbox
       </button>
       <span class="topbar-spacer"></span>
-      <ModePill />
+      <ModePill mode={view.value?.mode} />
     </header>
   )
   const thread = row ?? data

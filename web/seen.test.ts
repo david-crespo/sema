@@ -1,0 +1,78 @@
+import { afterEach, describe, expect, test, vi } from "vitest"
+import { SEEN_BATCH_MS, SEEN_RETRY_MS, SeenQueue } from "./seen.ts"
+
+describe("seen queue", () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  test("batches keys and keeps them until the server acknowledges them", async () => {
+    vi.useFakeTimers()
+    const statuses = [503, 200]
+    const sent: string[][] = []
+    const queue = new SeenQueue(async (_thread, items) => {
+      sent.push(items)
+      return statuses.shift() ?? 200
+    })
+    queue.add("t", "a")
+    queue.add("t", "b")
+    expect(sent).toEqual([])
+    await vi.advanceTimersByTimeAsync(SEEN_BATCH_MS)
+    expect(sent).toEqual([["a", "b"]])
+    // A server error keeps the keys for a retry
+    expect([...(queue.pending.get("t") ?? [])]).toEqual(["a", "b"])
+    queue.add("t", "c")
+    await vi.advanceTimersByTimeAsync(SEEN_RETRY_MS)
+    expect(sent[1]).toEqual(["a", "b", "c"])
+    expect(queue.pending.size).toBe(0)
+  })
+
+  test("a late acknowledgement leaves keys added since it was sent", async () => {
+    const replies: PromiseWithResolvers<number>[] = []
+    const sent: string[][] = []
+    const queue = new SeenQueue((_thread, items) => {
+      sent.push(items)
+      replies.push(Promise.withResolvers())
+      return replies.at(-1)!.promise
+    })
+    // Resolve a send and let its acknowledgement land
+    const reply = (i: number) => {
+      replies[i]!.resolve(200)
+      return new Promise((r) => setTimeout(r))
+    }
+    queue.add("t", "a")
+    queue.flush(false)
+    queue.flush(true)
+    await reply(0)
+    expect(queue.pending.size).toBe(0)
+    queue.add("t", "b")
+    await reply(1)
+    expect([...(queue.pending.get("t") ?? [])]).toEqual(["b"])
+    queue.flush(false)
+    expect(sent).toEqual([["a"], ["a"], ["b"]])
+  })
+
+  test("drops keys the server refuses, since a 4xx can't succeed", async () => {
+    const queue = new SeenQueue(async () => 404)
+    queue.add("t", "a")
+    queue.flush(true)
+    await vi.waitFor(() => expect(queue.pending.size).toBe(0))
+  })
+
+  test("retries keys when the request fails", async () => {
+    vi.useFakeTimers()
+    let calls = 0
+    const queue = new SeenQueue(async () => {
+      calls++
+      if (calls === 1) throw new Error("offline")
+      return 200
+    })
+    queue.add("t", "a")
+    queue.flush(false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(queue.pending.get("t")?.has("a")).toBe(true)
+    await vi.advanceTimersByTimeAsync(SEEN_RETRY_MS)
+    expect(calls).toBe(2)
+    expect(queue.pending.size).toBe(0)
+  })
+})
