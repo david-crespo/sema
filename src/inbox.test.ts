@@ -5,10 +5,16 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { makeFakeGitHub, makeNotification, PR_URL, T0, T1 } from "./fake-github.ts"
 import { createGitHubClient, type GitHubClient } from "./github.ts"
-import { Inbox } from "./inbox.ts"
+import { closedByOwn, Inbox, onlyOwn } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
-import type { ThreadContent, ThreadNotification, TimelineEvent, Mode } from "./types.ts"
+import {
+  CLOSED,
+  type ThreadContent,
+  type ThreadNotification,
+  type TimelineEvent,
+  type Mode,
+} from "./types.ts"
 
 /** Threads as the page shows them at their first sighting */
 const shown = (...ids: string[]) => ids.map((id) => ({ id, updatedAt: T0 }))
@@ -445,6 +451,47 @@ describe("Inbox", () => {
       const row = raw.prepare("SELECT own FROM sightings").get()!
       raw.close()
       expect(row.own).toBeNull()
+    })
+  })
+
+  describe("a commit by someone else", () => {
+    const me = { login: "me", name: "Me Myself" }
+    const commit = (who: string, at: string): TimelineEvent => ({
+      event: "committed",
+      sha: who,
+      who,
+      at,
+    })
+    const comment: TimelineEvent = {
+      event: "commented",
+      id: 1,
+      who: "me",
+      at: "2026-11-20T10:30:00.000Z",
+      body: "note",
+    }
+    const closed: TimelineEvent = { ...comment, event: "closed", body: null }
+    const before = "2026-11-19T10:00:00.000Z"
+
+    // A commit's push time isn't known, so the gap is recorded
+    test.fails("pushed since the previous notification stops the own rule, whatever its author date", () => {
+      expect(
+        onlyOwn(
+          [comment, commit("Alice Smith", before)],
+          { author: "me", updatedAt: T1 },
+          T0,
+          me,
+        ),
+      ).toBe(false)
+    })
+
+    test("doesn't stop the merged rule, whatever its date", () => {
+      const after = "2026-11-20T11:00:00.000Z"
+      const closedOwn = (c: TimelineEvent) => closedByOwn([closed, c], me)
+      expect([
+        closedOwn(commit("Alice Smith", before)),
+        closedOwn(commit("Alice Smith", after)),
+        closedOwn(commit("Me Myself", after)),
+      ]).toEqual([CLOSED, CLOSED, CLOSED])
     })
   })
 

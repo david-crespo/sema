@@ -125,7 +125,9 @@ export function hasLatestComment(events: readonly TimelineEvent[], url: string):
  *  merge, which GitHub records as a merge and a close at the same time, and
  *  CLOSED otherwise. The close is the user's last close or merge, unless any
  *  reopen follows it. An undated event by someone else may be later, so it
- *  also counts. */
+ *  also counts. Commits don't count: GitHub adds no commits to a closed pull
+ *  request, so a commit after the close comes with a reopen, which already
+ *  rules out the close. */
 export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch | null {
   const ends = events.filter((e) => ["closed", "merged", "reopened"].includes(e.event))
   const closedAt = ends
@@ -135,7 +137,9 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
   if (
     !closedAt ||
     ends.some((e) => e.event === "reopened" && (e.at ?? closedAt) >= closedAt) ||
-    !events.every((e) => byMe(e, me) || (e.at !== null && e.at < closedAt))
+    !events.every(
+      (e) => e.event === "committed" || byMe(e, me) || (e.at !== null && e.at < closedAt),
+    )
   )
     return null
   const merged = ends.some(
