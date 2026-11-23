@@ -334,6 +334,8 @@ export class Inbox {
   #nextForce = false
   /** Whether a sync is running */
   #syncing = false
+  /** Whether a sync the user asked for is queued or running */
+  #asked = false
   #syncTimer: ReturnType<typeof setTimeout> | undefined
   #pollMs = POLL_MS
   #lastAsked = 0
@@ -439,7 +441,10 @@ export class Inbox {
       version: this.#version,
       mode: this.mode,
       rows,
-      syncing: this.#syncing || this.#nextSync !== null,
+      // Only a sync the user asked for, or the first one, is the page's business
+      syncing:
+        (this.#syncing || this.#nextSync !== null) &&
+        (this.#asked || this.#store.meta("synced_at") === null),
       syncedAt: this.#store.meta("synced_at"),
       error: this.#error,
       filterError: this.#filters.error,
@@ -514,6 +519,7 @@ export class Inbox {
     if (force) this.#backfillTried.clear()
     clearTimeout(this.#syncTimer)
     this.#nextForce ||= force
+    this.#asked ||= force
     this.#nextSync ??= this.#run(() => {
       const forced = this.#nextForce
       this.#nextSync = null
@@ -547,6 +553,7 @@ export class Inbox {
       })
       .finally(() => {
         this.#syncing = false
+        if (force) this.#asked = false
         this.#syncedAt = Date.now()
         if (this.#closed) return
         this.#changed()

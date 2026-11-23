@@ -113,7 +113,8 @@ function swipe(e: PointerEvent, row: HTMLElement, thread: ThreadRow) {
       return "x"
     },
     move(_, x) {
-      dx = Math.max(-width, Math.min(width, x))
+      // A release has no subscription, so its row only swipes to Done
+      dx = Math.max(thread.kind === "Release" ? 0 : -width, Math.min(width, x))
       row.style.transform = `translate3d(${dx}px, 0, 0)`
       wrap.classList.toggle("swiping-right", dx > 0)
       wrap.classList.toggle("swiping-left", dx < 0)
@@ -161,12 +162,14 @@ function Row({ row }: { row: ThreadRow }) {
           <span>Done</span>
         </span>
       </div>
-      <div class="swipe-bg swipe-unsub row" aria-hidden="true">
-        <span class="swipe-inner row">
-          <span>Unsubscribe</span>
-          <Icon name="bell-slash" />
-        </span>
-      </div>
+      {row.kind !== "Release" && (
+        <div class="swipe-bg swipe-unsub row" aria-hidden="true">
+          <span class="swipe-inner row">
+            <span>Unsubscribe</span>
+            <Icon name="bell-slash" />
+          </span>
+        </div>
+      )}
       <a
         class="thread-row"
         href={threadPath(row.id)}
