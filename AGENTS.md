@@ -1,0 +1,37 @@
+# sema
+
+A single-user inbox for GitHub notifications. The README covers setup, tokens, modes, the automatic rules, filters, and the keyboard.
+
+## What each view shows
+
+- **Inbox** (`/`): threads with a sighting newer than their last done, sorted by most recent activity, newest first. A thread the user just acted on is hidden while its undo window runs.
+- **Done** (`/done`): the other threads that have been marked done, sorted by when they were last marked done, newest first. Each row shows what marked it done (the user or a rule) and why.
+- **Thread page** (`/thread/<id>`): the thread's activity, newest first, so earlier activity is below. Items from before the last clear are collapsed to one line. Later items are open unless already seen. The page has up to the newest 50 items (20 until the thread's first clear).
+
+The server fetches a thread's whole timeline from GitHub and stores all of it. `Inbox.thread` picks the items for the page from the stored timeline, so changing how much of a thread the page shows needs no new GitHub requests.
+
+## Vocabulary
+
+- **Sighting**: one listing of a thread by GitHub at a new `updatedAt`. A thread has many.
+- **Action**: a `done` or `unsubscribe`, written to the database once GitHub accepts it, or in `simulate` mode once it would have been sent. A user's action is held in memory until its undo window ends, and an undone one is never written. Stored actions are never changed or deleted. Each has an actor: `user`, or a rule (`merged`, `own`, `unsubscribed`, `filter`).
+- **Done**: the thread is out of the inbox. It comes back with its next sighting that no rule marks done.
+- **Clear**: a done by `user`, `own`, or `merged`. New activity is counted from the last clear. A done by the `filter` or `unsubscribed` rule isn't a clear, so a thread that a filter marked done still has its activity as new.
+- **Seen**: an item's end was on screen on the thread page for a second. Seen is stored per item. Marking a thread done doesn't mark its items seen, but the page treats items from before the last clear as seen.
+- **News**: the timeline events that the rules check, the user's own included. The thread page lists news without the user's own.
+
+## Where things are
+
+- `src/github.ts`: every GitHub request.
+- `src/store.ts`: the SQLite schema and queries. There are no migrations: a change to `TABLES` needs a new `SCHEMA_VERSION`, and the server then refuses to start on an existing database, the live one included. Ask before changing the schema. `thread_state` is derived from sightings and actions by `#refresh`, and nothing else writes to it.
+- `src/inbox.ts`: the sync loop, the rules, held actions, and thread content.
+- `src/types.ts`: the Zod schemas for what `src/server.ts` sends, which the page also checks in development.
+- `web/state.ts`: page state, kept current by a long-poll of `/api/inbox`. `web/timeline.ts`: how the thread page groups items.
+- `e2e/`: Playwright tests against a fake GitHub (`src/fake-github.ts`). The phone project runs only the tests tagged `@touch`.
+
+## Working here
+
+- Run `npm run fmt`, then `npm run ci`, then `npm run e2e`. Run `npm run ci` and `npm run e2e` outside Claude Code's sandbox, which blocks binding a port, as the server tests and the browser tests do.
+- vitest reports some tests as "expected fail". They are `test.fails` cases in `src/review2.test.ts` for known gaps.
+- The server serves the built page from `dist/`. `npm run e2e` builds it first. Run `npm run build` before looking at a change to `web/` any other way.
+- For a UI change, look at it before reporting: take screenshots at desktop and phone widths with a small Playwright script that uses `startSema` from `e2e/sema.ts` and the fixtures in `e2e/fixtures.ts`.
+- A live instance runs against real GitHub on another machine and changes only through `deploy/`. Don't deploy, and don't send it a `POST`, unless asked.
