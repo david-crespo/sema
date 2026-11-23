@@ -912,10 +912,12 @@ export class Inbox {
   /** Send a held action's requests after a sync, thread by thread: each
    *  thread's only while the sighting it was made for is still its newest,
    *  and for Unsubscribe, the subscription before the done. Each request
-   *  GitHub accepts is written as an action at once. A failed one stops the
-   *  rest of its thread's, and the thread has the error. A throttle holds the
-   *  threads not yet sent until GitHub's time. In simulate, nothing is synced
-   *  or sent, and the actions are written. */
+   *  GitHub accepts is written as an action at once. A failed request, or
+   *  one that can't be written, stops the rest of its thread's, and the
+   *  thread has the error, as does a thread dropped for a failed sync or a
+   *  skipped repo. A throttle holds the threads not yet sent until GitHub's
+   *  time. In simulate, nothing is synced or sent, and the actions are
+   *  written. */
   async #send(batch: number, held: Held) {
     if (this.#closed) return
     if (Date.now() < this.#notBefore) return this.#due(batch, held)
@@ -930,28 +932,42 @@ export class Inbox {
           ? ["unsubscribe", "done"]
           : ["done"]
       const repo = detail.repo.toLowerCase()
+      const newer = newestUpdatedAt !== next.updatedAt
+      const skipped = this.#skipRepos.has(repo)
       const drop = !synced
         ? `the sync failed: ${this.#error}`
-        : newestUpdatedAt !== next.updatedAt
+        : newer
           ? "newer activity"
-          : this.#skipRepos.has(repo)
+          : skipped
             ? `${repo} is in skipRepos`
             : null
       const fail = (kind: ActionKind, error: string) =>
         this.#errors.set(next.id, { threadId: next.id, title: detail.title, kind, error })
       if (drop) log(`dropped ${name}: ${drop}`)
       if (!synced) fail(kinds[0]!, this.#error ?? "the sync failed")
+      else if (!newer && skipped)
+        fail(kinds[0]!, `${detail.repo} is in skipRepos, nothing was sent`)
       for (const kind of drop ? [] : kinds) {
         if (this.#closed) break
         const error = live ? await this.#request(kind, detail) : null
-        if (error) {
+        if (error !== null) {
           fail(kind, error)
           break
         }
-        if (
-          this.#store.write({ actor: "user", id: next.id, updatedAt: next.updatedAt, kind })
-        )
-          log(`action user ${kind} ${nameOf(detail)}`)
+        try {
+          const action = {
+            actor: "user" as const,
+            id: next.id,
+            updatedAt: next.updatedAt,
+            kind,
+          }
+          if (this.#store.write(action)) log(`action user ${kind} ${nameOf(detail)}`)
+        } catch (e) {
+          const accepted = live ? "GitHub accepted the request, but " : ""
+          fail(kind, `${accepted}sema couldn't record it: ${errorMessage(e)}`)
+          logError(`couldn't write ${name} ${kind}: ${errorMessage(e)}`)
+          break
+        }
       }
       held.threads.shift()
       this.#changed()

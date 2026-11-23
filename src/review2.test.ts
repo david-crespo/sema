@@ -212,53 +212,6 @@ describe("second review", () => {
     expect(await h.sight(0, [comment(1, "ci[bot]", 0), undated])).toEqual(["t"])
   })
 
-  // Finding 13, a write that throws
-  test.fails("13: a write that throws after an accepted request is reported, and the batch's other threads are sent", async () => {
-    const h = setup()
-    h.state.inbox = ["1", "2"].map((id) => {
-      const n = makeNotification(id, at(0))
-      return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
-    })
-    await h.settle()
-    const write = h.store.write.bind(h.store)
-    let thrown = false
-    h.store.write = (a) => {
-      if (a.actor === "user" && !thrown) {
-        thrown = true
-        throw new Error("disk I/O error")
-      }
-      return write(a)
-    }
-    await h.done(0, "done", ["1", "2"])
-    expect(h.state.writes).toEqual(["done 1", "done 2"])
-    expect((await h.inbox.view()).failures).toMatchObject([{ threadId: "1" }])
-  })
-
-  // Finding 13, a skipped repo
-  test.fails("13: Done on an inbox thread in a skipped repo, which sends nothing, says so", async () => {
-    const dbPath = join(tmp, "sema.db")
-    const first = setup({ repo: "o/secret", dbPath })
-    expect(await first.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-    await first.inbox.close()
-
-    // skipRepos now has the repo, and the thread is still in the inbox
-    const second = setup({ repo: "o/secret", dbPath, skipRepos: ["o/secret"] })
-    second.list(0)
-    expect(await second.settle()).toEqual(["t"])
-    await second.done(0)
-    expect(second.state.writes).toEqual([])
-    expect((await second.inbox.view()).failures).toMatchObject([{ threadId: "t" }])
-  })
-
-  // Finding 13, an empty error message
-  test.fails("13: a request that fails with an empty message writes no action", async () => {
-    const h = setup()
-    expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-    h.hooks.writeErrors.push(new Error(""))
-    await h.done(0)
-    expect(h.actors()).toEqual([])
-  })
-
   // Finding 14
   test.fails("14: an Undo with a batch from before a restart drops nothing made after it", async () => {
     const dbPath = join(tmp, "sema.db")

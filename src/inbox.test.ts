@@ -1795,9 +1795,9 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["done 1"])
     })
 
-    test("a request is not sent once the listing shows its thread in a skipped repo", async () => {
+    test("a request is not sent once the listing shows its thread in a skipped repo, and the thread says so", async () => {
       const log = captureLog()
-      const { state, inbox, store } = await start({ skipRepos: ["o/secret"] })
+      const { state, inbox, store, failures } = await start({ skipRepos: ["o/secret"] })
       inbox.act(shown("1"), "done")
       // The same thread, at the same sighting, now listed under a skipped repo
       state.inbox = [
@@ -1808,6 +1808,77 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
       expect(store.actionsFor("1")).toEqual([])
       expect(log).toContain("dropped user done o/secret#7: o/secret is in skipRepos")
+      expect(await failures()).toEqual([
+        {
+          threadId: "1",
+          title: "Thread 1",
+          kind: "done",
+          error: "o/secret is in skipRepos, nothing was sent",
+        },
+      ])
+    })
+
+    test("Done on an inbox thread from a repo later added to skipRepos sends nothing, and says so", async () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const secret = (client: GitHubClient, state: FakeState) => {
+        state.inbox = [makeNotification("1", T0, "subscribed", "o/secret")]
+        return client
+      }
+      const first = await start({ dbPath, wrap: secret })
+      await first.inbox.close()
+
+      const { state, inbox, rows, failures } = await start({
+        dbPath,
+        skipRepos: ["o/secret"],
+        wrap: secret,
+      })
+      expect(await rows()).toEqual(["1"])
+      inbox.act(shown("1"), "unsubscribe")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual([])
+      expect(await failures()).toMatchObject([
+        {
+          threadId: "1",
+          kind: "unsubscribe",
+          error: "o/secret is in skipRepos, nothing was sent",
+        },
+      ])
+    })
+
+    test("a request accepted but not written has an error, and the batch's other threads are sent", async () => {
+      captureLog()
+      const { state, inbox, store, failures } = await start()
+      const write = store.write.bind(store)
+      let thrown = false
+      store.write = (a) => {
+        if (a.actor === "user" && !thrown) {
+          thrown = true
+          throw new Error("disk I/O error")
+        }
+        return write(a)
+      }
+      inbox.act(shown("1", "2"), "done")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["done 1", "done 2"])
+      expect(kinds(store, "2")).toEqual([["user", "done"]])
+      expect(await failures()).toEqual([
+        {
+          threadId: "1",
+          title: "Thread 1",
+          kind: "done",
+          error: "GitHub accepted the request, but sema couldn't record it: disk I/O error",
+        },
+      ])
+    })
+
+    test("a request that fails with an empty message writes nothing", async () => {
+      const { errors, inbox, store, failures } = await start()
+      errors.set("done 1", new Error(""))
+      inbox.act(shown("1"), "done")
+      await pastDeadline(inbox)
+      expect(store.actionsFor("1")).toEqual([])
+      expect(await failures()).toMatchObject([{ threadId: "1", error: "" }])
     })
 
     test("a bad thread ID fails without reaching GitHub", async () => {

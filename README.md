@@ -67,7 +67,7 @@ WHERE a.actor = 'filter' ORDER BY a.at DESC LIMIT 50;
 
 Your Done or Unsubscribe is held in the server's memory for five seconds. Meanwhile the inbox leaves its threads out, on a reload or another device too, until a thread has newer activity, and no rule marks them done. Undo during that time drops the action, with nothing sent or recorded. After it, Undo is refused as too late. Nothing undoes a request GitHub accepted, but a thread marked done comes back by itself with its next activity.
 
-When the delay ends, a `live` process waits for any sync in progress, syncs, and sends for each thread whose newest notification is still the one you acted on. A thread with newer activity comes back with it. Done is one request. Unsubscribe is two: the subscription set to ignored, then the done (only the done for a release). Each request GitHub accepts is a row in the `actions` table, which is never changed or deleted. A request that fails or times out records nothing and stops that thread's other request. The thread comes back with the error shown at the top of the inbox until you act on the thread again or `sema` restarts. There is no Retry button: to try again, act on the thread again. A rule's done that fails leaves its thread in the inbox. The merged rule and the filters judge the inbox at every sync, so they try again at the next one.
+When the delay ends, a `live` process waits for any sync in progress, syncs, and sends for each thread whose newest notification is still the one you acted on. A thread with newer activity comes back with it. Done is one request. Unsubscribe is two: the subscription set to ignored, then the done (only the done for a release). Each request GitHub accepts is a row in the `actions` table, which is never changed or deleted. A request that fails or times out records nothing and stops that thread's other request, as does a request GitHub accepted that `sema` couldn't record. The thread comes back with the error shown at the top of the inbox until you act on the thread again or `sema` restarts. There is no Retry button: to try again, act on the thread again. A rule's done that fails leaves its thread in the inbox. The merged rule and the filters judge the inbox at every sync, so they try again at the next one.
 
 Syncs and sends run one at a time. When GitHub throttles a request, read or write, nothing is sent or synced until the time GitHub gives, and the sync that was throttled fetches and sends nothing more. An action whose delay ends during the hold is sent after it. A rule's dones not yet sent are dropped, and the next sync decides again. At shutdown, `sema` finishes a request in flight and drops the actions it holds. If a request GitHub accepted was never recorded, as after a crash, the thread is in the inbox. Acting on it again sends a harmless repeat.
 
@@ -79,7 +79,7 @@ These guard against a wrong write:
 4. An action is refused when the page showed an older notification than the current one.
 5. The inferred rules (own, merged, and unsubscribed) and filters with `skipIfAddressed` never mark done a notification that newly addresses you. A filter without `skipIfAddressed` marks done whatever it matches.
 
-Nothing is sent for a thread in a repo in `skipRepos`.
+Nothing is sent for a thread in a repo in `skipRepos`. Acting on one shows that at the top of the inbox.
 
 ### GitHub tokens
 
