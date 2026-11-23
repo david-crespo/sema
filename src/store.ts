@@ -4,7 +4,8 @@
 // every user or rule action is appended to the journal so any action can be
 // reversed via standingIds. Thread state (inbox membership, the sighting a row
 // shows, and unsubscribed) is derived from sightings and journal entries by
-// #refresh.
+// #refresh into thread_state, so threads has only what GitHub says about each
+// thread's subject.
 
 import { mkdirSync } from "node:fs"
 import { dirname } from "node:path"
@@ -48,6 +49,7 @@ import {
 export const SCHEMA_VERSION = 4
 
 const TABLES = `
+  -- What GitHub says about each thread's subject
   CREATE TABLE threads (
     id TEXT PRIMARY KEY,
     repo TEXT NOT NULL,
@@ -61,20 +63,7 @@ const TABLES = `
     size_json TEXT,
     body TEXT,
     body_html TEXT,
-    comment_json TEXT,
-    -- Derived from sightings + journal by Store.#refresh: the sighting a row
-    -- shows and its time, and the newest sighting's time. A row shows the
-    -- newest sighting caused by someone else, so the shown sighting is older
-    -- than the newest when the newest is only the user's own activity.
-    shown_sighting_id INTEGER,
-    shown_at TEXT,
-    newest_at TEXT,
-    inbox INTEGER NOT NULL DEFAULT 0,
-    unsubscribed INTEGER NOT NULL DEFAULT 0,
-    -- Where the user last cleared the thread: the sighting and actor of the
-    -- last standing done by the user or by a rule that clears for them
-    cleared_through TEXT,
-    cleared_by TEXT
+    comment_json TEXT
   );
   CREATE TABLE sightings (
     id INTEGER PRIMARY KEY,
@@ -88,6 +77,23 @@ const TABLES = `
     -- user's own activity; 0 when someone else acted; null when not judged
     own INTEGER,
     UNIQUE (thread_id, updated_at)
+  );
+  -- Derived from sightings + journal by Store.#refresh, which alone writes it
+  CREATE TABLE thread_state (
+    thread_id TEXT PRIMARY KEY REFERENCES threads (id),
+    -- The sighting a row shows and its time, and the newest sighting's time.
+    -- A row shows the newest sighting caused by someone else, so the shown
+    -- sighting is older than the newest when the newest is only the user's
+    -- own activity.
+    shown_sighting_id INTEGER NOT NULL REFERENCES sightings (id),
+    shown_at TEXT NOT NULL,
+    newest_at TEXT NOT NULL,
+    inbox INTEGER NOT NULL,
+    unsubscribed INTEGER NOT NULL,
+    -- Where the user last cleared the thread: the sighting and actor of the
+    -- last standing done by the user or by a rule that clears for them
+    cleared_through TEXT,
+    cleared_by TEXT
   );
   CREATE TABLE journal (
     id INTEGER PRIMARY KEY,
@@ -207,8 +213,11 @@ const Labels = z.array(z.string())
 const Events = z.array(TimelineEvent)
 
 /** A thread row's columns: the thread, and the reason of the sighting it shows */
-const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, s.reason, t.shown_at,
-  t.state, t.author, t.labels_json, t.size_json, t.unsubscribed`
+const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, s.reason, ts.shown_at,
+  t.state, t.author, t.labels_json, t.size_json, ts.unsubscribed`
+
+/** Threads with their derived state */
+const THREADS = "threads t JOIN thread_state ts ON ts.thread_id = t.id"
 
 function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
   return {
@@ -448,10 +457,11 @@ export class Store {
     }
 
     db.prepare(
-      `UPDATE threads SET shown_sighting_id = ?, shown_at = ?, newest_at = ?, inbox = ?,
-         unsubscribed = ?, cleared_through = ?, cleared_by = ?
-       WHERE id = ?`,
+      `INSERT OR REPLACE INTO thread_state (thread_id, shown_sighting_id, shown_at,
+         newest_at, inbox, unsubscribed, cleared_through, cleared_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
+      threadId,
       Number(shown.id),
       text(shown.updated_at),
       text(sightings.at(-1)!.updated_at),
@@ -459,7 +469,6 @@ export class Store {
       unsubscribed ? 1 : 0,
       userDone ? updatedAtById.get(userDone.sightingId)! : null,
       userDone?.actor ?? null,
-      threadId,
     )
 
     return { unsubscribed, unresolved: unresolved.map((n) => text(n.updated_at)) }
@@ -514,8 +523,8 @@ export class Store {
 
   /** Newest sighting timestamp per thread ID */
   updatedAts(): Map<string, string> {
-    const rows = this.#db.prepare("SELECT id, newest_at FROM threads").all()
-    return new Map(rows.map((r) => [text(r.id), text(r.newest_at)]))
+    const rows = this.#db.prepare("SELECT thread_id, newest_at FROM thread_state").all()
+    return new Map(rows.map((r) => [text(r.thread_id), text(r.newest_at)]))
   }
 
   /** Record a fetched notification sighting, persist any timeline, and apply
@@ -636,9 +645,9 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT t.id, t.repo, t.kind, t.number,
-           t.newest_at
-         FROM threads t
-         WHERE t.inbox = 1
+           ts.newest_at
+         FROM ${THREADS}
+         WHERE ts.inbox = 1
            AND t.kind = 'PullRequest'
            AND t.number IS NOT NULL
            AND t.state = 'merged'
@@ -646,7 +655,7 @@ export class Store {
              SELECT 1 FROM journal j
              WHERE j.thread_id = t.id AND j.actor = 'merged' AND j.what = 'done'
            )
-         ORDER BY t.shown_at`,
+         ORDER BY ts.shown_at`,
       )
       .all()
       .map((r) => ({
@@ -705,9 +714,9 @@ export class Store {
   inboxRows(): ThreadRow[] {
     return this.#db
       .prepare(
-        `SELECT ${ROW_COLUMNS} FROM threads t JOIN sightings s ON s.id = t.shown_sighting_id
-         WHERE t.inbox = 1
-         ORDER BY t.shown_at DESC, t.id`,
+        `SELECT ${ROW_COLUMNS} FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
+         WHERE ts.inbox = 1
+         ORDER BY ts.shown_at DESC, t.id`,
       )
       .all()
       .map(rowOf)
@@ -717,9 +726,9 @@ export class Store {
   threadData(threadId: string): StoredThread | null {
     const r = this.#db
       .prepare(
-        `SELECT ${ROW_COLUMNS}, t.inbox, t.body, t.body_html, t.comment_json,
-           t.newest_at, t.cleared_through, t.cleared_by
-         FROM threads t JOIN sightings s ON s.id = t.shown_sighting_id
+        `SELECT ${ROW_COLUMNS}, ts.inbox, t.body, t.body_html, t.comment_json,
+           ts.newest_at, ts.cleared_through, ts.cleared_by
+         FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
          WHERE t.id = ?`,
       )
       .get(threadId)
@@ -769,15 +778,15 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT t.id, t.repo, t.kind, t.number,
-           t.newest_at
-         FROM threads t
+           ts.newest_at
+         FROM ${THREADS}
            LEFT JOIN timelines tl ON tl.thread_id = t.id
-         WHERE t.inbox = 1
+         WHERE ts.inbox = 1
            AND t.number IS NOT NULL
            AND t.kind IN ('Issue', 'PullRequest')
            AND (tl.updated_at IS NULL
-             OR tl.updated_at < t.newest_at)
-         ORDER BY t.shown_at DESC, t.id`,
+             OR tl.updated_at < ts.newest_at)
+         ORDER BY ts.shown_at DESC, t.id`,
       )
       .all()
       .map((r) => ({
@@ -795,12 +804,12 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT t.id, t.repo, t.kind, t.number, t.title, t.author, t.body,
-           t.cleared_through, s.reason, s.updated_at, s.latest_comment_url, tl.events_json
-         FROM threads t
-           JOIN sightings s ON s.thread_id = t.id AND s.updated_at = t.newest_at
-           LEFT JOIN timelines tl ON tl.thread_id = t.id AND tl.updated_at >= t.newest_at
-         WHERE t.inbox = 1
-         ORDER BY t.shown_at DESC, t.id`,
+           ts.cleared_through, s.reason, s.updated_at, s.latest_comment_url, tl.events_json
+         FROM ${THREADS}
+           JOIN sightings s ON s.thread_id = t.id AND s.updated_at = ts.newest_at
+           LEFT JOIN timelines tl ON tl.thread_id = t.id AND tl.updated_at >= ts.newest_at
+         WHERE ts.inbox = 1
+         ORDER BY ts.shown_at DESC, t.id`,
       )
       .all()
       .map((r) => ({
@@ -830,7 +839,9 @@ export class Store {
     delayMs: number,
   ): { batch: number | null; stale: string[]; unknown: string[] } {
     return this.#tx(() => {
-      const current = this.#db.prepare("SELECT shown_at FROM threads WHERE id = ?")
+      const current = this.#db.prepare(
+        "SELECT shown_at FROM thread_state WHERE thread_id = ?",
+      )
       const ids = new Set<string>()
       const stale: string[] = []
       const unknown: string[] = []
