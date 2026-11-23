@@ -33,6 +33,7 @@ import {
   view,
   type List,
 } from "./state.ts"
+import { fetchAhead } from "./content.ts"
 import { ago, DoneBadge, fullTime, Icon, kindInfo, ModePill, Status } from "./parts.tsx"
 import type { DoneRow, ThreadRow, UserAct } from "../src/types.ts"
 
@@ -263,11 +264,13 @@ function Row({ row, highlighted }: { row: ThreadRow | DoneRow; highlighted: bool
       <a
         class={highlighted ? "thread-row is-current" : "thread-row"}
         href={threadPath(row.id)}
+        onPointerEnter={() => void fetchAhead(row)}
+        onFocus={() => void fetchAhead(row)}
         onPointerDown={(e) => !done && swipe(e, e.currentTarget, row)}
         onClick={(e) => {
           if (swallowSwipeClick(e) || !plainClick(e)) return
           e.preventDefault()
-          openThread(row.id)
+          void openThread(row)
         }}
       >
         <span class="row-icon row shrink-0">

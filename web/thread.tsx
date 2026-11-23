@@ -4,7 +4,8 @@
 
 import { Fragment } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
-import { api, checked, errorText, httpError, pageData } from "./api.ts"
+import { errorText, pageData } from "./api.ts"
+import { fetchThread, takeAhead } from "./content.ts"
 import {
   dayOf,
   doneBy,
@@ -53,17 +54,16 @@ export function ThreadView({ id }: { id: string }) {
   return <Thread key={key} id={id} row={row} />
 }
 
-async function fetchThread(id: string) {
-  const res = await api.thread.$get({ query: { id } }, { init: { cache: "no-store" } })
-  if (!res.ok) throw await httpError(res)
-  return checked((s) => s.ThreadContent, await res.json())
-}
-
 function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
+  // A fetch made before the thread was opened that is still loading
+  const pending = useRef<Promise<ThreadContent> | null>(null)
   // The thread's content, an error message, or null while it loads
   const [content, setContent] = useState<ThreadContent | string | null>(() => {
     const page = pageData<ThreadContent>("thread-content", (s) => s.ThreadContent)
-    return page?.id === id ? page : null
+    if (page?.id === id) return page
+    const ahead = takeAhead(id, row?.updatedAt ?? null)
+    pending.current = ahead?.content ?? null
+    return ahead?.loaded ?? null
   })
   const timelineRef = useRef<HTMLElement>(null)
   const data = typeof content === "string" ? null : content
@@ -71,7 +71,10 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   useEffect(() => {
     if (!view.value || content !== null) return
     let current = true
-    fetchThread(id).then(
+    // A fetch made ahead is waited for once, and a retry fetches again
+    const loading = pending.current?.catch(() => fetchThread(id)) ?? fetchThread(id)
+    pending.current = null
+    loading.then(
       (d) => current && setContent(d),
       (e: unknown) => current && setContent(errorText(e)),
     )

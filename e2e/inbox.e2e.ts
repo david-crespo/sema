@@ -104,6 +104,56 @@ test.describe("the list", () => {
     updates.resume()
   })
 
+  test("a thread opens from the list with its activity, with no loading state between", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "a",
+      title: "Crash on save",
+      events: [comment("bob", "It crashes for me too")],
+    })
+    putThread(github, {
+      id: "b",
+      title: "Add caching",
+      events: [comment("carol", "Looks good")],
+    })
+    const sema = await start()
+    // Note whether the page ever says it is loading
+    await page.addInitScript(() => {
+      new MutationObserver(() => {
+        if (document.body?.textContent?.includes("Loading")) {
+          Object.assign(window, { saidLoading: true })
+        }
+      }).observe(document, { childList: true, subtree: true, characterData: true })
+    })
+    let delay = 100
+    let requests = 0
+    await page.route("**/api/thread**", async (route) => {
+      requests++
+      await new Promise((r) => setTimeout(r, delay))
+      await route.continue()
+    })
+    await page.goto(sema.url)
+
+    // The content is asked for when the pointer reaches the row, and the list
+    // stays up for it
+    await row(page, "Crash on save").hover()
+    await expect.poll(() => requests).toBe(1)
+    await row(page, "Crash on save").click()
+    await expect(page.getByText("It crashes for me too")).toBeVisible()
+    expect(requests).toBe(1)
+    expect(await page.evaluate(() => "saidLoading" in window)).toBe(false)
+
+    // Content that is slow to come doesn't keep the thread from opening
+    await page.getByRole("button", { name: /inbox/i }).click()
+    delay = 1000
+    await row(page, "Add caching").click()
+    await expect(page.getByText(/loading activity/i)).toBeVisible()
+    await expect(page.getByText("Looks good")).toBeVisible()
+  })
+
   test("a thread that arrives after a reload appears, and the count goes up", async ({
     page,
     github,

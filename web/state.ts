@@ -4,6 +4,8 @@
 
 import { batch, computed, effect, signal } from "@preact/signals"
 import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
+import { fetchAhead } from "./content.ts"
+import { sleep } from "./gesture.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
 import type { DoneView, InboxView, ThreadRow, UserAct } from "../src/types.ts"
@@ -72,6 +74,12 @@ effect(() => {
   order = ids
 })
 
+// The highlighted thread is the one Enter opens, so its content is fetched
+effect(() => {
+  const row = listRows.value.find((r) => r.id === current.value)
+  if (row && threadId.value === null) void fetchAhead(row)
+})
+
 interface Nav {
   /** Whether the current thread was opened from the list */
   fromList: boolean
@@ -102,6 +110,7 @@ export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
 
 /** Show the view for the page's path */
 export function onRouteChange() {
+  opening++
   const next = threadAt(location.pathname)
   const nextList = next === null ? listAt(location.pathname) : list.value
   if (next === threadId.value && nextList === list.value) return
@@ -122,10 +131,21 @@ export function showList(name: List) {
   onRouteChange()
 }
 
-/** Open a thread from a row, so its back button returns to the list */
-export function openThread(id: string) {
+/** How long the list stays up for a thread's content after the thread is opened */
+const OPEN_WAIT_MS = 250
+/** Counts thread openings and route changes, either of which ends an opening
+ *  that is waiting for its content */
+let opening = 0
+
+/** Open a thread from its row, so its back button returns to the list. The
+ *  list stays up until the thread's content has loaded, for up to
+ *  OPEN_WAIT_MS, so that the thread appears whole. */
+export async function openThread(row: ThreadRow) {
+  const n = ++opening
+  await Promise.race([fetchAhead(row), sleep(OPEN_WAIT_MS)])
+  if (n !== opening) return
   nav.fromList = true
-  history.pushState(null, "", threadPath(id))
+  history.pushState(null, "", threadPath(row.id))
   onRouteChange()
 }
 

@@ -66,7 +66,8 @@ const KEYS: { key: string; label: string; only?: Here[]; run: () => void }[] = [
     label: "Open thread",
     only: LISTS,
     run: () => {
-      if (current.value !== null) openThread(current.value)
+      const row = target()
+      if (row) void openThread(row)
     },
   },
   { key: "d", label: "Mark done", only: ["inbox", "thread"], run: () => act("done") },
