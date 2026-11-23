@@ -50,10 +50,12 @@ When more than one applies, the first in this list marks the notification done. 
 
 `filters.json` has a list of rules, and the first that matches marks the notification done. A rule that looks at new items (`itemActors`, `body`, `excludeBody`, or `skipIfAddressed`) needs the timeline. One that looks only at the repo, title, author, or reason can match without it. `sema` loads the file at startup and again when its modification time changes, checked at each sync. Each load also checks every thread in the inbox against the new rules, using the timeline stored for its newest notification and leaving any thread that has none, and logs how many threads it marked done. While the file can't be read or parsed, no filter rule acts and the inbox shows the error.
 
-Each automatic done records why in the journal: the rule, the condition and term that matched, and what it looked at. To see what the filters marked done:
+Each automatic done records why in its action (see Write modes): the rule, the condition and term that matched, and what it looked at. To see what the filters marked done, with what happened to each done's calls:
 
 ```sql
-SELECT j.at, j.why, t.repo, t.number, t.title, j.github FROM journal j JOIN threads t ON t.id = j.thread_id WHERE j.actor = 'filter' AND j.what = 'done' ORDER BY j.at DESC LIMIT 50;
+SELECT a.at, a.why, t.repo, t.number, t.title, group_concat(c.kind || ' ' || c.state, ', ') AS calls
+FROM actions a JOIN threads t ON t.id = a.thread_id LEFT JOIN calls c ON c.action_id = a.id
+WHERE a.actor = 'filter' GROUP BY a.id ORDER BY a.at DESC LIMIT 50;
 ```
 
 ### Write modes
@@ -61,11 +63,13 @@ SELECT j.at, j.why, t.repo, t.number, t.title, j.github FROM journal j JOIN thre
 - `simulate` (default): queues writes with the normal undo delay and simulates completion locally without calling GitHub.
 - `live`: sends `done`, `unsubscribe`, and `subscribe` calls to GitHub after the undo delay.
 
+Every decision, yours or a rule's, is a row in the `actions` table, which is never changed or deleted. An Unsubscribe is one action that also marks the thread done, and an Undo is a new action that reverses an earlier one. The GitHub requests an action needs are rows in `calls`, each owned by its action. A call starts `waiting` and its state only moves forward, so its fate is kept: `sent`, `simulated`, `failed`, `unknown`, or `throttled` once it was claimed for sending, or `cancelled` by an undo, `replaced` by a later action, `stale`, `blocked`, `refused`, or `expired` without being sent. The schema enforces these rules with constraints and triggers, and a simulate database refuses the states of a live send, and the reverse. After each action, `sema` compares what you want for the thread (unsubscribed or not, and done through which notification) with what GitHub has been told, and adds a call only where they differ. In `simulate`, a simulated call counts as told, so a simulate database rehearses the calls `live` would send.
+
 Since a database opens only in the mode it was created in, switching to `live` starts with the live database and never sends a write queued or simulated in `simulate`.
 
 A `live` process syncs with GitHub before each round of sends. A `done` for a thread with activity newer than the user saw is dropped, and a failed sync postpones the sends until the next poll. Writes for a repo in `skipRepos` are never sent, including ones queued before the repo was added.
 
-A rate-limited call is retried when GitHub's `Retry-After` says to. Any other failure is listed at the top of the inbox and never retried automatically, and neither is a call that was in flight when the process stopped or got no response, since it may have reached GitHub. A call still waiting when the process stops, for its undo delay or a rate limit, expires: it is never sent and is listed with the failures, so you can repeat the action. A call after a failed, expired, or unknown one in the same action (the `done` that follows an `unsubscribe`) is not sent.
+A rate-limited call is retried when GitHub's `Retry-After` says to. Any other failure is listed at the top of the inbox and never retried automatically, and neither is a call that was in flight when the process stopped or got no response, since it may have reached GitHub. A call still waiting when the process stops, for its undo delay or a rate limit, expires: it is never sent and is listed with the failures, so you can repeat the action. A call that follows another that did not go out is `blocked` and not sent: the `done` that follows an `unsubscribe`, and the `subscribe` that an Undo queues while the `unsubscribe` is still in flight. A rate-limited call ends `throttled`, and a new call for the same action retries it.
 
 ### GitHub tokens
 
@@ -84,7 +88,7 @@ Tokens are never logged. The startup log shows which setup is in use and the own
 - `src/types.ts` — domain types and pure timeline helpers
 - `src/config.ts` — JSON config and environment loader
 - `src/github.ts` — GitHub REST API client and token resolution
-- `src/store.ts` — SQLite store (`node:sqlite`), append-only journal, timelines, seen items
+- `src/store.ts` — SQLite store (`node:sqlite`): sightings, actions and their calls, derived thread state, timelines, seen items
 - `src/filters.ts` — `filters.json` parser, compiler, and evaluator
 - `src/inbox.ts` — sync engine, automatic rules, delayed send queue, and thread content assembly
 - `src/server.ts` — Hono app: security checks, validated `/api/*` JSON routes, the page at each of its paths with the inbox view and a thread's content in it, static files, and compression
