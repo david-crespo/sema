@@ -3,7 +3,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
-import { makeFakeGitHub, makeNotification, PR_URL, T0, T1 } from "./fake-github.ts"
+import {
+  COMMENT_URL,
+  makeFakeGitHub,
+  makeNotification,
+  PR_URL,
+  T0,
+  T1,
+} from "./fake-github.ts"
 import { createGitHubClient, type GitHubClient } from "./github.ts"
 import { closedByOwn, Inbox, onlyOwn } from "./inbox.ts"
 import { Store } from "./store.ts"
@@ -1002,6 +1009,31 @@ describe("Inbox", () => {
         cleared ? 1 : 0,
       )
     })
+
+    test("a Discussion, whose comments sema can't list, stays", async () => {
+      const { state, client } = makeFakeGitHub()
+      const discussion = "https://api.github.com/repos/o/r/discussions/3"
+      state.subjects[discussion] = { body: "Opening", user: { login: "alice" } }
+      const sight = (minute: number) => {
+        const n = makeNotification("m", at(minute))
+        const subject = {
+          title: "Q",
+          kind: "Discussion",
+          url: discussion,
+          latestCommentUrl: null,
+        }
+        state.inbox = [{ ...n, subject }]
+      }
+      sight(0)
+      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+      await inbox.sync()
+      inbox.act([{ id: "m", updatedAt: at(0) }], "unsubscribe")
+      await expect.poll(() => store.actionsFor("m")).toHaveLength(2)
+      // A new comment, which may mention the user
+      sight(10)
+      await inbox.sync()
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["m"])
+    })
   })
 
   describe("a team_mention notification is never cleared by the automatic rules", () => {
@@ -1224,6 +1256,13 @@ describe("Inbox", () => {
       expect(team.state.writes).toEqual([])
     })
 
+    test("a rule without skipIfAddressed marks a first mention done, even with no timeline", async () => {
+      const { sight, actors, state } = setup([{ id: "all", name: "all", repo: "o/r" }])
+      state.timelineError = new Error("GitHub 502")
+      expect(await sight(0, [], "mention")).toEqual([])
+      expect(actors()).toEqual(["filter done"])
+    })
+
     test("a thread a filter cleared comes back with activity that doesn't match, with everything since the user's clear", async () => {
       const { sight, actors, inbox, state } = setup([BOTS])
       expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
@@ -1295,6 +1334,38 @@ describe("Inbox", () => {
       writeRules(filtersPath, [{ id: "all", name: "all", title: ["thread"] }])
       expect(await settle()).toEqual(["t"])
       expect(actors()).toEqual(["user done"])
+    })
+
+    test("a rule that looks at text or items keeps a thread whose items or opening body are unknown", async () => {
+      const quiet = { id: "quiet", name: "quiet", repo: "o/r", excludeBody: ["urgent"] }
+      const discussion = "https://api.github.com/repos/o/r/discussions/3"
+      const reply = "https://api.github.com/repos/o/r/discussions/comments/30"
+      const release = "https://api.github.com/repos/o/r/releases/1"
+      const { state, settle } = setup([quiet])
+      state.subjects[discussion] = { body: "Opening", user: { login: "alice" } }
+      state.subjects[reply] = { body: "This is urgent", user: { login: "bob" } }
+      state.subjects[COMMENT_URL] = { body: "This is urgent", user: { login: "bob" } }
+      state.subjects[release] = { body: "Notes", author: { login: "alice" } }
+      const notify = (
+        id: string,
+        kind: string,
+        url: string | null,
+        latest: string | null,
+      ) => ({
+        ...makeNotification(id, at(0)),
+        subject: { title: `Thread ${id}`, kind, url, latestCommentUrl: latest },
+      })
+      state.inbox = [
+        // No timeline, so the latest comment isn't an item
+        notify("discussion", "Discussion", discussion, reply),
+        // No number, so no timeline
+        notify("issue", "Issue", null, COMMENT_URL),
+        // No subject, so no opening body
+        notify("gone", "Release", `${release}0`, null),
+        // A release has no items, and its notes are known
+        notify("release", "Release", release, null),
+      ]
+      expect((await settle()).toSorted()).toEqual(["discussion", "gone", "issue"])
     })
 
     test("a sweep sends no done for a thread whose newer sighting couldn't be fetched", async () => {

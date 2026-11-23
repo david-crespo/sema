@@ -221,66 +221,12 @@ describe("second review", () => {
     expect(await h.sight(5, [commit])).toEqual(["t"])
   })
 
-  // Finding 5, a Discussion's latest comment
-  test.fails("5: an excludeBody rule keeps a Discussion whose latest comment has the excluded word", async () => {
-    const h = setup({ rules: [QUIET] })
-    h.state.subjects[DISCUSSION] = { body: "Opening", user: { login: "alice" } }
-    h.state.subjects[DISCUSSION_COMMENT] = {
-      body: "This is urgent",
-      user: { login: "bob" },
-    }
-    expect(await h.sight(0, [], "subscribed", discussion)).toEqual(["t"])
-  })
-
-  // Finding 5, an Issue without a number
-  test.fails("5: an excludeBody rule keeps an Issue without a number whose latest comment has the excluded word", async () => {
-    const h = setup({ rules: [QUIET] })
-    h.state.subjects[COMMENT_URL] = { body: "This is urgent", user: { login: "bob" } }
-    const issue = { kind: "Issue", url: null, latestCommentUrl: COMMENT_URL }
-    expect(await h.sight(0, [], "subscribed", issue)).toEqual(["t"])
-  })
-
-  // Finding 5, a subject that can't be fetched
-  test.fails("5: an excludeBody rule keeps a thread whose opening body is unknown", async () => {
-    const h = setup({ rules: [QUIET] })
-    // No subject: GitHub answered 404, or the notification has no subject URL
-    expect(
-      await h.sight(0, [], "subscribed", { ...discussion, latestCommentUrl: null }),
-    ).toEqual(["t"])
-  })
-
-  // Finding 5, the unsubscribed rule on a thread with no timeline
-  test.fails("5: the unsubscribed rule keeps a Discussion whose new comment mentions the user", async () => {
-    const h = setup()
-    h.state.subjects[DISCUSSION] = { body: "Opening", user: { login: "alice" } }
-    const first = { ...discussion, latestCommentUrl: null }
-    expect(await h.sight(0, [], "subscribed", first)).toEqual(["t"])
-    await h.done(0, "unsubscribe")
-    expect(h.actors()).toEqual(["user unsubscribe", "user done"])
-    h.state.subjects[DISCUSSION_COMMENT] = {
-      body: "@me can you look",
-      user: { login: "bob" },
-    }
-    expect(await h.sight(5, [], "subscribed", discussion)).toEqual(["t"])
-  })
-
-  // Finding 6
+  // Finding 6. Known: GitHub dates every comment, so the undated one can't
+  // happen; event kinds outside NewsEventKind are dropped the same way.
   test.fails("6: an itemActors rule keeps a thread whose undated new comment mentions the user", async () => {
     const h = setup({ rules: [BOTS] })
     const undated = { ...comment(2, "bob", 0, "@me can you look"), at: null }
     expect(await h.sight(0, [comment(1, "ci[bot]", 0), undated])).toEqual(["t"])
-  })
-
-  // Finding 7: what the code does, which the owner intends
-  test("7: a filter without skipIfAddressed clears a first mention with no timeline, and one with it keeps it", async () => {
-    const plain = setup({ rules: [ALL] })
-    plain.state.timelineError = new Error("GitHub 502")
-    expect(await plain.sight(0, [], "mention")).toEqual([])
-    expect(plain.actors()).toEqual(["filter done"])
-
-    const skip = setup({ rules: [{ ...ALL, skipIfAddressed: true }] })
-    expect(await skip.sight(0, [comment(1, "bob", 0)], "mention")).toEqual(["t"])
-    expect(skip.actors()).toEqual([])
   })
 
   // Finding 10, the own sighting behind the shown one

@@ -186,7 +186,8 @@ export interface FilterTarget {
   number: number | null
   title: string
   author: string | null
-  body: string
+  /** The opening body, or null when its subject was never fetched */
+  body: string | null
   /** Whether the user has cleared the thread before */
   cleared: boolean
   reason: string
@@ -711,7 +712,7 @@ export class Store {
         number: num(r.number),
         title: text(r.title),
         author: str(r.author),
-        body: str(r.body) ?? "",
+        body: str(r.body),
         cleared: r.cleared_through !== null,
         reason: text(r.reason),
         updatedAt: text(r.updated_at),

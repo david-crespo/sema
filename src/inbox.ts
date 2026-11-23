@@ -61,6 +61,12 @@ const WAIT_MS = 25_000
 const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
   t.number !== null && (t.kind === "Issue" || t.kind === "PullRequest")
 
+/** The new items of a thread with no timeline to judge: none for a release,
+ *  which has no comments, and unknown (null) for any other kind, such as a
+ *  Discussion or an issue without a number, whose comments sema can't list */
+const newsWithoutTimeline = (kind: string): NewsItem[] | null =>
+  kind === "Release" ? [] : null
+
 const subjectLogin = (s: Subject | null): string | null =>
   s?.user?.login ?? s?.author?.login ?? null
 
@@ -194,7 +200,8 @@ function normalizeState(s: Subject | null, kind: string): ThreadState | null {
 }
 
 /** Fetch a notification's subject and optional latest comment from GitHub.
- *  When either is gone (404 or 410), its detail is the `stored` thread's. */
+ *  When either is gone (404 or 410), its detail is the `stored` thread's.
+ *  The body of a subject never fetched is null, unlike an empty one (""). */
 export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
@@ -228,7 +235,7 @@ export async function fetchThreadSubject(
           author: subjectLogin(s),
           labels: s?.labels?.map((l) => l.name) ?? [],
           size,
-          body: s?.body ?? null,
+          body: s ? (s.body ?? "") : null,
           bodyHtml: s?.body_html ?? null,
         }
       : {
@@ -542,7 +549,6 @@ export class Inbox {
           const filter = evaluateFilters(this.#filters.rules, {
             ...subject,
             reason: n.reason,
-            body: subject.body ?? "",
             cleared: !!stored?.clearedSince,
             items: judged.news,
           })
@@ -653,7 +659,9 @@ export class Inbox {
         (!t.latestCommentUrl || hasLatestComment(t.events, t.latestCommentUrl))
       if (isIssueOrPr(t) && !complete) return []
       const previous = this.#store.previousSeen(t.id, t.updatedAt)
-      const news = t.events ? newsOf(t.events, previous, me.login) : []
+      const news = t.events
+        ? newsOf(t.events, previous, me.login)
+        : newsWithoutTimeline(t.kind)
       const match = evaluateFilters(rules, { ...t, items: news })
       return match
         ? [
@@ -741,7 +749,8 @@ export class Inbox {
 
   /** Judge a new sighting for the automatic rules from a freshly fetched
    *  timeline. When the timeline can't be fetched or is behind the
-   *  notification, `news`, `own`, and `closedOwn` are null. */
+   *  notification, `news`, `own`, and `closedOwn` are null. A thread with no
+   *  timeline has the news of newsWithoutTimeline. */
   async #judge(t: {
     id: string
     repo: string
@@ -756,7 +765,8 @@ export class Inbox {
     closedOwn: RuleMatch | null
     events?: TimelineEvent[] | null
   }> {
-    if (!isIssueOrPr(t)) return { news: [], own: null, closedOwn: null }
+    if (!isIssueOrPr(t))
+      return { news: newsWithoutTimeline(t.kind), own: null, closedOwn: null }
     const previous = this.#store.previousSeen(t.id, t.updatedAt)
     try {
       const [me, events] = await Promise.all([

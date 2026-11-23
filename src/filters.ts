@@ -131,8 +131,8 @@ export interface FilterInput {
   reason: string
   title: string
   author: string | null
-  /** The opening body */
-  body: string
+  /** The opening body, or null when unknown */
+  body: string | null
   /** Whether the user has cleared the thread before */
   cleared: boolean
   /** New items since the previous sighting, or null without a complete timeline */
@@ -232,7 +232,9 @@ function messageText(input: FilterInput): string {
 
 /** The first rule that matches the notification, with what matched. A rule
  *  that looks at the new items (`itemActors`, `body`, `excludeBody`, or
- *  `skipIfAddressed`) matches only when they are known. */
+ *  `skipIfAddressed`) matches only when they are known, and one that looks at
+ *  the message text (`body` or `excludeBody`) only when the opening body is
+ *  known or isn't part of it. */
 export function evaluateFilters(
   rules: readonly CompiledRule[],
   input: FilterInput,
@@ -240,12 +242,13 @@ export function evaluateFilters(
   const repo = input.repo.toLowerCase()
   const author = input.author?.toLowerCase() ?? null
   const text = messageText(input)
+  const textKnown = input.body !== null || input.cleared
   for (const c of rules) {
     const { rule } = c
     const { items } = input
-    const needsItems =
-      !!c.itemActors || !!c.body.length || !!c.excludeBody.length || !!rule.skipIfAddressed
-    if (needsItems && !items) continue
+    const needsText = !!c.body.length || !!c.excludeBody.length
+    const needsItems = needsText || !!c.itemActors || !!rule.skipIfAddressed
+    if ((needsItems && !items) || (needsText && !textKnown)) continue
     if (c.repos && !c.repos.has(repo)) continue
     if (c.authors && (!author || !c.authors.has(author))) continue
     const title = find(c.title, input.title)

@@ -127,6 +127,23 @@ describe("evaluateFilters", () => {
     }
   })
 
+  test("a rule that looks at the message text doesn't match an unknown opening body, unless the thread was cleared", () => {
+    const rules = compileRules([
+      { id: "x", name: "X", title: ["bump"], excludeBody: ["security"] },
+      { id: "b", name: "B", body: ["bump"] },
+    ])
+    expect(evaluateFilters(rules, baseInput({ title: "Bump foo", body: null }))).toBeNull()
+    const title = compileRules([{ id: "t", name: "T", title: ["bump"] }])
+    expect(
+      evaluateFilters(title, baseInput({ title: "Bump foo", body: null })),
+    ).toMatchObject({
+      rule: "t",
+    })
+    expect(
+      evaluateFilters(rules, baseInput({ title: "Bump foo", body: null, cleared: true })),
+    ).toMatchObject({ rule: "x" })
+  })
+
   test("excludeBody checks review comment file paths and opening body only when never cleared", () => {
     const rules = compileRules([
       {

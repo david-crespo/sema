@@ -42,15 +42,15 @@ Scheduled syncs are never closer together than GitHub's `X-Poll-Interval`, even 
 When a new notification arrives, `sema` may mark it done by itself, judging from the thread's timeline fetched fresh from GitHub. When the timeline can't be fetched, or doesn't have the comment the notification points to yet, no rule acts. For a merged or closed thread, the merged rule tries again at each later sync, even when GitHub has nothing new. After three failed tries, it leaves the thread in the inbox until its next notification, and the log says so.
 
 - merged: the pull request or issue is merged or closed, you merged or closed it, nobody reopened it since, nobody else acted at or after the close, and the notification doesn't newly address you. Its why says `mergedByYou` for a merge and `closedByYou` for any other close. It acts once per close: not again until someone else acts on the thread, such as by reopening it.
-- unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed`, `state_change`, or `ci_activity`, and nothing new mentions you.
-- own: everything since the previous notification is your own activity.
+- unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed`, `state_change`, or `ci_activity`, and the timeline shows nothing new that mentions you. A thread without a timeline, such as a Discussion, stays.
+- own: everything since the previous notification, up to when the timeline was fetched, is your own activity.
 - filter: a rule in `filtersPath` matches (see below).
 
 The timeline gives a commit only its git author date, which doesn't say when it was pushed. The own rule places a commit by that date, so it can miss a commit someone else pushed since the previous notification with an earlier author date. The merged rule leaves commits out, since GitHub adds commits to a closed pull request only after a reopen. A commit counts as yours when its author name is your GitHub profile name.
 
 When more than one applies, the first in this list marks the notification done. The unsubscribed, own, and filter rules act only when the notification is the thread's only one you haven't dealt with. A new mention, team mention, review request, or assignment is never cleared by the merged rule, the own rule, or a filter rule with `skipIfAddressed`. Team mentions are recognized by the notification's reason. A rule's done has no undo window: in `live` mode it is sent in the sync that decided it and recorded once GitHub accepts it. A thread a rule marked done comes back with the next notification the rules don't clear, showing everything since you last cleared it yourself.
 
-`filters.json` has a list of rules, and the first that matches marks the notification done. A rule that looks at new items (`itemActors`, `body`, `excludeBody`, or `skipIfAddressed`) needs the timeline. One that looks only at the repo, title, author, or reason can match without it. `sema` loads the file at startup and again when its modification time changes, checked at each sync. Each sync also checks every thread in the inbox against the rules, using the timeline stored for its newest notification and leaving any thread that has none. While the file can't be read or parsed, no filter rule acts and the inbox shows the error.
+`filters.json` has a list of rules, and the first that matches marks the notification done. A rule that looks at new items (`itemActors`, `body`, `excludeBody`, or `skipIfAddressed`) needs the timeline, so it never matches a thread without one, such as a Discussion. A release has no new items, so such a rule can match it. A rule with `body` or `excludeBody` also needs the opening body, unless you have cleared the thread before. One that looks only at the repo, title, author, or reason can match without either. `sema` loads the file at startup and again when its modification time changes, checked at each sync. Each sync also checks every thread in the inbox against the rules, using the timeline stored for its newest notification, and leaves any thread that has none or that GitHub lists at a newer notification. While the file can't be read or parsed, no filter rule acts and the inbox shows the error.
 
 Each automatic done records why in its action (see Write modes): the rule, the condition and term that matched, and what it looked at. To see what the filters marked done:
 
@@ -77,7 +77,7 @@ These guard against a wrong write:
 2. Nothing is sent from a simulate database. A database opens only in the mode it was created in, so switching to `live` starts with the live database.
 3. A thread's requests are sent only while the notification acted on is still its newest, checked after a finished sync.
 4. An action is refused when the page showed an older notification than the current one.
-5. The automatic rules act only on complete evidence, and never on a notification that newly addresses you.
+5. The inferred rules (own, merged, and unsubscribed) and filters with `skipIfAddressed` never mark done a notification that newly addresses you. A filter without `skipIfAddressed` marks done whatever it matches.
 
 Nothing is sent for a thread in a repo in `skipRepos`.
 
