@@ -197,6 +197,7 @@ a.btn {
 .banner-error {
   margin: 0;
   padding: 8px 14px;
+  overflow-wrap: anywhere;
   font-size: 13px;
   color: var(--danger);
   background: var(--surface);
@@ -806,6 +807,7 @@ a.btn {
   padding: 28px 14px;
   font-size: 14px;
   text-align: center;
+  overflow-wrap: anywhere;
   &.error {
     color: var(--danger);
   }

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest"
+import { describe, expect, test, vi } from "vitest"
 import {
   checkRequest,
   checkToken,
@@ -189,8 +189,9 @@ describe("github client", () => {
     expect(calls).toBe(3)
   })
 
-  test("attaches rateLimit metadata on 429 and never leaks token in errors", async () => {
+  test("attaches rateLimit metadata on 429 and never leaks token in errors or the log", async () => {
     const secret = "ghp_super_secret_token_value"
+    const log = vi.spyOn(console, "error").mockImplementation(() => {})
     const client = createGitHubClient(
       { notifications: secret, read: new Map() },
       async () =>
@@ -206,9 +207,95 @@ describe("github client", () => {
     } catch (e) {
       caught = e as RateLimited
     }
+    await client.listInbox(null).catch(() => {})
+    await client.getSubject("https://api.github.com/repos/o/r/issues/1").catch(() => {})
+    await client.viewer().catch(() => {})
     expect(caught).not.toBeNull()
     expect(caught!.rateLimit.retryAfterMs).toBe(12_000)
     expect(caught!.message).not.toContain(secret)
+    expect(log).toHaveBeenCalledTimes(4)
+    expect(log.mock.calls.flat().join()).not.toContain(secret)
+    log.mockRestore()
+  })
+
+  describe("a failed response", () => {
+    const SAML =
+      "Resource protected by organization SAML enforcement. You must grant your Personal Access token access to this organization."
+    const TIMELINE =
+      "https://api.github.com/repos/oxidecomputer/omicron/issues/3211/timeline"
+
+    /** The error message of a timeline read answered with `res`, and the log */
+    const fail = async (res: () => Response, tokens = TOKENS) => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {})
+      try {
+        const client = createGitHubClient(tokens, async () => res())
+        const message = await client.getTimeline("oxidecomputer/omicron", 3211).then(
+          () => "loaded",
+          (e: Error) => e.message,
+        )
+        return { message, log: log.mock.calls.map((args) => args.join(" ")) }
+      } finally {
+        log.mockRestore()
+      }
+    }
+
+    test("has GitHub's message from a JSON body, and the log has the whole response", async () => {
+      const body = JSON.stringify({
+        message: SAML,
+        documentation_url: "https://docs.github.com/articles/saml",
+        status: "403",
+      })
+      const { message, log } = await fail(() => new Response(body, { status: 403 }))
+      expect(message).toBe(`GitHub 403: ${SAML}`)
+      expect(log).toEqual([`GitHub 403 for GET ${TIMELINE}?per_page=100: ${body}`])
+      for (const secret of SECRETS) expect([message, ...log].join()).not.toContain(secret)
+    })
+
+    test("has only the status for a body that isn't JSON or is empty", async () => {
+      const html = "<html><body>" + "x".repeat(500) + "</body></html>"
+      expect((await fail(() => new Response(html, { status: 502 }))).message).toBe(
+        "GitHub 502",
+      )
+      expect((await fail(() => new Response("", { status: 502 }))).message).toBe(
+        "GitHub 502",
+      )
+      const noMessage = JSON.stringify({ errors: ["x"] })
+      expect((await fail(() => new Response(noMessage, { status: 422 }))).message).toBe(
+        "GitHub 422",
+      )
+    })
+
+    test("cuts a long message", async () => {
+      const long = "word ".repeat(100)
+      const body = JSON.stringify({ message: long })
+      const { message } = await fail(() => new Response(body, { status: 403 }))
+      expect(message).toBe(`GitHub 403: ${long.slice(0, 200)}…`)
+    })
+
+    test("says what failed for a listing, and keeps a write's metadata", async () => {
+      const body = JSON.stringify({ message: "Bad credentials" })
+      const log = vi.spyOn(console, "error").mockImplementation(() => {})
+      const listing = createGitHubClient(
+        ONE_TOKEN,
+        async () => new Response(body, { status: 401 }),
+      )
+      await expect(listing.listInbox(null)).rejects.toThrow(
+        /^GitHub 401 listing notifications: Bad credentials$/,
+      )
+      const write = createGitHubClient(
+        ONE_TOKEN,
+        async () => new Response(body, { status: 502 }),
+      )
+      await expect(write.write("done", "42")).rejects.toMatchObject({
+        message: "GitHub 502: Bad credentials",
+        unknownOutcome: true,
+      })
+      expect(log.mock.calls.map((args) => args.join(" "))).toEqual([
+        `GitHub 401 for GET https://api.github.com/notifications?all=true&is_done=false&per_page=50: ${body}`,
+        `GitHub 502 for DELETE https://api.github.com/notifications/threads/42: ${body}`,
+      ])
+      log.mockRestore()
+    })
   })
 
   test("a rate-limited listing has the time GitHub says to retry after", async () => {

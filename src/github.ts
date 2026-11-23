@@ -262,9 +262,8 @@ async function checkScopes(tokens: Tokens, fetchImpl: typeof fetch) {
   const res = await gitHubFetch(tokens, fetchImpl)(`${API}/user`, {
     headers: { accept: "application/vnd.github+json" },
   })
-  if (!res.ok) {
-    throw new Error(`GitHub ${res.status} checking token scopes: ${await res.text()}`)
-  }
+  if (!res.ok)
+    throw (await failure(res, "GET", `${API}/user`, "checking token scopes")).error
   const scopes = (res.headers.get("x-oauth-scopes") ?? "")
     .split(",")
     .map((s) => s.trim())
@@ -310,6 +309,31 @@ function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
   }
 }
 
+/** The most of GitHub's `message` that an error has */
+const MESSAGE_MAX = 200
+const ErrorBody = z.object({ message: z.string() })
+
+/** The error for a failed response, and the throttle it asks for (see
+ *  throttleOf). Its message, which the page shows, has the status, `what`
+ *  failed when given, and GitHub's `message` when the body is JSON with one,
+ *  cut to MESSAGE_MAX characters. The log gets the request and the whole body.
+ *  Neither has a token, since only the authorization header does. */
+async function failure(res: Response, method: string, url: string, what = "") {
+  const body = await res.text()
+  console.error(`GitHub ${res.status} for ${method} ${url}: ${body}`)
+  let json: unknown = null
+  try {
+    json = JSON.parse(body)
+  } catch {}
+  const message = ErrorBody.safeParse(json).data?.message.trim()
+  const cut =
+    message && message.length > MESSAGE_MAX ? `${message.slice(0, MESSAGE_MAX)}…` : message
+  const error = new Error(
+    `GitHub ${res.status}${what && ` ${what}`}${cut ? `: ${cut}` : ""}`,
+  )
+  return { error, throttle: throttleOf(res, body) }
+}
+
 /** Milliseconds in a header of whole seconds, or NaN when it isn't one */
 const seconds = (v: string) => (/^\d+$/.test(v.trim()) ? Number(v) * 1000 : NaN)
 
@@ -350,7 +374,7 @@ export function createGitHubClient(
       const res = await ghFetch(url, {
         headers: { accept: "application/vnd.github.full+json" },
       })
-      if (!res.ok) throw new Error(`GitHub ${res.status} for ${url}: ${await res.text()}`)
+      if (!res.ok) throw (await failure(res, "GET", url)).error
       items.push(...z.array(schema).parse(await res.json()))
       // GitHub's link to the next page has the repo's id in place of its owner
       // and name, which tokenFor can't match to a read token. So the next
@@ -373,9 +397,7 @@ export function createGitHubClient(
       ...(body !== undefined && { body }),
     })
     if (res.ok) return
-    const text = await res.text()
-    const error = new Error(`GitHub ${res.status} for ${op} ${threadId}: ${text}`)
-    const throttle = throttleOf(res, text)
+    const { error, throttle } = await failure(res, method, url)
     // Only a throttle that refused the write (a 429 or a 403) makes it safe to
     // send again. A server error may come after the write took effect.
     if (throttle && (res.status === 429 || res.status === 403)) {
@@ -399,10 +421,13 @@ export function createGitHubClient(
         })
         if (res.status === 304) return null
         if (!res.ok) {
-          const text = await res.text()
-          const error = new Error(`GitHub ${res.status} listing notifications: ${text}`)
-          const rateLimit = throttleOf(res, text)
-          throw rateLimit ? Object.assign(error, { rateLimit }) : error
+          const { error, throttle } = await failure(
+            res,
+            "GET",
+            url,
+            "listing notifications",
+          )
+          throw throttle ? Object.assign(error, { rateLimit: throttle }) : error
         }
         first ??= res
         threads.push(...z.array(Notification).parse(await res.json()))
@@ -420,7 +445,7 @@ export function createGitHubClient(
         headers: { accept: "application/vnd.github.full+json" },
       })
       if (res.status === 404 || res.status === 410) return null
-      if (!res.ok) throw new Error(`GitHub ${res.status} for ${url}: ${await res.text()}`)
+      if (!res.ok) throw (await failure(res, "GET", url)).error
       return Subject.parse(await res.json())
     },
 
@@ -444,7 +469,7 @@ export function createGitHubClient(
       const res = await ghFetch(`${API}/user`, {
         headers: { accept: "application/vnd.github+json" },
       })
-      if (!res.ok) throw new Error(`GitHub ${res.status} for /user: ${await res.text()}`)
+      if (!res.ok) throw (await failure(res, "GET", `${API}/user`)).error
       const user = User.parse(await res.json())
       return { login: user.login, name: user.name ?? null }
     },

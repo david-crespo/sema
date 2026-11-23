@@ -81,7 +81,7 @@ A rate-limited call is retried when GitHub's `Retry-After` says to. Any other fa
 
 In `live` mode, `sema` refuses to start without `SEMA_NOTIFICATIONS_TOKEN`, with no fallback. At startup it makes one GET with that token and refuses to start unless GitHub's `x-oauth-scopes` response header is exactly `notifications`. Any other scope could let the token write to repositories, and a missing or empty header means a fine-grained token or a classic one with no scopes. In `simulate` mode the fallback is allowed, with a warning in the startup log.
 
-Tokens are never logged. The startup log shows which setup is in use and the owners that have read tokens.
+Tokens are never logged. The startup log shows which setup is in use and the owners that have read tokens. When GitHub refuses a request, the page shows the status and GitHub's message, and the log has the request's method and URL and the whole response.
 
 ## Layout
 

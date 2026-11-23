@@ -1053,6 +1053,45 @@ test.describe("sema's own rules and state", () => {
     await expect(page.getByText(/GitHub 502/)).toBeHidden()
   })
 
+  test("a long error with no spaces doesn't widen the page at phone width", async ({
+    page,
+    github,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/status of 500/)
+    await page.setViewportSize({ width: 390, height: 844 })
+    putThread(github, { id: "f", title: "Crash on save" })
+    putThread(github, { id: "a", title: "Add caching" })
+    const long = `GitHub 403: ${"x".repeat(400)}`
+    const sema = await start({ mode: "live" })
+    const n = github.state.inbox.find((t) => t.id === "f")!
+    sema.store.act([{ id: "f", updatedAt: n.updatedAt }], "done", 0)
+    const [call] = sema.store.callsFor("f")
+    sema.store.claim(call!, null)
+    sema.store.finish(call!, { state: "failed", error: long })
+    /** How far the page is wider than the screen */
+    const overflow = () =>
+      page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
+
+    await page.goto(sema.url)
+    github.client.listInbox = () => Promise.reject(new Error(long))
+    await page.getByRole("button", { name: /refresh/i }).click()
+    // The sync error and the failed send
+    await expect(page.locator(".banner-error")).toHaveCount(2)
+    expect(await overflow()).toBe(0)
+
+    await page.route("**/api/refresh", (r) => r.fulfill({ status: 500, body: long }))
+    await page.getByRole("button", { name: /refresh/i }).click()
+    await expect(toast(page)).toContainText(/couldn't refresh/i)
+    expect(await overflow()).toBe(0)
+
+    await page.route("**/api/thread**", (r) => r.fulfill({ status: 500, body: long }))
+    await openThread(page, "Add caching")
+    await expect(page.getByText(/couldn't load thread/i)).toBeVisible()
+    expect(await overflow()).toBe(0)
+  })
+
   test("when sema can't be reached the page says so, and recovers when it's back", async ({
     page,
     github,
