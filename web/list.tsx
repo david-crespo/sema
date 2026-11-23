@@ -56,20 +56,20 @@ export function ListView() {
 
   return (
     <>
-      <header class="topbar">
+      <header class="topbar row">
         <h1 class="topbar-title">
           Inbox
-          {v && <span class="inbox-count">{latest.length}</span>}
+          {v && <span class="inbox-count muted">{latest.length}</span>}
         </h1>
         <span class="topbar-spacer"></span>
-        {v?.syncing && <span class="sync-note">Syncing…</span>}
+        {v?.syncing && <span class="sync-note muted nowrap">Syncing…</span>}
         <ModePill mode={v?.mode} />
         <button type="button" class="btn" disabled={v?.syncing} onClick={refresh}>
           Refresh
         </button>
       </header>
       {error && (
-        <div class="banner-error">
+        <div class="banner-error row">
           <span>{error}</span>
           <button type="button" class="btn" onClick={() => void load().catch(() => {})}>
             Retry
@@ -77,7 +77,7 @@ export function ListView() {
         </div>
       )}
       {v?.failures.map((f) => (
-        <div class="banner-error">
+        <div class="banner-error row">
           <span>{`${match(f.github)
             .with("unknown", () => "Outcome unknown")
             .with("failed", () => "Failed")
@@ -158,14 +158,14 @@ function Row({ row }: { row: ThreadRow }) {
   const k = kindInfo(row)
   return (
     <div class="row-wrap" data-thread={row.id}>
-      <div class="swipe-bg swipe-done" aria-hidden="true">
-        <span class="swipe-inner">
+      <div class="swipe-bg swipe-done row muted" aria-hidden="true">
+        <span class="swipe-inner row">
           <Icon name="check" />
           <span>Done</span>
         </span>
       </div>
-      <div class="swipe-bg swipe-unsub" aria-hidden="true">
-        <span class="swipe-inner">
+      <div class="swipe-bg swipe-unsub row" aria-hidden="true">
+        <span class="swipe-inner row">
           <span>Unsubscribe</span>
           <Icon name="bell-slash" />
         </span>
@@ -180,21 +180,21 @@ function Row({ row }: { row: ThreadRow }) {
           openThread(row.id)
         }}
       >
-        <span class="row-icon">
+        <span class="row-icon row shrink-0">
           {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
         </span>
         <span class="row-main">
-          <span class="row-top">
-            <span class="row-repo" title={row.repo}>
+          <span class="row-top muted">
+            <span class="row-repo truncate" title={row.repo}>
               {row.repo.split("/").at(-1)}
             </span>
-            <span class="row-num">
+            <span class="shrink-0">
               {row.number ? `#${row.number}` : k.kindWord.toLowerCase()}
             </span>
             {k.stateWord && k.stateWord !== "open" && (
-              <span class={`row-state state-${k.color}`}>{k.stateWord}</span>
+              <span class={`row-state shrink-0 state-${k.color}`}>{k.stateWord}</span>
             )}
-            <time class="row-time" title={fullTime(row.updatedAt)}>
+            <time class="row-time nowrap shrink-0" title={fullTime(row.updatedAt)}>
               {ago(row.updatedAt)}
             </time>
           </span>

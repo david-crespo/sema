@@ -100,7 +100,7 @@ export function Icon(props: { name: IconName; color?: string; title?: string }) 
 export function ModePill({ mode }: { mode: WriteMode | undefined }) {
   if (mode !== "simulate") return null
   return (
-    <span class="mode-pill" title="Simulate mode (writes are simulated locally)">
+    <span class="mode-pill nowrap" title="Simulate mode (writes are simulated locally)">
       Simulate
     </span>
   )
@@ -108,7 +108,7 @@ export function ModePill({ mode }: { mode: WriteMode | undefined }) {
 
 export function Status(props: { text: string; error?: boolean; retry?: () => void }) {
   return (
-    <div class={props.error ? "status-box error" : "status-box"}>
+    <div class={props.error ? "status-box error" : "status-box muted"}>
       {props.text}
       {props.retry && (
         <>

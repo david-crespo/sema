@@ -138,15 +138,16 @@ export function UndoBar({ onUndo }: { onUndo: () => void }) {
   return (
     <div
       id="undo-bar"
+      class="row"
       hidden={!t}
       role="status"
       aria-live="polite"
       onPointerDown={grab}
       onClickCapture={swallowSwipeClick}
     >
-      {t && <span class="undo-text">{t.text}</span>}
+      {t && <span class="undo-text truncate">{t.text}</span>}
       {t && t.batch !== null && (
-        <button type="button" class="undo-btn" onClick={onUndo}>
+        <button type="button" class="undo-btn shrink-0" onClick={onUndo}>
           Undo
         </button>
       )}

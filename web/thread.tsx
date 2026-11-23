@@ -67,7 +67,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   }, [data])
 
   const header = (
-    <header class="topbar">
+    <header class="topbar row">
       <button type="button" class="btn btn-back" onClick={() => goToList(true)}>
         ← Inbox
       </button>
@@ -140,8 +140,8 @@ function Head(props: {
   const act = (act: "done" | "unsubscribe") => () => void commitAction(thread, act, true)
   return (
     <section class={`thread-head${solo ? " is-solo" : ""}`}>
-      <div class="thread-meta">
-        <span class={`thread-kind state-${k.color}`}>
+      <div class="thread-meta row muted">
+        <span class={`thread-kind row state-${k.color}`}>
           {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
           {k.label}
         </span>
@@ -153,7 +153,7 @@ function Head(props: {
       <div class="thread-body">
         {post && <BodyPreview html={post.bodyHtml} text={post.body} clamp={!solo} />}
       </div>
-      <div class="thread-actions">
+      <div class="thread-actions row">
         {props.canAct && (
           <>
             <button type="button" class="btn btn-primary" onClick={act("done")}>
@@ -183,7 +183,9 @@ function Rows({ items }: { items: ThreadItem[] }) {
     <>
       {rows.map((r, i) => (
         <Fragment key={("comments" in r ? r.comments[0]! : r).item.key || i}>
-          {days[i] && days[i] !== days[i - 1] && <p class="timeline-day">{days[i]}</p>}
+          {days[i] && days[i] !== days[i - 1] && (
+            <p class="timeline-day row muted">{days[i]}</p>
+          )}
           {"comments" in r ? <CommentThread t={r} /> : <Item entry={r} />}
         </Fragment>
       ))}
@@ -213,7 +215,7 @@ function BodyPreview(props: { html: string | null; text: string | null; clamp: b
       {state !== "full" && (
         <button
           type="button"
-          class="body-more"
+          class="body-more muted"
           aria-expanded={open}
           onClick={() => setState(open ? "clamped" : "open")}
         >
@@ -230,7 +232,7 @@ function LatestComment({ comment }: { comment: ThreadComment }) {
       <p class="timeline-label">Latest comment</p>
       <article class="event-card">
         <div class="event-card-head">
-          <span class="event-mark" aria-hidden="true">
+          <span class="event-mark row" aria-hidden="true">
             <Avatar login={comment.author} />
           </span>
           <span class="event-desc">
@@ -256,7 +258,7 @@ function LatestComment({ comment }: { comment: ThreadComment }) {
  *  the date as well */
 const When = ({ at, dated }: { at: string | null; dated?: boolean }) =>
   at ? (
-    <time class="event-when" title={fullTime(at)}>
+    <time class="event-when nowrap" title={fullTime(at)}>
       {dated ? when(at) : timeOf(at)}
     </time>
   ) : null
@@ -279,11 +281,11 @@ function CommentThread({ t }: { t: ReviewThread }) {
           aria-expanded={!collapsed}
           onClick={() => setCollapsed(!collapsed)}
         >
-          <span class="event-mark" aria-hidden="true">
+          <span class="event-mark row" aria-hidden="true">
             <Icon name="code-review" color="gray" />
           </span>
           <span class="event-desc">
-            <code class="file-ref">
+            <code class="file-ref truncate">
               <bdi>
                 {(root.path ?? "code")
                   .split("/")
@@ -292,13 +294,13 @@ function CommentThread({ t }: { t: ReviewThread }) {
               </bdi>
             </code>
             {collapsed && (
-              <span class="event-action">
+              <span class="event-action truncate">
                 {`${n} comment${n === 1 ? "" : "s"}, last ${last.who || "someone"}`}
               </span>
             )}
           </span>
           {collapsed && <When at={last.at} />}
-          <span class="event-chevron" aria-hidden="true"></span>
+          <span class="event-chevron row" aria-hidden="true"></span>
         </button>
       </div>
       <div class="event-card-content" hidden={collapsed}>
@@ -311,7 +313,7 @@ function CommentThread({ t }: { t: ReviewThread }) {
           </pre>
         )}
         {!unfolded && (
-          <button type="button" class="body-more" onClick={() => setUnfolded(true)}>
+          <button type="button" class="body-more muted" onClick={() => setUnfolded(true)}>
             {`${t.folded} earlier comment${t.folded === 1 ? "" : "s"}`}
           </button>
         )}
@@ -350,7 +352,7 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
   )
   const key = e.key || undefined
   const mark = (
-    <span class="event-mark" aria-hidden="true">
+    <span class="event-mark row" aria-hidden="true">
       {look.kind === "speech" ? (
         <Avatar login={e.who} />
       ) : (
@@ -390,11 +392,11 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
             {action}
           </span>
           {!e.url && when}
-          <span class="event-chevron" aria-hidden="true"></span>
+          <span class="event-chevron row" aria-hidden="true"></span>
         </button>
         {e.url && (
           <a
-            class="event-link"
+            class="event-link muted"
             href={e.url}
             target="_blank"
             rel="noreferrer"
@@ -417,7 +419,7 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
 function Avatar({ login }: { login: string | null }) {
   const [failed, setFailed] = useState(false)
   if (!login || failed || !/^[A-Za-z0-9-]+$/.test(login))
-    return <span class="avatar">{(login || "?")[0]!.toUpperCase()}</span>
+    return <span class="avatar row muted">{(login || "?")[0]!.toUpperCase()}</span>
   return (
     <img
       class="avatar"
