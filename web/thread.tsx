@@ -68,6 +68,9 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
     if (data?.items.length && el) return watchSeen(el, data.id, seenQueue)
   }, [data])
 
+  // The content once it loads, and the row until then
+  const thread = data ?? row
+  const canAct = (row !== null || Boolean(data?.inbox)) && !gone.value.has(id)
   const header = (
     <header class="topbar row">
       <button type="button" class="btn btn-back" onClick={() => goToList(true)}>
@@ -77,8 +80,6 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
       <ModePill mode={view.value?.mode} />
     </header>
   )
-  // The content once it loads, and the row until then
-  const thread = data ?? row
   document.title = `sema · ${thread?.title ?? "Loading…"}`
   const failed = typeof content === "string" && (
     <Status
@@ -105,7 +106,6 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   const comment = !items.length && c && hasText(c.bodyHtml, c.body) ? c : null
   const hasBody = hasText(data?.bodyHtml, data?.body)
   const solo = Boolean(data) && !items.length && !comment && hasBody
-  const canAct = (row !== null || Boolean(data?.inbox)) && !gone.value.has(id)
 
   return (
     <>
@@ -130,8 +130,8 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   )
 }
 
-/** The thread's kind, title, opening post, and actions. Each action has its
- *  shortcut key in `data-key`. */
+/** The thread's kind and title with its actions beside them, and its opening
+ *  post */
 function Head(props: {
   thread: ThreadRow
   post: ThreadContent | null
@@ -140,6 +140,33 @@ function Head(props: {
 }) {
   const { thread, post, solo } = props
   const k = kindInfo(thread)
+  return (
+    <section class={`thread-head${solo ? " is-solo" : ""}`}>
+      <div class="thread-top">
+        <div class="thread-heading">
+          <div class="thread-meta row muted">
+            <span class={`thread-kind row state-${k.color}`}>
+              {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
+              {k.label}
+            </span>
+            <span>{thread.number ? `${thread.repo} #${thread.number}` : thread.repo}</span>
+            {thread.author && <span>{`by ${thread.author}`}</span>}
+            <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
+          </div>
+          <h1 class="thread-title">{thread.title}</h1>
+        </div>
+        <Actions thread={thread} canAct={props.canAct} />
+      </div>
+      <div class="thread-body">
+        {post && <BodyPreview html={post.bodyHtml} text={post.body} clamp={!solo} />}
+      </div>
+    </section>
+  )
+}
+
+/** The thread's actions, as icons on a wide screen and words on a phone, apart
+ *  from Copy, which is always an icon. Each has its shortcut key in `data-key`. */
+function Actions({ thread, canAct }: { thread: ThreadRow; canAct: boolean }) {
   const act = (act: "done" | "unsubscribe") => () => void commitAction(thread, act, true)
   // True for 1.5 s after a copy, while the button shows a check
   const [copied, setCopied] = useState(false)
@@ -155,29 +182,18 @@ function Head(props: {
     copiedTimer.current = setTimeout(() => setCopied(false), 1500)
   }
   return (
-    <section class={`thread-head${solo ? " is-solo" : ""}`}>
-      <div class="thread-meta row muted">
-        <span class={`thread-kind row state-${k.color}`}>
-          {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
-          {k.label}
-        </span>
-        <span>{thread.number ? `${thread.repo} #${thread.number}` : thread.repo}</span>
-        {thread.author && <span>{`by ${thread.author}`}</span>}
-        <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
-      </div>
-      <h1 class="thread-title">{thread.title}</h1>
-      <div class="thread-body">
-        {post && <BodyPreview html={post.bodyHtml} text={post.body} clamp={!solo} />}
-      </div>
-      <div class="thread-actions row">
+    <div class="thread-actions row">
+      <span class="btn-group row">
         <a
           class="btn btn-external"
           data-key="o"
           href={thread.url}
           target="_blank"
           rel="noreferrer"
+          title="Open on GitHub"
         >
-          GitHub ↗
+          <Icon name="link-external" />
+          <span class="btn-label">GitHub ↗</span>
         </a>
         <button
           type="button"
@@ -189,25 +205,36 @@ function Head(props: {
         >
           <Icon key={String(copied)} name={copied ? "check" : "copy"} />
         </button>
-        {props.canAct && (
-          <>
-            {thread.kind !== "Release" && (
-              <button type="button" class="btn" data-key="u" onClick={act("unsubscribe")}>
-                Unsubscribe
-              </button>
-            )}
+      </span>
+      {canAct && (
+        <>
+          {thread.kind !== "Release" && (
             <button
               type="button"
-              class="btn btn-primary"
-              data-key="d"
-              onClick={act("done")}
+              class="btn"
+              data-key="u"
+              title="Unsubscribe"
+              aria-label="Unsubscribe"
+              onClick={act("unsubscribe")}
             >
-              Done
+              <Icon name="bell-slash" />
+              <span class="btn-label">Unsubscribe</span>
             </button>
-          </>
-        )}
-      </div>
-    </section>
+          )}
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-key="d"
+            title="Done"
+            aria-label="Done"
+            onClick={act("done")}
+          >
+            <Icon name="check" />
+            <span class="btn-label">Done</span>
+          </button>
+        </>
+      )}
+    </div>
   )
 }
 

@@ -9,8 +9,10 @@
   --avatar-bg: light-dark(#e4e8ec, #2a313c);
   --ink: light-dark(#1f2328, #d1d7e0);
   --ink-strong: light-dark(#1f2328, #f0f6fc);
-  /* A fill in the ink's color, with text in the page's */
-  --inverse: light-dark(#1f2328, #e6edf3);
+  /* A fill that stands out from the page, and the text on it. In dark mode it
+     is a raised gray, since a fill in the ink's color is too bright. */
+  --inverse: light-dark(#1f2328, #353c47);
+  --inverse-ink: light-dark(#ffffff, #f0f6fc);
   --muted: light-dark(#59636e, #8b949e);
   --border: light-dark(#d8dee4, #262c36);
   --link: light-dark(#0969da, #4493f8);
@@ -171,7 +173,7 @@ button {
 .btn-primary {
   background: var(--inverse);
   border-color: var(--inverse);
-  color: var(--page-bg);
+  color: var(--inverse-ink);
   font-weight: 600;
   &:hover {
     background: var(--inverse);
@@ -223,7 +225,7 @@ a.btn {
   &.armed {
     .swipe-done {
       background: var(--inverse);
-      color: var(--page-bg);
+      color: var(--inverse-ink);
     }
     .swipe-unsub {
       background: #c2410c;
@@ -411,9 +413,7 @@ a.btn {
   overflow-wrap: anywhere;
 }
 
-/* Thread view. On a phone the actions are in a bar at the bottom. On a
-   wider screen, a thread with no activity has its opening post under the
-   actions. */
+/* Thread view */
 .thread-head {
   display: flex;
   flex-direction: column;
@@ -429,17 +429,6 @@ a.btn {
     }
     &.is-solo {
       padding-bottom: calc(76px + env(safe-area-inset-bottom));
-    }
-  }
-  @media (min-width: 700px) {
-    &:has(.body-more) .thread-actions {
-      margin-top: 8px;
-    }
-    &.is-solo .thread-body {
-      order: 1;
-      margin-top: 14px;
-      padding-top: 14px;
-      border-top: 1px solid var(--border);
     }
   }
 }
@@ -476,12 +465,65 @@ a.btn {
   }
 }
 
+/* The thread's kind and title, with its actions to their right */
+.thread-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.thread-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* A thread's actions, as icon buttons like a hovered row's. On a phone they
+   are in a bar at the bottom, as taller buttons with words. */
 .thread-actions {
-  flex-wrap: wrap;
-  margin-top: 12px;
-  .btn {
-    min-height: 44px;
-    padding: 0 14px;
+  flex-shrink: 0;
+  @media (min-width: 700px) {
+    gap: 6px;
+    .btn {
+      width: 34px;
+      min-height: 34px;
+      padding: 0;
+      border: 0;
+      border-radius: 8px;
+    }
+    .btn:not(.btn-primary) {
+      background: color-mix(in srgb, var(--ink) 8%, transparent);
+      color: var(--muted);
+      &:hover {
+        background: color-mix(in srgb, var(--ink) 15%, transparent);
+        color: var(--ink-strong);
+      }
+    }
+    /* Done is a step darker than the rest, not the full inverse fill */
+    .btn-primary {
+      background: color-mix(in srgb, var(--ink) 20%, transparent);
+      color: var(--ink-strong);
+      &:hover {
+        background: color-mix(in srgb, var(--ink) 28%, transparent);
+        opacity: 1;
+      }
+    }
+    .icon {
+      width: 16px;
+      height: 16px;
+    }
+    .btn-label {
+      display: none;
+    }
+    .btn-group {
+      gap: 1px;
+      .btn:first-child {
+        border-radius: 8px 0 0 8px;
+      }
+      .btn:last-child {
+        margin-left: 0;
+        border-radius: 0 8px 8px 0;
+      }
+    }
   }
   @media (max-width: 699px) {
     position: fixed;
@@ -489,17 +531,30 @@ a.btn {
     right: 0;
     bottom: 0;
     z-index: 12;
-    margin: 0;
     padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
     background: var(--page-bg);
     border-top: 1px solid var(--border);
-    flex-wrap: nowrap;
     .btn {
-      padding: 0 12px;
+      min-height: 44px;
     }
-    .btn-copy {
+    .btn:has(.btn-label) .icon {
+      display: none;
+    }
+    .btn-group {
       margin-right: auto;
     }
+  }
+}
+
+/* Two buttons joined into one, with a line between them */
+.btn-group {
+  gap: 0;
+  .btn:first-child {
+    border-radius: 6px 0 0 6px;
+  }
+  .btn:last-child {
+    margin-left: -1px;
+    border-radius: 0 6px 6px 0;
   }
 }
 
@@ -943,7 +998,7 @@ a.btn {
   gap: 10px;
   padding: 8px 10px 8px 14px;
   background: var(--inverse);
-  color: var(--page-bg);
+  color: var(--inverse-ink);
   border-radius: 8px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
   font-size: 13.5px;
