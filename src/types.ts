@@ -46,13 +46,10 @@ export const UNADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReas
   "ci_activity",
 ])
 
-export const WRITE_MODES = ["simulate", "live"] as const
-export type WriteMode = (typeof WRITE_MODES)[number]
-
-/** Where a journal entry came from: the write mode of the process that
- *  created it. Only `live` entries are ever sent. */
-export const Origin = z.enum(WRITE_MODES)
-export type Origin = z.infer<typeof Origin>
+/** The write mode of a process and of the database it created: `simulate`
+ *  completes calls locally, and `live` sends them to GitHub */
+export const Mode = z.enum(["simulate", "live"])
+export type Mode = z.infer<typeof Mode>
 
 /** Who recorded a journal entry: the user, or an automatic rule (`rule` is
  *  the unsubscribed rule) */
@@ -160,7 +157,6 @@ export interface JournalEntry {
   notificationId: number
   reverses: number | null
   call: Call | null
-  origin: Origin
   github: GithubState
   sendAt: number | null
   sentAt: string | null
@@ -345,7 +341,7 @@ export type SendFailure = z.infer<typeof SendFailure>
 export const InboxView = z.object({
   boot: z.string(),
   version: z.number(),
-  mode: z.enum(WRITE_MODES),
+  mode: Mode,
   rows: z.array(ThreadRow),
   syncing: z.boolean(),
   syncedAt: z.string().nullable(),

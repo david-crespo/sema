@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, test } from "vitest"
 import { SCHEMA_VERSION, Store, liveIds, type FetchedSighting } from "./store.ts"
-import type { ThreadNotification } from "./types.ts"
+import type { Mode, ThreadNotification } from "./types.ts"
 
 const makeNotification = (
   overrides: Partial<ThreadNotification> = {},
@@ -43,8 +43,6 @@ const makeSighting = (
   ...overrides,
 })
 
-const LIVE = { delayMs: 0, origin: "live" } as const
-
 /** Threads as the page shows them at their first sighting */
 const shown = (...ids: string[]) =>
   ids.map((id) => ({ id, updatedAt: "2026-11-20T10:00:00.000Z" }))
@@ -52,8 +50,8 @@ const shown = (...ids: string[]) =>
 describe("Store", () => {
   let tmp: string | null = null
   const openStores: Store[] = []
-  const makeStore = (path = ":memory:") => {
-    const s = new Store(path)
+  const makeStore = (path = ":memory:", mode: Mode = "live") => {
+    const s = new Store(path, mode)
     openStores.push(s)
     return s
   }
@@ -69,17 +67,14 @@ describe("Store", () => {
     const ids = Array.from({ length: 251 }, (_, i) => `b-${i}`)
     for (const id of ids) {
       const n = makeNotification({ id })
-      store.record(n, makeSighting(n), LIVE)
+      store.record(n, makeSighting(n), 0)
     }
-    const { batch } = store.act(shown(...ids), "unsubscribe", {
-      delayMs: 5000,
-      origin: "live",
-    })
+    const { batch } = store.act(shown(...ids), "unsubscribe", 5000)
     expect(store.inboxRows()).toEqual([])
-    const undone = store.undo(batch!, LIVE)
+    const undone = store.undo(batch!, 0)
     expect(undone.map((t) => t.outcome)).toEqual(ids.map(() => "undone"))
     expect(store.inboxRows()).toHaveLength(251)
-    expect(store.due("live")).toEqual([])
+    expect(store.due()).toEqual([])
   })
 
   test("liveIds resolves nested reversals", () => {
@@ -96,25 +91,22 @@ describe("Store", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "1", updatedAt: "2026-11-20T10:00:00.000Z" })
     const n2 = makeNotification({ id: "2", updatedAt: "2026-11-20T11:00:00.000Z" })
-    store.record(n1, makeSighting(n1), LIVE)
-    store.record(n2, makeSighting(n2), LIVE)
+    store.record(n1, makeSighting(n1), 0)
+    store.record(n2, makeSighting(n2), 0)
 
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
 
     // Unsubscribe marks both unsubscribed and done as one batch
-    const { batch } = store.act(shown("1"), "unsubscribe", {
-      delayMs: 5000,
-      origin: "live",
-    } as const)
+    const { batch } = store.act(shown("1"), "unsubscribe", 5000)
     expect(batch).not.toBeNull()
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2"])
     expect(store.threadData("1")?.detail.unsubscribed).toBe(true)
     expect(store.threadData("1")?.detail.inbox).toBe(false)
 
     // Undo before send supersedes waiting calls without queueing subscribe
-    const undone = store.undo(batch!, { delayMs: 5000, origin: "live" } as const)
+    const undone = store.undo(batch!, 5000)
     expect(undone).toEqual([{ id: "1", outcome: "undone" }])
-    expect(store.undo(batch!, LIVE)).toEqual([{ id: "1", outcome: "nothing" }])
+    expect(store.undo(batch!, 0)).toEqual([{ id: "1", outcome: "nothing" }])
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
     expect(store.threadData("1")?.detail.unsubscribed).toBe(false)
     expect(store.journalFor("1").map((e) => [e.what, e.call, e.github])).toEqual([
@@ -125,12 +117,12 @@ describe("Store", () => {
     ])
 
     // Unsubscribe again, simulate send completing, then undo -> queues subscribe
-    const again = store.act(shown("1"), "unsubscribe", LIVE).batch!
-    for (const e of store.due("live")) {
+    const again = store.act(shown("1"), "unsubscribe", 0).batch!
+    for (const e of store.due()) {
       expect(store.claim(e)).toBe(true)
       store.finish(e, "sent")
     }
-    expect(store.undo(again, LIVE)).toEqual([{ id: "1", outcome: "alreadySent" }])
+    expect(store.undo(again, 0)).toEqual([{ id: "1", outcome: "alreadySent" }])
     const tail = store.journalFor("1").slice(-2)
     expect(tail.map((e) => [e.what, e.call, e.github])).toEqual([
       ["undo", "subscribe", "waiting"],
@@ -149,8 +141,8 @@ describe("Store", () => {
         latestCommentUrl: null,
       },
     })
-    store.record(rel, makeSighting(rel, { kind: "Release", number: null }), LIVE)
-    store.act(shown("rel-1"), "unsubscribe", LIVE)
+    store.record(rel, makeSighting(rel, { kind: "Release", number: null }), 0)
+    store.act(shown("rel-1"), "unsubscribe", 0)
     expect(store.journalFor("rel-1").map((e) => [e.what, e.call, e.github])).toEqual([
       ["unsubscribe", null, "none"],
       ["done", "done", "waiting"],
@@ -162,7 +154,7 @@ describe("Store", () => {
 
     // 1. Own-only activity stays out of inbox and records own:done
     const ownN = makeNotification({ id: "own-1" })
-    store.record(ownN, makeSighting(ownN, { own: true }), LIVE)
+    store.record(ownN, makeSighting(ownN, { own: true }), 0)
     expect(store.inboxRows()).toEqual([])
     expect(store.journalFor("own-1").map((e) => [e.actor, e.what, e.call])).toEqual([
       ["own", "done", "done"],
@@ -170,26 +162,26 @@ describe("Store", () => {
 
     // 2. Merged PR by user records merged:done once (even if later undone)
     const m1 = makeNotification({ id: "m-1", updatedAt: "2026-11-20T10:00:00.000Z" })
-    store.record(m1, makeSighting(m1, { state: "merged", mergedOwn: true }), LIVE)
+    store.record(m1, makeSighting(m1, { state: "merged", mergedOwn: true }), 0)
     expect(store.inboxRows()).toEqual([])
     expect(store.journalFor("m-1").map((e) => [e.actor, e.what])).toEqual([
       ["merged", "done"],
     ])
-    store.undo(store.journalFor("m-1")[0]!.batch, LIVE)
+    store.undo(store.journalFor("m-1")[0]!.batch, 0)
     const m2 = makeNotification({ id: "m-1", updatedAt: "2026-11-20T11:00:00.000Z" })
-    store.record(m2, makeSighting(m2, { state: "merged", mergedOwn: true }), LIVE)
+    store.record(m2, makeSighting(m2, { state: "merged", mergedOwn: true }), 0)
     expect(store.inboxRows().map((r) => r.id)).toEqual(["m-1"])
 
     // 3. Unsubscribed thread ignores later non-addressed activity, resurfaces on mention
     const u1 = makeNotification({ id: "u-1", updatedAt: "2026-11-20T10:00:00.000Z" })
-    store.record(u1, makeSighting(u1), LIVE)
-    store.act(shown("u-1"), "unsubscribe", LIVE)
+    store.record(u1, makeSighting(u1), 0)
+    store.act(shown("u-1"), "unsubscribe", 0)
     const u2 = makeNotification({
       id: "u-1",
       reason: "subscribed",
       updatedAt: "2026-11-20T11:00:00.000Z",
     })
-    store.record(u2, makeSighting(u2), LIVE)
+    store.record(u2, makeSighting(u2), 0)
     expect(store.threadData("u-1")?.detail.inbox).toBe(false)
     expect(store.journalFor("u-1").at(-1)?.actor).toBe("rule")
 
@@ -198,7 +190,7 @@ describe("Store", () => {
       reason: "mention",
       updatedAt: "2026-11-20T12:00:00.000Z",
     })
-    store.record(u3, makeSighting(u3), LIVE)
+    store.record(u3, makeSighting(u3), 0)
     expect(store.threadData("u-1")?.detail.inbox).toBe(true)
     expect(store.threadData("u-1")?.clearedSince).toBe("2026-11-20T10:00:00.000Z")
   })
@@ -208,7 +200,7 @@ describe("Store", () => {
     const at = (h: number) => `2026-11-20T${h}:00:00.000Z`
     const sight = (h: number, overrides: Partial<FetchedSighting> = {}) => {
       const n = makeNotification({ id: "c", updatedAt: at(h) })
-      store.record(n, makeSighting(n, overrides), LIVE)
+      store.record(n, makeSighting(n, overrides), 0)
     }
     const cleared = () => {
       const t = store.threadData("c")!
@@ -216,13 +208,13 @@ describe("Store", () => {
     }
     sight(10)
     expect(cleared()).toEqual([null, null])
-    store.act([{ id: "c", updatedAt: at(10) }], "done", LIVE)
+    store.act([{ id: "c", updatedAt: at(10) }], "done", 0)
     expect(cleared()).toEqual([at(10), "user"])
     sight(11, { own: true })
     expect(cleared()).toEqual([at(11), "own"])
-    store.undo(store.journalFor("c").at(-1)!.batch, LIVE)
+    store.undo(store.journalFor("c").at(-1)!.batch, 0)
     expect(cleared()).toEqual([at(10), "user"])
-    store.undo(store.journalFor("c").at(-1)!.batch, LIVE)
+    store.undo(store.journalFor("c").at(-1)!.batch, 0)
     expect(cleared()).toEqual([at(11), "own"])
     sight(12, { mergedOwn: true })
     expect(cleared()).toEqual([at(12), "merged"])
@@ -231,26 +223,26 @@ describe("Store", () => {
   test("a new sighting under another repo name updates the thread's repo", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "1" })
-    store.record(n1, makeSighting(n1), LIVE)
+    store.record(n1, makeSighting(n1), 0)
     const n2 = makeNotification({
       id: "1",
       repo: "acme/renamed",
       updatedAt: "2026-11-20T11:00:00.000Z",
     })
-    store.record(n2, makeSighting(n2), LIVE)
+    store.record(n2, makeSighting(n2), 0)
     expect(store.threadData("1")?.detail.repo).toBe("acme/renamed")
   })
 
   test("claim marks stale done instead of sending when newer sighting arrived", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T10:00:00.000Z" })
-    store.record(n1, makeSighting(n1), LIVE)
-    store.act(shown("s-1"), "done", LIVE)
-    const [entry] = store.due("live")
+    store.record(n1, makeSighting(n1), 0)
+    store.act(shown("s-1"), "done", 0)
+    const [entry] = store.due()
     expect(entry).toBeDefined()
 
     const n2 = makeNotification({ id: "s-1", updatedAt: "2026-11-20T11:00:00.000Z" })
-    store.record(n2, makeSighting(n2), LIVE)
+    store.record(n2, makeSighting(n2), 0)
 
     expect(store.claim(entry!)).toBe(false)
     expect(store.journalFor("s-1")[0]?.github).toBe("stale")
@@ -260,32 +252,28 @@ describe("Store", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
 
-    const s1 = new Store(dbPath)
-    for (const id of ["r-1", "r-2", "r-3"]) {
+    const s1 = new Store(dbPath, "live")
+    for (const id of ["r-1", "r-2"]) {
       const n = makeNotification({ id })
-      s1.record(n, makeSighting(n), LIVE)
+      s1.record(n, makeSighting(n), 0)
     }
-    s1.act(shown("r-1"), "done", LIVE)
-    const { batch: r2 } = s1.act(shown("r-2"), "done", LIVE)
-    s1.act(shown("r-3"), "done", { delayMs: 0, origin: "simulate" })
-    for (const e of [...s1.due("live"), ...s1.due("simulate")])
-      expect(s1.claim(e)).toBe(true)
+    s1.act(shown("r-1"), "done", 0)
+    const { batch: r2 } = s1.act(shown("r-2"), "done", 0)
+    for (const e of s1.due()) expect(s1.claim(e)).toBe(true)
     // r-2 is undone while its request is in flight
-    s1.undo(r2!, LIVE)
+    s1.undo(r2!, 0)
 
     // A second store on the same file is refused before it can recover anything
-    expect(() => new Store(dbPath)).toThrow(/locked/)
+    expect(() => new Store(dbPath, "live")).toThrow(/locked/)
     expect(s1.journalFor("r-1")[0]?.github).toBe("sending")
     s1.close()
 
     const s2 = makeStore(dbPath)
-    expect(["r-1", "r-2", "r-3"].map((id) => s2.journalFor(id)[0]?.github)).toEqual([
+    expect(["r-1", "r-2"].map((id) => s2.journalFor(id)[0]?.github)).toEqual([
       "unknown",
       "unknown",
-      "waiting",
     ])
-    expect(s2.due("live")).toEqual([])
-    expect(s2.due("simulate").map((e) => e.threadId)).toEqual(["r-3"])
+    expect(s2.due()).toEqual([])
 
     const raw = new DatabaseSync(dbPath, { readOnly: true })
     const { user_version } = raw.prepare("PRAGMA user_version").get() as {
@@ -295,10 +283,26 @@ describe("Store", () => {
     expect(user_version).toBe(SCHEMA_VERSION)
   })
 
+  test("startup returns an interrupted simulation to waiting", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    const s1 = new Store(dbPath, "simulate")
+    const n = makeNotification({ id: "r" })
+    s1.record(n, makeSighting(n), 0)
+    s1.act(shown("r"), "done", 0)
+    expect(s1.claim(s1.due()[0]!)).toBe(true)
+    s1.close()
+    expect(
+      makeStore(dbPath, "simulate")
+        .due()
+        .map((e) => e.github),
+    ).toEqual(["waiting"])
+  })
+
   test("persists seen_items and timelines with staleness invalidation", () => {
     const store = makeStore()
     const n = makeNotification({ id: "t-1", updatedAt: "2026-11-20T10:00:00.000Z" })
-    store.record(n, makeSighting(n), LIVE)
+    store.record(n, makeSighting(n), 0)
 
     expect(store.markSeen("missing", ["k1"])).toBe(false)
     expect(store.markSeen("t-1", ["commented:1", "commented:2"])).toBe(true)
@@ -311,6 +315,63 @@ describe("Store", () => {
     expect(store.missingTimelines()).toEqual([])
     expect(store.timeline("t-1", "2026-11-20T10:00:00.000Z")).toHaveLength(1)
     expect(store.timeline("t-1", "2026-11-20T11:00:00.000Z")).toBeNull()
+  })
+
+  test("a database records the mode it was created in and reopens in that mode", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    for (const mode of ["simulate", "live"] as const) {
+      const dbPath = join(tmp, `${mode}.db`)
+      new Store(dbPath, mode).close()
+      const raw = new DatabaseSync(dbPath, { readOnly: true })
+      expect(raw.prepare("SELECT value FROM meta WHERE key = 'mode'").get()?.value).toBe(
+        mode,
+      )
+      raw.close()
+      expect(makeStore(dbPath, mode).mode).toBe(mode)
+    }
+  })
+
+  test("refuses a database created in the other mode and changes nothing in it", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    for (const [created, opened] of [
+      ["simulate", "live"],
+      ["live", "simulate"],
+    ] as const) {
+      const dbPath = join(tmp, `${created}.db`)
+      const s1 = new Store(dbPath, created)
+      for (const id of ["1", "2"]) {
+        const n = makeNotification({ id })
+        s1.record(n, makeSighting(n), 0)
+      }
+      s1.act(shown("1", "2"), "done", 0)
+      // One call is in flight and one is waiting when the process stops
+      expect(s1.claim(s1.due()[0]!)).toBe(true)
+      s1.close()
+      const contents = () => {
+        const raw = new DatabaseSync(dbPath, { readOnly: true })
+        const rows = ["journal", "meta"].map((t) => raw.prepare(`SELECT * FROM ${t}`).all())
+        raw.close()
+        return rows
+      }
+      const before = contents()
+
+      expect(() => makeStore(dbPath, opened)).toThrow(
+        `${dbPath} was created in ${created} mode, and this sema runs in ${opened} mode. Use another database file for ${opened} mode.`,
+      )
+      expect(contents()).toEqual(before)
+    }
+  })
+
+  test("refuses a database with no recorded mode", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    new Store(dbPath, "live").close()
+    const raw = new DatabaseSync(dbPath)
+    raw.exec("DELETE FROM meta WHERE key = 'mode'")
+    raw.close()
+    expect(() => makeStore(dbPath)).toThrow(
+      `${dbPath} has no recorded mode. Move the file aside to start with a new database.`,
+    )
   })
 
   test("refuses a database with another schema version and leaves it as it is", () => {

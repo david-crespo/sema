@@ -11,7 +11,7 @@ describe("loadConfig", () => {
     tmp = null
   })
 
-  test("defaults to simulate mode, port 7440, and stateDir/filters.json", () => {
+  test("defaults to simulate mode, port 7440, stateDir/filters.json, and a database per mode", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-config-"))
     const cfg = loadConfig({ SEMA_STATE_DIR: tmp })
     expect(cfg).toEqual({
@@ -21,8 +21,12 @@ describe("loadConfig", () => {
       skipRepos: [],
       allowedHosts: [],
       filtersPath: join(tmp, "filters.json"),
+      dbPath: join(tmp, "sema-simulate.db"),
       idleSyncSeconds: 900,
     })
+    expect(loadConfig({ SEMA_STATE_DIR: tmp, SEMA_MODE: "live" }).dbPath).toBe(
+      join(tmp, "sema-live.db"),
+    )
   })
 
   test("reads JSON config file and lets env vars override every field", () => {
@@ -36,6 +40,7 @@ describe("loadConfig", () => {
         skipRepos: ["o/private"],
         allowedHosts: ["box.tailnet.ts.net"],
         filtersPath: join(tmp, "custom-filters.json"),
+        dbPath: join(tmp, "custom.db"),
         idleSyncSeconds: 1800,
       }),
     )
@@ -46,6 +51,7 @@ describe("loadConfig", () => {
     expect(fromFile.skipRepos).toEqual(["o/private"])
     expect(fromFile.allowedHosts).toEqual(["box.tailnet.ts.net"])
     expect(fromFile.filtersPath).toBe(join(tmp, "custom-filters.json"))
+    expect(fromFile.dbPath).toBe(join(tmp, "custom.db"))
     expect(fromFile.idleSyncSeconds).toBe(1800)
 
     const overridden = loadConfig({
@@ -55,6 +61,7 @@ describe("loadConfig", () => {
       SEMA_SKIP_REPOS: "a/b, c/d",
       SEMA_ALLOWED_HOSTS: "foo.local,bar.local",
       SEMA_FILTERS_PATH: join(tmp, "env-filters.json"),
+      SEMA_DB_PATH: join(tmp, "env.db"),
       SEMA_IDLE_SYNC_SECONDS: "0",
     })
     expect(overridden.port).toBe(9090)
@@ -62,6 +69,7 @@ describe("loadConfig", () => {
     expect(overridden.skipRepos).toEqual(["a/b", "c/d"])
     expect(overridden.allowedHosts).toEqual(["foo.local", "bar.local"])
     expect(overridden.filtersPath).toBe(join(tmp, "env-filters.json"))
+    expect(overridden.dbPath).toBe(join(tmp, "env.db"))
     expect(overridden.idleSyncSeconds).toBe(0)
   })
 

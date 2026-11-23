@@ -11,7 +11,6 @@ import { RequestError, type GitHubClient, type Subject } from "./github.ts"
 import {
   Store,
   type FetchedSighting,
-  type SendOptions,
   type ThreadDetail,
   type TimelineTarget,
 } from "./store.ts"
@@ -27,6 +26,7 @@ import {
   type ClearActor,
   type InboxView,
   type JournalEntry,
+  type Mode,
   type NewsItem,
   type ShownThread,
   type ThreadComment,
@@ -38,7 +38,6 @@ import {
   type TimelineEvent,
   type UserAct,
   type Why,
-  type WriteMode,
 } from "./types.ts"
 
 export const UNDO_MS = 4000
@@ -223,9 +222,9 @@ export async function fetchThreadSubject(
 }
 
 export interface InboxOptions {
+  /** The store, whose mode is the inbox's */
   store: Store
   github: GitHubClient
-  mode: WriteMode
   skipRepos?: string[]
   filtersPath?: string | null
   undoMs?: number
@@ -237,7 +236,7 @@ export interface InboxOptions {
 }
 
 export class Inbox {
-  readonly mode: WriteMode
+  readonly mode: Mode
   #store: Store
   #github: GitHubClient
   #skipRepos: Set<string>
@@ -274,7 +273,7 @@ export class Inbox {
   #backfillTried = new Set<string>()
 
   constructor(options: InboxOptions) {
-    this.mode = options.mode
+    this.mode = options.store.mode
     this.#store = options.store
     this.#github = options.github
     this.#skipRepos = new Set((options.skipRepos ?? []).map((r) => r.toLowerCase()))
@@ -291,10 +290,6 @@ export class Inbox {
   #changed() {
     this.#version++
     for (const wake of this.#waiters) wake()
-  }
-
-  #sendOptions(): SendOptions {
-    return { delayMs: this.#undoMs, origin: this.mode }
   }
 
   /** Load filters.json when it is new or its modification time changed, and
@@ -463,7 +458,7 @@ export class Inbox {
             items: judged.news,
           })
           if (!this.#closed) {
-            db.record(n, { ...subject, ...judged, filter }, this.#sendOptions())
+            db.record(n, { ...subject, ...judged, filter }, this.#undoMs)
           }
         } catch (e) {
           failed.push(errorMessage(e))
@@ -498,7 +493,7 @@ export class Inbox {
           const why = whyOf(MERGED, { reason: n.reason, title: n.subject.title }, news)
           done.push({ ...c, why })
         })
-        if (!this.#closed && done.length) db.markDone("merged", done, this.#sendOptions())
+        if (!this.#closed && done.length) db.markDone("merged", done, this.#undoMs)
       }
     }
 
@@ -538,7 +533,7 @@ export class Inbox {
     if (!done.length) return
     const ids = [...new Set(done.map((d) => d.why.rule))].join(", ")
     console.log(`filters.json: marking ${done.length} inbox threads done (rules ${ids})`)
-    this.#store.markDone("filter", done, this.#sendOptions())
+    this.#store.markDone("filter", done, this.#undoMs)
   }
 
   #who() {
@@ -653,7 +648,7 @@ export class Inbox {
    *  call it queued may start to go out. */
   act(shown: ShownThread[], act: UserAct) {
     if (this.#closed) throw new Error("Inbox is closed")
-    const { batch, stale, unknown } = this.#store.act(shown, act, this.#sendOptions())
+    const { batch, stale, unknown } = this.#store.act(shown, act, this.#undoMs)
     if (unknown.length) return { unknown }
     if (batch === null) return { batch, stale, undoMs: 0 }
     this.#didWrite()
@@ -667,7 +662,7 @@ export class Inbox {
 
   undo(batch: number) {
     if (this.#closed) throw new Error("Inbox is closed")
-    const threads = this.#store.undo(batch, this.#sendOptions())
+    const threads = this.#store.undo(batch, this.#undoMs)
     this.#didWrite()
     return threads
   }
@@ -684,7 +679,7 @@ export class Inbox {
   #scheduleSends() {
     clearTimeout(this.#sendTimer)
     if (this.#closed) return
-    const at = this.#store.nextSendAt(this.mode)
+    const at = this.#store.nextSendAt()
     if (at === null) return
     this.#sendTimer = setTimeout(
       () => {
@@ -701,11 +696,10 @@ export class Inbox {
 
   /** Send a claimed entry, or simulate it in simulate mode */
   async #deliver(e: JournalEntry): Promise<"sent" | "simulated"> {
-    if (e.origin !== this.mode) throw new Error(`Entry ${e.id} is from ${e.origin} mode`)
     const repo = this.#store.threadData(e.threadId)?.detail.repo.toLowerCase()
     if (!repo || this.#skipRepos.has(repo))
       throw new Error(`Not sent: ${repo} is in skipRepos`)
-    return match<WriteMode, Promise<"sent" | "simulated">>(this.mode)
+    return match<Mode, Promise<"sent" | "simulated">>(this.mode)
       .with("live", async () => {
         await this.#github.write(e.call!, e.threadId)
         return "sent"
@@ -723,14 +717,14 @@ export class Inbox {
     // A live send first syncs, so that claim() can see newer activity on
     // GitHub. While a rate limit holds syncs back, or when the sync fails,
     // sends wait for the next poll or the rate limit's retry time if later.
-    if (this.mode === "live" && this.#store.due("live").length) {
+    if (this.mode === "live" && this.#store.due().length) {
       await this.#syncing
       if (Date.now() < this.#notBefore || !(await this.sync())) {
-        this.#store.postpone("live", Math.max(Date.now() + this.#pollMs, this.#notBefore))
+        this.#store.postpone(Math.max(Date.now() + this.#pollMs, this.#notBefore))
         return
       }
     }
-    for (const e of this.#store.due(this.mode)) {
+    for (const e of this.#store.due()) {
       if (this.#closed) return
       if (!this.#store.claim(e)) continue
       let delivered: "sent" | "simulated"

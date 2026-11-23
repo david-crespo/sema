@@ -3,7 +3,7 @@
 
 import { match } from "ts-pattern"
 import { ICONS, type IconName } from "./icons.ts"
-import type { ThreadRow, ThreadState, WriteMode } from "../src/types.ts"
+import type { ThreadRow, ThreadState, Mode } from "../src/types.ts"
 
 export function ago(iso: string | null): string {
   if (!iso) return ""
@@ -97,7 +97,7 @@ export function Icon(props: { name: IconName; color?: string; title?: string }) 
   )
 }
 
-export function ModePill({ mode }: { mode: WriteMode | undefined }) {
+export function ModePill({ mode }: { mode: Mode | undefined }) {
   if (mode !== "simulate") return null
   return (
     <span class="mode-pill nowrap" title="Simulate mode (writes are simulated locally)">

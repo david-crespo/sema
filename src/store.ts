@@ -19,7 +19,6 @@ import {
   GithubState,
   MERGED,
   OWN,
-  Origin,
   SendFailure,
   ThreadComment,
   ThreadSize,
@@ -32,6 +31,7 @@ import {
   latestCommentOf,
   whyOf,
   type JournalEntry,
+  type Mode,
   type NewsItem,
   type RuleMatch,
   type ShownThread,
@@ -44,7 +44,7 @@ import {
   type UserAct,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 
 const TABLES = `
   CREATE TABLE threads (
@@ -95,7 +95,6 @@ const TABLES = `
     notification_id INTEGER NOT NULL REFERENCES notifications (id),
     reverses INTEGER REFERENCES journal (id),
     call TEXT,
-    origin TEXT NOT NULL,
     github TEXT NOT NULL,
     send_at INTEGER,
     sent_at TEXT,
@@ -126,11 +125,6 @@ const NEWEST_NOTE =
 /** Calls that reached GitHub or may have */
 const GONE: readonly GithubState[] = ["sending", "sent", "unknown"]
 const GONE_OR_SIMULATED: readonly GithubState[] = [...GONE, "simulated"]
-
-export interface SendOptions {
-  delayMs: number
-  origin: Origin
-}
 
 export interface FetchedSighting {
   repo: string
@@ -271,10 +265,13 @@ const clears = (actor: Actor): boolean =>
     .exhaustive()
 
 export class Store {
+  /** The mode the database was created in, which is the only one it opens in */
+  readonly mode: Mode
   #db: DatabaseSync
   #lock: DatabaseSync | null = null
 
-  constructor(path: string) {
+  constructor(path: string, mode: Mode) {
+    this.mode = mode
     if (path !== ":memory:") {
       mkdirSync(dirname(path), { recursive: true })
       // Hold an exclusive lock on a sibling file for the life of this store, so
@@ -292,18 +289,32 @@ export class Store {
     this.#db.exec("PRAGMA foreign_keys = ON")
     this.#db.exec("PRAGMA journal_mode = WAL")
     const version = Number(this.#db.prepare("PRAGMA user_version").get()?.user_version)
+    const moveAside = "Move the file aside to start with a new database."
     if (version === 0) {
-      this.#tx(() => this.#db.exec(`${TABLES} PRAGMA user_version = ${SCHEMA_VERSION};`))
+      this.#tx(() => {
+        this.#db.exec(`${TABLES} PRAGMA user_version = ${SCHEMA_VERSION};`)
+        this.setMeta("mode", mode)
+      })
     } else if (version !== SCHEMA_VERSION) {
       throw new Error(
-        `${path} has schema ${version}, and this sema uses schema ${SCHEMA_VERSION}. Move the file aside to start with a new database.`,
+        `${path} has schema ${version}, and this sema uses schema ${SCHEMA_VERSION}. ${moveAside}`,
+      )
+    }
+    const created = this.meta("mode")
+    if (created === null) throw new Error(`${path} has no recorded mode. ${moveAside}`)
+    if (created !== mode) {
+      throw new Error(
+        `${path} was created in ${created} mode, and this sema runs in ${mode} mode. Use another database file for ${mode} mode.`,
       )
     }
     // A live send interrupted by a crash may or may not have reached GitHub,
     // so it is never sent again. An interrupted simulation can simply rerun.
-    this.#db
-      .exec(`UPDATE journal SET github = 'unknown' WHERE github = 'sending' AND origin = 'live';
-      UPDATE journal SET github = 'waiting' WHERE github = 'sending'`)
+    this.#db.prepare("UPDATE journal SET github = ? WHERE github = 'sending'").run(
+      match(mode)
+        .with("live", () => "unknown")
+        .with("simulate", () => "waiting")
+        .exhaustive(),
+    )
   }
 
   #tx<T>(f: () => T): T {
@@ -339,7 +350,6 @@ export class Store {
         reverses: r.reverses === null ? null : Number(r.reverses),
         // A call sema doesn't know reads as no call, which write() refuses
         call: Call.nullable().catch(null).parse(r.call),
-        origin: Origin.parse(r.origin),
         github: GithubState.parse(r.github),
         sendAt: r.send_at === null ? null : Number(r.send_at),
         sentAt: str(r.sent_at),
@@ -351,7 +361,7 @@ export class Store {
   /** Recompute derived columns for one thread; if `added` is given, also
    *  compute its outbound GitHub call and supersede older unsent calls on the
    *  same channel. */
-  #refresh(threadId: string, added?: { id: number } & SendOptions) {
+  #refresh(threadId: string, added?: { id: number; delayMs: number }) {
     const db = this.#db
     const notes = db
       .prepare(
@@ -451,12 +461,12 @@ export class Store {
   #append(
     actor: Actor,
     entries: { threadId: string; what: Act; reverses?: number; why?: Why }[],
-    options: SendOptions,
+    delayMs: number,
   ): number {
     const batch = this.#nextBatch()
     const put = this.#db.prepare(
-      `INSERT INTO journal (batch, thread_id, at, actor, what, notification_id, reverses, origin, github, why)
-       VALUES (?, ?, ?, ?, ?, ${NEWEST_NOTE}, ?, ?, 'none', ?)`,
+      `INSERT INTO journal (batch, thread_id, at, actor, what, notification_id, reverses, github, why)
+       VALUES (?, ?, ?, ?, ?, ${NEWEST_NOTE}, ?, 'none', ?)`,
     )
     for (const e of entries) {
       const { lastInsertRowid } = put.run(
@@ -467,10 +477,9 @@ export class Store {
         e.what,
         e.threadId,
         e.reverses ?? null,
-        options.origin,
         e.why ? JSON.stringify(e.why) : null,
       )
-      this.#refresh(e.threadId, { id: Number(lastInsertRowid), ...options })
+      this.#refresh(e.threadId, { id: Number(lastInsertRowid), delayMs })
     }
     return batch
   }
@@ -505,7 +514,7 @@ export class Store {
   /** Record a fetched notification sighting, persist any timeline, and apply
    *  automatic rules (merged PR by user, non-addressed activity on unsubscribed
    *  thread, own-activity-only notification). */
-  record(n: ThreadNotification, fetched: FetchedSighting, options: SendOptions) {
+  record(n: ThreadNotification, fetched: FetchedSighting, delayMs: number) {
     const { updatedAt } = n
     this.#tx(() => {
       const now = new Date().toISOString()
@@ -584,7 +593,7 @@ export class Store {
                 : [null, null]
       if (!actor) return
       const why = whyOf(ruleMatch, { reason: n.reason, title: fetched.title }, news)
-      this.#append(actor, [{ threadId: n.id, what: "done", why }], options)
+      this.#append(actor, [{ threadId: n.id, what: "done", why }], delayMs)
     })
   }
 
@@ -650,7 +659,7 @@ export class Store {
   markDone(
     actor: "merged" | "filter",
     threads: { id: string; updatedAt: string; why: Why }[],
-    options: SendOptions,
+    delayMs: number,
   ): number {
     return this.#tx(() => {
       const todo = threads.filter((t) => {
@@ -670,7 +679,7 @@ export class Store {
         this.#append(
           actor,
           todo.map((t) => ({ threadId: t.id, what: "done" as const, why: t.why })),
-          options,
+          delayMs,
         )
       }
       return todo.length
@@ -811,7 +820,7 @@ export class Store {
   act(
     shown: ShownThread[],
     act: UserAct,
-    options: SendOptions,
+    delayMs: number,
   ): { batch: number | null; stale: string[]; unknown: string[] } {
     return this.#tx(() => {
       const current = this.#db.prepare("SELECT updated_at FROM threads WHERE id = ?")
@@ -833,7 +842,7 @@ export class Store {
         acts.map((what) => ({ threadId, what })),
       )
       return {
-        batch: entries.length ? this.#append("user", entries, options) : null,
+        batch: entries.length ? this.#append("user", entries, delayMs) : null,
         stale,
         unknown,
       }
@@ -841,7 +850,7 @@ export class Store {
   }
 
   /** Reverse the live entries of `batch` and say what that did per thread */
-  undo(batch: number, options: SendOptions): UndoResult[] {
+  undo(batch: number, delayMs: number): UndoResult[] {
     return this.#tx(() => {
       const threadIds = new Set(this.#entries("batch = ?", batch).map((e) => e.threadId))
       const results = [...threadIds].map((id) => {
@@ -864,7 +873,7 @@ export class Store {
             what: "undo" as const,
             reverses: e.id,
           })),
-          options,
+          delayMs,
         )
       }
       return results.map(({ id, outcome }) => ({ id, outcome }))
@@ -904,32 +913,24 @@ export class Store {
     return new Set(rows.map((r) => text(r.item_key)))
   }
 
-  /** Waiting entries created with `origin` whose delay has elapsed */
-  due(origin: Origin): JournalEntry[] {
-    return this.#entries(
-      "github = 'waiting' AND origin = ? AND send_at <= ?",
-      origin,
-      Date.now(),
-    )
+  /** Waiting entries whose delay has elapsed */
+  due(): JournalEntry[] {
+    return this.#entries("github = 'waiting' AND send_at <= ?", Date.now())
   }
 
-  /** Earliest send timestamp in ms of waiting entries created with `origin` */
-  nextSendAt(origin: Origin): number | null {
+  /** Earliest send timestamp in ms of waiting entries */
+  nextSendAt(): number | null {
     const { at } = this.#db
-      .prepare(
-        "SELECT min(send_at) AS at FROM journal WHERE github = 'waiting' AND origin = ?",
-      )
-      .get(origin)!
+      .prepare("SELECT min(send_at) AS at FROM journal WHERE github = 'waiting'")
+      .get()!
     return at === null ? null : Number(at)
   }
 
-  /** Delay waiting entries created with `origin` until at least `until` (ms) */
-  postpone(origin: Origin, until: number) {
+  /** Delay waiting entries until at least `until` (ms) */
+  postpone(until: number) {
     this.#db
-      .prepare(
-        "UPDATE journal SET send_at = max(send_at, ?) WHERE github = 'waiting' AND origin = ?",
-      )
-      .run(until, origin)
+      .prepare("UPDATE journal SET send_at = max(send_at, ?) WHERE github = 'waiting'")
+      .run(until)
   }
 
   /** Transition a waiting entry to `sending`. A `done` whose thread has since
@@ -976,7 +977,7 @@ export class Store {
   }
 
   /** Return a claimed entry to waiting until `at` (ms), and hold back the
-   *  other waiting entries of its origin until then too */
+   *  other waiting entries until then too */
   retry(e: JournalEntry, at: number, error: string) {
     this.#tx(() => {
       this.#db
@@ -984,7 +985,7 @@ export class Store {
           "UPDATE journal SET github = 'waiting', send_at = ?, error = ? WHERE id = ?",
         )
         .run(at, error, e.id)
-      this.postpone(e.origin, at)
+      this.postpone(at)
       this.#refresh(e.threadId)
     })
   }

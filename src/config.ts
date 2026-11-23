@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { z } from "zod"
-import { errorCode, WRITE_MODES } from "./types.ts"
+import { Mode, errorCode } from "./types.ts"
 
 export const DEFAULT_PORT = 7440
 export const DEFAULT_IDLE_SYNC_SECONDS = 15 * 60
@@ -36,7 +36,7 @@ const IdleSyncSeconds = z.preprocess(
   z.number(IDLE_SYNC_ERROR).refine((s) => s === 0 || s >= 60, IDLE_SYNC_ERROR),
 )
 
-const Mode = z.enum(WRITE_MODES, `mode must be one of ${WRITE_MODES.join(", ")}`)
+const ModeField = z.enum(Mode.options, `mode must be one of ${Mode.options.join(", ")}`)
 
 function path(field: string) {
   const error = `${field} must be a non-empty string`
@@ -52,10 +52,11 @@ const ConfigFile = z.strictObject(
   {
     port: Port.optional(),
     stateDir: path("stateDir").optional(),
-    mode: Mode.optional(),
+    mode: ModeField.optional(),
     skipRepos: strings("skipRepos").optional(),
     allowedHosts: strings("allowedHosts").optional(),
     filtersPath: path("filtersPath").optional(),
+    dbPath: path("dbPath").optional(),
     idleSyncSeconds: IdleSyncSeconds.optional(),
   },
   {
@@ -104,10 +105,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const stateDir = envStateDir
     ? absolute(envStateDir)
     : (file.stateDir ?? defaultStateDir(env))
+  const mode = fromEnv("SEMA_MODE", ModeField) ?? file.mode ?? "simulate"
   return {
     port: fromEnv("SEMA_PORT", Port) ?? file.port ?? DEFAULT_PORT,
     stateDir,
-    mode: fromEnv("SEMA_MODE", Mode) ?? file.mode ?? "simulate",
+    mode,
     skipRepos:
       env.SEMA_SKIP_REPOS === undefined ? (file.skipRepos ?? []) : csv(env.SEMA_SKIP_REPOS),
     allowedHosts:
@@ -118,6 +120,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       fromEnv("SEMA_FILTERS_PATH", z.string().transform(absolute)) ??
       file.filtersPath ??
       join(stateDir, "filters.json"),
+    // Each mode has its own database, so changing the mode opens that mode's file
+    dbPath:
+      fromEnv("SEMA_DB_PATH", z.string().transform(absolute)) ??
+      file.dbPath ??
+      join(stateDir, `sema-${mode}.db`),
     idleSyncSeconds:
       fromEnv("SEMA_IDLE_SYNC_SECONDS", IdleSyncSeconds) ??
       file.idleSyncSeconds ??

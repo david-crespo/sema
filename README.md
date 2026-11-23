@@ -14,7 +14,7 @@ npm start
 
 By default, `sema` binds to `127.0.0.1:7440`, stores state in `~/.local/state/sema/`, and runs in `simulate` mode (reads from GitHub, never sends writes).
 
-The database, `sema.db` in the state directory, has a schema version. `sema` creates a new database when there is none and refuses to open one with a different version. There are no upgrades: move the old file aside, and `sema` starts with an empty database and fills it from GitHub at the next sync.
+Each mode has its own database: `sema-simulate.db` or `sema-live.db` in the state directory, unless `dbPath` names another file. A database has a schema version and the mode it was created in. `sema` creates a new database when there is none, and refuses to open one with a different version or one created in the other mode. There are no upgrades: move the old file aside, and `sema` starts with an empty database and fills it from GitHub at the next sync.
 
 ## Configuration
 
@@ -28,6 +28,7 @@ The database, `sema.db` in the state directory, has a schema version. `sema` cre
 | `skipRepos`           | `SEMA_SKIP_REPOS` (comma-separated)    | `[]`                                    |
 | `allowedHosts`        | `SEMA_ALLOWED_HOSTS` (comma-separated) | `[]` (localhost names always allowed)   |
 | `filtersPath`         | `SEMA_FILTERS_PATH`                    | `<stateDir>/filters.json`               |
+| `dbPath`              | `SEMA_DB_PATH`                         | `<stateDir>/sema-<mode>.db`             |
 | `idleSyncSeconds`     | `SEMA_IDLE_SYNC_SECONDS`               | `900` (`0`, or at least `60`)           |
 
 ### Syncing
@@ -60,7 +61,7 @@ SELECT j.at, j.why, t.repo, t.number, t.title, j.github FROM journal j JOIN thre
 - `simulate` (default): queues writes with the normal undo delay and simulates completion locally without calling GitHub.
 - `live`: sends `done`, `unsubscribe`, and `subscribe` calls to GitHub after the undo delay.
 
-Each journal entry records the mode it was created in. A process only delivers entries from its own mode, so switching to `live` never sends a write queued or simulated in `simulate`.
+Since a database opens only in the mode it was created in, switching to `live` starts with the live database and never sends a write queued or simulated in `simulate`.
 
 A `live` process syncs with GitHub before each round of sends. A `done` for a thread with activity newer than the user saw is dropped, and a failed sync postpones the sends until the next poll. Writes for a repo in `skipRepos` are never sent, including ones queued before the repo was added.
 

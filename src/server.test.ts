@@ -156,12 +156,11 @@ describe("HTTP server", () => {
   let inbox: Inbox | null = null
 
   async function start(allowedHosts: string[] = [], title?: string, body?: string) {
-    const store = new Store(":memory:")
+    const store = new Store(":memory:", "simulate")
     const github = makeClient(title, body)
     inbox = new Inbox({
       store,
       github,
-      mode: "simulate",
       undoMs: 50,
       simulatedMs: 0,
     })
@@ -618,9 +617,8 @@ describe("shutdown", () => {
       import { createApp, exitOnSignals } from ${src("./server.ts")}
       import { Store } from ${src("./store.ts")}
       const inbox = new Inbox({
-        store: new Store(":memory:"),
+        store: new Store(":memory:", "simulate"),
         github: makeFakeGitHub().client,
-        mode: "simulate",
       })
       const app = createApp({ inbox, staticDir: ${JSON.stringify(STATIC_DIR)} })
       const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, (info) =>

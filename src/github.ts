@@ -18,7 +18,7 @@ import {
   type Call,
   type ThreadNotification,
   type TimelineEvent,
-  type WriteMode,
+  type Mode,
 } from "./types.ts"
 
 const execFileAsync = promisify(execFile)
@@ -211,7 +211,7 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
  *  for every request. Live mode requires SEMA_NOTIFICATIONS_TOKEN and checks
  *  its scopes. `summary` describes the setup for the startup log. */
 export async function resolveTokens(
-  mode: WriteMode,
+  mode: Mode,
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ tokens: Tokens; summary: string }> {

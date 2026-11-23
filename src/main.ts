@@ -23,13 +23,11 @@ async function main() {
   }
   const config = loadConfig()
   const { tokens, summary } = await resolveTokens(config.mode)
-  const dbPath = join(config.stateDir, "sema.db")
-  const store = new Store(dbPath)
+  const store = new Store(config.dbPath, config.mode)
   const github = createGitHubClient(tokens)
   const inbox = new Inbox({
     store,
     github,
-    mode: config.mode,
     skipRepos: config.skipRepos,
     filtersPath: config.filtersPath,
     idleSyncMs: config.idleSyncSeconds * 1000,
@@ -56,7 +54,7 @@ async function main() {
   console.log(`sema listening on http://127.0.0.1:${actualPort}`)
   console.log(`  mode: ${modeNote}`)
   console.log(`  tokens: ${summary}`)
-  console.log(`  state: ${config.stateDir}`)
+  console.log(`  database: ${config.dbPath}`)
   console.log(`  filters: ${config.filtersPath}`)
   const idle = config.idleSyncSeconds
     ? `, every ${config.idleSyncSeconds}s otherwise`

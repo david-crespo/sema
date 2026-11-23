@@ -1039,8 +1039,7 @@ test.describe("sema's own rules and state", () => {
       ["u", "unknown", "no response"],
     ] as const) {
       const n = github.state.inbox.find((t) => t.id === id)!
-      const options = { delayMs: 60_000, origin: "simulate" } as const
-      sema.store.act([{ id, updatedAt: n.updatedAt }], "done", options)
+      sema.store.act([{ id, updatedAt: n.updatedAt }], "done", 60_000)
       const [entry] = sema.store.journalFor(id)
       sema.store.claim(entry!)
       sema.store.finish(entry!, { github: github_, error })

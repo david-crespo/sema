@@ -7,7 +7,7 @@ import { makeFakeGitHub, makeNotification, PR_URL, T0, T1 } from "./fake-github.
 import { createGitHubClient, type GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
-import type { ThreadContent, TimelineEvent, WriteMode } from "./types.ts"
+import type { ThreadContent, TimelineEvent, Mode } from "./types.ts"
 
 /** Threads as the page shows them at their first sighting */
 const shown = (...ids: string[]) => ids.map((id) => ({ id, updatedAt: T0 }))
@@ -20,18 +20,17 @@ describe("Inbox", () => {
     github: GitHubClient,
     opts: {
       dbPath?: string
-      mode?: WriteMode
+      mode?: Mode
       skipRepos?: string[]
       filtersPath?: string | null
       undoMs?: number
       idleSyncMs?: number
     } = {},
   ) => {
-    const store = new Store(opts.dbPath ?? ":memory:")
+    const store = new Store(opts.dbPath ?? ":memory:", opts.mode ?? "simulate")
     const inbox = new Inbox({
       store,
       github,
-      mode: opts.mode ?? "simulate",
       skipRepos: opts.skipRepos,
       filtersPath: opts.filtersPath,
       undoMs: opts.undoMs ?? 20,
@@ -419,7 +418,7 @@ describe("Inbox", () => {
       const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
       await inbox.view()
       await inbox.idle()
-      await expect.poll(() => store.nextSendAt("live")).toBeNull()
+      await expect.poll(() => store.nextSendAt()).toBeNull()
 
       const rows = new Set((await inbox.view()).rows.map((r) => r.id))
       const result = cases.map((c, i) => [c.name, !rows.has(`c${i}`)])
@@ -470,7 +469,7 @@ describe("Inbox", () => {
       const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
       await inbox.view()
       await inbox.idle()
-      await expect.poll(() => store.nextSendAt("live")).toBeNull()
+      await expect.poll(() => store.nextSendAt()).toBeNull()
       expect((await inbox.view()).rows).toEqual([])
       expect(state.writes).toEqual(["done o"])
 
@@ -588,7 +587,7 @@ describe("Inbox", () => {
       state.unchanged = unchanged
       inbox.sync()
       await inbox.idle()
-      await expect.poll(() => store.nextSendAt("live")).toBeNull()
+      await expect.poll(() => store.nextSendAt()).toBeNull()
 
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["p"])
       expect(state.writes).toEqual(cleared ? ["done p"] : [])
@@ -646,7 +645,7 @@ describe("Inbox", () => {
           state.timelineError = null
           await sync()
         }
-        await expect.poll(() => store.nextSendAt("live")).toBeNull()
+        await expect.poll(() => store.nextSendAt()).toBeNull()
 
         expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["p"])
         expect(state.writes).toEqual(cleared ? ["done p"] : [])
@@ -722,7 +721,7 @@ describe("Inbox", () => {
       const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
       const settle = async () => {
         await inbox.idle()
-        await expect.poll(() => store.nextSendAt("live")).toBeNull()
+        await expect.poll(() => store.nextSendAt()).toBeNull()
       }
       await inbox.view()
       await settle()
@@ -776,7 +775,7 @@ describe("Inbox", () => {
         fake.state.timelines["o/r#7"]!.push(...events)
         await inbox.sync()
         await inbox.idle()
-        await expect.poll(() => store.nextSendAt("live")).toBeNull()
+        await expect.poll(() => store.nextSendAt()).toBeNull()
         return (await inbox.view()).rows.map((r) => r.id)
       }
       return { ...fake, inbox, store, sight }
@@ -864,7 +863,7 @@ describe("Inbox", () => {
       const settle = async () => {
         await inbox.sync()
         await inbox.idle()
-        await expect.poll(() => store.nextSendAt("live")).toBeNull()
+        await expect.poll(() => store.nextSendAt()).toBeNull()
         return (await inbox.view()).rows.map((r) => r.id)
       }
       const sight = async (
@@ -1123,13 +1122,13 @@ describe("Inbox", () => {
       },
     )
 
-    const { inbox: first } = makeInbox(client, { dbPath, undoMs: 60_000 })
+    const { inbox: first } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
     await first.view()
     await first.idle()
     first.act(shown(...ids), "done")
     await first.close()
     const raw = new DatabaseSync(dbPath)
-    raw.exec(`UPDATE journal SET send_at = 0, origin = 'live';
+    raw.exec(`UPDATE journal SET send_at = 0;
       UPDATE journal SET call = NULL WHERE thread_id = '2';
       UPDATE journal SET call = 'bogus' WHERE thread_id = '3'`)
     raw.close()
@@ -1143,72 +1142,6 @@ describe("Inbox", () => {
       .toEqual(["failed", "failed", "failed"])
     expect(sent).toEqual([])
     expect(state.writes).toEqual([])
-  })
-
-  test("entries created in simulate are never sent after a live restart", async () => {
-    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-    const dbPath = join(tmp, "sema.db")
-    const { state, client } = makeFakeGitHub()
-
-    // Thread 1: simulated unsubscribe that completed. Thread 2: one still pending.
-    const { inbox: sim, store: simStore } = makeInbox(client, { dbPath, undoMs: 0 })
-    await sim.view()
-    await sim.idle()
-    const { batch: completed } = sim.act(shown("1"), "unsubscribe")
-    await expect
-      .poll(() => simStore.journalFor("1").map((e) => e.github))
-      .toEqual(["simulated", "simulated"])
-    await sim.close()
-    const { inbox: sim2 } = makeInbox(client, { dbPath, undoMs: 60_000 })
-    sim2.act(shown("2"), "unsubscribe")
-    await sim2.close()
-    new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
-
-    const { inbox: live, store } = makeInbox(client, { dbPath, mode: "live", undoMs: 0 })
-    await new Promise((r) => setTimeout(r, 30))
-    // Undoing the completed simulated unsubscribe must not send a real subscribe
-    live.undo(completed!)
-    await new Promise((r) => setTimeout(r, 30))
-    expect(state.writes).toEqual([])
-    expect(store.journalFor("2").map((e) => [e.origin, e.github])).toEqual([
-      ["simulate", "waiting"],
-      ["simulate", "waiting"],
-    ])
-    expect(store.journalFor("1").map((e) => [e.origin, e.call, e.github])).toEqual([
-      ["simulate", "unsubscribe", "simulated"],
-      ["simulate", "done", "simulated"],
-      ["live", null, "none"],
-      ["live", null, "none"],
-    ])
-
-    // A live action is sent
-    live.act(shown("2"), "done")
-    await expect.poll(() => state.writes).toEqual(["done 2"])
-  })
-
-  test("a live entry pending at a simulate restart is not consumed as simulated", async () => {
-    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
-    const dbPath = join(tmp, "sema.db")
-    const { state, client } = makeFakeGitHub()
-    const { inbox: first } = makeInbox(client, { dbPath })
-    await first.view()
-    await first.idle()
-    await first.close()
-    const { inbox: live } = makeInbox(client, { dbPath, mode: "live", undoMs: 60_000 })
-    live.act(shown("1"), "done")
-    await live.close()
-    new DatabaseSync(dbPath).exec("UPDATE journal SET send_at = 0")
-
-    const { inbox: sim, store: simStore } = makeInbox(client, { dbPath })
-    await new Promise((r) => setTimeout(r, 30))
-    expect(simStore.journalFor("1").map((e) => [e.origin, e.github])).toEqual([
-      ["live", "waiting"],
-    ])
-    await sim.close()
-
-    const { store } = makeInbox(client, { dbPath, mode: "live" })
-    await expect.poll(() => store.journalFor("1")[0]?.github).toBe("sent")
-    expect(state.writes).toEqual(["done 1"])
   })
 
   test("a live send interrupted by a crash is never sent again", async () => {
@@ -1619,7 +1552,7 @@ describe("Inbox", () => {
     /** An inbox that syncs every IDLE with no page open, and when it listed
      *  notifications, in ms since it started */
     const start = (
-      opts: { mode?: WriteMode; undoMs?: number; idleSyncMs?: number } = {},
+      opts: { mode?: Mode; undoMs?: number; idleSyncMs?: number } = {},
       setup: (state: ReturnType<typeof makeFakeGitHub>["state"]) => void = () => {},
     ) => {
       const fake = makeFakeGitHub()

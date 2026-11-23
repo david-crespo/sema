@@ -88,11 +88,10 @@ test("a scripted history sends exactly these calls and journals exactly these en
     JSON.stringify({ rules: [{ id: "bumps", name: "bumps", title: ["bump"] }] }),
   )
 
-  const store = new Store(":memory:")
+  const store = new Store(":memory:", "live")
   const inbox = new Inbox({
     store,
     github,
-    mode: "live",
     filtersPath,
     undoMs: 10,
     simulatedMs: 0,
@@ -168,7 +167,7 @@ test("a scripted history sends exactly these calls and journals exactly these en
   const journal = IDS.flatMap((id) =>
     store
       .journalFor(id)
-      .map((e) => `${id}: ${e.actor} ${e.what} ${e.call ?? "-"} ${e.origin} ${e.github}`),
+      .map((e) => `${id}: ${e.actor} ${e.what} ${e.call ?? "-"} ${e.github}`),
   )
   expect({ attempts, journal }).toMatchInlineSnapshot(`
     {
@@ -190,26 +189,26 @@ test("a scripted history sends exactly these calls and journals exactly these en
         "done muted",
       ],
       "journal": [
-        "own: own done done live sent",
-        "merged: merged done done live sent",
-        "done: user done done live sent",
-        "undone: user done done live superseded",
-        "undone: user undo - live none",
-        "unsub: user unsubscribe unsubscribe live sent",
-        "unsub: user done done live sent",
-        "unsub: user undo subscribe live sent",
-        "unsub: user undo - live none",
-        "unsub: user undo unsubscribe live sent",
-        "unsub: user undo - live none",
-        "rate: user done done live sent",
-        "fail: user unsubscribe unsubscribe live failed",
-        "fail: user done done live failed",
-        "unknown: user done done live unknown",
-        "stale: user done done live stale",
-        "muted: user unsubscribe unsubscribe live sent",
-        "muted: user done done live sent",
-        "muted: rule done done live sent",
-        "filtered: filter done done live sent",
+        "own: own done done sent",
+        "merged: merged done done sent",
+        "done: user done done sent",
+        "undone: user done done superseded",
+        "undone: user undo - none",
+        "unsub: user unsubscribe unsubscribe sent",
+        "unsub: user done done sent",
+        "unsub: user undo subscribe sent",
+        "unsub: user undo - none",
+        "unsub: user undo unsubscribe sent",
+        "unsub: user undo - none",
+        "rate: user done done sent",
+        "fail: user unsubscribe unsubscribe failed",
+        "fail: user done done failed",
+        "unknown: user done done unknown",
+        "stale: user done done stale",
+        "muted: user unsubscribe unsubscribe sent",
+        "muted: user done done sent",
+        "muted: rule done done sent",
+        "filtered: filter done done sent",
       ],
     }
   `)

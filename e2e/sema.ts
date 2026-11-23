@@ -23,11 +23,10 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
   const dir = mkdtempSync(join(tmpdir(), "sema-e2e-"))
   const filtersPath = join(dir, "filters.json")
   if (options.filters) writeFileSync(filtersPath, JSON.stringify(options.filters))
-  const store = new Store(":memory:")
+  const store = new Store(":memory:", "simulate")
   const inbox = new Inbox({
     store,
     github,
-    mode: "simulate",
     filtersPath,
     undoMs: options.undoMs,
   })
