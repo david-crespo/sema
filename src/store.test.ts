@@ -218,6 +218,25 @@ describe("Store", () => {
     expect(store.threadData("1")?.detail.repo).toBe("acme/renamed")
   })
 
+  test("thread data comes from the newest sighting, and a number once it is known", () => {
+    const store = makeStore()
+    const at = (hour: number) => `2026-11-20T${hour}:00:00.000Z`
+    const sighting = (hour: number, title: string, number: number | null) => {
+      const n = makeNotification({ id: "1", updatedAt: at(hour) })
+      store.record(n, makeSighting(n, { title, number }))
+    }
+    const detail = () => {
+      const d = store.threadData("1")?.detail
+      return [d?.title, d?.number]
+    }
+    sighting(11, "Newer", null)
+    sighting(10, "Older", 42)
+    expect(detail()).toEqual(["Newer", null])
+    sighting(12, "Newest", 42)
+    sighting(13, "Latest", null)
+    expect(detail()).toEqual(["Latest", 42])
+  })
+
   describe("the schema refuses", () => {
     /** A store with two threads, thread 1 marked done, and a raw connection
      *  to its file */

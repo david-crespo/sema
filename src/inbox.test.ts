@@ -556,6 +556,20 @@ describe("Inbox", () => {
     expect(detail(after!)).toEqual(detail(before!))
   })
 
+  test("a listing with a thread twice, or at an older sighting, keeps the newest's title", async () => {
+    const { state, client } = makeFakeGitHub()
+    const newer = makeNotification("1", T1)
+    const titled = { ...newer, subject: { ...newer.subject, title: "New title" } }
+    state.inbox = [titled, makeNotification("1", T0)]
+    const { inbox, store } = makeInbox(client)
+    await inbox.sync()
+    const title = () => store.threadData("1")?.detail.title
+    expect(title()).toBe("New title")
+    state.inbox = [makeNotification("1", T0)]
+    await inbox.sync(true)
+    expect(title()).toBe("New title")
+  })
+
   describe("merged-PR sweep acts only on a fresh observation", () => {
     const merge: TimelineEvent = { event: "merged", id: 900, who: "me", at: T0 }
     const reply: TimelineEvent = {

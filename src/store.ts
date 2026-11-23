@@ -424,15 +424,18 @@ export class Store {
     const { updatedAt } = n
     return this.#tx(() => {
       const now = new Date().toISOString()
+      // Update thread data only from a sighting at least as new as the newest
+      // stored one
       this.#db
         .prepare(
           `INSERT INTO threads (
              id, repo, kind, number, url, title, state, author,
              labels_json, size_json, body, body_html, comment_json
            )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (id) DO UPDATE SET
              repo = excluded.repo,
+             number = coalesce(threads.number, excluded.number),
              url = excluded.url,
              title = excluded.title,
              state = excluded.state,
@@ -441,7 +444,8 @@ export class Store {
              size_json = excluded.size_json,
              body = excluded.body,
              body_html = excluded.body_html,
-             comment_json = excluded.comment_json`,
+             comment_json = excluded.comment_json
+           WHERE NOT EXISTS (SELECT 1 FROM sightings WHERE thread_id = ?1 AND updated_at > ?14)`,
         )
         .run(
           n.id,
@@ -457,6 +461,7 @@ export class Store {
           fetched.body,
           fetched.bodyHtml,
           fetched.comment ? JSON.stringify(fetched.comment) : null,
+          updatedAt,
         )
 
       if (fetched.events) this.saveTimeline(n.id, updatedAt, fetched.events)
