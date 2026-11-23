@@ -272,7 +272,7 @@ export const whyOf = (
   ...(news && news.length > WHY_NEWS && { newsTotal: news.length }),
 })
 
-/** An inbox thread row returned by GET /api/inbox */
+/** A thread row, as the inbox and Done lists have it */
 export const ThreadRow = z.object({
   id: z.string(),
   repo: z.string(),
@@ -289,6 +289,11 @@ export const ThreadRow = z.object({
   unsubscribed: z.boolean(),
 })
 export type ThreadRow = z.infer<typeof ThreadRow>
+
+/** An inbox thread row returned by GET /api/inbox, with whether the thread has
+ *  activity the user hasn't seen */
+export const InboxRow = ThreadRow.extend({ unseen: z.boolean() })
+export type InboxRow = z.infer<typeof InboxRow>
 
 /** A thread's latest done: its action's id and time, who marked it done,
  *  whether the user unsubscribed with it, and for a rule, why */
@@ -364,7 +369,7 @@ export const InboxView = z.object({
   boot: z.string(),
   version: z.number(),
   mode: Mode,
-  rows: z.array(ThreadRow),
+  rows: z.array(InboxRow),
   syncing: z.boolean(),
   syncedAt: z.string().nullable(),
   error: z.string().nullable(),

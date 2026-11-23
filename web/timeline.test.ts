@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest"
 import {
   hunkLines,
+  leftOut,
   permanentImages,
   timeline,
   type ReviewThread,
@@ -258,6 +259,23 @@ describe("timeline", () => {
       ["review_comment:3", false],
     ])
     expect(threads[0] && threads[0].comments.map((c) => c.tracked)).toEqual([false, true])
+  })
+
+  test("lists the unseen items it leaves out", () => {
+    const at = "2026-11-22T01:49:37.000Z"
+    const merge = (n: number, seen = false) => [
+      item({ key: `m${n}`, event: "merged", who: "bob", at, seen }),
+      item({ key: `c${n}`, event: "closed", who: "bob", at, seen }),
+    ]
+    const items = [
+      rc(1, 10),
+      review(10),
+      review(20),
+      rc(2, 20, 1),
+      ...merge(1),
+      ...merge(2, true),
+    ]
+    expect(leftOut(items)).toEqual(["reviewed:10", "reviewed:20", "c1"])
   })
 
   test("hunk lines drop the header and the common indent", () => {

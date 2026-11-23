@@ -24,6 +24,7 @@ import {
   hasText,
   hunkLines,
   itemLook,
+  leftOut,
   oneLineDesc,
   permanentImages,
   timeline,
@@ -52,9 +53,18 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   const timelineRef = useRef<HTMLElement>(null)
   const data = typeof content === "string" ? null : content
 
+  // Report the thread open with its content on screen, with the items the
+  // timeline leaves out as seen, then each item as it is seen. Leaving sends
+  // what is left at once, so the list is current when it shows.
   useEffect(() => {
     const el = timelineRef.current
-    if (data?.items.length && el) return watchSeen(el, data.id, seenQueue)
+    if (!data) return
+    seenQueue.add(data, leftOut(data.items))
+    const stop = data.items.length && el ? watchSeen(el, data, seenQueue) : null
+    return () => {
+      stop?.()
+      seenQueue.flush(true)
+    }
   }, [data])
 
   // The content once it loads, and the row until then

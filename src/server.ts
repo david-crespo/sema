@@ -111,8 +111,15 @@ const ActBody = z.object({
     .min(1, "Missing threads"),
 })
 
-const ThreadRef = { thread: nonEmpty("Missing thread") }
 const ITEMS_ERROR = "items must be an array of non-empty strings"
+const UPDATED_AT_ERROR = "updatedAt must be the time of the sighting the page shows"
+/** The thread whose page is open with its content for the sighting at
+ *  `updatedAt`, and the items the user has seen on it */
+const SeenBody = z.object({
+  thread: nonEmpty("Missing thread"),
+  updatedAt: z.string(UPDATED_AT_ERROR).pipe(CanonicalIso),
+  items: z.array(z.string().min(1, ITEMS_ERROR), ITEMS_ERROR),
+})
 
 export function createApp(options: ServerOptions) {
   const { inbox } = options
@@ -198,22 +205,12 @@ export function createApp(options: ServerOptions) {
       void inbox.sync(true)
       return c.json({ ok: true }, 200)
     })
-    .post(
-      "/api/seen",
-      valid(
-        "json",
-        z.object({
-          ...ThreadRef,
-          items: z.array(z.string().min(1, ITEMS_ERROR), ITEMS_ERROR),
-        }),
-      ),
-      (c) => {
-        const { thread, items } = c.req.valid("json")
-        return inbox.markSeen(thread, items)
-          ? c.json({ ok: true }, 200)
-          : c.text("Thread not found", 404)
-      },
-    )
+    .post("/api/seen", valid("json", SeenBody), (c) => {
+      const { thread, updatedAt, items } = c.req.valid("json")
+      return inbox.markSeen(thread, updatedAt, items)
+        ? c.json({ ok: true }, 200)
+        : c.text("Thread not found", 404)
+    })
     .on("GET", ["/", "/done", `/thread/:id{${THREAD_ID}}`], async (c) => {
       // Read on each request, so the page from the latest build is served
       const page = await readFile(join(options.staticDir, "index.html"), "utf8")

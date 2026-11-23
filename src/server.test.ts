@@ -253,9 +253,11 @@ describe("HTTP server", () => {
     await inbox!.idle()
     const viewRes = await fetch(`${base}/api/inbox`)
     expect(viewRes.status).toBe(200)
-    const view = (await viewRes.json()) as { mode: string; rows: { id: string }[] }
+    const view = (await viewRes.json()) as InboxView
     expect(view.mode).toBe("simulate")
-    expect(view.rows.map((r) => r.id)).toEqual(["t1"])
+    expect(view.rows.map((r) => [r.id, r.unseen])).toEqual([["t1", true]])
+    const unseen = async () =>
+      ((await (await fetch(`${base}/api/inbox`)).json()) as InboxView).rows[0]?.unseen
 
     // Single thread route returns body + bodyHtml + items
     const threadRes = await fetch(`${base}/api/thread?id=t1`)
@@ -269,18 +271,21 @@ describe("HTTP server", () => {
     expect(thread.body).toBe("Body **md**")
     expect(thread.bodyHtml).toBe("<p>Body <strong>md</strong></p>")
     expect(thread.items[0]).toMatchObject({ key: "commented:77", seen: false })
+    // Fetching a thread's content isn't opening it, since the list fetches ahead
+    expect(await unseen()).toBe(true)
 
-    // Mark seen
-    expect(
-      (
-        await fetch(`${base}/api/seen`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ thread: "t1", items: ["commented:77"] }),
-        })
-      ).status,
-    ).toBe(200)
+    // Mark seen, with the thread open at the sighting its content is for
+    const seen = (body: object) =>
+      fetch(`${base}/api/seen`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ thread: "t1", ...body }),
+      })
+    expect((await seen({ updatedAt: T0, items: ["commented:77"] })).status).toBe(200)
     expect(store.seenKeys("t1")).toEqual(new Set(["commented:77"]))
+    expect(await unseen()).toBe(false)
+    const other = await seen({ updatedAt: "2026-11-19T10:00:00.000Z", items: [] })
+    expect([other.status, await other.text()]).toEqual([404, "Thread not found"])
 
     // An act on a sighting other than the current one is refused
     const act = (updatedAt: string) =>
@@ -601,13 +606,22 @@ describe("HTTP server", () => {
       400,
       "batch must be a non-empty string",
     ])
-    expect(await refused(post("seen", '{"thread":"t1","items":[""]}'))).toEqual([
+    const seen = (body: object) => post("seen", JSON.stringify(body))
+    expect(await refused(seen({ thread: "t1", updatedAt: T0, items: [""] }))).toEqual([
       400,
       "items must be an array of non-empty strings",
     ])
-    expect(await refused(post("seen", '{"thread":" ","items":[]}'))).toEqual([
+    expect(await refused(seen({ thread: " ", updatedAt: T0, items: [] }))).toEqual([
       400,
       "Missing thread",
+    ])
+    expect(await refused(seen({ thread: "t1", items: [] }))).toEqual([
+      400,
+      "updatedAt must be the time of the sighting the page shows",
+    ])
+    expect(await refused(seen({ thread: "t1", updatedAt: "soon", items: [] }))).toEqual([
+      400,
+      "Expected an ISO-8601 timestamp",
     ])
 
     const api = await fetch(`${base}/api/inbox`)

@@ -369,6 +369,10 @@ export class Inbox {
   #keptAt = new Map<string, string>()
   #backfilling: Promise<void> | null = null
   #backfillTried = new Set<string>()
+  /** Whether each opened inbox thread's page shows an item the user hasn't
+   *  seen, for the inbox at #unseenVersion */
+  #unseenItems = new Map<string, boolean>()
+  #unseenVersion = -1
 
   constructor(options: InboxOptions) {
     this.mode = options.store.mode
@@ -435,7 +439,15 @@ export class Inbox {
     this.#lastAsked = Date.now()
 
     const hidden = this.#hidden()
-    const rows = this.#store.inboxRows().filter((r) => !hidden.has(r.id))
+    const rows = await Promise.all(
+      this.#store
+        .inboxRows()
+        .filter((r) => !hidden.has(r.id))
+        .map(async ({ opened, ...r }) => ({
+          ...r,
+          unseen: await this.#unseen(r.id, opened),
+        })),
+    )
     if (!this.#syncing) this.#backfillTimelines()
 
     return {
@@ -452,6 +464,27 @@ export class Inbox {
       filterError: this.#filters.error,
       failures: [...this.#errors.values()],
     }
+  }
+
+  /** Whether an inbox thread has activity the user hasn't seen: it hasn't
+   *  been `opened` since the sighting its row shows, or its page shows
+   *  an item the user hasn't seen. When what is stored isn't enough for the
+   *  page, or the thread isn't an issue or pull request, opening it is
+   *  enough. */
+  async #unseen(id: string, opened: boolean): Promise<boolean> {
+    if (!opened) return true
+    const version = this.#version
+    if (this.#unseenVersion !== version) {
+      this.#unseenItems.clear()
+      this.#unseenVersion = version
+    }
+    let unseen = this.#unseenItems.get(id)
+    if (unseen === undefined) {
+      const content = await this.thread(id, { storedOnly: true })
+      unseen = !!content?.items.some((e) => !e.seen)
+      if (this.#unseenVersion === version) this.#unseenItems.set(id, unseen)
+    }
+    return unseen
   }
 
   /** The sync status for GET /api/health. Unlike view, it doesn't count as a
@@ -853,8 +886,7 @@ export class Inbox {
         this.#backfillTried.delete(`${c.id}@${c.updatedAt}`)
         return
       }
-      const events = await this.#events(c).catch(() => null)
-      if (events && !this.#closed) this.#changed()
+      await this.#events(c).catch(() => null)
     }).finally(() => {
       this.#backfilling = null
     })
@@ -900,8 +932,8 @@ export class Inbox {
   /** A thread's timeline for display: stored when fresh for `t.updatedAt`,
    *  otherwise fetched, sharing a fetch already in flight. A fetched timeline
    *  is stored as fresh only when it has the latest comment of the sighting
-   *  at `t.updatedAt`, as on arrival; one behind it is fetched again next
-   *  time. */
+   *  at `t.updatedAt`, as on arrival, which changes the inbox view; one behind
+   *  it is fetched again next time. */
   #events(t: TimelineTarget): Promise<TimelineEvent[]> {
     const stored = this.#closed ? null : this.#store.timeline(t.id, t.updatedAt)
     if (stored) return Promise.resolve(stored)
@@ -914,6 +946,7 @@ export class Inbox {
           const latest = this.#store.latestCommentUrl(t.id, t.updatedAt)
           if (!latest || hasLatestComment(all, latest)) {
             this.#store.saveTimeline(t.id, t.updatedAt, all)
+            this.#changed()
           }
           return all
         })
@@ -1011,8 +1044,13 @@ export class Inbox {
     return held.threads.map((t) => t.id)
   }
 
-  markSeen(threadId: string, keys: string[]): boolean {
-    return this.#store.markSeen(threadId, keys)
+  /** Record that the user has the thread's page open with its content for
+   *  the sighting at `updatedAt`, and has seen the items `keys`. Returns
+   *  false for an unknown thread or sighting. */
+  markSeen(threadId: string, updatedAt: string, keys: string[]): boolean {
+    const changed = this.#store.markSeen(threadId, updatedAt, keys)
+    if (changed) this.#changed()
+    return changed !== null
   }
 
   /** Run `task` once every task queued before it has ended, so that no sync

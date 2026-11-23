@@ -346,8 +346,9 @@ describe("Store", () => {
     const n = makeNotification({ id: "t-1", updatedAt: "2026-11-20T10:00:00.000Z" })
     record(store, n, makeSighting(n))
 
-    expect(store.markSeen("missing", ["k1"])).toBe(false)
-    expect(store.markSeen("t-1", ["commented:1", "commented:2"])).toBe(true)
+    expect(store.markSeen("missing", T0, ["k1"])).toBeNull()
+    expect(store.markSeen("t-1", T0, ["commented:1", "commented:2"])).toBe(true)
+    expect(store.markSeen("t-1", T0, ["commented:1"])).toBe(false)
     expect(store.seenKeys("t-1")).toEqual(new Set(["commented:1", "commented:2"]))
 
     expect(store.missingTimelines().map((t) => t.id)).toEqual(["t-1"])
@@ -357,6 +358,31 @@ describe("Store", () => {
     expect(store.missingTimelines()).toEqual([])
     expect(store.timeline("t-1", "2026-11-20T10:00:00.000Z")).toHaveLength(1)
     expect(store.timeline("t-1", "2026-11-20T11:00:00.000Z")).toBeNull()
+  })
+
+  test("records the sighting a thread was last opened at, and never an older one", () => {
+    const store = makeStore()
+    const T1 = "2026-11-20T11:00:00.000Z"
+    const opened = () => store.inboxRows().map((r) => r.opened)
+    const n0 = makeNotification({ id: "1" })
+    record(store, n0, makeSighting(n0))
+    expect(opened()).toEqual([false])
+    expect(store.markSeen("1", T0, [])).toBe(true)
+    expect(opened()).toEqual([true])
+    expect(store.markSeen("1", T0, [])).toBe(false)
+
+    // A newer sighting hasn't been opened, and an open at the older one
+    // doesn't replace the newer one's
+    const n1 = makeNotification({ id: "1", updatedAt: T1 })
+    record(store, n1, makeSighting(n1))
+    expect(opened()).toEqual([false])
+    expect(store.markSeen("1", T1, [])).toBe(true)
+    expect(store.markSeen("1", T0, [])).toBe(false)
+    expect(opened()).toEqual([true])
+
+    // An unknown sighting or thread
+    expect(store.markSeen("1", "2026-11-20T09:00:00.000Z", [])).toBeNull()
+    expect(store.markSeen("missing", T0, [])).toBeNull()
   })
 
   test("a database records the mode it was created in and reopens in that mode", () => {
@@ -414,20 +440,53 @@ describe("Store", () => {
     )
   })
 
-  test("refuses a database with another schema version and leaves it as it is", () => {
+  test("migrates a version-7 database and keeps its rows", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
+    const created = new Store(dbPath, "live")
+    const n = makeNotification({ id: "1" })
+    record(created, n, makeSighting(n))
+    write(created, "1", ["unsubscribe"])
+    created.close()
     const old = new DatabaseSync(dbPath)
-    old.exec(`CREATE TABLE threads (id TEXT); PRAGMA user_version = ${SCHEMA_VERSION - 1}`)
+    old.exec("DROP TABLE thread_opens; PRAGMA user_version = 7")
     old.close()
-    expect(() => makeStore(dbPath)).toThrow(
-      `${dbPath} has schema ${SCHEMA_VERSION - 1}, and this sema uses schema ${SCHEMA_VERSION}. Move the file aside to start with a new database.`,
-    )
-    const raw = new DatabaseSync(dbPath, { readOnly: true })
-    expect(raw.prepare("PRAGMA user_version").get()?.user_version).toBe(SCHEMA_VERSION - 1)
-    expect(raw.prepare("SELECT name FROM sqlite_master").all()).toEqual([
-      { name: "threads" },
+
+    const store = makeStore(dbPath)
+    expect(store.inboxRows().map((r) => [r.id, r.unsubscribed, r.opened])).toEqual([
+      ["1", true, false],
     ])
+    expect(store.markSeen("1", T0, [])).toBe(true)
+    expect(store.inboxRows()[0]?.opened).toBe(true)
+    const raw = new DatabaseSync(dbPath, { readOnly: true })
+    expect(raw.prepare("PRAGMA user_version").get()?.user_version).toBe(SCHEMA_VERSION)
     raw.close()
+    // The database as it was is kept next to it
+    const copy = new DatabaseSync(`${dbPath}.v7`, { readOnly: true })
+    expect(copy.prepare("PRAGMA user_version").get()?.user_version).toBe(7)
+    expect(copy.prepare("SELECT id FROM threads").all()).toEqual([{ id: "1" }])
+    expect(
+      copy.prepare("SELECT name FROM sqlite_master WHERE name = 'thread_opens'").all(),
+    ).toEqual([])
+    copy.close()
+  })
+
+  test("refuses a database with a schema version it can't migrate and leaves it as it is", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    for (const version of [6, SCHEMA_VERSION + 1]) {
+      const dbPath = join(tmp, `${version}.db`)
+      const old = new DatabaseSync(dbPath)
+      old.exec(`CREATE TABLE threads (id TEXT); PRAGMA user_version = ${version}`)
+      old.close()
+      expect(() => makeStore(dbPath)).toThrow(
+        `${dbPath} has schema ${version}, and this sema uses schema ${SCHEMA_VERSION}. Move the file aside to start with a new database.`,
+      )
+      const raw = new DatabaseSync(dbPath, { readOnly: true })
+      expect(raw.prepare("PRAGMA user_version").get()?.user_version).toBe(version)
+      expect(raw.prepare("SELECT name FROM sqlite_master").all()).toEqual([
+        { name: "threads" },
+      ])
+      raw.close()
+    }
   })
 })

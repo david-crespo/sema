@@ -426,6 +426,19 @@ a.btn {
   font-size: 12px;
 }
 
+/* A dot just before the time when the thread has activity the user hasn't seen */
+.row-unseen {
+  align-self: center;
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--link);
+  + .row-time {
+    margin-left: 0;
+  }
+}
+
 .row-subject {
   margin-top: 2px;
   font-size: 14.5px;

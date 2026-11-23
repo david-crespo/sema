@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { SEEN_BATCH_MS, SEEN_RETRY_MS, SeenQueue } from "./seen.ts"
 
+const T0 = "2026-11-20T10:00:00.000Z"
+const T1 = "2026-11-20T11:00:00.000Z"
+/** Thread t's page, showing its content for the sighting at T0 */
+const t = { id: "t", updatedAt: T0 }
+
 describe("seen queue", () => {
   afterEach(() => {
     vi.useRealTimers()
@@ -14,14 +19,14 @@ describe("seen queue", () => {
       sent.push(items)
       return statuses.shift() ?? 200
     })
-    queue.add("t", "a")
-    queue.add("t", "b")
+    queue.add(t, ["a"])
+    queue.add(t, ["b"])
     expect(sent).toEqual([])
     await vi.advanceTimersByTimeAsync(SEEN_BATCH_MS)
     expect(sent).toEqual([["a", "b"]])
     // A server error keeps the keys for a retry
-    expect([...(queue.pending.get("t") ?? [])]).toEqual(["a", "b"])
-    queue.add("t", "c")
+    expect([...(queue.pending.get("t")?.keys ?? [])]).toEqual(["a", "b"])
+    queue.add(t, ["c"])
     await vi.advanceTimersByTimeAsync(SEEN_RETRY_MS)
     expect(sent[1]).toEqual(["a", "b", "c"])
     expect(queue.pending.size).toBe(0)
@@ -40,21 +45,42 @@ describe("seen queue", () => {
       replies[i]!.resolve(200)
       return new Promise((r) => setTimeout(r))
     }
-    queue.add("t", "a")
+    queue.add(t, ["a"])
     queue.flush(false)
     queue.flush(true)
     await reply(0)
     expect(queue.pending.size).toBe(0)
-    queue.add("t", "b")
+    queue.add(t, ["b"])
     await reply(1)
-    expect([...(queue.pending.get("t") ?? [])]).toEqual(["b"])
+    expect([...(queue.pending.get("t")?.keys ?? [])]).toEqual(["b"])
     queue.flush(false)
     expect(sent).toEqual([["a"], ["a"], ["b"]])
   })
 
+  test("reports a thread's page open with no keys, at the newest sighting it showed", async () => {
+    const sent: [string, string, string[]][] = []
+    const reply = Promise.withResolvers<number>()
+    const queue = new SeenQueue(({ id, updatedAt }, items) => {
+      sent.push([id, updatedAt, items])
+      return reply.promise
+    })
+    queue.add({ id: "t", updatedAt: T1 })
+    queue.add(t, ["a"])
+    queue.flush(false)
+    expect(sent).toEqual([["t", T1, ["a"]]])
+    // A newer sighting shown while the report is out is sent again
+    queue.add({ id: "t", updatedAt: "2026-11-20T12:00:00.000Z" })
+    reply.resolve(200)
+    await new Promise((r) => setTimeout(r))
+    expect(queue.pending.get("t")).toEqual({
+      updatedAt: "2026-11-20T12:00:00.000Z",
+      keys: new Set(),
+    })
+  })
+
   test("drops keys the server refuses, since a 4xx can't succeed", async () => {
     const queue = new SeenQueue(async () => 404)
-    queue.add("t", "a")
+    queue.add(t, ["a"])
     queue.flush(true)
     await vi.waitFor(() => expect(queue.pending.size).toBe(0))
   })
@@ -67,10 +93,10 @@ describe("seen queue", () => {
       if (calls === 1) throw new Error("offline")
       return 200
     })
-    queue.add("t", "a")
+    queue.add(t, ["a"])
     queue.flush(false)
     await vi.advanceTimersByTimeAsync(0)
-    expect(queue.pending.get("t")?.has("a")).toBe(true)
+    expect(queue.pending.get("t")?.keys.has("a")).toBe(true)
     await vi.advanceTimersByTimeAsync(SEEN_RETRY_MS)
     expect(calls).toBe(2)
     expect(queue.pending.size).toBe(0)

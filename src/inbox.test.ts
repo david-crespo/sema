@@ -1684,6 +1684,87 @@ describe("Inbox", () => {
     })
   })
 
+  describe("an inbox row's unseen", () => {
+    /** A synced inbox with PR "p", which has `comments` by bob at T0, and
+     *  release "r", neither of which has a latest comment */
+    const setup = async (comments = 1) => {
+      const { state, client } = makeFakeGitHub()
+      const n = (id: string, kind = "PullRequest", url: string | null = PR_URL) => {
+        const n = makeNotification(id, T0)
+        return { ...n, subject: { ...n.subject, kind, url, latestCommentUrl: null } }
+      }
+      state.inbox = [n("p"), n("r", "Release", null)]
+      state.timelines["o/r#7"] = Array.from({ length: comments }, (_, i) => ({
+        event: "commented",
+        id: i + 1,
+        who: "bob",
+        at: T0,
+        body: `comment ${i + 1}`,
+      }))
+      const { inbox } = makeInbox(client)
+      await inbox.view()
+      await inbox.idle()
+      /** Each row's unseen, by thread */
+      const unseen = async () =>
+        Object.fromEntries((await inbox.view()).rows.map((r) => [r.id, r.unseen]))
+      return { state, inbox, unseen }
+    }
+
+    test("is set until the thread is opened with everything on its page seen", async () => {
+      const { inbox, unseen } = await setup()
+      expect(await unseen()).toEqual({ p: true, r: true })
+      // Opened with its comment still unseen, and then with it seen
+      expect(inbox.markSeen("p", T0, [])).toBe(true)
+      expect(await unseen()).toEqual({ p: true, r: true })
+      expect(inbox.markSeen("p", T0, ["commented:1"])).toBe(true)
+      expect(await unseen()).toEqual({ p: false, r: true })
+      // A release has no items, so opening it is enough
+      expect(inbox.markSeen("r", T0, [])).toBe(true)
+      expect(await unseen()).toEqual({ p: false, r: false })
+    })
+
+    test("counts only the items the thread's page shows", async () => {
+      const { inbox, unseen } = await setup(25)
+      // Before the first clear, the page shows the newest 20
+      const shown = Array.from({ length: 20 }, (_, i) => `commented:${i + 6}`)
+      expect(inbox.markSeen("p", T0, shown)).toBe(true)
+      expect((await unseen()).p).toBe(false)
+    })
+
+    test("is set again by a newer sighting, which an open at an older one doesn't clear", async () => {
+      const { state, inbox, unseen } = await setup()
+      inbox.markSeen("p", T0, ["commented:1"])
+      inbox.markSeen("r", T0, [])
+      state.inbox = state.inbox.map((n) => ({ ...n, updatedAt: T1 }))
+      await inbox.sync()
+      expect(await unseen()).toEqual({ p: true, r: true })
+      expect(inbox.markSeen("r", T0, [])).toBe(true)
+      expect((await unseen()).r).toBe(true)
+      expect(inbox.markSeen("r", T1, [])).toBe(true)
+      expect((await unseen()).r).toBe(false)
+      expect(inbox.markSeen("r", T0, [])).toBe(true)
+      expect((await unseen()).r).toBe(false)
+    })
+
+    test("a seen report changes the inbox's version only when it records something new", async () => {
+      const { inbox } = await setup()
+      const version = async () => (await inbox.view()).version
+      const before = await version()
+      inbox.markSeen("p", T0, [])
+      const opened = await version()
+      expect(opened).toBeGreaterThan(before)
+      inbox.markSeen("p", T0, [])
+      expect(await version()).toBe(opened)
+      inbox.markSeen("p", T0, ["commented:1"])
+      const seen = await version()
+      expect(seen).toBeGreaterThan(opened)
+      inbox.markSeen("p", T0, ["commented:1"])
+      expect(await version()).toBe(seen)
+      expect(inbox.markSeen("nope", T0, [])).toBe(false)
+      expect(await version()).toBe(seen)
+    })
+  })
+
   test("keeps seen items and timelines across restarts", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
     const dbPath = join(tmp, "sema.db")
@@ -1703,7 +1784,7 @@ describe("Inbox", () => {
 
     const t1 = await first.thread("1")
     expect(t1?.items.map((e) => [e.key, e.seen])).toEqual([["commented:10", false]])
-    expect(first.markSeen("1", ["commented:10"])).toBe(true)
+    expect(first.markSeen("1", T0, ["commented:10"])).toBe(true)
     const fetchesBeforeRestart = state.timelineFetches
     await first.close()
 

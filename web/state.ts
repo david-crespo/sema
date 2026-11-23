@@ -75,8 +75,9 @@ function setGone(id: string, updatedAt: string | null) {
   gone.value = next
 }
 
-export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
-  const res = await api.seen.$post({ json: { thread, items } }, { init: { keepalive } })
+export const seenQueue = new SeenQueue(async ({ id, updatedAt }, items, keepalive) => {
+  const json = { thread: id, updatedAt, items }
+  const res = await api.seen.$post({ json }, { init: { keepalive } })
   return res.status
 })
 

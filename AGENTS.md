@@ -4,7 +4,7 @@ A single-user inbox for GitHub notifications. The README covers setup, tokens, m
 
 ## What each view shows
 
-- **Inbox** (`/`): threads with a sighting newer than their last done, sorted by most recent activity, newest first. A thread the user just acted on is hidden while its undo window runs.
+- **Inbox** (`/`): threads with a sighting newer than their last done, sorted by most recent activity, newest first. A thread the user just acted on is hidden while its undo window runs. A row has a blue dot unless the thread page was opened at or after the sighting the row shows and every item on the page has been seen.
 - **Done** (`/done`): the other threads that have been marked done, sorted by when they were last marked done, newest first. Each row shows what marked it done (the user or a rule) and why.
 - **Thread page** (`/thread/<id>`): the thread's activity, newest first, so earlier activity is below. Items from before the last clear are collapsed to one line. Later items are open unless already seen. The page has up to the newest 50 items (20 until the thread's first clear).
 
@@ -22,7 +22,7 @@ The server fetches a thread's whole timeline from GitHub and stores all of it. `
 ## Where things are
 
 - `src/github.ts`: every GitHub request.
-- `src/store.ts`: the SQLite schema and queries. There are no migrations: a change to `TABLES` needs a new `SCHEMA_VERSION`, and the server then refuses to start on an existing database, the live one included. Ask before changing the schema. `thread_state` is derived from sightings and actions by `#refresh`, and nothing else writes to it.
+- `src/store.ts`: the SQLite schema and queries. Use the best schema for the data. There is one user and one live instance, so don't bend a design to avoid a migration. When changing `TABLES`, increment `SCHEMA_VERSION` and add a step in `MIGRATIONS` to upgrade from the previous version. The server refuses to start on a database it can't migrate. `thread_state` is derived from sightings and actions by `#refresh`, and nothing else writes to it.
 - `src/inbox.ts`: the sync loop, the rules, held actions, and thread content.
 - `src/types.ts`: the Zod schemas for what `src/server.ts` sends, which the page also checks in development.
 - `web/state.ts`: page state, kept current by a long-poll of `/api/inbox`. `web/route.ts`: which view is on screen, and moving between views. `web/content.ts`: a thread's content, and fetching it before the thread opens. `web/timeline.ts`: how the thread page groups items.

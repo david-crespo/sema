@@ -1,20 +1,26 @@
-// Seen-item tracking: an item counts as seen once its end has been on screen
-// for SEEN_DWELL_MS while the page is visible. Keys are sent in batches and
-// kept until the server acknowledges them.
+// Seen tracking: a thread's page reports that it is open with the content for
+// a sighting on screen, and an item counts as seen once its end has been on
+// screen for SEEN_DWELL_MS while the page is visible. Reports are sent in
+// batches and kept until the server acknowledges them.
+
+import type { ShownThread } from "../src/types.ts"
 
 const SEEN_DWELL_MS = 1000
 export const SEEN_BATCH_MS = 1500
 export const SEEN_RETRY_MS = 10_000
 
-/** Sends one thread's keys and resolves to the response status */
+/** Sends one thread's report, the sighting its page shows and the keys seen
+ *  on it, and resolves to the response status */
 export type SendSeen = (
-  thread: string,
+  thread: ShownThread,
   items: string[],
   keepalive: boolean,
 ) => Promise<number>
 
 export class SeenQueue {
-  readonly pending = new Map<string, Set<string>>()
+  /** Each thread's report: the newest sighting its page has shown, and the
+   *  keys seen */
+  readonly pending = new Map<string, { updatedAt: string; keys: Set<string> }>()
   #timer: ReturnType<typeof setTimeout> | null = null
   #send: SendSeen
 
@@ -22,26 +28,32 @@ export class SeenQueue {
     this.#send = send
   }
 
-  add(thread: string, key: string) {
-    const keys = this.pending.get(thread) ?? new Set()
-    this.pending.set(thread, keys.add(key))
+  /** Queue a report that the thread's page shows its content for the
+   *  sighting at `updatedAt`, with `keys` seen */
+  add({ id, updatedAt }: ShownThread, keys: string[] = []) {
+    const report = this.pending.get(id) ?? { updatedAt, keys: new Set() }
+    if (updatedAt > report.updatedAt) report.updatedAt = updatedAt
+    for (const key of keys) report.keys.add(key)
+    this.pending.set(id, report)
     this.#timer ??= setTimeout(() => this.flush(false), SEEN_BATCH_MS)
   }
 
-  /** Send pending keys, keeping each until the server acknowledges it. An
-   *  acknowledgement removes only the keys it was for. A 4xx can never
-   *  succeed, so only a server error or no response is retried. */
+  /** Send pending reports, keeping each until the server acknowledges it. An
+   *  acknowledgement removes only the keys it was for, and the report once
+   *  nothing newer was added to it. A 4xx can never succeed, so only a server
+   *  error or no response is retried. */
   flush(keepalive: boolean) {
     if (this.#timer) clearTimeout(this.#timer)
     this.#timer = null
-    for (const [thread, keys] of this.pending) {
-      const items = [...keys]
-      this.#send(thread, items, keepalive)
+    for (const [id, report] of this.pending) {
+      const { updatedAt } = report
+      const items = [...report.keys]
+      this.#send({ id, updatedAt }, items, keepalive)
         .then((status) => {
           if (status >= 500) throw new Error(`HTTP ${status}`)
-          const left = this.pending.get(thread)
-          for (const key of items) left?.delete(key)
-          if (left?.size === 0) this.pending.delete(thread)
+          for (const key of items) report.keys.delete(key)
+          const done = !report.keys.size && report.updatedAt === updatedAt
+          if (done && this.pending.get(id) === report) this.pending.delete(id)
         })
         .catch(() => {
           this.#timer ??= setTimeout(() => this.flush(false), SEEN_RETRY_MS)
@@ -51,9 +63,13 @@ export class SeenQueue {
 }
 
 /** Watch the `.item-end[data-seen-key]` markers under `root` and queue each
- *  key as seen after its dwell time. Returns a function that stops watching
- *  and flushes the queue. */
-export function watchSeen(root: Element, thread: string, queue: SeenQueue): () => void {
+ *  key as seen on the `thread` page after its dwell time. Returns a function
+ *  that stops watching. */
+export function watchSeen(
+  root: Element,
+  thread: ShownThread,
+  queue: SeenQueue,
+): () => void {
   const markers = [...root.querySelectorAll<HTMLElement>(".item-end[data-seen-key]")]
   if (!markers.length || typeof IntersectionObserver === "undefined") return () => {}
   const elements = new Map<string, HTMLElement>()
@@ -71,7 +87,7 @@ export function watchSeen(root: Element, thread: string, queue: SeenQueue): () =
       marked.add(key)
       intersecting.delete(key)
       observer.unobserve(el)
-      queue.add(thread, key)
+      queue.add(thread, [key])
     }, SEEN_DWELL_MS)
     dwell.set(key, timer)
   }
@@ -117,7 +133,6 @@ export function watchSeen(root: Element, thread: string, queue: SeenQueue): () =
 
   return () => {
     stopped = true
-    queue.flush(true)
     for (const timer of dwell.values()) clearTimeout(timer)
     observer.disconnect()
     document.removeEventListener("visibilitychange", onVisibility)

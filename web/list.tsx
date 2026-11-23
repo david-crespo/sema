@@ -1,6 +1,7 @@
 // The inbox and Done lists, under their tabs. An inbox row swipes right for
 // Done and left for Unsubscribe. Under a mouse, it has buttons for the same
-// actions. A Done row has a badge with who marked the thread done and why,
+// actions. It has a dot before its time when the thread has activity the user
+// hasn't seen. A Done row has a badge with who marked the thread done and why,
 // and its time is when the thread was marked done.
 
 import { signal } from "@preact/signals"
@@ -34,7 +35,7 @@ import {
 import { fetchAhead } from "./content.ts"
 import { LIST_PATHS, list, threadPath, type List } from "./route.ts"
 import { ago, DoneBadge, fullTime, Icon, kindInfo, ModePill, Status } from "./parts.tsx"
-import type { DoneRow, ThreadRow, UserAct } from "../src/types.ts"
+import type { DoneRow, InboxRow, ThreadRow, UserAct } from "../src/types.ts"
 
 /** Touches this close to the screen edge are left to the browser's gestures */
 const SWIPE_EDGE_PX = 22
@@ -239,7 +240,7 @@ export async function leave(thread: ThreadRow, act: UserAct) {
 
 /** A thread's row. A done thread's row has a badge with who marked it done,
  *  the time of that in place of the thread's latest activity, and no actions. */
-function Row({ row, highlighted }: { row: ThreadRow | DoneRow; highlighted: boolean }) {
+function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boolean }) {
   const k = kindInfo(row)
   const done = "done" in row ? row.done : null
   // A done row's time is when it was marked done, which the list is ordered by
@@ -287,6 +288,9 @@ function Row({ row, highlighted }: { row: ThreadRow | DoneRow; highlighted: bool
             </span>
             {k.stateWord && k.stateWord !== "open" && (
               <span class={`row-state shrink-0 state-${k.color}`}>{k.stateWord}</span>
+            )}
+            {"unseen" in row && row.unseen && (
+              <span class="row-unseen shrink-0" role="img" aria-label="Unseen activity" />
             )}
             <time class="row-time nowrap shrink-0" title={fullTime(at)}>
               {ago(at)}

@@ -616,8 +616,9 @@ test.describe("review threads", () => {
     const sema = await start()
     await page.goto(sema.url)
     await openThread(page, "Add caching")
-    // The two comments; neither review has a line to be seen
-    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(2)
+    // The two comments, and the two reviews, which have no line of their own
+    // and count as seen once the thread opens
+    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(4)
     await page.getByRole("button", { name: /inbox/i }).click()
 
     addEvents(github, "pr", [comment("dave", "One more thing", 3)])
@@ -653,12 +654,13 @@ test.describe("review threads", () => {
     await expect(line).toHaveAttribute("aria-expanded", "false")
     await expect(line).toContainText("Resolved · 2 comments, last alice · 2 new")
     await expect(page.getByText("Renamed it")).toBeHidden()
-    // Folded, its comments stay new past the dwell and the send
+    // Folded, its comments stay new past the dwell and the send. Only the two
+    // reviews, which have no line of their own, count as seen.
     await page.waitForTimeout(3000)
-    expect(sema.store.seenKeys("pr").size).toBe(0)
+    expect(sema.store.seenKeys("pr").size).toBe(2)
     await line.click()
     await expect(page.getByText("Renamed it")).toBeVisible()
-    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(2)
+    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(4)
   })
 
   test("ordinary comments stay in time order around the threads", async ({
@@ -724,6 +726,38 @@ test.describe("seen and new activity", () => {
     await expect(seen).toHaveAttribute("aria-expanded", "false")
     await seen.click()
     await expect(page.getByText("I can reproduce this on main")).toBeVisible()
+  })
+
+  test("a row has a dot until its thread is opened with everything in it seen", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "s",
+      title: "Flaky test in CI",
+      kind: "Issue",
+      events: [comment("bob", "I can reproduce this on main", 20)],
+    })
+    putThread(github, { id: "rel", title: "v2.0.0", kind: "Release" })
+    const sema = await start()
+    await page.goto(sema.url)
+    const dot = (title: string) =>
+      row(page, title).getByRole("img", { name: "Unseen activity" })
+    await expect(dot("Flaky test in CI")).toBeVisible()
+    await expect(dot("v2.0.0")).toBeVisible()
+
+    // A release has nothing to read, so the dot goes as soon as the list
+    // shows again
+    await openThread(page, "v2.0.0")
+    await page.getByRole("button", { name: /inbox/i }).click()
+    await expect(dot("v2.0.0")).toHaveCount(0)
+    await expect(dot("Flaky test in CI")).toBeVisible()
+
+    await openThread(page, "Flaky test in CI")
+    await expect.poll(() => sema.store.seenKeys("s").size).toBe(1)
+    await page.getByRole("button", { name: /inbox/i }).click()
+    await expect(dot("Flaky test in CI")).toHaveCount(0)
   })
 
   test("seen items are sent again after the server fails to record them", async ({

@@ -178,6 +178,21 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
     .map(([, u]) => u)
 }
 
+/** The keys of the unseen items that the timeline leaves out, such as the
+ *  close that comes with a merge. The page can't report them as seen once on
+ *  screen, so it reports them when the thread opens. */
+export function leftOut(items: ThreadItem[]): string[] {
+  const listed = new Set(
+    timeline(items).flatMap((u) =>
+      (u.kind === "item"
+        ? [u.entry, ...u.threads.flatMap((t) => t.comments)]
+        : u.thread.comments
+      ).map((e) => e.item.key),
+    ),
+  )
+  return items.flatMap((e) => (e.seen || listed.has(e.key) ? [] : [e.key]))
+}
+
 /** Diff hunk lines without the @@ header, common indentation removed */
 export function hunkLines(hunk: string) {
   const lines = hunk.split("\n").filter((l) => !l.startsWith("@@"))

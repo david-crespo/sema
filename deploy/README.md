@@ -29,6 +29,8 @@ Then from the laptop:
 2. Point the link at the other one, for example: `sudo ln --symbolic --no-dereference --force a /opt/sema/current`
 3. `sudo systemctl restart sema`
 
+A release with a newer schema migrates an older database when it starts. Older releases refuse to start on a migrated database. Before migrating, sema copies the database to `<database path>.v<old schema version>`, such as `/var/lib/sema/sema-live.db.v7`. To roll back past a migration, stop sema, switch `/opt/sema/current` as in steps 1 and 2, replace the database with that copy as in "Restore a backup" below, and start sema. Changes recorded after the migration are lost.
+
 ## Change the filters
 
 1. Edit `filters.json` on the laptop, then from the repo: `deploy/filters.sh`. sema reads the new file at its next sync, without a restart.

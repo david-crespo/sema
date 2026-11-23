@@ -8,7 +8,7 @@
 // into thread_state, so threads has only what GitHub says about each
 // thread's subject.
 
-import { mkdirSync } from "node:fs"
+import { mkdirSync, rmSync } from "node:fs"
 import { dirname } from "node:path"
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite"
 import { match } from "ts-pattern"
@@ -45,10 +45,20 @@ import {
   type ThreadRow,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 7
+export const SCHEMA_VERSION = 8
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
+
+const THREAD_OPENS = `
+  -- The sighting each thread's page was last opened at (local only)
+  CREATE TABLE thread_opens (
+    thread_id TEXT PRIMARY KEY REFERENCES threads (id),
+    sighting_id INTEGER NOT NULL,
+    opened_at TEXT NOT NULL,
+    FOREIGN KEY (sighting_id, thread_id) REFERENCES sightings (id, thread_id)
+  ) STRICT;
+`
 
 const TABLES = `
   -- What GitHub says about each thread's subject
@@ -128,6 +138,7 @@ const TABLES = `
     seen_at TEXT NOT NULL,
     PRIMARY KEY (thread_id, item_key)
   ) STRICT;
+  ${THREAD_OPENS}
   CREATE TABLE timelines (
     thread_id TEXT PRIMARY KEY REFERENCES threads (id),
     updated_at TEXT NOT NULL,
@@ -135,6 +146,9 @@ const TABLES = `
   ) STRICT;
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) STRICT;
 `
+
+/** The SQL that brings a database at each schema version to the next one */
+const MIGRATIONS: Record<number, string> = { 7: THREAD_OPENS }
 
 /** Whether the merged rule has marked the thread `thread` (an SQL expression)
  *  done since someone else last acted on it: at or after its newest sighting
@@ -326,8 +340,22 @@ export class Store {
         this.setMeta("mode", mode)
       })
     } else if (version !== SCHEMA_VERSION) {
-      throw new Error(
-        `${path} has schema ${version}, and this sema uses schema ${SCHEMA_VERSION}. ${moveAside}`,
+      // Bring an older database up to date, one step per version, all at once
+      const steps = Array.from(
+        { length: SCHEMA_VERSION - version },
+        (_, i) => MIGRATIONS[version + i],
+      )
+      if (version > SCHEMA_VERSION || !steps.every(Boolean)) {
+        throw new Error(
+          `${path} has schema ${version}, and this sema uses schema ${SCHEMA_VERSION}. ${moveAside}`,
+        )
+      }
+      // A copy as it was, to put back when rolling back to the older release
+      const copy = `${path}.v${version}`
+      rmSync(copy, { force: true })
+      this.#db.prepare("VACUUM INTO ?").run(copy)
+      this.#tx(() =>
+        this.#db.exec(`${steps.join("")} PRAGMA user_version = ${SCHEMA_VERSION};`),
       )
     }
     const created = this.meta("mode")
@@ -661,16 +689,20 @@ export class Store {
     })
   }
 
-  /** Current inbox threads, newest activity first */
-  inboxRows(): ThreadRow[] {
+  /** Current inbox threads, newest activity first, each with whether its
+   *  page has been opened since the sighting its row shows */
+  inboxRows(): (ThreadRow & { opened: boolean })[] {
     return this.#db
       .prepare(
-        `SELECT ${ROW_COLUMNS} FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
+        `SELECT ${ROW_COLUMNS}, EXISTS (SELECT 1 FROM thread_opens o
+             JOIN sightings os ON os.id = o.sighting_id
+             WHERE o.thread_id = t.id AND os.updated_at >= ts.shown_at) AS opened
+         FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
          WHERE ts.inbox = 1
          ORDER BY ts.shown_at DESC, t.id`,
       )
       .all()
-      .map(rowOf)
+      .map((r) => ({ ...rowOf(r), opened: r.opened === 1 }))
   }
 
   /** Threads that aren't in the inbox, latest done first, at most `limit` of
@@ -824,18 +856,31 @@ export class Store {
     }
   }
 
-  /** Record timeline item keys the user has seen in a thread (local only) */
-  markSeen(threadId: string, keys: string[]): boolean {
+  /** Record that the user opened a thread's page at its sighting at
+   *  `updatedAt`, unless it was opened at a newer one, and has seen the
+   *  timeline items `keys` (local only). Returns whether that changed
+   *  anything, or null for an unknown thread or sighting. */
+  markSeen(threadId: string, updatedAt: string, keys: string[]): boolean | null {
     return this.#tx(() => {
-      if (!this.hasThread(threadId)) return false
-      if (!keys.length) return true
+      const sighting = this.#db
+        .prepare("SELECT id FROM sightings WHERE thread_id = ? AND updated_at = ?")
+        .get(threadId, updatedAt)
+      if (!sighting) return null
       const now = new Date().toISOString()
+      const open = this.#db.prepare(
+        `INSERT INTO thread_opens (thread_id, sighting_id, opened_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (thread_id) DO UPDATE SET
+           sighting_id = excluded.sighting_id,
+           opened_at = excluded.opened_at
+         WHERE ?4 > (SELECT updated_at FROM sightings WHERE id = thread_opens.sighting_id)`,
+      )
       const put = this.#db.prepare(
         `INSERT INTO seen_items (thread_id, item_key, seen_at)
          VALUES (?, ?, ?) ON CONFLICT (thread_id, item_key) DO NOTHING`,
       )
-      for (const key of keys) put.run(threadId, key, now)
-      return true
+      let changes = Number(open.run(threadId, Number(sighting.id), now, updatedAt).changes)
+      for (const key of keys) changes += Number(put.run(threadId, key, now).changes)
+      return changes > 0
     })
   }
 
