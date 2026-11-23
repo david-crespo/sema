@@ -6,7 +6,7 @@ A single-user inbox for GitHub notifications. The README covers setup, tokens, m
 
 - **Inbox** (`/`): threads with a sighting newer than their last done, sorted by most recent activity, newest first. A thread the user just acted on is hidden while its undo window runs. A row has a blue dot unless the thread page was opened at or after the sighting the row shows and every item on the page has been seen.
 - **Done** (`/done`): the other threads that have been marked done, sorted by when they were last marked done, newest first. Each row shows what marked it done (the user or a rule) and why.
-- **Thread page** (`/thread/<id>`): the thread's activity, newest first, so earlier activity is below. Items from before the last clear are collapsed to one line. Later items are open unless already seen. The page has up to the newest 50 items (20 until the thread's first clear).
+- **Thread page** (`/thread/<id>`): the thread's activity, newest first, so earlier activity is below. Items from before the last clear are collapsed to one line. Later items are open unless already seen. The page has up to the newest 50 items (20 until the thread's first clear). The page stands in for the issue or pull request page on GitHub, so the user rarely has to go there. It isn't meant to match GitHub: build the small part that covers most visits and leave out the rest. List all activity the page can show, including the user's own. Whether an item has been seen only affects whether it is collapsed.
 
 The server fetches a thread's whole timeline from GitHub and stores all of it. `Inbox.thread` picks the items for the page from the stored timeline, so changing how much of a thread the page shows needs no new GitHub requests.
 
