@@ -578,7 +578,7 @@ a.btn {
 }
 
 .event-line {
-  padding: 4px 0;
+  padding: 10px 0;
   /* Bookkeeping: small quiet lines with a small icon, tight together in a run */
   &.is-book {
     padding: 2px 0;
@@ -643,6 +643,30 @@ a.btn {
 
 .event-card-head {
   padding: 10px 8px;
+}
+
+/* The content has one child without padding, and opens and closes by
+   animating the height of its row. Closed, it is out of the tab order and
+   the accessibility tree. A review thread's summary line does the reverse. */
+.event-card-content,
+.event-summary {
+  display: grid;
+  grid-template-rows: 1fr;
+  overflow: clip;
+  transition:
+    grid-template-rows 140ms ease-out,
+    visibility 140ms;
+  > * {
+    min-width: 0;
+    min-height: 0;
+  }
+}
+
+.event-card.is-collapsed > .event-card-content,
+.event-card:not(.is-collapsed) > .event-card-head .event-summary {
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  border-top-width: 0;
 }
 
 /* The bar is one button from edge to edge. The time, when it links to
@@ -868,6 +892,8 @@ a.btn {
 
 /* After every transition above, so it wins over each */
 @media (prefers-reduced-motion: reduce) {
+  .event-card-content,
+  .event-summary,
   .row-wrap.collapsing,
   .swipe-bg,
   .swipe-inner,

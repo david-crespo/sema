@@ -291,40 +291,42 @@ function CommentThread({ t }: { t: ReviewThread }) {
                 {root.line ? `:${root.line}` : ""}
               </bdi>
             </code>
-            {collapsed && (
+            <span class="event-summary">
               <span class="event-action truncate">
                 {`${n} comment${n === 1 ? "" : "s"}, last ${last.who || "someone"}`}
               </span>
-            )}
+            </span>
           </span>
           <When at={last.at} />
           <span class="event-chevron row" aria-hidden="true"></span>
         </button>
       </div>
-      <div class="event-card-content" hidden={collapsed}>
-        {root.diffHunk && (
-          <pre class="diff-hunk">
-            {hunkLines(root.diffHunk).map((l, i) => [
-              i > 0 && "\n",
-              <span class={l.cls}>{l.text}</span>,
-            ])}
-          </pre>
-        )}
-        {!unfolded && (
-          <button type="button" class="body-more muted" onClick={() => setUnfolded(true)}>
-            {`${t.folded} earlier comment${t.folded === 1 ? "" : "s"}`}
-          </button>
-        )}
-        {t.comments.map(
-          (c, i) =>
-            (unfolded || i >= t.folded) && (
-              <Item
-                key={c.item.key || i}
-                entry={i < t.folded ? { ...c, collapsed: false } : c}
-                reply
-              />
-            ),
-        )}
+      <div class="event-card-content">
+        <div>
+          {root.diffHunk && (
+            <pre class="diff-hunk">
+              {hunkLines(root.diffHunk).map((l, i) => [
+                i > 0 && "\n",
+                <span class={l.cls}>{l.text}</span>,
+              ])}
+            </pre>
+          )}
+          {!unfolded && (
+            <button type="button" class="body-more muted" onClick={() => setUnfolded(true)}>
+              {`${t.folded} earlier comment${t.folded === 1 ? "" : "s"}`}
+            </button>
+          )}
+          {t.comments.map(
+            (c, i) =>
+              (unfolded || i >= t.folded) && (
+                <Item
+                  key={c.item.key || i}
+                  entry={i < t.folded ? { ...c, collapsed: false } : c}
+                  reply
+                />
+              ),
+          )}
+        </div>
       </div>
     </article>
   )
@@ -405,8 +407,10 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
           </a>
         )}
       </div>
-      <div class="event-card-content" hidden={collapsed}>
-        <div {...markdown(e.bodyHtml, e.body)} />
+      <div class="event-card-content">
+        <div>
+          <div {...markdown(e.bodyHtml, e.body)} />
+        </div>
       </div>
       {end}
     </article>
