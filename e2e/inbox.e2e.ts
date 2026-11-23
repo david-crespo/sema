@@ -539,6 +539,34 @@ test.describe("review threads", () => {
     await expect(page.getByText("Renamed it")).toBeVisible()
   })
 
+  test("a resolved thread says so and starts folded, its new comments counted until it opens", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const [root, verdict] = review("bob", 60, { comments: [rename] })
+    const { repo, number } = putThread(github, {
+      id: "pr",
+      title: "Add caching",
+      events: [root!, verdict!, ...reply(root!, "alice", "Renamed it", 2)],
+    })
+    github.state.resolved[`${repo}#${number}`] = [root!.id!]
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Add caching")
+
+    const line = page.getByRole("button", { name: /src\/cache\.ts:12/ })
+    await expect(line).toHaveAttribute("aria-expanded", "false")
+    await expect(line).toContainText("Resolved · 2 comments, last alice · 2 new")
+    await expect(page.getByText("Renamed it")).toBeHidden()
+    // Folded, its comments stay new past the dwell and the send
+    await page.waitForTimeout(3000)
+    expect(sema.store.seenKeys("pr").size).toBe(0)
+    await line.click()
+    await expect(page.getByText("Renamed it")).toBeVisible()
+    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(2)
+  })
+
   test("ordinary comments stay in time order around the threads", async ({
     page,
     github,

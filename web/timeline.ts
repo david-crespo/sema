@@ -89,6 +89,8 @@ export interface ReviewThread {
   /** How many leading comments are seen and fold under one line.
    *  When that is all of them, the whole thread shows as one line. */
   folded: number
+  /** Whether GitHub has the thread resolved, which shows it as one line */
+  resolved: boolean
 }
 
 /** What the timeline lists, each at the time of its newest item: an item with
@@ -126,7 +128,11 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
   const thread = (comments: number[]): ReviewThread => {
     const entries = comments.map((i) => entry(items[i]!))
     const open = entries.findIndex((c) => !c.collapsed)
-    return { comments: entries, folded: open < 0 ? entries.length : open }
+    return {
+      comments: entries,
+      folded: open < 0 ? entries.length : open,
+      resolved: !!entries[0]!.item.resolved,
+    }
   }
   const hosted = new Map<string, number[][]>()
   const units: [number, TimelineUnit][] = []

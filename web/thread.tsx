@@ -266,14 +266,17 @@ const When = ({ at, dated }: { at: string | null; dated?: boolean }) =>
   ) : null
 
 /** A review thread: its location and diff once, then its comments, with the
- *  leading seen ones folded, or all of it on one line when nothing is new */
+ *  leading seen ones folded, or all of it on one line when nothing is new or
+ *  it is resolved. The line counts the new comments. */
 function CommentThread({ t }: { t: ReviewThread }) {
   const all = t.folded === t.comments.length
-  const [collapsed, setCollapsed] = useState(all)
+  const [collapsed, setCollapsed] = useState(all || t.resolved)
   const [unfolded, setUnfolded] = useState(all || !t.folded)
   const root = t.comments[0]!.item
   const last = t.comments.at(-1)!.item
   const n = t.comments.length
+  const fresh = t.comments.filter((c) => !c.item.seen).length
+  const who = last.who || "someone"
   return (
     <article class={`event-card review-thread${collapsed ? " is-collapsed" : ""}`}>
       <div class="event-card-head">
@@ -295,9 +298,13 @@ function CommentThread({ t }: { t: ReviewThread }) {
             </code>
             <span class="event-summary">
               <span class="event-action truncate">
-                {n === 1
-                  ? `1 comment by ${last.who || "someone"}`
-                  : `${n} comments, last ${last.who || "someone"}`}
+                {[
+                  t.resolved && "Resolved",
+                  n === 1 ? `1 comment by ${who}` : `${n} comments, last ${who}`,
+                  fresh && `${fresh} new`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </span>
             </span>
           </span>

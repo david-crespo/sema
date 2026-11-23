@@ -240,6 +240,20 @@ describe("timeline", () => {
     ])
   })
 
+  test("a thread is resolved when its first comment is, with its new comments tracked", () => {
+    const threads = timeline([
+      rc(1, null, undefined, { resolved: true, seen: true }),
+      rc(2, null, 1),
+      rc(3, null),
+      rc(4, null, 3),
+    ]).map((u) => u.kind === "thread" && u.thread)
+    expect(threads.map((t) => t && [t.comments[0]!.item.key, t.resolved])).toEqual([
+      ["review_comment:1", true],
+      ["review_comment:3", false],
+    ])
+    expect(threads[0] && threads[0].comments.map((c) => c.tracked)).toEqual([false, true])
+  })
+
   test("hunk lines drop the header and the common indent", () => {
     expect(hunkLines("@@ -1 +1 @@\n     a\n+    b\n-      c")).toEqual([
       { cls: "", text: "  a" },
