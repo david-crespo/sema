@@ -1,7 +1,7 @@
 // Process entry point for sema.
 // Loads config and the GitHub tokens, opens the local SQLite store, starts the
-// HTTP server bound to 127.0.0.1, and logs the active write mode and sync
-// intervals on startup.
+// HTTP server bound to 127.0.0.1, and logs on startup one line with the port,
+// mode, state directory, and database, followed by the setup details.
 
 import { serve } from "@hono/node-server"
 import { match } from "ts-pattern"
@@ -53,10 +53,10 @@ async function main() {
     .with("simulate", () => "simulate (writes simulated locally, no GitHub writes)")
     .exhaustive()
 
-  log(`sema listening on http://127.0.0.1:${actualPort}`)
-  log(`  mode: ${modeNote}`)
+  log(
+    `sema listening on http://127.0.0.1:${actualPort}, mode ${modeNote}, state ${config.stateDir}, database ${config.dbPath}`,
+  )
   log(`  tokens: ${summary}`)
-  log(`  database: ${config.dbPath}`)
   log(`  filters: ${config.filtersPath}`)
   const idle = config.idleSyncSeconds
     ? `, every ${config.idleSyncSeconds}s otherwise`

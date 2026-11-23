@@ -18,6 +18,7 @@ import {
 import { RequestError, type GitHubClient, type Subject } from "./github.ts"
 import { log, logError } from "./log.ts"
 import {
+  SCHEMA_VERSION,
   Store,
   type FetchedSighting,
   type RuleDone,
@@ -37,6 +38,7 @@ import {
   whyOf,
   type ActionKind,
   type ClearActor,
+  type Health,
   type InboxView,
   type Mode,
   type NewsItem,
@@ -425,6 +427,17 @@ export class Inbox {
       error: this.#error,
       filterError: this.#filters.error,
       failures: [...this.#errors.values()],
+    }
+  }
+
+  /** The sync status for GET /api/health. Unlike view, it doesn't count as a
+   *  page asking, so the sync interval stays the idle one. */
+  health(): Omit<Health, "uptimeSeconds"> {
+    return {
+      mode: this.mode,
+      schemaVersion: SCHEMA_VERSION,
+      syncedAt: this.#store.meta("synced_at"),
+      error: this.#error,
     }
   }
 

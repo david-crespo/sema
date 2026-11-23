@@ -12,13 +12,14 @@ import { afterEach, describe, expect, test, vi } from "vitest"
 import type { GitHubClient, Listing, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { createApp, normalizeHost } from "./server.ts"
-import { Store } from "./store.ts"
+import { SCHEMA_VERSION, Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
-import type {
-  InboxView,
-  ThreadContent,
-  ThreadNotification,
-  TimelineEvent,
+import {
+  Health,
+  type InboxView,
+  type ThreadContent,
+  type ThreadNotification,
+  type TimelineEvent,
 } from "./types.ts"
 
 // A stand-in for the built page
@@ -580,6 +581,37 @@ describe("HTTP server", () => {
       "no-store",
     )
   })
+
+  test("answers /api/health with the last sync's time and error, and starts no sync", async () => {
+    captureLog()
+    const { port, github } = await start()
+    const listInbox = vi.spyOn(github, "listInbox")
+    const health = async () => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`)
+      expect(res.status).toBe(200)
+      return Health.parse(await res.json())
+    }
+
+    expect(await health()).toMatchObject({
+      mode: "simulate",
+      schemaVersion: SCHEMA_VERSION,
+      syncedAt: null,
+      error: null,
+    })
+    await inbox!.idle()
+    expect(listInbox).not.toHaveBeenCalled()
+
+    listInbox.mockRejectedValueOnce(new Error("Bad credentials"))
+    await inbox!.sync(true)
+    expect(await health()).toMatchObject({ syncedAt: null, error: "Bad credentials" })
+
+    await inbox!.sync(true)
+    const synced = await health()
+    expect(synced.error).toBeNull()
+    expect(Date.parse(synced.syncedAt ?? "")).not.toBeNaN()
+    expect(synced.uptimeSeconds).toBeGreaterThanOrEqual(0)
+  })
+
   test("logs each request once it is answered, refused ones and a long-poll included", async () => {
     const log = captureLog()
     inbox = new Inbox({
@@ -685,50 +717,54 @@ describe("shutdown", () => {
     `
   }
 
-  test("SIGTERM exits promptly with an idle keep-alive connection and a long-poll open", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "sema-shutdown-"))
-    writeFileSync(join(dir, "serve.ts"), script())
-    const child = spawn(process.execPath, [join(dir, "serve.ts")], {
-      cwd: fileURLToPath(new URL(".", import.meta.url)),
-      stdio: ["ignore", "pipe", "inherit"],
-    })
-    const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)))
-    const idle = new Agent({ keepAlive: true, maxSockets: 1 })
-    const proxy = new Agent({ keepAlive: true, maxSockets: 1 })
-    let polling = true
-    try {
-      const port = await new Promise<number>((resolve, reject) => {
-        child.stdout.on("data", (b: Buffer) => {
-          const m = /port (\d+)/.exec(b.toString())
-          if (m) resolve(Number(m[1]))
-        })
-        child.on("exit", () => reject(new Error("The server exited")))
+  test.each(["SIGTERM", "SIGINT"] as const)(
+    "%s exits promptly with an idle keep-alive connection and a long-poll open",
+    async (signal) => {
+      const dir = mkdtempSync(join(tmpdir(), "sema-shutdown-"))
+      writeFileSync(join(dir, "serve.ts"), script())
+      const child = spawn(process.execPath, [join(dir, "serve.ts")], {
+        cwd: fileURLToPath(new URL(".", import.meta.url)),
+        stdio: ["ignore", "pipe", "inherit"],
       })
-      const first = await rawRequest(port, { path: "/api/inbox", agent: idle })
-      let since = (JSON.parse(first.body) as InboxView).version
-      // Like a proxy, the long-poll is sent again over the same connection as
-      // soon as it is answered
-      void (async () => {
-        while (polling) {
-          const res = await rawRequest(port, {
-            path: `/api/inbox?since=${since}`,
-            agent: proxy,
-          }).catch(() => null)
-          if (!res) return
-          if (res.status === 200) since = (JSON.parse(res.body) as InboxView).version
-        }
-      })()
-      await new Promise((r) => setTimeout(r, 200))
+      const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)))
+      const idle = new Agent({ keepAlive: true, maxSockets: 1 })
+      const proxy = new Agent({ keepAlive: true, maxSockets: 1 })
+      let polling = true
+      try {
+        const port = await new Promise<number>((resolve, reject) => {
+          child.stdout.on("data", (b: Buffer) => {
+            const m = /port (\d+)/.exec(b.toString())
+            if (m) resolve(Number(m[1]))
+          })
+          child.on("exit", () => reject(new Error("The server exited")))
+        })
+        const first = await rawRequest(port, { path: "/api/inbox", agent: idle })
+        let since = (JSON.parse(first.body) as InboxView).version
+        // Like a proxy, the long-poll is sent again over the same connection as
+        // soon as it is answered
+        void (async () => {
+          while (polling) {
+            const res = await rawRequest(port, {
+              path: `/api/inbox?since=${since}`,
+              agent: proxy,
+            }).catch(() => null)
+            if (!res) return
+            if (res.status === 200) since = (JSON.parse(res.body) as InboxView).version
+          }
+        })()
+        await new Promise((r) => setTimeout(r, 200))
 
-      child.kill("SIGTERM")
-      const timeout = new Promise((r) => setTimeout(() => r("still running"), 4000))
-      expect(await Promise.race([exited, timeout])).toBe(0)
-    } finally {
-      polling = false
-      idle.destroy()
-      proxy.destroy()
-      if (child.exitCode === null) child.kill("SIGKILL")
-      rmSync(dir, { recursive: true, force: true })
-    }
-  }, 10_000)
+        child.kill(signal)
+        const timeout = new Promise((r) => setTimeout(() => r("still running"), 4000))
+        expect(await Promise.race([exited, timeout])).toBe(0)
+      } finally {
+        polling = false
+        idle.destroy()
+        proxy.destroy()
+        if (child.exitCode === null) child.kill("SIGKILL")
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+    10_000,
+  )
 })

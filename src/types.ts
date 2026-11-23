@@ -351,6 +351,17 @@ export const InboxView = z.object({
 })
 export type InboxView = z.infer<typeof InboxView>
 
+/** Response payload for GET /api/health: `syncedAt` is when the last sync
+ *  finished, `error` is that sync's error, and `uptimeSeconds` is the process's */
+export const Health = z.object({
+  mode: Mode,
+  schemaVersion: z.number(),
+  syncedAt: z.string().nullable(),
+  error: z.string().nullable(),
+  uptimeSeconds: z.number(),
+})
+export type Health = z.infer<typeof Health>
+
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v)
 }

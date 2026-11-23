@@ -1,7 +1,8 @@
 // HTTP layer for sema: logs each request, checks the Host header against an
 // allowlist and Sec-Fetch-Site on POSTs, validates each route's input, calls
 // Inbox, and serves the page at / and /thread/<id>, with the current inbox
-// view in it, under a Content-Security-Policy. Responses are compressed when
+// view in it, under a Content-Security-Policy, and the sync status at
+// /api/health for monitoring. Responses are compressed when
 // the client accepts it. The chained app's type is the page's typed API client.
 // exitOnSignals closes the server and the inbox on SIGINT and SIGTERM.
 
@@ -17,7 +18,7 @@ import { join } from "node:path"
 import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
 import { log } from "./log.ts"
-import { CanonicalIso, USER_ACTS } from "./types.ts"
+import { CanonicalIso, USER_ACTS, type Health } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SHUTDOWN_GRACE_MS = 1000
@@ -143,6 +144,13 @@ export function createApp(options: ServerOptions) {
         onError: (c) => c.text("Request body too large", 413),
       }),
     )
+    .get("/api/health", (c) => {
+      const health: Health = {
+        ...inbox.health(),
+        uptimeSeconds: Math.round(process.uptime()),
+      }
+      return c.json(health, 200)
+    })
     .get("/api/inbox", valid("query", InboxQuery), async (c) => {
       const { since } = c.req.valid("query")
       return c.json(await inbox.view(since ?? null), 200)
