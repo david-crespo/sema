@@ -355,18 +355,17 @@ const NEWS_EVENTS: ReadonlySet<string> = new Set<NewsEventKind>([
 export const NEWS_FIRST = 20
 export const NEWS_MAX = 50
 
-/** Extract all newsworthy events after `since`, sorted oldest first */
+/** Extract all newsworthy events after `since`, sorted oldest first, each
+ *  marked when it mentions `login`. A team mention is told by the
+ *  notification's reason instead. */
 export function newsOf(
   events: TimelineEvent[],
   since: string | null,
-  me: { login: string; teams: string[] },
+  login: string,
 ): NewsItem[] {
   const sinceIso = canonicalIso(since) ?? ""
-  const names = [me.login, ...me.teams]
-    .filter((n) => n.length > 0)
-    .map((n) => n.replace(/[^\w/-]/g, "\\$&"))
-  const mention = names.length
-    ? new RegExp(`(^|[^\\w/])@(${names.join("|")})(?![\\w/-])`, "i")
+  const mention = login
+    ? new RegExp(`(^|[^\\w/])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w/-])`, "i")
     : null
   return events
     .filter((e) => {

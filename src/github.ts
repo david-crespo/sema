@@ -74,7 +74,6 @@ export interface GitHubClient {
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
   viewer(): Promise<{ login: string; name: string | null }>
-  myTeams(): Promise<string[]>
   write(op: Call, threadId: string): Promise<void>
 }
 
@@ -176,7 +175,6 @@ const RawEvent = z.object({
 type RawEvent = z.infer<typeof RawEvent>
 
 const User = z.object({ login: z.string(), name: z.string().nullish() })
-const Team = z.object({ slug: z.string(), organization: z.object({ login: z.string() }) })
 
 function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEvent {
   const org = repo.split("/")[0] ?? ""
@@ -441,11 +439,6 @@ export function createGitHubClient(
       if (!res.ok) throw new Error(`GitHub ${res.status} for /user: ${await res.text()}`)
       const user = User.parse(await res.json())
       return { login: user.login, name: user.name ?? null }
-    },
-
-    async myTeams(): Promise<string[]> {
-      const raw = await getAll(`${API}/user/teams?per_page=100`, Team)
-      return raw.map((t) => `${t.organization.login}/${t.slug}`)
     },
 
     write,

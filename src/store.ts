@@ -129,8 +129,7 @@ export interface FetchedSighting {
   bodyHtml: string | null
   comment: ThreadComment | null
   /** Whether the news since the previous sighting mentions the user, or null
-   *  when that is unknown: the timeline was unavailable or the user's teams
-   *  unknown */
+   *  when the timeline was unavailable */
   mentioned: boolean | null
   own: boolean | null
   mergedOwn?: boolean
@@ -499,9 +498,9 @@ export class Store {
         )
         .get(n.id, updatedAt)
       // GitHub repeats a direct-address reason on later notifications, so only
-      // a change to one means a new address, which may have no timeline event
-      const addressed =
-        !!previous && previous.reason !== n.reason && DIRECT_REASONS.has(n.reason)
+      // a first one or a change to one means a new address, which may have no
+      // timeline event
+      const addressed = DIRECT_REASONS.has(n.reason) && previous?.reason !== n.reason
 
       const { changes } = this.#db
         .prepare(

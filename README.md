@@ -36,6 +36,16 @@ The database, `sema.db` in the state directory, has a schema version. `sema` cre
 
 Scheduled syncs are never closer together than GitHub's `X-Poll-Interval`, even when `idleSyncSeconds` is shorter. A failed sync is shown at the top of the inbox. The next one runs at the usual interval, or at the time in GitHub's `Retry-After` or rate limit reset header if that is later. The Refresh button syncs at once. With `idleSyncSeconds` set to `0`, `sema` syncs only while a page is open.
 
+### Automatic rules
+
+When a new notification arrives, `sema` may mark it done by itself, judging from the thread's timeline fetched fresh from GitHub. When the timeline can't be fetched, or doesn't have the comment the notification points to yet, no rule acts.
+
+- merged: you merged the pull request and nobody acted after the merge.
+- own: everything since the previous notification is your own activity.
+- unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed`, `state_change`, or `ci_activity`, and nothing new mentions you.
+
+The own and unsubscribed rules act only when the notification is the thread's only one you haven't dealt with. A new mention, team mention, review request, or assignment is never cleared by the own rule, and mentions of a team are recognized by the notification's reason, not by the text. Each rule's done is undoable and is sent in `live` mode like your own.
+
 ### Write modes
 
 - `simulate` (default): queues writes with the normal undo delay and simulates completion locally without calling GitHub.

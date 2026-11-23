@@ -86,14 +86,9 @@ export function mergedByUserAt(
 export interface Me {
   login: string
   name: string | null
-  /** Qualified team names ("org/team"), or null when they couldn't be fetched */
-  teams: string[] | null
 }
 
-const NOBODY: Me = { login: "", name: null, teams: [] }
-
-/** `me` for matching mentions on display, where unknown teams match none */
-const forDisplay = (me: Me) => ({ ...me, teams: me.teams ?? [] })
+const NOBODY: Me = { login: "", name: null }
 
 /** Whether `me` performed `e`. A commit's `who` is its git author name, so a
  *  commit is attributed by that name matching the login or profile name. */
@@ -153,13 +148,13 @@ function newItems(
   t: { kind: string; author: string | null },
   clearedSince: string | null,
   clearedActor: Actor | null,
-  me: { login: string; teams: string[] },
+  me: Me,
 ): { cleared: boolean; items: NewsItem[] } {
   const since = match(clearedActor)
     .with("merged", () => mergedByUserAt(events, t, me.login) ?? clearedSince)
     .with("user", "own", "rule", null, () => clearedSince)
     .exhaustive()
-  const items = newsOf(events, since, me).filter((e) =>
+  const items = newsOf(events, since, me.login).filter((e) =>
     e.event === "committed" ? t.author !== me.login : e.who !== me.login,
   )
   return { cleared: since !== null, items }
@@ -328,12 +323,11 @@ export class Inbox {
     this.#lastAsked = Date.now()
 
     const loaded = await this.#loadFilters()
-    const who = loaded.rules.length ? await this.#who().catch(() => NOBODY) : NOBODY
+    const me = loaded.rules.length ? await this.#who().catch(() => NOBODY) : NOBODY
     // Nothing below awaits, so the rows, contexts, and version are of one state
     const rows = this.#store.inboxRows()
 
     if (loaded.rules.length) {
-      const me = forDisplay(who)
       const contexts = this.#store.inboxFilterData()
       for (const r of rows) {
         const ctx = contexts.get(r.id)
@@ -397,7 +391,7 @@ export class Inbox {
     let filteredBy = null
 
     if (isIssueOrPr(t)) {
-      const [who, events] = await Promise.all(
+      const [me, events] = await Promise.all(
         storedOnly
           ? [this.#viewer, this.#store.timeline(t.id, t.newestUpdatedAt)]
           : [
@@ -411,8 +405,7 @@ export class Inbox {
               }),
             ],
       )
-      if (!who || !events) return null
-      const me = forDisplay(who)
+      if (!me || !events) return null
       const computed = newItems(events, t, t.clearedSince, t.clearedActor, me)
       cleared = computed.cleared
       const evalResult = loaded.rules.length
@@ -431,7 +424,7 @@ export class Inbox {
       const allItems = computed.items.map((e, i) =>
         toThreadItem(e, seen.has(itemKey(e)), evalResult.hiddenBy[i] ?? null),
       )
-      items = threadViewItems(allItems, cleared, newsOf(events, null, me))
+      items = threadViewItems(allItems, cleared, newsOf(events, null, me.login))
     } else if (loaded.rules.length) {
       filteredBy = evaluateFilters(loaded.rules, {
         repo: t.repo,
@@ -513,8 +506,6 @@ export class Inbox {
 
   async #sync(force: boolean): Promise<boolean> {
     const db = this.#store
-    // Teams that couldn't be fetched are asked for again once per sync
-    if (this.#viewer && !this.#viewer.teams) this.#me = null
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: string[] = []
     const fetchedIds = new Set<string>()
@@ -592,14 +583,9 @@ export class Inbox {
   }
 
   #who() {
-    return (this.#me ??= Promise.all([
-      this.#github.viewer(),
-      this.#github.myTeams().catch(() => null),
-    ])
-      .then(([user, teams]) => {
-        this.#viewer = { ...user, teams }
-        return this.#viewer
-      })
+    return (this.#me ??= this.#github
+      .viewer()
+      .then((user) => (this.#viewer = user))
       .catch((e: Error) => {
         this.#me = null
         throw e
@@ -673,9 +659,7 @@ export class Inbox {
 
   /** Judge a new sighting for the automatic rules from a freshly fetched
    *  timeline. When the timeline can't be fetched or is behind the
-   *  notification, `mentioned` and `own` are null and `mergedOwn` is false.
-   *  While the user's teams are unknown, `mentioned` is null, since a team
-   *  mention can't be told from no mention. */
+   *  notification, `mentioned` and `own` are null and `mergedOwn` is false. */
   async #judge(t: {
     id: string
     repo: string
@@ -700,9 +684,7 @@ export class Inbox {
       // The merged-PR sweep retries only a sighting that couldn't be judged here.
       this.#checkedMerged.add(`${t.id}@${t.updatedAt}`)
       return {
-        mentioned: me.teams
-          ? newsOf(events, previous, { ...me, teams: me.teams }).some((e) => e.mentionsYou)
-          : null,
+        mentioned: newsOf(events, previous, me.login).some((e) => e.mentionsYou),
         own: onlyOwn(events, t, previous, me),
         mergedOwn: mergedByOwn(events, t, me),
         events,

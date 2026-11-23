@@ -88,9 +88,6 @@ export function makeFakeGitHub() {
     async viewer() {
       return { login: "me", name: "Me Myself" }
     },
-    async myTeams() {
-      return ["o/web"]
-    },
     async write(op, id) {
       state.writes.push(`${op} ${id}`)
     },

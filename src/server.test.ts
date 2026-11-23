@@ -101,9 +101,6 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     async viewer() {
       return { login: "me", name: "Me Myself" }
     },
-    async myTeams() {
-      return []
-    },
     async write() {},
   }
 }
@@ -382,7 +379,7 @@ describe("HTTP server", () => {
     await inbox!.idle()
     const effects = [
       ...(["markSeen", "saveTimeline"] as const).map((m) => vi.spyOn(store, m)),
-      ...(["getTimeline", "getReviewComments", "viewer", "myTeams"] as const).map((m) =>
+      ...(["getTimeline", "getReviewComments", "viewer"] as const).map((m) =>
         vi.spyOn(github, m),
       ),
     ]
