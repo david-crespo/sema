@@ -51,8 +51,6 @@ interface Nav {
   pendingScroll: number | null
   /** The thread whose view was last recorded */
   loggedOpen: string | null
-  /** The thread content on screen, which an act from the thread refers to */
-  shown: { id: string; updatedAt: string } | null
 }
 export const nav: Nav = {
   lastList: route.value.kind === "filtered" ? "filtered" : "inbox",
@@ -60,7 +58,6 @@ export const nav: Nav = {
   scrollY: { inbox: 0, filtered: 0 },
   pendingScroll: null,
   loggedOpen: null,
-  shown: null,
 }
 
 export const findRow = (id: string) => view.value?.rows.find((r) => r.id === id) ?? null
@@ -217,20 +214,20 @@ const ACT_LABELS: Record<UserAct, { past: string; verb: string }> = {
   unsubscribe: { past: "Unsubscribed", verb: "unsubscribe" },
 }
 
-export async function commitAction(id: string, act: UserAct, fromThread: boolean) {
-  const row = findRow(id)
-  const shown = fromThread && nav.shown?.id === id ? nav.shown : row
-  if (!shown) return
+/** Act on a thread as the page showed it. The server refuses the act when the
+ *  thread has changed since `shown`. */
+export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: boolean) {
+  const { id, updatedAt, title } = shown
   const { past, verb } = ACT_LABELS[act]
-  setGone(id, shown.updatedAt)
-  if (fromThread) goToList(false, backList(row))
-  const text = row ? `${past}: ${row.title}` : past
+  setGone(id, updatedAt)
+  if (fromThread) goToList(false)
+  const text = `${past}: ${title}`
   showToast(text, { ms: 0 })
   const g = toastGen()
   const started = Date.now()
   try {
     const res = await serial(() =>
-      api.act.$post({ json: { threads: [{ id, updatedAt: shown.updatedAt }], act } }),
+      api.act.$post({ json: { threads: [{ id, updatedAt }], act } }),
     )
     if (!res.ok) throw await httpError(res)
     const { batch, undoMs } = checked((s) => s.Acted, await res.json())
@@ -249,7 +246,7 @@ export async function commitAction(id: string, act: UserAct, fromThread: boolean
       history.replaceState(null, "", routePath({ kind: "thread", id }))
       onRouteChange()
     }
-    showToast(`New activity, not changed: ${row?.title ?? "thread"}`, { ms: 5000 })
+    showToast(`New activity, not changed: ${title}`, { ms: 5000 })
   }
 }
 

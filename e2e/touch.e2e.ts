@@ -9,6 +9,7 @@ import {
   pauseLiveUpdates,
   putThread,
   row,
+  startSwipe,
   swipe,
   test,
   toast,
@@ -87,6 +88,47 @@ test.describe("swiping @touch", () => {
     await sema.sync()
     await swipe(page, row(page, "Crash on save"), 250)
 
+    await expect(toast(page)).toContainText(/new activity/i)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    expect(journal(sema, "s")).toEqual([])
+  })
+
+  test("new activity that the page hears of during a swipe keeps the swipe from acting on it", async ({
+    page,
+    github,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/status of 409/)
+    putThread(github, {
+      id: "s",
+      title: "Crash on save",
+      events: [comment("bob", "Stack trace attached", 30)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    const shown = sema.store.inboxRows().find((r) => r.id === "s")!.updatedAt
+
+    const lift = await startSwipe(page, row(page, "Crash on save"), 250)
+    const heard = page.waitForResponse(
+      async (r) =>
+        new URL(r.url()).pathname === "/api/inbox" &&
+        (await r.json()).rows.some(
+          (t: { id: string; updatedAt: string }) => t.id === "s" && t.updatedAt > shown,
+        ),
+    )
+    addEvents(github, "s", [comment("carol", "It also loses the file name", 1)])
+    await sema.sync()
+    await heard
+    const acted = page.waitForResponse("**/api/act")
+    await lift()
+
+    const response = await acted
+    expect(response.request().postDataJSON().threads).toEqual([
+      { id: "s", updatedAt: shown },
+    ])
+    expect(response.status()).toBe(409)
     await expect(toast(page)).toContainText(/new activity/i)
     await expect(row(page, "Crash on save")).toBeVisible()
     expect(journal(sema, "s")).toEqual([])

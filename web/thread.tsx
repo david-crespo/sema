@@ -28,7 +28,6 @@ import {
   goToList,
   load,
   loadError,
-  nav,
   noteOpen,
   recordOpen,
   seenQueue,
@@ -80,7 +79,6 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   const data = typeof content === "string" ? null : content
 
   useEffect(() => {
-    nav.shown = null
     if (!view.value) return
     if (row) noteOpen(row.id)
     let live = true
@@ -90,7 +88,6 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
       (d) => {
         if (!live) return
         noteOpen(d.id)
-        nav.shown = { id: d.id, updatedAt: d.updatedAt }
         setContent(d)
       },
       (e: unknown) => live && setContent(errorText(e)),
@@ -147,7 +144,9 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   const solo = Boolean(data) && !items.length && !comment && hasBody
   const canAct = row ? !gone.value.has(row.id) : Boolean(data?.inbox) && !gone.value.has(id)
   const k = kindInfo(thread)
-  const act = (act: "done" | "unsubscribe") => () => void commitAction(id, act, true)
+  // An act refers to the content on screen, or to the row while it loads
+  const act = (act: "done" | "unsubscribe") => () =>
+    void commitAction(data ?? thread, act, true)
 
   return (
     <>

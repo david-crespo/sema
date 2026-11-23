@@ -299,9 +299,10 @@ export async function pauseLiveUpdates(page: Page) {
 export const journal = (sema: Sema, id: string) =>
   sema.store.journalFor(id).map((e) => [e.what, e.actor])
 
-/** Drag a touch point across `target` by (dx, dy), starting away from the
- *  screen edges, through the browser's own touch input */
-export async function swipe(page: Page, target: Locator, dx: number, dy = 0) {
+/** Put a touch point down on `target`, away from the screen edges, and drag it
+ *  by (dx, dy) through the browser's own touch input. Returns a function that
+ *  lifts it. */
+export async function startSwipe(page: Page, target: Locator, dx: number, dy = 0) {
   const box = (await target.boundingBox())!
   const x = dx < 0 ? box.x + box.width - 60 : box.x + 60
   const y = box.y + box.height / 2
@@ -314,6 +315,12 @@ export async function swipe(page: Page, target: Locator, dx: number, dy = 0) {
   for (let i = 1; i <= 10; i++) {
     await touch("touchMove", [{ x: x + (dx * i) / 10, y: y + (dy * i) / 10 }])
   }
-  await touch("touchEnd", [])
-  await cdp.detach()
+  return async () => {
+    await touch("touchEnd", [])
+    await cdp.detach()
+  }
 }
+
+/** Drag a touch point across `target` by (dx, dy) and lift it */
+export const swipe = async (page: Page, target: Locator, dx: number, dy = 0) =>
+  (await startSwipe(page, target, dx, dy))()

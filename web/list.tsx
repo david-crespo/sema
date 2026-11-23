@@ -123,8 +123,9 @@ export function ListView({ mode }: { mode: ListMode }) {
 }
 
 /** Follow a touch drag on a row: past SWIPE_THRESHOLD of its width, or on a
- *  flick, it slides out and collapses, then the act is sent */
-function swipe(e: PointerEvent, row: HTMLElement, id: string) {
+ *  flick, it slides out and collapses, then the act is sent for `thread` as
+ *  the row showed it when the drag began */
+function swipe(e: PointerEvent, row: HTMLElement, thread: ThreadRow) {
   const wrap = row.parentElement
   if (!wrap || wrap.classList.contains("committing")) return
   if (e.clientX <= SWIPE_EDGE_PX || e.clientX >= innerWidth - SWIPE_EDGE_PX) return
@@ -173,7 +174,7 @@ function swipe(e: PointerEvent, row: HTMLElement, id: string) {
         await sleep(170)
       }
       busy.value--
-      if (act) void commitAction(id, act, false)
+      if (act) void commitAction(thread, act, false)
     },
   })
 }
@@ -198,7 +199,7 @@ function Row({ row }: { row: ThreadRow }) {
       <a
         class="thread-row"
         href={routePath({ kind: "thread", id: row.id })}
-        onPointerDown={(e) => swipe(e, e.currentTarget, row.id)}
+        onPointerDown={(e) => swipe(e, e.currentTarget, row)}
         onClick={(e) => {
           if (swallowSwipeClick(e) || !plainClick(e)) return
           e.preventDefault()
