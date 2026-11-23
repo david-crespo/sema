@@ -122,63 +122,21 @@ body {
   border-bottom: 1px solid var(--border);
 }
 
-.view-tabs {
+.topbar-title {
   display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-}
-
-#inbox-app .view-tab,
-#inbox-app .view-tab:visited {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 36px;
-  padding: 0 9px;
-  border-radius: 6px;
-  font-size: 14.5px;
-  font-weight: 500;
-  color: var(--muted);
-  text-decoration: none;
-  white-space: nowrap;
-  touch-action: manipulation;
-}
-
-#inbox-app .view-tab:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-
-#inbox-app .view-tab.active {
-  background: var(--selected);
-  color: var(--ink-strong);
+  align-items: baseline;
+  gap: 6px;
+  margin: 0;
+  padding-left: 2px;
+  font-size: 16px;
   font-weight: 600;
+  color: var(--ink-strong);
 }
 
-.tab-count {
+.inbox-count {
   font-size: 12.5px;
   font-weight: 400;
   color: var(--muted);
-}
-
-.row-rule {
-  margin-top: 4px;
-}
-
-.rule-badge {
-  display: inline-block;
-  font-size: 11.5px;
-  line-height: 1.35;
-  color: var(--muted);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 1px 7px;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .topbar-spacer {
@@ -611,10 +569,6 @@ body {
   color: var(--ink-strong);
 }
 
-.is-bot .event-who {
-  color: var(--muted);
-}
-
 .event-when {
   grid-column: 3;
   font-size: 12px;
@@ -642,16 +596,6 @@ body {
 
 .is-collapsed > .event-card-head .event-chevron::before {
   transform: translateX(-2px) rotate(-45deg);
-}
-
-.bot-label {
-  display: inline-block;
-  margin-right: 6px;
-  padding: 0 4px;
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  font-size: 11px;
-  line-height: 16px;
 }
 
 .item-end {
@@ -696,7 +640,7 @@ body {
   font-weight: 600;
 }
 
-/* A person's avatar is round and a bot's is square */
+/* A person's avatar is round */
 .avatar {
   display: flex;
   align-items: center;
@@ -709,10 +653,6 @@ body {
   font-weight: 600;
   line-height: 1;
   color: var(--muted);
-}
-
-.is-bot .avatar {
-  border-radius: 4px;
 }
 
 /* What opens is a box: a filled bar to tap, and under it when open the
@@ -1050,11 +990,6 @@ body {
   .topbar {
     padding: 6px 10px;
     gap: 6px;
-  }
-  #inbox-app .view-tab {
-    padding: 0 7px;
-    font-size: 13.5px;
-    gap: 4px;
   }
   .btn {
     padding: 0 9px;

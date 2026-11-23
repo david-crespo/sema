@@ -4,14 +4,7 @@
 import { signal } from "@preact/signals"
 import { match } from "ts-pattern"
 import { checked, errorText, api, httpError, serial, HttpError } from "./api.ts"
-import {
-  parseHash,
-  sameRoute,
-  undoMessage,
-  undoWindowMs,
-  type ListMode,
-  type Route,
-} from "./logic.ts"
+import { parseHash, sameRoute, undoMessage, undoWindowMs, type Route } from "./logic.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
 import type { InboxView, OpenWhat, ThreadRow, UserAct } from "../src/types.ts"
@@ -22,40 +15,36 @@ export const loadError = signal("")
  *  `updatedAt` of the sighting acted on */
 export const gone = signal<ReadonlyMap<string, string>>(new Map())
 
-/** The route at a path: `/thread/<id>`, `/filtered`, or else the inbox */
+/** The route at a path: `/thread/<id>`, or else the inbox */
 function routeAt(path: string): Route {
   const id = /^\/thread\/([^/]+)$/.exec(path)?.[1]
-  if (id) return { kind: "thread", id: decodeURIComponent(id) }
-  return { kind: path === "/filtered" ? "filtered" : "inbox" }
+  return id ? { kind: "thread", id: decodeURIComponent(id) } : { kind: "inbox" }
 }
 
 export const routePath = (r: Route) =>
   match(r)
     .with({ kind: "thread" }, ({ id }) => `/thread/${encodeURIComponent(id)}`)
-    .with({ kind: "filtered" }, () => "/filtered")
     .with({ kind: "inbox" }, () => "/")
     .exhaustive()
 
-// A hash route, `#thread/<id>` or `#filtered`, is replaced by its path
+// A hash route, `#thread/<id>`, is replaced by its path
 const linked = parseHash(location.hash)
 if (linked.kind !== "inbox") history.replaceState(null, "", routePath(linked))
 export const route = signal(routeAt(location.pathname))
 
 interface Nav {
-  /** The list the user last viewed */
-  lastList: ListMode
-  /** Whether the current thread was opened from a list */
+  /** Whether the current thread was opened from the list */
   fromList: boolean
-  scrollY: Record<ListMode, number>
+  /** The list's scroll position when the user last left it */
+  scrollY: number
   /** Scroll position to restore after the next render */
   pendingScroll: number | null
   /** The thread whose view was last recorded */
   loggedOpen: string | null
 }
 export const nav: Nav = {
-  lastList: route.value.kind === "filtered" ? "filtered" : "inbox",
   fromList: false,
-  scrollY: { inbox: 0, filtered: 0 },
+  scrollY: 0,
   pendingScroll: null,
   loggedOpen: null,
 }
@@ -70,10 +59,6 @@ function setGone(id: string, updatedAt: string | null) {
   else next.set(id, updatedAt)
   gone.value = next
 }
-
-/** The list a thread view returns to */
-export const backList = (row: ThreadRow | null): ListMode =>
-  nav.fromList ? nav.lastList : row?.filteredBy ? "filtered" : "inbox"
 
 export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
   const res = await api.seen.$post({ json: { thread, items } }, { init: { keepalive } })
@@ -99,19 +84,13 @@ export function noteOpen(id: string) {
   recordOpen(id, "thread")
 }
 
-function saveListScroll() {
-  const kind = route.value.kind
-  if (kind !== "thread") nav.scrollY[kind] = scrollY
-}
-
 export function onRouteChange() {
   const next = routeAt(location.pathname)
   if (sameRoute(next, route.value)) return
   nav.loggedOpen = null
   if (toast.value && !toast.value.canUndo) hideToast()
-  saveListScroll()
-  if (next.kind !== "thread") nav.lastList = next.kind
-  nav.pendingScroll = next.kind === "thread" ? 0 : nav.scrollY[next.kind]
+  if (route.value.kind === "inbox") nav.scrollY = scrollY
+  nav.pendingScroll = next.kind === "thread" ? 0 : nav.scrollY
   route.value = next
 }
 
@@ -121,31 +100,20 @@ function push(next: Route) {
   onRouteChange()
 }
 
-/** Switch lists from a tab, keeping the history entry */
-export function openList(mode: ListMode) {
-  if (mode !== route.value.kind) push({ kind: mode })
-}
-
 /** Open a thread from a row, so its back button returns to the list */
 export function openThread(id: string) {
   nav.fromList = true
   push({ kind: "thread", id })
 }
 
-export function goToList(useHistoryBack: boolean, target?: ListMode) {
+export function goToList(useHistoryBack: boolean) {
   nav.loggedOpen = null
-  if (useHistoryBack && nav.fromList) {
-    nav.fromList = false
-    history.back()
-    return
-  }
-  const r = route.value
-  const mode = target ?? backList(r.kind === "thread" ? findRow(r.id) : null)
+  const back = useHistoryBack && nav.fromList
   nav.fromList = false
-  nav.lastList = mode
-  history.replaceState(null, "", routePath({ kind: mode }))
-  nav.pendingScroll = nav.scrollY[mode]
-  route.value = { kind: mode }
+  if (back) return history.back()
+  history.replaceState(null, "", "/")
+  nav.pendingScroll = nav.scrollY
+  route.value = { kind: "inbox" }
 }
 
 function apply(next: InboxView) {

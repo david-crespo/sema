@@ -11,26 +11,16 @@ import type {
   WriteMode,
 } from "../src/types.ts"
 
-export type ListMode = "inbox" | "filtered"
-export type Route = { kind: ListMode } | { kind: "thread"; id: string }
+export type Route = { kind: "inbox" } | { kind: "thread"; id: string }
 
 export function parseHash(hash: string): Route {
   const m = /^#thread\/(.+)$/.exec(hash)
   if (m?.[1]) return { kind: "thread", id: decodeURIComponent(m[1]) }
-  return { kind: hash === "#filtered" ? "filtered" : "inbox" }
+  return { kind: "inbox" }
 }
 
 export const sameRoute = (a: Route, b: Route) =>
   a.kind === b.kind && (a.kind !== "thread" || (b.kind === "thread" && a.id === b.id))
-
-/** Rows split into the Inbox and Filtered lists, leaving out acted-on threads */
-export function partition(rows: ThreadRow[], gone: ReadonlyMap<string, string>) {
-  const visible = rows.filter((r) => !gone.has(r.id))
-  return {
-    inbox: visible.filter((r) => !r.filteredBy),
-    filtered: visible.filter((r) => r.filteredBy),
-  }
-}
 
 export const shortRepo = (repo: string) => repo.split("/").pop() || repo
 
@@ -192,7 +182,7 @@ export interface TimelineEntry {
 /** A review comment and its replies, oldest first */
 export interface ReviewThread {
   comments: TimelineEntry[]
-  /** How many leading comments are seen or hidden and fold under one line.
+  /** How many leading comments are seen and fold under one line.
    *  When that is all of them, the whole thread shows as one line. */
   folded: number
 }
@@ -206,8 +196,7 @@ export type TimelineUnit =
 
 function entry(item: ThreadItem): TimelineEntry {
   const card = MESSAGE_EVENTS.has(item.event) && hasText(item.bodyHtml, item.body)
-  const collapsed = item.seen || Boolean(item.hiddenBy)
-  return { item, card, collapsed, tracked: !collapsed && Boolean(item.key) }
+  return { item, card, collapsed: item.seen, tracked: !item.seen && Boolean(item.key) }
 }
 
 /** Group time-ordered items into units, newest first, with units at the same

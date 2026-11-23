@@ -30,9 +30,7 @@ function App() {
       <div id="view-root">
         {match(route.value)
           .with({ kind: "thread" }, ({ id }) => <ThreadView id={id} />)
-          .with({ kind: "inbox" }, { kind: "filtered" }, ({ kind }) => (
-            <ListView mode={kind} />
-          ))
+          .with({ kind: "inbox" }, () => <ListView />)
           .exhaustive()}
       </div>
       <UndoBar onUndo={() => void undo()} />

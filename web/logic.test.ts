@@ -3,7 +3,6 @@ import {
   dayOf,
   hunkLines,
   parseHash,
-  partition,
   timeline,
   timeOf,
   when,
@@ -13,7 +12,7 @@ import {
   type TimelineUnit,
 } from "./logic.ts"
 import { SEEN_BATCH_MS, SEEN_RETRY_MS, SeenQueue } from "./seen.ts"
-import type { ThreadItem, ThreadRow } from "../src/types.ts"
+import type { ThreadItem } from "../src/types.ts"
 
 const item = (over: Partial<ThreadItem>): ThreadItem => ({
   key: "k",
@@ -64,19 +63,16 @@ describe("timeline", () => {
     ])
   })
 
-  test("collapses seen and filtered items and tracks only unseen ones with keys", () => {
-    const rule = { id: "r", name: "bots" }
+  test("collapses seen items and tracks only unseen ones with keys", () => {
     const units = timeline([
       item({ key: "a" }),
       item({ key: "b", seen: true }),
-      item({ key: "c", hiddenBy: rule }),
       item({ key: "" }),
     ])
     expect(
       units.map((u) => u.kind === "item" && [u.entry.collapsed, u.entry.tracked]),
     ).toEqual([
       [false, true],
-      [true, false],
       [true, false],
       [false, false],
     ])
@@ -223,10 +219,9 @@ describe("timeline", () => {
   })
 
   test("folds a thread's leading seen comments, or the whole thread when all are seen", () => {
-    const rule = { id: "r", name: "bots" }
     const threads = timeline([
       rc(1, null, undefined, { seen: true }),
-      rc(2, null, 1, { hiddenBy: rule }),
+      rc(2, null, 1, { seen: true }),
       rc(3, null, 1),
       rc(4, null, 1, { seen: true }),
       rc(5, null, undefined, { seen: true }),
@@ -276,22 +271,11 @@ describe("undo timing", () => {
   })
 })
 
-describe("routes and lists", () => {
+describe("routes", () => {
   test("parses the hash", () => {
     expect(parseHash("#thread/a%2Fb")).toEqual({ kind: "thread", id: "a/b" })
-    expect(parseHash("#filtered")).toEqual({ kind: "filtered" })
+    expect(parseHash("#filtered")).toEqual({ kind: "inbox" })
     expect(parseHash("")).toEqual({ kind: "inbox" })
-  })
-
-  test("partitions rows by filter and leaves out acted-on threads", () => {
-    const row = (id: string, filtered: boolean) =>
-      ({ id, filteredBy: filtered ? { id: "r", name: "r" } : null }) as ThreadRow
-    const lists = partition(
-      [row("a", false), row("b", true), row("c", false)],
-      new Map([["c", "2026-01-01T00:00:00.000Z"]]),
-    )
-    expect(lists.inbox.map((r) => r.id)).toEqual(["a"])
-    expect(lists.filtered.map((r) => r.id)).toEqual(["b"])
   })
 })
 

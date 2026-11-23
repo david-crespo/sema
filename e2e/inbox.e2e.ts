@@ -7,6 +7,7 @@ import {
   event,
   expect,
   holdLiveUpdates,
+  inboxCount,
   journal,
   openThread,
   pauseLiveUpdates,
@@ -14,7 +15,6 @@ import {
   reply,
   review,
   row,
-  tabCount,
   test,
   toast,
 } from "./fixtures.ts"
@@ -49,7 +49,7 @@ const heardGone = (page: Page, id: string) =>
   )
 
 test.describe("the list", () => {
-  test("shows each thread's repo, number, and state, with counts on the tabs", async ({
+  test("shows each thread's repo, number, and state, with the inbox's count", async ({
     page,
     github,
     start,
@@ -66,8 +66,7 @@ test.describe("the list", () => {
     const sema = await start()
     await page.goto(sema.url)
 
-    await expect(tabCount(page, "Inbox")).toHaveText("4")
-    await expect(tabCount(page, "Filtered")).toHaveText("0")
+    await expect(inboxCount(page)).toHaveText("4")
     await expect(row(page, "Crash on save")).toContainText("widgets")
     await expect(row(page, "Crash on save")).toContainText("#12")
     await expect(row(page, "Old bug")).toContainText(/closed/i)
@@ -78,17 +77,14 @@ test.describe("the list", () => {
     await expect(page.getByText(/simulate/i)).toBeVisible()
   })
 
-  test("the list and its counts are there as soon as the page loads, with no wait for sema", async ({
+  test("the list and its count are there as soon as the page loads, with no wait for sema", async ({
     page,
     github,
     start,
   }) => {
-    putThread(github, { id: "dep", title: "Bump lodash to 4.18" })
     putThread(github, { id: "a", title: "Crash on save" })
     putThread(github, { id: "b", title: "Add caching" })
-    const sema = await start({
-      filters: { rules: [{ id: "deps", name: "Dependency bumps", title: ["bump"] }] },
-    })
+    const sema = await start()
     // Note whether the page ever says it is loading
     await page.addInitScript(() => {
       new MutationObserver(() => {
@@ -101,8 +97,7 @@ test.describe("the list", () => {
     updates.pause()
     await page.goto(sema.url)
 
-    await expect(tabCount(page, "Inbox")).toHaveText("2")
-    await expect(tabCount(page, "Filtered")).toHaveText("1")
+    await expect(inboxCount(page)).toHaveText("2")
     await expect(row(page, "Crash on save")).toBeVisible()
     await expect(row(page, "Add caching")).toBeVisible()
     expect(await page.evaluate(() => "saidLoading" in window)).toBe(false)
@@ -118,53 +113,18 @@ test.describe("the list", () => {
     const sema = await start()
     await page.goto(sema.url)
     await page.reload()
-    await expect(tabCount(page, "Inbox")).toHaveText("1")
+    await expect(inboxCount(page)).toHaveText("1")
 
     putThread(github, { id: "b", title: "Add caching" })
     await sema.sync()
     await expect(row(page, "Add caching")).toBeVisible()
-    await expect(tabCount(page, "Inbox")).toHaveText("2")
+    await expect(inboxCount(page)).toHaveText("2")
   })
 
-  test("an empty inbox and an empty Filtered tab say so", async ({ page, start }) => {
+  test("an empty inbox says so", async ({ page, start }) => {
     const sema = await start()
     await page.goto(sema.url)
     await expect(page.getByText(/inbox is clear/i)).toBeVisible()
-    await page.getByRole("link", { name: /filtered/i }).click()
-    await expect(page.getByText(/no filtered threads/i)).toBeVisible()
-  })
-
-  test("a thread matching a filter is under Filtered with the rule's name, and its back button returns there", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, { id: "dep", title: "Bump lodash to 4.18" })
-    putThread(github, { id: "work", title: "Add caching" })
-    const sema = await start({
-      filters: { rules: [{ id: "deps", name: "Dependency bumps", title: ["bump"] }] },
-    })
-    await page.goto(sema.url)
-
-    await expect(tabCount(page, "Inbox")).toHaveText("1")
-    await expect(tabCount(page, "Filtered")).toHaveText("1")
-    await expect(row(page, "Add caching")).toBeVisible()
-    await expect(row(page, /bump lodash/i)).toHaveCount(0)
-
-    await page.getByRole("link", { name: /filtered/i }).click()
-    await expect(row(page, /bump lodash/i)).toContainText("Dependency bumps")
-    await expect(row(page, "Add caching")).toHaveCount(0)
-
-    await openThread(page, "Bump lodash to 4.18")
-    await expect(page.getByText("Dependency bumps")).toBeVisible()
-    await page.getByRole("button", { name: /filtered/i }).click()
-    await expect(row(page, /bump lodash/i)).toBeVisible()
-
-    // A direct link to a filtered thread also goes back to Filtered
-    await page.goto(`${sema.url}thread/dep`)
-    await page.reload()
-    await page.getByRole("button", { name: /filtered/i }).click()
-    await expect(row(page, /bump lodash/i)).toBeVisible()
   })
 })
 
@@ -242,25 +202,17 @@ test.describe("moving around", () => {
     await expect(page.getByRole("button", { name: /retry/i })).toBeVisible()
   })
 
-  test("a link from before paths, to a thread or to Filtered, lands on that view at its new address", async ({
+  test("a link to a thread from before paths lands on the thread at its new address", async ({
     page,
     github,
     start,
   }) => {
-    putThread(github, { id: "dep", title: "Bump lodash to 4.18" })
     putThread(github, { id: "a", title: "Crash on save" })
-    const sema = await start({
-      filters: { rules: [{ id: "deps", name: "Dependency bumps", title: ["bump"] }] },
-    })
+    const sema = await start()
 
     await page.goto(`${sema.url}#thread/a`)
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
     await expect(page).toHaveURL(`${sema.url}thread/a`)
-
-    await page.goto(`${sema.url}#filtered`)
-    await expect(row(page, /bump lodash/i)).toBeVisible()
-    await expect(row(page, "Crash on save")).toHaveCount(0)
-    await expect(page).toHaveURL(`${sema.url}filtered`)
   })
 
   test("a row opened in a new tab shows its thread there and leaves the list as it was", async ({
@@ -430,38 +382,6 @@ test.describe("reading a thread", () => {
     await openThread(page, "v2.0.0")
     await expect(page.getByText(/latest comment/i)).toBeVisible()
     await expect(page.getByText("Release notes look good")).toBeVisible()
-  })
-
-  test("a burst of bot comments is folded when a filter hides bots, and a thread with only bot activity is filtered", async ({
-    page,
-    github,
-    start,
-  }) => {
-    const bots = (n: number) =>
-      Array.from({ length: n }, (_, i) =>
-        comment("buildkite", `Build ${i + 1} passed`, 20 - i),
-      )
-    putThread(github, {
-      id: "mixed",
-      title: "Add caching",
-      events: [comment("bob", "Can we cache the parse tree too?", 25), ...bots(6)],
-    })
-    putThread(github, { id: "noise", title: "Nightly build", events: bots(3) })
-    const sema = await start({
-      filters: { rules: [{ id: "bots", name: "CI bots", itemActors: ["buildkite"] }] },
-    })
-    await page.goto(sema.url)
-
-    await expect(tabCount(page, "Filtered")).toHaveText("1")
-    await expect(row(page, "Nightly build")).toHaveCount(0)
-    await openThread(page, "Add caching")
-    await expect(page.getByText("Can we cache the parse tree too?")).toBeVisible()
-    await expect(item(page, "buildkite")).toHaveCount(6)
-    for (const bot of await item(page, "buildkite").all()) {
-      await expect(bot.getByText("bot", { exact: true })).toBeVisible()
-    }
-    await expect(page.getByText("Build 1 passed")).toBeHidden()
-    await expect(page.getByText("Build 6 passed")).toBeHidden()
   })
 })
 
@@ -794,7 +714,7 @@ test.describe("acting on threads", () => {
     await openThread(page, "Release checklist")
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(row(page, "Release checklist")).toHaveCount(0)
-    await expect(tabCount(page, "Inbox")).toHaveText("1")
+    await expect(inboxCount(page)).toHaveText("1")
 
     expect(journal(sema, "a")).toEqual([["done", "user"]])
     expect(journal(sema, "b")).toEqual([
@@ -1073,7 +993,7 @@ test.describe("sema's own rules and state", () => {
     await page.goto(sema.url)
 
     await expect(row(page, "Add caching")).toBeVisible()
-    await expect(tabCount(page, "Inbox")).toHaveText("1")
+    await expect(inboxCount(page)).toHaveText("1")
     await expect(row(page, "My refactor")).toHaveCount(0)
     await expect(row(page, "Fix the build")).toHaveCount(0)
     expect(journal(sema, "own")).toEqual([["done", "own"]])
@@ -1092,17 +1012,17 @@ test.describe("sema's own rules and state", () => {
     putThread(github, { id: "a", title: "Crash on save" })
     const sema = await start()
     await page.goto(sema.url)
-    await expect(tabCount(page, "Inbox")).toHaveText("1")
+    await expect(inboxCount(page)).toHaveText("1")
 
     putThread(github, { id: "b", title: "Add caching", reason: "mention" })
     await sema.sync()
     await expect(row(page, "Add caching")).toBeVisible()
-    await expect(tabCount(page, "Inbox")).toHaveText("2")
+    await expect(inboxCount(page)).toHaveText("2")
 
     putThread(github, { id: "c", title: "Release checklist", reason: "assign" })
     await page.getByRole("button", { name: /refresh/i }).click()
     await expect(row(page, "Release checklist")).toBeVisible()
-    await expect(tabCount(page, "Inbox")).toHaveText("3")
+    await expect(inboxCount(page)).toHaveText("3")
   })
 
   test("failed and unknown sends, and a failed sync, are listed at the top", async ({

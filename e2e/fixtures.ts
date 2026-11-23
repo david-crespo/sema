@@ -238,9 +238,9 @@ export function reply(
 export const row = (page: Page, title: string | RegExp) =>
   page.locator(".thread-list").getByRole("link", { name: title })
 
-/** The count on the Inbox or Filtered tab */
-export const tabCount = (page: Page, tab: "Inbox" | "Filtered") =>
-  page.getByRole("navigation").getByRole("link", { name: tab }).locator(".tab-count")
+/** The count of threads beside the inbox's title */
+export const inboxCount = (page: Page) =>
+  page.getByRole("heading", { name: /inbox/i }).locator(".inbox-count")
 
 /** The toast that confirms an action and offers Undo */
 export const toast = (page: Page) => page.getByRole("status")

@@ -1,5 +1,5 @@
-// The Inbox and Filtered lists, with rows that swipe right for Done and left
-// for Unsubscribe.
+// The inbox list, with rows that swipe right for Done and left for
+// Unsubscribe.
 
 import { signal } from "@preact/signals"
 import { useRef } from "preact/hooks"
@@ -12,13 +12,12 @@ import {
   swallowSwipeClick,
   transitionEnd,
 } from "./gesture.ts"
-import { ago, fullTime, kindInfo, partition, shortRepo, type ListMode } from "./logic.ts"
+import { ago, fullTime, kindInfo, shortRepo } from "./logic.ts"
 import {
   commitAction,
   gone,
   load,
   loadError,
-  openList,
   openThread,
   refresh,
   routePath,
@@ -39,17 +38,12 @@ const busy = signal(0)
 const plainClick = (e: MouseEvent) =>
   e.button === 0 && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
 
-export function ListView({ mode }: { mode: ListMode }) {
+export function ListView() {
   const v = view.value
-  const lists = partition(v?.rows ?? [], gone.value)
-  const latest = lists[mode]
+  const latest = (v?.rows ?? []).filter((r) => !gone.value.has(r.id))
   const rows = useRef(latest)
   if (!busy.value) rows.current = latest
-  document.title = !v
-    ? "Inbox"
-    : mode === "filtered"
-      ? `Filtered (${lists.filtered.length}) · Inbox`
-      : `Inbox (${lists.inbox.length})`
+  document.title = v ? `Inbox (${latest.length})` : "Inbox"
   const error = loadError.value || v?.error || v?.filterError
   const status = !v
     ? loadError.value
@@ -59,33 +53,15 @@ export function ListView({ mode }: { mode: ListMode }) {
       ? null
       : v.syncing
         ? "Syncing inbox…"
-        : mode === "filtered"
-          ? "No filtered threads."
-          : "Inbox is clear."
-
-  const tab = (m: ListMode, label: string) => (
-    <a
-      class={`view-tab${mode === m ? " active" : ""}`}
-      href={routePath({ kind: m })}
-      aria-current={mode === m ? "page" : undefined}
-      onClick={(e) => {
-        if (!plainClick(e)) return
-        e.preventDefault()
-        openList(m)
-      }}
-    >
-      {label}
-      {v && <span class="tab-count">{lists[m].length}</span>}
-    </a>
-  )
+        : "Inbox is clear."
 
   return (
     <>
       <header class="topbar">
-        <nav class="view-tabs" aria-label="Views">
-          {tab("inbox", "Inbox")}
-          {tab("filtered", "Filtered")}
-        </nav>
+        <h1 class="topbar-title">
+          Inbox
+          {v && <span class="inbox-count">{latest.length}</span>}
+        </h1>
         <span class="topbar-spacer"></span>
         {v?.syncing && <span class="sync-note">Syncing…</span>}
         <ModePill />
@@ -181,7 +157,6 @@ function swipe(e: PointerEvent, row: HTMLElement, thread: ThreadRow) {
 
 function Row({ row }: { row: ThreadRow }) {
   const k = kindInfo(row)
-  const rule = row.filteredBy
   return (
     <div class="row-wrap" data-thread={row.id}>
       <div class="swipe-bg swipe-done" aria-hidden="true">
@@ -225,11 +200,6 @@ function Row({ row }: { row: ThreadRow }) {
             </time>
           </span>
           <div class="row-subject">{row.title}</div>
-          {rule && (
-            <div class="row-rule">
-              <span class="rule-badge">{rule.name}</span>
-            </div>
-          )}
         </span>
       </a>
     </div>

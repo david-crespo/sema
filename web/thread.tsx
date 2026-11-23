@@ -21,7 +21,6 @@ import {
 import { Icon, ModePill, Status } from "./parts.tsx"
 import { watchSeen } from "./seen.ts"
 import {
-  backList,
   commitAction,
   findRow,
   gone,
@@ -38,11 +37,7 @@ import type { ThreadComment, ThreadContent, ThreadItem, ThreadRow } from "../src
 export function ThreadView({ id }: { id: string }) {
   const row = findRow(id)
   // Load the activity again whenever the thread changes
-  const key = !view.value
-    ? "waiting"
-    : row
-      ? `${row.id}@${row.updatedAt}@${row.filteredBy?.id ?? ""}`
-      : `direct:${id}`
+  const key = !view.value ? "waiting" : row ? `${row.id}@${row.updatedAt}` : `direct:${id}`
   return <Thread key={key} id={id} row={row} />
 }
 
@@ -105,7 +100,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   const header = (
     <header class="topbar">
       <button type="button" class="btn btn-back" onClick={() => goToList(true)}>
-        {backList(row) === "filtered" ? "← Filtered" : "← Inbox"}
+        ← Inbox
       </button>
       <span class="topbar-spacer"></span>
       <ModePill />
@@ -160,7 +155,6 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
           <span>{thread.number ? `${thread.repo} #${thread.number}` : thread.repo}</span>
           {thread.author && <span>{`by ${thread.author}`}</span>}
           <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
-          {thread.filteredBy && <span class="rule-badge">{thread.filteredBy.name}</span>}
         </div>
         <h1 class="thread-title">{thread.title}</h1>
         <div class="thread-body" id="thread-body">
@@ -387,17 +381,12 @@ function Item(props: { entry: TimelineEntry; thread: string; reply?: boolean }) 
   const { item: e } = entry
   const [collapsed, setCollapsed] = useState(entry.collapsed)
   const who = <span class="event-who">{e.who || "someone"}</span>
-  const bot = e.hiddenBy && (
-    <span class="bot-label" title={e.hiddenBy.name || undefined}>
-      bot
-    </span>
-  )
   const when = <When at={e.at} dated={props.reply} />
   const end = entry.tracked && (
     <span class="item-end" data-seen-key={e.key} aria-hidden="true" />
   )
   const look = itemLook(e)
-  const flags = ` is-${look.kind}${e.hiddenBy ? " is-bot" : ""}`
+  const flags = ` is-${look.kind}`
   const action = !props.reply && (
     <span class={`event-action${look.tone ? ` state-${look.tone}` : ""}`}>
       {oneLineDesc(e)}
@@ -420,7 +409,6 @@ function Item(props: { entry: TimelineEntry; thread: string; reply?: boolean }) 
         {mark}
         <span class="event-desc">
           {who}
-          {bot}
           {action}
         </span>
         {when}
@@ -443,7 +431,6 @@ function Item(props: { entry: TimelineEntry; thread: string; reply?: boolean }) 
           {mark}
           <span class="event-desc">
             {who}
-            {bot}
             {action}
           </span>
           {!e.url && when}
