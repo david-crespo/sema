@@ -17,17 +17,9 @@ import {
   timeOf,
   when,
 } from "./parts.tsx"
+import { goToList, list } from "./route.ts"
 import { watchSeen } from "./seen.ts"
-import {
-  commitAction,
-  gone,
-  goToList,
-  list,
-  load,
-  loadError,
-  seenQueue,
-  view,
-} from "./state.ts"
+import { commitAction, gone, load, loadError, seenQueue, view } from "./state.ts"
 import { showToast } from "./toast.tsx"
 import {
   hasText,

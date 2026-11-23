@@ -2,17 +2,15 @@
 // lists them. One table has each key, its label, and what it does.
 
 import { leave } from "./list.tsx"
+import { list, threadId, type List } from "./route.ts"
 import {
   current,
-  list,
   listed,
   listRows,
   openThread,
   showList,
   successor,
-  threadId,
   undo,
-  type List,
 } from "./state.ts"
 import { toast } from "./toast.tsx"
 import type { UserAct } from "../src/types.ts"

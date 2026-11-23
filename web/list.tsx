@@ -20,8 +20,6 @@ import {
   current,
   doneError,
   doneList,
-  LIST_PATHS,
-  list,
   listed,
   load,
   loadDone,
@@ -29,11 +27,10 @@ import {
   openThread,
   refresh,
   showList,
-  threadPath,
   view,
-  type List,
 } from "./state.ts"
 import { fetchAhead } from "./content.ts"
+import { LIST_PATHS, list, threadPath, type List } from "./route.ts"
 import { ago, DoneBadge, fullTime, Icon, kindInfo, ModePill, Status } from "./parts.tsx"
 import type { DoneRow, ThreadRow, UserAct } from "../src/types.ts"
 

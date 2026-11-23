@@ -1,11 +1,18 @@
 // Page state and the actions that change it: the inbox view from the
-// long-poll, the Done list, the route, threads acted on, and navigation
-// between views.
+// long-poll, the Done list, the highlighted row, and threads acted on.
 
-import { batch, computed, effect, signal } from "@preact/signals"
+import { computed, effect, signal } from "@preact/signals"
 import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
 import { fetchAhead } from "./content.ts"
-import { sleep } from "./gesture.ts"
+import {
+  goToList,
+  list,
+  replaceWithThread,
+  threadId,
+  toList,
+  toThread,
+  type List,
+} from "./route.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
 import type { DoneView, InboxView, ThreadRow, UserAct } from "../src/types.ts"
@@ -39,27 +46,6 @@ export function successor(before: readonly string[], after: readonly string[], i
   )
 }
 
-/** The thread at a path, `/thread/<id>`, or null for a list at any other */
-function threadAt(path: string) {
-  const id = /^\/thread\/([^/]+)$/.exec(path)?.[1]
-  return id ? decodeURIComponent(id) : null
-}
-
-export type List = "inbox" | "done"
-export const LIST_PATHS: Record<List, string> = { inbox: "/", done: "/done" }
-/** The list at a path: Done at its path, and the inbox at any other */
-const listAt = (path: string): List => (path === LIST_PATHS.done ? "done" : "inbox")
-
-export const threadPath = (id: string) => `/thread/${encodeURIComponent(id)}`
-
-// A link from before paths, `#thread/<id>`, is replaced by its path
-if (location.hash.startsWith("#thread/")) {
-  history.replaceState(null, "", `/${location.hash.slice(1)}`)
-}
-/** The thread on screen, or null when a list is */
-export const threadId = signal(threadAt(location.pathname))
-/** The list on screen, or the one the open thread was opened from */
-export const list = signal(listAt(location.pathname))
 /** The rows of that list */
 export const listRows = computed(() =>
   list.value === "done" ? (doneList.value?.rows ?? []) : listed.value,
@@ -80,20 +66,6 @@ effect(() => {
   if (row && threadId.value === null) void fetchAhead(row)
 })
 
-interface Nav {
-  /** Whether the current thread was opened from the list */
-  fromList: boolean
-  /** The list's scroll position when the user last left it */
-  scrollY: number
-  /** Scroll position to restore after the next render */
-  pendingScroll: number | null
-}
-export const nav: Nav = {
-  fromList: false,
-  scrollY: 0,
-  pendingScroll: null,
-}
-
 /** Hide a thread until the server drops the sighting at `updatedAt`, or
  *  show it again when `updatedAt` is null */
 function setGone(id: string, updatedAt: string | null) {
@@ -108,56 +80,12 @@ export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
   return res.status
 })
 
-/** Show the view for the page's path */
-export function onRouteChange() {
-  opening++
-  const next = threadAt(location.pathname)
-  const nextList = next === null ? listAt(location.pathname) : list.value
-  if (next === threadId.value && nextList === list.value) return
-  if (toast.value?.batch === null) hideToast()
-  if (threadId.value === null) nav.scrollY = scrollY
-  // Back from a thread, its list scrolls to where it was
-  nav.pendingScroll = next === null && nextList === list.value ? nav.scrollY : 0
-  batch(() => {
-    threadId.value = next
-    list.value = nextList
-  })
-}
-
 /** Show a list in place of the view on screen */
-export function showList(name: List) {
-  if (threadId.value === null && list.value === name) return
-  history.pushState(null, "", LIST_PATHS[name])
-  onRouteChange()
-}
+export const showList = (name: List) => toList(name)
 
-/** How long the list stays up for a thread's content after the thread is opened */
-const OPEN_WAIT_MS = 250
-/** Counts thread openings and route changes, either of which ends an opening
- *  that is waiting for its content */
-let opening = 0
-
-/** Open a thread from its row, so its back button returns to the list. The
- *  list stays up until the thread's content has loaded, for up to
- *  OPEN_WAIT_MS, so that the thread appears whole. */
-export async function openThread(row: ThreadRow) {
-  const n = ++opening
-  await Promise.race([fetchAhead(row), sleep(OPEN_WAIT_MS)])
-  if (n !== opening) return
-  nav.fromList = true
-  history.pushState(null, "", threadPath(row.id))
-  onRouteChange()
-}
-
-/** Show the list: back in history to it when the thread was opened from it,
- *  or else in place of the thread */
-export function goToList(useHistoryBack: boolean) {
-  const back = useHistoryBack && nav.fromList
-  nav.fromList = false
-  if (back) return history.back()
-  history.replaceState(null, "", LIST_PATHS[list.value])
-  onRouteChange()
-}
+/** Open a thread from its row. The list stays up for the thread's content,
+ *  so that the thread appears whole. */
+export const openThread = (row: ThreadRow) => toThread(row.id, fetchAhead(row))
 
 function apply(next: InboxView) {
   const v = view.value
@@ -272,10 +200,7 @@ export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: b
     }
     // The thread changed since it was shown: show it again instead of acting
     await load().catch(() => {})
-    if (fromThread) {
-      history.replaceState(null, "", threadPath(id))
-      onRouteChange()
-    }
+    if (fromThread) replaceWithThread(id)
     showToast(`New activity, not changed: ${title}`, { ms: 5000 })
   }
 }

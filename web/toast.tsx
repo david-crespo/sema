@@ -1,7 +1,7 @@
 // The toast at the bottom of the page: its text, the Undo button while the
 // server allows one, its timer, and the swipe that dismisses it.
 
-import { signal } from "@preact/signals"
+import { effect, signal } from "@preact/signals"
 import {
   drag,
   isFlick,
@@ -9,6 +9,7 @@ import {
   swallowSwipeClick,
   transitionEnd,
 } from "./gesture.ts"
+import { list, threadId } from "./route.ts"
 
 interface Toast {
   text: string
@@ -48,6 +49,12 @@ export function hideToast() {
   toast.value = null
   still()
 }
+
+// A toast with no Undo is hidden when the user leaves the view it was shown on
+effect(() => {
+  void [threadId.value, list.value]
+  if (toast.peek()?.batch === null) hideToast()
+})
 
 /** At its deadline the toast goes, or while a finger holds it, its Undo */
 function expire() {

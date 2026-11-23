@@ -7,24 +7,15 @@ import { useLayoutEffect } from "preact/hooks"
 import { resetClickSuppression } from "./gesture.ts"
 import { KeyHelp, onKey } from "./keys.tsx"
 import { ListView } from "./list.tsx"
-import {
-  applyPageView,
-  current,
-  nav,
-  onRouteChange,
-  seenQueue,
-  threadId,
-  undo,
-  watch,
-} from "./state.ts"
+import { onRouteChange, takeScroll, threadId } from "./route.ts"
+import { applyPageView, current, seenQueue, undo, watch } from "./state.ts"
 import { ThreadView } from "./thread.tsx"
 import { UndoBar } from "./toast.tsx"
 
 function App() {
   useLayoutEffect(() => {
-    if (nav.pendingScroll === null) return
-    scrollTo(0, nav.pendingScroll)
-    nav.pendingScroll = null
+    const y = takeScroll()
+    if (y !== null) scrollTo(0, y)
   })
   return (
     <>
