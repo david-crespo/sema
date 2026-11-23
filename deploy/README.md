@@ -8,24 +8,15 @@ On the VM (`tailscale ssh <user>@<host>`; in check mode, open the link it prints
 
 1. Create the user: `sudo useradd --system --home-dir /var/lib/sema --no-create-home --shell /usr/sbin/nologin sema`
 2. Create the directories: `sudo mkdir --parents /opt/sema /etc/sema`
-3. Create the settings file, readable by root only: `sudo install --mode 0600 /dev/null /etc/sema/sema.env`
-4. Fill it in with `sudoedit /etc/sema/sema.env`:
+3. If there is a data disk for sema, mount it at `/var/lib/sema`.
 
-   ```sh
-   SEMA_MODE=simulate
-   SEMA_ALLOWED_HOSTS=<the VM's full tailnet name>
-   SEMA_NOTIFICATIONS_TOKEN=<classic token with only the notifications scope>
-   SEMA_READ_TOKEN_<OWNER>=<fine-grained read-only token for OWNER>
-   ```
-
-5. If there is a data disk for sema, mount it at `/var/lib/sema`.
-
-In the checkout's `.env` on the laptop, set `SEMA_DEPLOY_HOST=<user>@<full tailnet name>`, such as `debian@box.tail1234.ts.net`.
+In the checkout's `.env` on the laptop, set `SEMA_DEPLOY_HOST=<user>@<full tailnet name>`, such as `debian@box.tail1234.ts.net`. `deploy/settings.sh` sets `SEMA_ALLOWED_HOSTS` to the part after the `@`, the `Host` header sema accepts, so a short name won't work.
 
 Then from the laptop:
 
-6. Deploy (below). The first deploy installs the units and enables `sema.service` and `sema-backup.timer`.
-7. On the VM, put sema on the tailnet: `sudo tailscale serve --bg --https=443 7440` replaces the app at the root, or use another HTTPS port such as `--https=8443`.
+4. Write the settings: `deploy/settings.sh simulate` (or `live`). It writes `/etc/sema/sema.env` from the mode, the allowed host, and the token lines of the checkout's `.env`, and copies the laptop's `filters.json`.
+5. Deploy (below). The first deploy installs the units and enables `sema.service` and `sema-backup.timer`.
+6. On the VM, put sema on the tailnet: `sudo tailscale serve --bg --https=443 7440` replaces the app at the root, or use another HTTPS port such as `--https=8443`.
 
 ## Deploy
 
@@ -38,10 +29,9 @@ Then from the laptop:
 2. Point the link at the other one, for example: `sudo ln --symbolic --no-dereference --force a /opt/sema/current`
 3. `sudo systemctl restart sema`
 
-## Switch mode
+## Change the mode, tokens, or filters
 
-1. Set `SEMA_MODE` in `/etc/sema/sema.env` with `sudoedit`. Each mode has its own database, `/var/lib/sema/sema-<mode>.db`.
-2. `sudo systemctl restart sema`
+1. From the repo on the laptop: `deploy/settings.sh <simulate|live>`. It rewrites the settings from the checkout's `.env` and the laptop's `filters.json`, and restarts sema. Each mode has its own database, `/var/lib/sema/sema-<mode>.db`.
 
 ## Restore a backup
 
