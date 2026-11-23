@@ -99,6 +99,9 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     async getReviewComments() {
       return []
     },
+    async getFiles() {
+      return []
+    },
     async viewer() {
       return { login: "me", name: "Me Myself" }
     },

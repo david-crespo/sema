@@ -1,5 +1,5 @@
 // In-memory GitHub client for tests: a mutable `state` holds the notification
-// listing, subjects, timelines, and PR review comments that the client serves,
+// listing, subjects, timelines, PR review comments, and PR files that the client serves,
 // and records listing requests and writes.
 
 import type { GitHubClient, Listing, Subject } from "./github.ts"
@@ -62,6 +62,10 @@ export function makeFakeGitHub() {
     reviewComments: {} as Record<string, TimelineEvent[]>,
     timelineFetches: 0,
     timelineError: null as Error | null,
+    /** Each pull request's changed files, by "repo#number" */
+    files: {} as Record<string, string[] | null>,
+    fileFetches: 0,
+    filesError: null as Error | null,
     writes: [] as string[],
   }
 
@@ -87,6 +91,11 @@ export function makeFakeGitHub() {
     },
     async getReviewComments(repo: string, number: number) {
       return state.reviewComments[`${repo}#${number}`] ?? []
+    },
+    async getFiles(repo: string, number: number) {
+      state.fileFetches++
+      if (state.filesError) throw state.filesError
+      return state.files[`${repo}#${number}`] ?? []
     },
     async viewer() {
       return { login: "me", name: "Me Myself" }

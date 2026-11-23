@@ -1443,6 +1443,100 @@ describe("Inbox", () => {
       expect(second.actors()).toEqual([])
       expect(second.state.writes).toEqual([])
     })
+
+    describe("with keep rules and changed files", () => {
+      const BUNDLES = { id: "bundles", name: "bundles", title: ["support bundle"] }
+      const NEXUS = {
+        id: "nexus",
+        name: "Nexus API",
+        keep: true,
+        repo: "o/r",
+        files: ["openapi/nexus/*"],
+      }
+      const FIX = "Support bundle fix"
+      const kept = (log: string[]) =>
+        log.filter((l) => /^(stderr: )?(kept|gave up) /.test(l))
+
+      test("a keep rule keeps a thread an ordinary rule matches, logged once, with its files fetched once per sighting", async () => {
+        const log = captureLog()
+        const { sight, settle, actors, inbox, state } = setup([BUNDLES, NEXUS])
+        state.files["o/r#7"] = ["src/lib.rs", "openapi/nexus/nexus-1.json"]
+        expect(await sight(0, [], "subscribed", FIX)).toEqual(["t"])
+        expect(await settle()).toEqual(["t"])
+        expect(state.fileFetches).toBe(1)
+        expect(actors()).toEqual([])
+        expect(kept(log)).toEqual(["kept o/r#7: rule nexus"])
+
+        inbox.act([{ id: "t", updatedAt: at(0) }], "done")
+        await expect.poll(() => actors()).toEqual(["user done"])
+        state.files["o/r#7"] = ["src/lib.rs"]
+        expect(await sight(5, [], "subscribed", FIX)).toEqual([])
+        expect(state.fileFetches).toBe(2)
+        expect(actors()).toEqual(["user done", "filter done"])
+      })
+
+      test("files are fetched only when an ordinary rule matches and a keep rule's other conditions do", async () => {
+        const none = setup([BUNDLES, NEXUS])
+        expect(await none.sight(0, [], "subscribed", "Other")).toEqual(["t"])
+        expect(none.state.fileFetches).toBe(0)
+
+        const elsewhere = setup([BUNDLES, { ...NEXUS, repo: "o/other" }])
+        expect(await elsewhere.sight(0, [], "subscribed", FIX)).toEqual([])
+        expect(elsewhere.state.fileFetches).toBe(0)
+
+        const issue = setup([BUNDLES, NEXUS])
+        const url = "https://api.github.com/repos/o/r/issues/8"
+        issue.state.subjects[url] = { body: "", user: { login: "alice" }, state: "open" }
+        issue.state.inbox = [
+          {
+            ...makeNotification("i", at(0)),
+            subject: { title: FIX, kind: "Issue", url, latestCommentUrl: null },
+          },
+        ]
+        expect(await issue.settle()).toEqual([])
+        expect(issue.state.fileFetches).toBe(0)
+      })
+
+      test("a failed files fetch keeps the thread, and is tried at the next two syncs and no more", async () => {
+        const log = captureLog()
+        const { sight, settle, actors, state } = setup([BUNDLES, NEXUS])
+        state.filesError = new Error("GitHub 502")
+        expect(await sight(0, [], "subscribed", FIX)).toEqual(["t"])
+        expect(state.fileFetches).toBe(1)
+        expect(await settle()).toEqual(["t"])
+        expect(await settle()).toEqual(["t"])
+        expect(state.fileFetches).toBe(3)
+        state.filesError = null
+        expect(await settle()).toEqual(["t"])
+        expect(state.fileFetches).toBe(3)
+        expect(actors()).toEqual([])
+        expect(kept(log)).toEqual([
+          "stderr: gave up on the changed files of o/r#7 after 3 failed fetches: GitHub 502",
+          "kept o/r#7: rule nexus",
+        ])
+      })
+
+      test("an ordinary rule with files marks done a pull request that changes them, and keeps one whose files are unknown", async () => {
+        const DOCS = { id: "docs", name: "docs", repo: "o/r", files: ["docs/**"] }
+        const docs = setup([DOCS])
+        docs.state.files["o/r#7"] = ["docs/a/b.md"]
+        expect(await docs.sight(0, [])).toEqual([])
+        expect(storedWhy(docs.store, "t")).toMatchObject({
+          rule: "docs",
+          condition: "files",
+          term: "docs/a/b.md",
+        })
+
+        const code = setup([DOCS])
+        code.state.files["o/r#7"] = ["src/a.rs"]
+        expect(await code.sight(0, [])).toEqual(["t"])
+
+        const unknown = setup([DOCS])
+        unknown.state.files["o/r#7"] = null
+        expect(await unknown.sight(0, [])).toEqual(["t"])
+        expect(unknown.actors()).toEqual([])
+      })
+    })
   })
 
   test("keeps seen items and timelines across restarts", async () => {
@@ -2241,6 +2335,30 @@ describe("Inbox", () => {
           getTimeline: reads.getTimeline,
           getReviewComments: reads.getReviewComments,
         },
+        { mode: "live", filtersPath },
+      )
+      await inbox.sync()
+      expect(state.writes).toEqual([])
+      const listed = state.listings.length
+      await inbox.sync()
+      expect(state.listings.length).toBe(listed)
+    })
+
+    test("is held, with every later request, by a throttled files fetch in the same sync", async () => {
+      captureLog()
+      const { state, client } = makeFakeGitHub()
+      const filtersPath = setup(state)
+      const rules = [
+        { id: "bumps", name: "bumps", title: ["bump"] },
+        { id: "api", name: "API", keep: true, files: ["openapi/**"] },
+      ]
+      writeFileSync(filtersPath, JSON.stringify({ rules }))
+      const reads = createGitHubClient(
+        { notifications: "tok", read: new Map() },
+        async () => new Response("{}", { status: 429, headers: { "retry-after": "60" } }),
+      )
+      const { inbox } = makeInbox(
+        { ...client, getFiles: reads.getFiles },
         { mode: "live", filtersPath },
       )
       await inbox.sync()

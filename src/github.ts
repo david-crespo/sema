@@ -71,6 +71,9 @@ export interface GitHubClient {
   getSubject(url: string): Promise<Subject | null>
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
+  /** The paths a pull request changes, a renamed file's old one too, or null
+   *  when GitHub's list may be cut short */
+  getFiles(repo: string, number: number): Promise<string[] | null>
   viewer(): Promise<{ login: string; name: string | null }>
   write(op: ActionKind, threadId: string): Promise<void>
 }
@@ -172,6 +175,10 @@ const RawEvent = z.object({
 type RawEvent = z.infer<typeof RawEvent>
 
 const User = z.object({ login: z.string(), name: z.string().nullish() })
+
+const PullFile = z.object({ filename: z.string(), previous_filename: z.string().nullish() })
+/** The most files GitHub lists for a pull request */
+const MAX_FILES = 3000
 
 function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEvent {
   const org = repo.split("/")[0] ?? ""
@@ -456,6 +463,17 @@ export function createGitHubClient(
         RawEvent,
       )
       return raw.map((e) => eventOf(e, repo, "review_comment"))
+    },
+
+    async getFiles(repo: string, number: number): Promise<string[] | null> {
+      const files = await getAll(
+        `${API}/repos/${repo}/pulls/${number}/files?per_page=100`,
+        PullFile,
+      )
+      if (files.length >= MAX_FILES) return null
+      return files.flatMap((f) =>
+        f.previous_filename ? [f.filename, f.previous_filename] : [f.filename],
+      )
     },
 
     async viewer() {

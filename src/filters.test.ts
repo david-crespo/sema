@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test } from "vitest"
 import {
   compileRules,
   compileTerm,
+  type CompiledRule,
   evaluateFilters,
   type FilterInput,
   parseFiltersFile,
@@ -13,14 +14,20 @@ import {
 
 const baseInput = (overrides: Partial<FilterInput> = {}): FilterInput => ({
   repo: "acme/core",
+  kind: "PullRequest",
   reason: "subscribed",
   title: "Routine change",
   author: "alice",
   body: "",
   cleared: false,
   items: [],
+  files: null,
   ...overrides,
 })
+
+/** The done of the first ordinary rule that matches, when no keep rule does */
+const done = (rules: CompiledRule[], input: FilterInput) =>
+  evaluateFilters(rules, input).done
 
 describe("compileTerm", () => {
   test("enforces word boundaries on word-character edges and handles punctuation", () => {
@@ -57,14 +64,12 @@ describe("evaluateFilters", () => {
   const byInternals = { rule: "internals", name: "core: internals", condition: "title" }
 
   test("a title rule that skips addressed threads matches only unaddressed ones", () => {
+    expect(done(internals, baseInput({ title: "Refactor planner loop" }))).toEqual({
+      ...byInternals,
+      term: "planner",
+    })
     expect(
-      evaluateFilters(internals, baseInput({ title: "Refactor planner loop" })),
-    ).toEqual({ ...byInternals, term: "planner" })
-    expect(
-      evaluateFilters(
-        internals,
-        baseInput({ repo: "acme/other", title: "Refactor planner loop" }),
-      ),
+      done(internals, baseInput({ repo: "acme/other", title: "Refactor planner loop" })),
     ).toBeNull()
     for (const reason of [
       "author",
@@ -76,7 +81,7 @@ describe("evaluateFilters", () => {
     ]) {
       const items = [{ event: "commented", who: "bob", body: "looks good" }]
       expect(
-        evaluateFilters(internals, baseInput({ reason, title: "Refactor planner", items })),
+        done(internals, baseInput({ reason, title: "Refactor planner", items })),
         reason,
       ).toBeNull()
     }
@@ -84,9 +89,7 @@ describe("evaluateFilters", () => {
 
   test("a new item that mentions the user is an address", () => {
     const items = [{ event: "commented", who: "bob", body: "@me look", mentionsYou: true }]
-    expect(
-      evaluateFilters(internals, baseInput({ title: "Fix planner", items })),
-    ).toBeNull()
+    expect(done(internals, baseInput({ title: "Fix planner", items }))).toBeNull()
   })
 
   test("pushes alone match a repeated author or comment reason, but never a direct address", () => {
@@ -96,21 +99,21 @@ describe("evaluateFilters", () => {
     ]
     const input = (reason: string, items = pushes) =>
       baseInput({ reason, title: "Refactor planner loop", cleared: true, items })
-    expect(evaluateFilters(internals, input("comment"))).toEqual({
+    expect(done(internals, input("comment"))).toEqual({
       ...byInternals,
       term: "planner",
     })
-    expect(evaluateFilters(internals, input("author"))).not.toBeNull()
+    expect(done(internals, input("author"))).not.toBeNull()
     for (const reason of ["mention", "team_mention", "review_requested", "assign"]) {
-      expect(evaluateFilters(internals, input(reason)), reason).toBeNull()
+      expect(done(internals, input(reason)), reason).toBeNull()
     }
     const reply = { event: "commented", who: "bob", body: "ready for another look" }
-    expect(evaluateFilters(internals, input("comment", [pushes[0]!, reply]))).toBeNull()
+    expect(done(internals, input("comment", [pushes[0]!, reply]))).toBeNull()
   })
 
   test("a rule that looks at new items doesn't match without them, and one that doesn't can", () => {
     const title = compileRules([{ id: "t", name: "T", title: ["bump"] }])
-    expect(evaluateFilters(title, baseInput({ title: "Bump foo", items: null }))).toEqual({
+    expect(done(title, baseInput({ title: "Bump foo", items: null }))).toEqual({
       rule: "t",
       name: "T",
       condition: "title",
@@ -123,7 +126,7 @@ describe("evaluateFilters", () => {
       { id: "a", name: "A", itemActors: ["bot"] },
     ]) {
       const input = baseInput({ title: "Bump foo", items: null })
-      expect(evaluateFilters(compileRules([rule]), input), rule.id).toBeNull()
+      expect(done(compileRules([rule]), input), rule.id).toBeNull()
     }
   })
 
@@ -132,15 +135,13 @@ describe("evaluateFilters", () => {
       { id: "x", name: "X", title: ["bump"], excludeBody: ["security"] },
       { id: "b", name: "B", body: ["bump"] },
     ])
-    expect(evaluateFilters(rules, baseInput({ title: "Bump foo", body: null }))).toBeNull()
+    expect(done(rules, baseInput({ title: "Bump foo", body: null }))).toBeNull()
     const title = compileRules([{ id: "t", name: "T", title: ["bump"] }])
-    expect(
-      evaluateFilters(title, baseInput({ title: "Bump foo", body: null })),
-    ).toMatchObject({
+    expect(done(title, baseInput({ title: "Bump foo", body: null }))).toMatchObject({
       rule: "t",
     })
     expect(
-      evaluateFilters(rules, baseInput({ title: "Bump foo", body: null, cleared: true })),
+      done(rules, baseInput({ title: "Bump foo", body: null, cleared: true })),
     ).toMatchObject({ rule: "x" })
   })
 
@@ -158,10 +159,7 @@ describe("evaluateFilters", () => {
     const path = "openapi/spec/v1.json"
     const review = [{ event: "review_comment", who: "bob", body: "nit", path }]
     expect(
-      evaluateFilters(
-        rules,
-        baseInput({ title: "Update planner", cleared: true, items: review }),
-      ),
+      done(rules, baseInput({ title: "Update planner", cleared: true, items: review })),
     ).toBeNull()
     const opening = (cleared: boolean) =>
       baseInput({
@@ -170,8 +168,8 @@ describe("evaluateFilters", () => {
         cleared,
         items: [{ event: "commented", who: "bob", body: "lgtm" }],
       })
-    expect(evaluateFilters(rules, opening(false))).toBeNull()
-    expect(evaluateFilters(rules, opening(true))).toEqual({
+    expect(done(rules, opening(false))).toBeNull()
+    expect(done(rules, opening(true))).toEqual({
       ...byInternals,
       term: "planner",
     })
@@ -190,13 +188,13 @@ describe("evaluateFilters", () => {
     ])
     const bySeries = { rule: "series", name: "core: series", condition: "body" }
     expect(
-      evaluateFilters(
+      done(
         rules,
         baseInput({ title: "[2/n] Add helper", body: "Part of quorum state refactor" }),
       ),
     ).toEqual({ ...bySeries, term: "quorum state" })
     expect(
-      evaluateFilters(
+      done(
         rules,
         baseInput({
           title: "[2/n] Add helper",
@@ -221,7 +219,7 @@ describe("evaluateFilters", () => {
     ])
     const comment = (who: string) => ({ event: "commented", who, body: "text" })
     expect(
-      evaluateFilters(
+      done(
         rules,
         baseInput({
           reason: "author",
@@ -230,9 +228,9 @@ describe("evaluateFilters", () => {
       ),
     ).toEqual({ rule: "bots", name: "bots", condition: "itemActors", items: 2 })
     const mixed = [comment("preview[bot]"), comment("bob")]
-    expect(evaluateFilters(rules, baseInput({ items: mixed }))).toBeNull()
-    expect(evaluateFilters(rules, baseInput({ items: [] }))).toBeNull()
-    expect(evaluateFilters(rules, baseInput({ items: null }))).toBeNull()
+    expect(done(rules, baseInput({ items: mixed }))).toBeNull()
+    expect(done(rules, baseInput({ items: [] }))).toBeNull()
+    expect(done(rules, baseInput({ items: null }))).toBeNull()
   })
 
   test("an authors rule respects the addressed exception and title exclusion", () => {
@@ -253,12 +251,10 @@ describe("evaluateFilters", () => {
     }
     const input = (overrides: Partial<FilterInput>) =>
       baseInput({ repo: "acme/any-repo", author: "dep-bot[bot]", ...overrides })
-    expect(evaluateFilters(rules, input({ title: "Bump foo from 1.0 to 1.1" }))).toEqual(
-      byBotPrs,
-    )
-    expect(evaluateFilters(rules, input({ title: "Bump foo [SECURITY]" }))).toBeNull()
+    expect(done(rules, input({ title: "Bump foo from 1.0 to 1.1" }))).toEqual(byBotPrs)
+    expect(done(rules, input({ title: "Bump foo [SECURITY]" }))).toBeNull()
     expect(
-      evaluateFilters(
+      done(
         rules,
         input({
           reason: "mention",
@@ -267,7 +263,7 @@ describe("evaluateFilters", () => {
       ),
     ).toBeNull()
     expect(
-      evaluateFilters(
+      done(
         rules,
         input({
           reason: "comment",
@@ -284,12 +280,138 @@ describe("evaluateFilters", () => {
       { id: "repo", name: "Repo", repo: ["acme/other", "ACME/core"] },
       { id: "later", name: "Later", title: ["routine"] },
     ])
-    expect(evaluateFilters(rules, baseInput())).toEqual({
+    expect(done(rules, baseInput())).toEqual({
       rule: "repo",
       name: "Repo",
       condition: "repo",
       term: "acme/core",
     })
+  })
+})
+
+describe("a files condition", () => {
+  const files = (...files: string[]) => baseInput({ files })
+  const openapi = compileRules([
+    { id: "api", name: "API", files: ["openapi/nexus/*", "**/*.proto"] },
+  ])
+
+  test("a pattern's * matches within a path segment and ** across segments", () => {
+    const matches = (path: string) => done(openapi, files("README.md", path))?.term
+    expect(matches("openapi/nexus/nexus-1.0.json")).toBe("openapi/nexus/nexus-1.0.json")
+    expect(matches("openapi/nexus/v1/nexus.json")).toBeUndefined()
+    expect(matches("openapi/nexus-internal/a.json")).toBeUndefined()
+    expect(matches("openapi/Nexus/a.json")).toBeUndefined()
+    expect(matches("a/b/c/d.proto")).toBe("a/b/c/d.proto")
+    expect(matches("d.proto")).toBe("d.proto")
+    expect(done(openapi, files())).toBeNull()
+  })
+
+  test("needs the changed files of a pull request, and never matches another kind", () => {
+    expect(evaluateFilters(openapi, baseInput())).toEqual({
+      done: null,
+      kept: null,
+      needsFiles: true,
+    })
+    expect(evaluateFilters(openapi, files("openapi/nexus/a.json"))).toEqual({
+      done: { rule: "api", name: "API", condition: "files", term: "openapi/nexus/a.json" },
+      kept: null,
+      needsFiles: false,
+    })
+    for (const kind of ["Issue", "Release", "Discussion"]) {
+      expect(evaluateFilters(openapi, baseInput({ kind })), kind).toEqual({
+        done: null,
+        kept: null,
+        needsFiles: false,
+      })
+    }
+  })
+
+  test("an ordinary rule needs the files only once every other condition matched", () => {
+    const rules = compileRules([
+      { id: "docs", name: "docs", repo: "acme/core", title: ["docs"], files: ["docs/**"] },
+      { id: "bumps", name: "bumps", title: ["bump"] },
+    ])
+    const input = (title: string, files: string[] | null = null) =>
+      baseInput({ title, files })
+    expect(evaluateFilters(rules, input("Fix typo")).needsFiles).toBe(false)
+    expect(
+      evaluateFilters(rules, baseInput({ repo: "acme/other", title: "docs" })),
+    ).toEqual({ done: null, kept: null, needsFiles: false })
+    expect(evaluateFilters(rules, input("Fix docs"))).toEqual({
+      done: null,
+      kept: null,
+      needsFiles: true,
+    })
+    expect(done(rules, input("Fix docs", ["docs/a/b.md"]))).toMatchObject({ rule: "docs" })
+    expect(done(rules, input("Fix docs", ["src/main.rs"]))).toBeNull()
+    // While the files are unknown, the rule doesn't match, and a later one can
+    expect(evaluateFilters(rules, input("Bump docs"))).toMatchObject({
+      done: { rule: "bumps" },
+      needsFiles: true,
+    })
+  })
+})
+
+describe("a keep rule", () => {
+  const rules = compileRules([
+    { id: "bundles", name: "support bundles", title: ["support bundle"] },
+    {
+      id: "nexus",
+      name: "Nexus API",
+      keep: true,
+      repo: "acme/core",
+      files: ["openapi/nexus/*"],
+    },
+    { id: "pinned", name: "pinned", keep: true, title: ["pinned"] },
+  ])
+  const input = (title: string, overrides: Partial<FilterInput> = {}) =>
+    baseInput({ title, ...overrides })
+
+  test("keeps a thread that an ordinary rule matches", () => {
+    const changes = (files: string[]) => input("Support bundle fix", { files })
+    expect(evaluateFilters(rules, changes(["openapi/nexus/a.json"]))).toEqual({
+      done: null,
+      kept: "nexus",
+      needsFiles: false,
+    })
+    expect(done(rules, changes(["src/bundle.rs"]))).toMatchObject({ rule: "bundles" })
+    // Its conditions that need no files come first, so no files are needed
+    expect(evaluateFilters(rules, input("Support bundle fix, pinned"))).toEqual({
+      done: null,
+      kept: "pinned",
+      needsFiles: false,
+    })
+  })
+
+  test("is looked at only when an ordinary rule matches", () => {
+    expect(evaluateFilters(rules, input("Pinned: unrelated"))).toEqual({
+      done: null,
+      kept: null,
+      needsFiles: false,
+    })
+  })
+
+  test("that needs unknown files matches, and asks for them", () => {
+    expect(evaluateFilters(rules, input("Support bundle fix"))).toEqual({
+      done: null,
+      kept: "nexus",
+      needsFiles: true,
+    })
+  })
+
+  test("whose other conditions fail needs no files", () => {
+    for (const overrides of [{ repo: "acme/other" }, { kind: "Issue" }]) {
+      expect(evaluateFilters(rules, input("Support bundle fix", overrides))).toEqual({
+        done: {
+          rule: "bundles",
+          name: "support bundles",
+          condition: "title",
+          term: "support bundle",
+        },
+        kept: null,
+        needsFiles: false,
+      })
+    }
   })
 })
 
@@ -317,6 +439,16 @@ describe("parseFiltersFile and readFiltersFile", () => {
     ).toThrow('rule "a".title must be an array of non-empty strings')
     expect(() => parseFiltersFile('{"rules": [{"name": "A", "title": ["x"]}]}')).toThrow(
       "rules[0].id must be a non-empty string",
+    )
+    expect(() =>
+      parseFiltersFile('{"rules": [{"id": "a", "name": "A", "files": []}]}'),
+    ).toThrow(/matcher/)
+    expect(() =>
+      parseFiltersFile(
+        '{"rules": [{"id": "a", "name": "A", "keep": true, "skipIfAddressed": true, "files": ["x"]}]}',
+      ),
+    ).toThrow(
+      `rule "a": a keep rule can't have skipIfAddressed, since it never marks a thread done`,
     )
   })
 

@@ -1,9 +1,10 @@
 // Filter rules: the parser and compiler for the user-editable filters.json,
 // and the evaluation of the rules against one notification. A matching rule
 // is the filter rule among the automatic rules, which marks the notification
-// done.
+// done, unless a keep rule matches too.
 
 import { readFile } from "node:fs/promises"
+import { matchesGlob } from "node:path"
 import { z } from "zod"
 import {
   ADDRESSED_REASONS,
@@ -61,6 +62,11 @@ const Rule = z
       excludeTitle: terms,
       /** Exclude when message text anywhere matches any term */
       excludeBody: terms,
+      /** Match a pull request that changes a path matching any of these globs,
+       *  with a renamed file at its old or new path */
+      files: terms,
+      /** When true, a match keeps the thread from every other rule's done */
+      keep: z.boolean("must be a boolean").optional(),
     },
     {
       error: (issue) =>
@@ -72,8 +78,12 @@ const Rule = z
   .refine(
     (r) =>
       r.repo != null ||
-      [r.authors, r.itemActors, r.title, r.body].some((list) => !!list?.length),
-    "needs at least one matcher (repo, authors, itemActors, title, or body)",
+      [r.authors, r.itemActors, r.title, r.body, r.files].some((list) => !!list?.length),
+    "needs at least one matcher (repo, authors, itemActors, title, body, or files)",
+  )
+  .refine(
+    (r) => !(r.keep && r.skipIfAddressed),
+    "a keep rule can't have skipIfAddressed, since it never marks a thread done",
   )
 
 const FiltersFile = z.strictObject(
@@ -128,6 +138,7 @@ export interface FilterItem {
 
 export interface FilterInput {
   repo: string
+  kind: string
   reason: string
   title: string
   author: string | null
@@ -137,6 +148,18 @@ export interface FilterInput {
   cleared: boolean
   /** New items since the previous sighting, or null without a complete timeline */
   items: FilterItem[] | null
+  /** The paths a pull request changes, or null when unknown */
+  files: readonly string[] | null
+}
+
+/** What the filter rules decide for a notification */
+export interface FilterResult {
+  /** The first ordinary rule that matches, when no keep rule does */
+  done: RuleMatch | null
+  /** The keep rule that matches when an ordinary rule does */
+  kept: string | null
+  /** Whether the result may change once the unknown files are known */
+  needsFiles: boolean
 }
 
 /** Timeline events that represent pushes rather than direct replies */
@@ -230,32 +253,39 @@ function messageText(input: FilterInput): string {
   return parts.join("\n")
 }
 
-/** The first rule that matches the notification, with what matched. A rule
- *  that looks at the new items (`itemActors`, `body`, `excludeBody`, or
- *  `skipIfAddressed`) matches only when they are known, and one that looks at
- *  the message text (`body` or `excludeBody`) only when the opening body is
- *  known or isn't part of it. */
+/** What the filter rules decide for the notification: the first ordinary
+ *  rule that matches, with what matched, unless a keep rule matches too. The
+ *  keep rules are looked at only when an ordinary rule matches or may match.
+ *  A rule that looks at the new items (`itemActors`, `body`, `excludeBody`,
+ *  or `skipIfAddressed`) matches only when they are known, and one that looks
+ *  at the message text (`body` or `excludeBody`) only when the opening body
+ *  is known or isn't part of it. A rule's `files`, checked last, match only a
+ *  pull request. While its files are unknown, an ordinary rule that needs
+ *  them doesn't match and a keep rule does. */
 export function evaluateFilters(
   rules: readonly CompiledRule[],
   input: FilterInput,
-): RuleMatch | null {
+): FilterResult {
   const repo = input.repo.toLowerCase()
   const author = input.author?.toLowerCase() ?? null
   const text = messageText(input)
   const textKnown = input.body !== null || input.cleared
-  for (const c of rules) {
+  const { items, files } = input
+
+  /** The rule's match, null when it doesn't match, or "files" when only the
+   *  unknown files can tell */
+  const judge = (c: CompiledRule): RuleMatch | "files" | null => {
     const { rule } = c
-    const { items } = input
     const needsText = !!c.body.length || !!c.excludeBody.length
     const needsItems = needsText || !!c.itemActors || !!rule.skipIfAddressed
-    if ((needsItems && !items) || (needsText && !textKnown)) continue
-    if (c.repos && !c.repos.has(repo)) continue
-    if (c.authors && (!author || !c.authors.has(author))) continue
+    if ((needsItems && !items) || (needsText && !textKnown)) return null
+    if (c.repos && !c.repos.has(repo)) return null
+    if (c.authors && (!author || !c.authors.has(author))) return null
     const title = find(c.title, input.title)
-    if (c.title.length && !title) continue
+    if (c.title.length && !title) return null
     const body = find(c.body, text)
-    if (c.body.length && !body) continue
-    if (find(c.excludeTitle, input.title) || find(c.excludeBody, text)) continue
+    if (c.body.length && !body) return null
+    if (find(c.excludeTitle, input.title) || find(c.excludeBody, text)) return null
 
     // A direct address never matches. A repeated reason that addresses the
     // user matches only when every new item is a push.
@@ -266,18 +296,49 @@ export function evaluateFilters(
       rule.skipIfAddressed &&
       (DIRECT_REASONS.has(input.reason) || (addressed && !pushesOnly))
     )
-      continue
+      return null
     const actors = c.itemActors
     const byActors =
       !!items?.length && items.every((i) => !!i.who && !!actors?.has(i.who.toLowerCase()))
-    if (actors && !byActors) continue
+    if (actors && !byActors) return null
+
+    const globs = rule.files ?? []
+    let file: string | undefined
+    if (globs.length) {
+      if (input.kind !== "PullRequest") return null
+      if (!files) return "files"
+      file = files.find((path) => globs.some((glob) => matchesGlob(path, glob)))
+      if (!file) return null
+    }
 
     const named = { rule: rule.id, name: rule.name }
+    if (file) return { ...named, condition: "files", term: file }
     if (actors) return { ...named, condition: "itemActors", items: items?.length }
     if (body) return { ...named, condition: "body", term: body.term }
     if (title) return { ...named, condition: "title", term: title.term }
     if (c.authors) return { ...named, condition: "authors", term: input.author ?? "" }
     return { ...named, condition: "repo", term: input.repo }
   }
-  return null
+
+  let done: RuleMatch | null = null
+  let needsFiles = false
+  for (const c of rules) {
+    const m = c.rule.keep ? null : judge(c)
+    if (m === "files") needsFiles = true
+    else if (m) {
+      done = m
+      break
+    }
+  }
+  if (!done && !needsFiles) return { done, kept: null, needsFiles }
+  // A keep rule that matches without the files decides; one that needs them
+  // keeps the thread until they are known
+  let unsure: string | null = null
+  for (const c of rules) {
+    const m = c.rule.keep ? judge(c) : null
+    if (m === "files") unsure ??= c.rule.id
+    else if (m) return { done: null, kept: done ? c.rule.id : null, needsFiles: false }
+  }
+  if (unsure) return { done: null, kept: done ? unsure : null, needsFiles: true }
+  return { done, kept: null, needsFiles }
 }

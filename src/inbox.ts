@@ -1,14 +1,20 @@
 // Inbox coordinator: syncs GitHub notifications into Store and judges them
 // for the automatic rules (a thread the user merged or closed, unsubscribed
-// non-addressed, own-activity-only, and filters.json), sweeps the inbox with
-// the filter rules at each sync, holds each user action in memory until its
-// undo window ends, and assembles thread content. One queue runs the syncs
-// and the sends of held actions one at a time, and in live mode a request
-// is written as an action only once GitHub accepts it.
+// non-addressed, own-activity-only, and filters.json, which may need a pull
+// request's changed files), sweeps the inbox with the filter rules at each
+// sync, holds each user action in memory until its undo window ends, and
+// assembles thread content. One queue runs the syncs and the sends of held
+// actions one at a time, and in live mode a request is written as an action
+// only once GitHub accepts it.
 
 import { stat } from "node:fs/promises"
 import { match } from "ts-pattern"
-import { evaluateFilters, readFiltersFile, type LoadedFilters } from "./filters.ts"
+import {
+  evaluateFilters,
+  readFiltersFile,
+  type FilterInput,
+  type LoadedFilters,
+} from "./filters.ts"
 import { RequestError, type GitHubClient, type Subject } from "./github.ts"
 import { log, logError } from "./log.ts"
 import {
@@ -331,6 +337,14 @@ export class Inbox {
   #checkedClosed = new Set<string>()
   /** Failed timeline fetches for the merged rule, by `id@updatedAt` */
   #closedFailures = new Map<string, number>()
+  /** Each pull request's changed files at its sighting at `updatedAt` (see
+   *  #changedFiles), and the failed fetches for them */
+  #files = new Map<
+    string,
+    { updatedAt: string; paths?: readonly string[] | null; failures: number }
+  >()
+  /** The sighting at which each thread was last logged as kept */
+  #keptAt = new Map<string, string>()
   #backfilling: Promise<void> | null = null
   #backfillTried = new Set<string>()
 
@@ -349,6 +363,7 @@ export class Inbox {
       getSubject: (url) => read(github.getSubject(url)),
       getTimeline: (repo, number) => read(github.getTimeline(repo, number)),
       getReviewComments: (repo, number) => read(github.getReviewComments(repo, number)),
+      getFiles: (repo, number) => read(github.getFiles(repo, number)),
       viewer: () => read(github.viewer()),
       write: (op, threadId) => github.write(op, threadId),
     }
@@ -582,8 +597,10 @@ export class Inbox {
             updatedAt: n.updatedAt,
             latestCommentUrl: latestCommentOf(n),
           })
-          const filter = evaluateFilters(this.#filters.rules, {
+          const filter = await this.#filter({
             ...subject,
+            id: n.id,
+            updatedAt: n.updatedAt,
             reason: n.reason,
             cleared: !!stored?.clearedSince,
             items: judged.news,
@@ -623,7 +640,7 @@ export class Inbox {
       }
     }
 
-    if (!this.#closed) decided.push(...(await this.#sweepFilters(listedAt)))
+    if (!this.#closed) decided.push(...(await this.#sweepFilters(listedAt, fetchedIds)))
     const marked = await this.#markDone(decided)
 
     if (this.#closed) return false
@@ -680,39 +697,81 @@ export class Inbox {
   }
 
   /** Judge each inbox thread's newest sighting against the filter rules, as on
-   *  arrival, when `listedAt` says it is the one GitHub lists. The items an
+   *  arrival, when `listedAt` says it is the one GitHub lists, except the
+   *  threads in `judged`, which this sync judged on arrival. The items an
    *  issue or pull request is judged on come from a timeline stored fresh for
    *  that sighting, with its latest comment; a thread without one is left as
    *  it is. Returns the dones the rules decide. */
   async #sweepFilters(
     listedAt: (t: { id: string; updatedAt: string }) => boolean,
+    judged: ReadonlySet<string>,
   ): Promise<RuleDone[]> {
-    const { rules } = this.#filters
-    if (!rules.length) return []
+    if (!this.#filters.rules.length) return []
     const me = await this.#who().catch(() => null)
     if (!me || this.#closed) return []
-    return this.#store.filterTargets().flatMap((t): RuleDone[] => {
-      if (this.#skipRepos.has(t.repo.toLowerCase()) || !listedAt(t)) return []
+    const decided: RuleDone[] = []
+    await pool(this.#store.filterTargets(), 4, async (t) => {
+      if (this.#skipRepos.has(t.repo.toLowerCase()) || !listedAt(t) || judged.has(t.id))
+        return
       const complete =
         !!t.events &&
         (!t.latestCommentUrl || hasLatestComment(t.events, t.latestCommentUrl))
-      if (isIssueOrPr(t) && !complete) return []
+      if (isIssueOrPr(t) && !complete) return
       const previous = this.#store.previousSeen(t.id, t.updatedAt)
       const news = t.events
         ? newsOf(t.events, previous, me.login)
         : newsWithoutTimeline(t.kind)
-      const match = evaluateFilters(rules, { ...t, items: news })
-      return match
-        ? [
-            {
-              actor: "filter",
-              id: t.id,
-              updatedAt: t.updatedAt,
-              why: whyOf(match, t, news),
-            },
-          ]
-        : []
+      const match = await this.#filter({ ...t, items: news })
+      if (match) {
+        const why = whyOf(match, t, news)
+        decided.push({ actor: "filter", id: t.id, updatedAt: t.updatedAt, why })
+      }
     })
+    return decided
+  }
+
+  /** The filter rules' done for a sighting, or null. When the rules need a
+   *  pull request's changed files, they come from #changedFiles. A keep is
+   *  logged once per sighting, once no later fetch can change it. */
+  async #filter(
+    t: Omit<FilterInput, "files"> & ThreadRef & { updatedAt: string },
+  ): Promise<RuleMatch | null> {
+    const { rules } = this.#filters
+    let result = evaluateFilters(rules, { ...t, files: null })
+    let files: readonly string[] | null | undefined = null
+    if (result.needsFiles && t.number !== null) {
+      files = await this.#changedFiles({ ...t, number: t.number })
+      if (files) result = evaluateFilters(rules, { ...t, files })
+    }
+    if (result.kept && files !== undefined && this.#keptAt.get(t.id) !== t.updatedAt) {
+      this.#keptAt.set(t.id, t.updatedAt)
+      log(`kept ${nameOf(t)}: rule ${result.kept}`)
+    }
+    return result.done
+  }
+
+  /** A pull request's changed files at a sighting, fetched once and kept in
+   *  #files. They are null when unknown: for a list GitHub may have cut
+   *  short, or after the third failed fetch. They are undefined after an
+   *  earlier failed fetch or during a throttle, and a later sync tries again. */
+  async #changedFiles(t: TimelineTarget): Promise<readonly string[] | null | undefined> {
+    let known = this.#files.get(t.id)
+    if (known?.updatedAt !== t.updatedAt) {
+      known = { updatedAt: t.updatedAt, failures: 0 }
+      this.#files.set(t.id, known)
+    }
+    if (known.paths !== undefined) return known.paths
+    if (Date.now() < this.#notBefore) return undefined
+    try {
+      known.paths = await this.#github.getFiles(t.repo, t.number)
+    } catch (e) {
+      if (++known.failures < 3) return undefined
+      logError(
+        `gave up on the changed files of ${nameOf(t)} after 3 failed fetches: ${errorMessage(e)}`,
+      )
+      known.paths = null
+    }
+    return known.paths
   }
 
   #who() {

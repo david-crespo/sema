@@ -487,6 +487,38 @@ describe("github client", () => {
     ])
   })
 
+  test("lists a pull request's changed files with each rename's old path, and none for 3000", async () => {
+    const pages = [
+      [{ filename: "a.ts" }, { filename: "b/new.ts", previous_filename: "b/old.ts" }],
+      [{ filename: "c.ts" }],
+    ]
+    const urls: string[] = []
+    const client = createGitHubClient(ONE_TOKEN, async (input) => {
+      const url = new URL(String(input))
+      urls.push(`${url.pathname}${url.search}`)
+      const page = Number(url.searchParams.get("page") ?? 1)
+      const next = `<https://api.github.com/repositories/1/pulls/7/files?page=${page + 1}>; rel="next"`
+      return Response.json(pages[page - 1], {
+        headers: page < pages.length ? { link: next } : {},
+      })
+    })
+    expect(await client.getFiles("acme/core", 7)).toEqual([
+      "a.ts",
+      "b/new.ts",
+      "b/old.ts",
+      "c.ts",
+    ])
+    expect(urls).toEqual([
+      "/repos/acme/core/pulls/7/files?per_page=100",
+      "/repos/acme/core/pulls/7/files?per_page=100&page=2",
+    ])
+
+    const many = createGitHubClient(ONE_TOKEN, async () =>
+      Response.json(Array.from({ length: 3000 }, (_, i) => ({ filename: `f${i}` }))),
+    )
+    expect(await many.getFiles("acme/core", 7)).toBeNull()
+  })
+
   test("writes send exactly the two notification requests without following redirects", async () => {
     const { client, sent } = recordingClient()
     await client.write("done", "42")
