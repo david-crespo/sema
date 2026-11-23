@@ -516,11 +516,15 @@ a.btn {
   }
 }
 
-/* The opening post, cut off at about an inch until asked for */
+/* The opening post, cut off at 96px on a phone and 200px on a wider screen
+   until it is expanded */
 .body-preview {
   min-width: 0;
   &.is-clamped .event-body {
     max-height: 96px;
+    @media (min-width: 700px) {
+      max-height: 200px;
+    }
     overflow: hidden;
     mask-image: linear-gradient(to bottom, #000 58%, transparent);
     -webkit-mask-image: linear-gradient(to bottom, #000 58%, transparent);

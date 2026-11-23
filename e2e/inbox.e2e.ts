@@ -321,12 +321,12 @@ test.describe("reading a thread", () => {
     await expect(page.getByText("Still happens on 2.1")).toBeVisible()
   })
 
-  test("a long opening post is cut off until Show more; a short one, or one with no activity, is shown whole", async ({
+  test("a long opening post is cut off until Show more; one that nearly fits, or one with no activity, is shown whole", async ({
     page,
     github,
     start,
   }) => {
-    const long = Array.from({ length: 12 }, (_, i) => `Paragraph ${i + 1} of the plan.`)
+    const long = Array.from({ length: 20 }, (_, i) => `Paragraph ${i + 1} of the plan.`)
     putThread(github, {
       id: "long",
       title: "Plan for 2.0",
@@ -336,10 +336,14 @@ test.describe("reading a thread", () => {
     putThread(github, {
       id: "short",
       title: "Typo in docs",
-      body: "One line.",
+      body: long.slice(0, 8).join("\n\n"),
       events: [comment("bob", "Thanks", 5)],
     })
-    putThread(github, { id: "solo", title: "Roadmap", body: long.join("\n\n") })
+    putThread(github, {
+      id: "solo",
+      title: "Roadmap",
+      body: long.slice(0, 12).join("\n\n"),
+    })
     const sema = await start()
     await page.goto(sema.url)
 
@@ -357,7 +361,9 @@ test.describe("reading a thread", () => {
 
     await page.goBack()
     await openThread(page, "Typo in docs")
-    await expect(page.getByText("One line.")).toBeVisible()
+    // Over the 200px cutoff by less than half of it, so shown whole
+    expect((await post.boundingBox())!.height).toBeGreaterThan(200)
+    await expect(page.getByText("Paragraph 8 of the plan.")).toBeVisible()
     await expect(page.getByRole("button", { name: /show more/i })).toHaveCount(0)
 
     await page.goBack()

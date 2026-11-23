@@ -237,13 +237,14 @@ const markdown = (html: string | null | undefined, text: string | null | undefin
     ? { class: "event-body markdown-body", dangerouslySetInnerHTML: { __html: html } }
     : { class: "event-body markdown-body", children: <p>{text ?? ""}</p> }
 
-/** The opening post, clamped when activity follows unless it already fits */
+/** The opening post, clamped when activity follows unless its full height is
+ *  at most 1.5 times the cutoff */
 function BodyPreview(props: { html: string | null; text: string | null; clamp: boolean }) {
   const [state, setState] = useState(props.clamp ? "clamped" : "full")
   const body = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const el = body.current
-    if (state === "clamped" && el && el.scrollHeight <= el.clientHeight + 4)
+    if (state === "clamped" && el && el.scrollHeight <= el.clientHeight * 1.5)
       setState("full")
   }, [])
   const open = state === "open"
