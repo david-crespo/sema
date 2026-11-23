@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url"
 import { loadConfig } from "./config.ts"
 import { createGitHubClient, resolveTokens } from "./github.ts"
 import { Inbox, POLL_MS } from "./inbox.ts"
-import { createApp } from "./server.ts"
+import { createApp, exitOnSignals } from "./server.ts"
 import { Store } from "./store.ts"
 
 const PAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "dist")
@@ -69,21 +69,7 @@ async function main() {
     console.log(`  allowedHosts: ${config.allowedHosts.join(", ")}`)
   }
 
-  let shuttingDown = false
-  const shutdown = (signal: string) => {
-    if (shuttingDown) return
-    shuttingDown = true
-    console.log(`sema received ${signal}, shutting down`)
-    // Exit once any in-flight GitHub request is recorded. If that takes too
-    // long, exit anyway: the next startup records the send as unknown.
-    setTimeout(() => process.exit(0), 30_000).unref()
-    void Promise.all([inbox.close(), new Promise((r) => server.close(r))]).finally(() =>
-      process.exit(0),
-    )
-  }
-
-  process.on("SIGINT", () => shutdown("SIGINT"))
-  process.on("SIGTERM", () => shutdown("SIGTERM"))
+  exitOnSignals(server, inbox)
 }
 
 main().catch((err: unknown) => {

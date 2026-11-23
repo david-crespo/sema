@@ -3,7 +3,9 @@
 // serves the page at /, /filtered, and /thread/<id>, with the current inbox
 // view in it, under a Content-Security-Policy. Responses are compressed when
 // the client accepts it. The chained app's type is the page's typed API client.
+// exitOnSignals closes the server and the inbox on SIGINT and SIGTERM.
 
+import type { ServerType } from "@hono/node-server"
 import { serveStatic } from "@hono/node-server/serve-static"
 import { zValidator } from "@hono/zod-validator"
 import { Hono, type ValidationTargets } from "hono"
@@ -17,6 +19,7 @@ import type { Inbox } from "./inbox.ts"
 import { OPEN_WHATS, USER_ACTS } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
+const SHUTDOWN_GRACE_MS = 1000
 /** A thread id in a page path: GitHub's are digits, and the fake client's are words */
 const THREAD_ID = "[\\w-]+"
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
@@ -229,3 +232,27 @@ export function createApp(options: ServerOptions) {
 }
 
 export type AppType = ReturnType<typeof createApp>
+
+/** On SIGINT or SIGTERM, stop accepting connections, close idle ones at once
+ *  and the rest after a short grace period, and exit once the inbox is closed */
+export function exitOnSignals(server: ServerType, inbox: Inbox) {
+  let shuttingDown = false
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return
+    shuttingDown = true
+    console.log(`sema received ${signal}, shutting down`)
+    // close() also closes idle keep-alive connections. Busy ones, such as a
+    // long-poll or a proxy's reused connection, get a moment to answer.
+    server.close()
+    setTimeout(() => {
+      if ("closeAllConnections" in server) server.closeAllConnections()
+    }, SHUTDOWN_GRACE_MS).unref()
+    // Exit once any in-flight GitHub request is recorded. If that takes too
+    // long, exit anyway: the next startup records the send as unknown.
+    setTimeout(() => process.exit(0), 30_000).unref()
+    void inbox.close().finally(() => process.exit(0))
+  }
+
+  process.on("SIGINT", () => shutdown("SIGINT"))
+  process.on("SIGTERM", () => shutdown("SIGTERM"))
+}

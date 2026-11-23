@@ -1,10 +1,13 @@
 import { serve, type ServerType } from "@hono/node-server"
-import { request as httpRequest } from "node:http"
+import { spawn } from "node:child_process"
+import { Agent, request as httpRequest } from "node:http"
+import { createRequire } from "node:module"
 import type { AddressInfo } from "node:net"
 import { gunzipSync } from "node:zlib"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import type { GitHubClient, Listing, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
@@ -113,6 +116,7 @@ function rawRequest(
     path: string
     headers?: Record<string, string>
     body?: string
+    agent?: Agent
   },
 ): Promise<{
   status: number
@@ -127,6 +131,7 @@ function rawRequest(
         method: options.method ?? "GET",
         path: options.path,
         headers: options.headers,
+        agent: options.agent,
       },
       (res) => {
         const chunks: Buffer[] = []
@@ -569,4 +574,76 @@ describe("HTTP server", () => {
     expect(res.headers["content-encoding"]).toBe("gzip")
     expect((JSON.parse(res.body) as InboxView).version).toBeGreaterThan(version)
   })
+})
+
+describe("shutdown", () => {
+  /** A script that serves the app over the fake client and exits on signals as main does */
+  const script = () => {
+    const src = (file: string) => JSON.stringify(new URL(file, import.meta.url).href)
+    const hono = pathToFileURL(createRequire(import.meta.url).resolve("@hono/node-server"))
+    return `
+      import { serve } from ${JSON.stringify(hono.href)}
+      import { makeFakeGitHub } from ${src("./fake-github.ts")}
+      import { Inbox } from ${src("./inbox.ts")}
+      import { createApp, exitOnSignals } from ${src("./server.ts")}
+      import { Store } from ${src("./store.ts")}
+      const inbox = new Inbox({
+        store: new Store(":memory:"),
+        github: makeFakeGitHub().client,
+        mode: "simulate",
+      })
+      const app = createApp({ inbox, staticDir: ${JSON.stringify(STATIC_DIR)} })
+      const server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, (info) =>
+        console.log(\`port \${info.port}\`),
+      )
+      exitOnSignals(server, inbox)
+    `
+  }
+
+  test("SIGTERM exits promptly with an idle keep-alive connection and a long-poll open", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sema-shutdown-"))
+    writeFileSync(join(dir, "serve.ts"), script())
+    const child = spawn(process.execPath, [join(dir, "serve.ts")], {
+      cwd: fileURLToPath(new URL(".", import.meta.url)),
+      stdio: ["ignore", "pipe", "inherit"],
+    })
+    const exited = new Promise<number | null>((r) => child.on("exit", (code) => r(code)))
+    const idle = new Agent({ keepAlive: true, maxSockets: 1 })
+    const proxy = new Agent({ keepAlive: true, maxSockets: 1 })
+    let polling = true
+    try {
+      const port = await new Promise<number>((resolve, reject) => {
+        child.stdout.on("data", (b: Buffer) => {
+          const m = /port (\d+)/.exec(b.toString())
+          if (m) resolve(Number(m[1]))
+        })
+        child.on("exit", () => reject(new Error("The server exited")))
+      })
+      const first = await rawRequest(port, { path: "/api/inbox", agent: idle })
+      let since = (JSON.parse(first.body) as InboxView).version
+      // Like a proxy, the long-poll is sent again over the same connection as
+      // soon as it is answered
+      void (async () => {
+        while (polling) {
+          const res = await rawRequest(port, {
+            path: `/api/inbox?since=${since}`,
+            agent: proxy,
+          }).catch(() => null)
+          if (!res) return
+          if (res.status === 200) since = (JSON.parse(res.body) as InboxView).version
+        }
+      })()
+      await new Promise((r) => setTimeout(r, 200))
+
+      child.kill("SIGTERM")
+      const timeout = new Promise((r) => setTimeout(() => r("still running"), 4000))
+      expect(await Promise.race([exited, timeout])).toBe(0)
+    } finally {
+      polling = false
+      idle.destroy()
+      proxy.destroy()
+      if (child.exitCode === null) child.kill("SIGKILL")
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 10_000)
 })
