@@ -20,6 +20,8 @@ import {
   current,
   doneError,
   doneList,
+  fetchListAhead,
+  freshDone,
   listed,
   load,
   loadDone,
@@ -121,6 +123,8 @@ function Tab({ name, children }: { name: List; children: ComponentChildren }) {
     <a
       class="topbar-title tab"
       href={LIST_PATHS[name]}
+      onPointerEnter={() => void fetchListAhead(name)}
+      onFocus={() => void fetchListAhead(name)}
       onClick={(e) => {
         if (!plainClick(e)) return
         e.preventDefault()
@@ -137,7 +141,7 @@ function Tab({ name, children }: { name: List; children: ComponentChildren }) {
 function DoneList() {
   const d = doneList.value
   const version = view.value?.version
-  useEffect(() => void loadDone(), [version])
+  useEffect(() => void freshDone(), [version])
   const error = doneError.value
   if (!d) {
     return error ? (

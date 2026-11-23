@@ -104,7 +104,7 @@ test.describe("the list", () => {
     updates.resume()
   })
 
-  test("a thread opens from the list with its activity, with no loading state between", async ({
+  test("a thread opens from the list with its activity and no loading state", async ({
     page,
     github,
     start,
@@ -137,8 +137,8 @@ test.describe("the list", () => {
     })
     await page.goto(sema.url)
 
-    // The content is asked for when the pointer reaches the row, and the list
-    // stays up for it
+    // Hovering the row starts the fetch. A click keeps the list up until the
+    // fetch finishes.
     await row(page, "Crash on save").hover()
     await expect.poll(() => requests).toBe(1)
     await row(page, "Crash on save").click()
@@ -152,6 +152,44 @@ test.describe("the list", () => {
     await row(page, "Add caching").click()
     await expect(page.getByText(/loading activity/i)).toBeVisible()
     await expect(page.getByText("Looks good")).toBeVisible()
+  })
+
+  test("the Done list opens with its rows and no loading state", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save" })
+    putThread(github, { id: "b", title: "Bump serde" })
+    const sema = await start({
+      filters: { rules: [{ id: "bumps", name: "Dependency bumps", title: ["bump"] }] },
+    })
+    // Note whether the page ever says it is loading
+    await page.addInitScript(() => {
+      new MutationObserver(() => {
+        if (document.body?.textContent?.includes("Loading")) {
+          Object.assign(window, { saidLoading: true })
+        }
+      }).observe(document, { childList: true, subtree: true, characterData: true })
+    })
+    let requests = 0
+    await page.route("**/api/done**", async (route) => {
+      requests++
+      await new Promise((r) => setTimeout(r, 100))
+      await route.continue()
+    })
+    await page.goto(sema.url)
+    await expect(inboxCount(page)).toHaveText("1")
+
+    // Hovering the tab starts the fetch. A click keeps the inbox up until the
+    // fetch finishes.
+    const tab = page.getByRole("link", { name: "Done", exact: true })
+    await tab.hover()
+    await expect.poll(() => requests).toBe(1)
+    await tab.click()
+    await expect(page.locator(".thread-list .thread-row")).toHaveText(/Bump serde/)
+    expect(requests).toBe(1)
+    expect(await page.evaluate(() => "saidLoading" in window)).toBe(false)
   })
 
   test("a thread that arrives after a reload appears, and the count goes up", async ({

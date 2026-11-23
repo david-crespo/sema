@@ -25,7 +25,7 @@ The server fetches a thread's whole timeline from GitHub and stores all of it. `
 - `src/store.ts`: the SQLite schema and queries. There are no migrations: a change to `TABLES` needs a new `SCHEMA_VERSION`, and the server then refuses to start on an existing database, the live one included. Ask before changing the schema. `thread_state` is derived from sightings and actions by `#refresh`, and nothing else writes to it.
 - `src/inbox.ts`: the sync loop, the rules, held actions, and thread content.
 - `src/types.ts`: the Zod schemas for what `src/server.ts` sends, which the page also checks in development.
-- `web/state.ts`: page state, kept current by a long-poll of `/api/inbox`. `web/timeline.ts`: how the thread page groups items.
+- `web/state.ts`: page state, kept current by a long-poll of `/api/inbox`. `web/route.ts`: which view is on screen, and moving between views. `web/content.ts`: a thread's content, and fetching it before the thread opens. `web/timeline.ts`: how the thread page groups items.
 - `e2e/`: Playwright tests against a fake GitHub (`src/fake-github.ts`). The phone project runs only the tests tagged `@touch`.
 
 ## Working here

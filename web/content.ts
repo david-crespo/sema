@@ -31,9 +31,9 @@ const ahead = new Map<string, Ahead>()
 const current = (a: Ahead | undefined, updatedAt: string): a is Ahead =>
   a !== undefined && a.updatedAt === updatedAt && Date.now() - a.at < AHEAD_MS
 
-/** Fetch a row's thread ahead of opening it, unless a fetch for the row as it
- *  is now was made in the last AHEAD_MS. Resolves when the content has loaded
- *  or failed to. */
+/** Fetch a row's thread ahead of opening it, unless a fetch for the row at its
+ *  `updatedAt`, made in the last AHEAD_MS, is in flight or has loaded.
+ *  Resolves when the fetch settles. */
 export function fetchAhead(row: { id: string; updatedAt: string }): Promise<void> {
   for (const [id, a] of ahead) if (!current(a, a.updatedAt)) ahead.delete(id)
   let a = ahead.get(row.id)

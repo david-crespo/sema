@@ -80,11 +80,17 @@ export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
   return res.status
 })
 
-/** Show a list in place of the view on screen */
-export const showList = (name: List) => toList(name)
+/** Fetch a list's rows ahead of showing it. Only Done needs a fetch, since the
+ *  inbox is kept current. */
+export const fetchListAhead = (name: List) =>
+  name === "done" ? freshDone() : Promise.resolve()
 
-/** Open a thread from its row. The list stays up for the thread's content,
- *  so that the thread appears whole. */
+/** Go to a list. The view on screen stays up briefly while the list's rows
+ *  load. */
+export const showList = (name: List) => toList(name, fetchListAhead(name))
+
+/** Open a thread from its row. The list stays up briefly while the thread's
+ *  content loads. */
 export const openThread = (row: ThreadRow) => toThread(row.id, fetchAhead(row))
 
 function apply(next: InboxView) {
@@ -154,6 +160,24 @@ export async function loadDone(more = false) {
   } catch (e) {
     doneError.value = `Couldn't load done threads: ${errorText(e)}`
   }
+}
+
+/** The Done list's latest load, and the inbox version it was for */
+let doneLoad: { version: number | null; loading: Promise<void> } | null = null
+
+/** Load the Done list, unless a load for the inbox's current version is in
+ *  flight or has succeeded. The Done list changes only when the inbox does. */
+export function freshDone(): Promise<void> {
+  const version = view.value?.version ?? null
+  if (doneLoad?.version !== version) {
+    const load = { version, loading: loadDone() }
+    doneLoad = load
+    // A load that failed is tried again the next time
+    void load.loading.then(() => {
+      if (doneError.value && doneLoad === load) doneLoad = null
+    })
+  }
+  return doneLoad.loading
 }
 
 export async function refresh() {
