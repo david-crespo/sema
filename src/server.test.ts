@@ -432,6 +432,41 @@ describe("HTTP server", () => {
     expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=t1`)).json())
   })
 
+  test("refuses an action naming an unknown thread and records nothing, and acts once on a repeated one", async () => {
+    const { port, store } = await start()
+    const base = `http://127.0.0.1:${port}`
+    await (await fetch(`${base}/api/inbox`)).text()
+    await inbox!.idle()
+    const act = (ids: string[]) =>
+      fetch(`${base}/api/act`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          threads: ids.map((id) => ({ id, updatedAt: T0 })),
+          act: "unsubscribe",
+        }),
+      })
+    const refused = async (res: Promise<Response>) => {
+      const r = await res
+      return [r.status, await r.json()]
+    }
+
+    expect(await refused(act(["nope"]))).toEqual([400, { ok: false, unknown: ["nope"] }])
+    expect(await refused(act(["t1", "nope", "gone"]))).toEqual([
+      400,
+      { ok: false, unknown: ["nope", "gone"] },
+    ])
+    expect(store.journalFor("t1")).toEqual([])
+    expect(store.journalFor("nope")).toEqual([])
+
+    const res = await act(["t1", "t1"])
+    expect(res.status).toBe(200)
+    expect(store.journalFor("t1").map((e) => [e.what, e.call])).toEqual([
+      ["unsubscribe", "unsubscribe"],
+      ["done", "done"],
+    ])
+  })
+
   test("refuses bad input with 400 and a message, and sets cache headers", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`

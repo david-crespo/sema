@@ -736,7 +736,8 @@ export class Inbox {
    *  call it queued may start to go out. */
   act(shown: ShownThread[], act: UserAct) {
     if (this.#closed) throw new Error("Inbox is closed")
-    const { batch, stale } = this.#store.act(shown, act, this.#sendOptions())
+    const { batch, stale, unknown } = this.#store.act(shown, act, this.#sendOptions())
+    if (unknown.length) return { unknown }
     if (batch === null) return { batch, stale, undoMs: 0 }
     this.#didWrite()
     const at = this.#store.sendAt(batch)

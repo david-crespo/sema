@@ -144,7 +144,9 @@ export function createApp(options: ServerOptions) {
     )
     .post("/api/act", valid("json", ActBody), (c) => {
       const { threads, act } = c.req.valid("json")
-      const { batch, stale, undoMs } = inbox.act(threads, act)
+      const acted = inbox.act(threads, act)
+      if ("unknown" in acted) return c.json({ ok: false, unknown: acted.unknown }, 400)
+      const { batch, stale, undoMs } = acted
       return stale.length
         ? c.json({ ok: false, stale }, 409)
         : c.json({ ok: true, batch, undoMs }, 200)

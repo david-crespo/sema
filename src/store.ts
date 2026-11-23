@@ -910,33 +910,38 @@ export class Store {
   }
 
   /** Record a user action (`done` or `unsubscribe`, which also marks `done`)
-   *  on one or more threads as a single undoable batch. When a thread's
-   *  current sighting is not the one the user was shown, records nothing and
-   *  returns those threads as stale. */
+   *  on one or more threads as a single undoable batch, once for a thread
+   *  listed more than once. When a thread is unknown, or its current sighting
+   *  is not the one the user was shown, records nothing and returns those
+   *  threads as unknown or stale. */
   act(
     shown: ShownThread[],
     act: UserAct,
     options: SendOptions,
-  ): { batch: number | null; stale: string[] } {
+  ): { batch: number | null; stale: string[]; unknown: string[] } {
     return this.#tx(() => {
       const current = this.#db.prepare("SELECT updated_at FROM threads WHERE id = ?")
-      const ids: string[] = []
+      const ids = new Set<string>()
       const stale: string[] = []
+      const unknown: string[] = []
       for (const { id, updatedAt } of shown) {
         const row = current.get(id)
-        if (!row) continue
-        if (row.updated_at === (canonicalIso(updatedAt) ?? updatedAt)) ids.push(id)
+        if (!row) unknown.push(id)
+        else if (row.updated_at === (canonicalIso(updatedAt) ?? updatedAt)) ids.add(id)
         else stale.push(id)
       }
-      if (stale.length) return { batch: null, stale }
+      if (stale.length || unknown.length) return { batch: null, stale, unknown }
       const acts = match<UserAct, Act[]>(act)
         .with("unsubscribe", () => ["unsubscribe", "done"])
         .with("done", () => ["done"])
         .exhaustive()
-      const entries = ids.flatMap((threadId) => acts.map((what) => ({ threadId, what })))
+      const entries = [...ids].flatMap((threadId) =>
+        acts.map((what) => ({ threadId, what })),
+      )
       return {
         batch: entries.length ? this.#append("user", entries, options) : null,
         stale,
+        unknown,
       }
     })
   }
