@@ -17,6 +17,7 @@ import {
   Action,
   ActionKind,
   Actor,
+  ChangedFile,
   ClearActor,
   ClosedState,
   DIRECT_REASONS,
@@ -45,7 +46,7 @@ import {
   type ThreadRow,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 8
+export const SCHEMA_VERSION = 9
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -57,6 +58,18 @@ const THREAD_OPENS = `
     sighting_id INTEGER NOT NULL,
     opened_at TEXT NOT NULL,
     FOREIGN KEY (sighting_id, thread_id) REFERENCES sightings (id, thread_id)
+  ) STRICT;
+`
+
+const PULL_FILES = `
+  -- The files a pull request changes at a head commit
+  CREATE TABLE pull_files (
+    thread_id TEXT PRIMARY KEY REFERENCES threads (id),
+    -- The head commit as the sightings have it, null when they have none
+    head_sha TEXT,
+    -- The files (ChangedFile list as JSON) in GitHub's order, or null when
+    -- GitHub gives no list
+    files_json TEXT
   ) STRICT;
 `
 
@@ -144,11 +157,12 @@ const TABLES = `
     updated_at TEXT NOT NULL,
     events_json TEXT NOT NULL
   ) STRICT;
+  ${PULL_FILES}
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) STRICT;
 `
 
 /** The SQL that brings a database at each schema version to the next one */
-const MIGRATIONS: Record<number, string> = { 7: THREAD_OPENS }
+const MIGRATIONS: Record<number, string> = { 7: THREAD_OPENS, 8: PULL_FILES }
 
 /** Whether the merged rule has marked the thread `thread` (an SQL expression)
  *  done since someone else last acted on it: at or after its newest sighting
@@ -187,15 +201,21 @@ export interface FetchedSighting {
   /** The first filter rule that matches */
   filter?: RuleMatch | null
   events?: TimelineEvent[] | null
+  /** A pull request's changed files at `headSha` (see Store.files), when
+   *  fetched */
+  files?: ChangedFile[] | null
 }
 
-/** A thread's content as GET /api/thread has it, without the timeline */
-export type ThreadDetail = Omit<ThreadContent, "cleared" | "items">
+/** A thread's content as GET /api/thread has it, without the timeline and
+ *  the changed files */
+export type ThreadDetail = Omit<ThreadContent, "cleared" | "items" | "files">
 
 export interface StoredThread {
   detail: ThreadDetail
   /** The newest sighting, which may be newer than the one the row shows */
   newestUpdatedAt: string
+  /** The newest sighting's head commit, for a pull request */
+  headSha: string | null
   /** Where the user last cleared the thread */
   clearedSince: string | null
   clearedActor: ClearActor | null
@@ -216,6 +236,8 @@ export interface FilterTarget {
   reason: string
   updatedAt: string
   latestCommentUrl: string | null
+  /** The sighting's head commit, for a pull request */
+  headSha: string | null
   /** The stored timeline, when fresh for this sighting */
   events: TimelineEvent[] | null
 }
@@ -265,6 +287,7 @@ const num = (v: Value): number | null => (v === null || v === undefined ? null :
 const json = <T>(schema: z.ZodType<T>, v: Value): T => schema.parse(JSON.parse(text(v)))
 const Labels = z.array(z.string())
 const Events = z.array(TimelineEvent)
+const Files = z.array(ChangedFile)
 
 /** A thread row's columns: the thread, and the reason of the sighting it shows */
 const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, s.reason, ts.shown_at,
@@ -552,6 +575,7 @@ export class Store {
         )
 
       if (fetched.events) this.saveTimeline(n.id, updatedAt, fetched.events)
+      if (fetched.files !== undefined) this.saveFiles(n.id, fetched.headSha, fetched.files)
 
       const { changes } = this.#db
         .prepare(
@@ -725,8 +749,9 @@ export class Store {
     const r = this.#db
       .prepare(
         `SELECT ${ROW_COLUMNS}, ts.inbox, t.body, t.body_html, t.comment_json,
-           ts.newest_at, ts.cleared_through, ts.cleared_by, ${DONE_COLUMNS}
+           ts.newest_at, ns.head_sha, ts.cleared_through, ts.cleared_by, ${DONE_COLUMNS}
          FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
+           JOIN sightings ns ON ns.thread_id = t.id AND ns.updated_at = ts.newest_at
            LEFT JOIN ${LATEST_DONE}
          WHERE t.id = ?`,
       )
@@ -742,6 +767,7 @@ export class Store {
         comment: r.comment_json ? json(ThreadComment, r.comment_json) : null,
       },
       newestUpdatedAt: text(r.newest_at),
+      headSha: str(r.head_sha),
       clearedSince: str(r.cleared_through),
       clearedActor: ClearActor.nullable().parse(r.cleared_by),
     }
@@ -771,6 +797,30 @@ export class Store {
          WHERE excluded.updated_at >= timelines.updated_at`,
       )
       .run(threadId, updatedAt, JSON.stringify(events))
+  }
+
+  /** A pull request's changed files when stored for the head commit
+   *  `headSha`: the files, null when GitHub gave no list, or undefined when
+   *  none are stored for that head */
+  files(threadId: string, headSha: string | null): ChangedFile[] | null | undefined {
+    const row = this.#db
+      .prepare("SELECT files_json FROM pull_files WHERE thread_id = ? AND head_sha IS ?")
+      .get(threadId, headSha)
+    if (!row) return undefined
+    return row.files_json === null ? null : json(Files, row.files_json)
+  }
+
+  /** Store a pull request's changed files at the head commit `headSha`, in
+   *  place of any stored before */
+  saveFiles(threadId: string, headSha: string | null, files: ChangedFile[] | null) {
+    this.#db
+      .prepare(
+        `INSERT INTO pull_files (thread_id, head_sha, files_json) VALUES (?, ?, ?)
+         ON CONFLICT (thread_id) DO UPDATE SET
+           head_sha = excluded.head_sha,
+           files_json = excluded.files_json`,
+      )
+      .run(threadId, headSha, files && JSON.stringify(files))
   }
 
   /** Inbox issues and PRs whose persisted timeline is missing or stale */
@@ -804,7 +854,8 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT t.id, t.repo, t.kind, t.number, t.title, t.author, t.body,
-           ts.cleared_through, s.reason, s.updated_at, s.latest_comment_url, tl.events_json
+           ts.cleared_through, s.reason, s.updated_at, s.latest_comment_url, s.head_sha,
+           tl.events_json
          FROM ${THREADS}
            JOIN sightings s ON s.thread_id = t.id AND s.updated_at = ts.newest_at
            LEFT JOIN timelines tl ON tl.thread_id = t.id AND tl.updated_at >= ts.newest_at
@@ -824,6 +875,7 @@ export class Store {
         reason: text(r.reason),
         updatedAt: text(r.updated_at),
         latestCommentUrl: str(r.latest_comment_url),
+        headSha: str(r.head_sha),
         events: r.events_json === null ? null : json(Events, r.events_json),
       }))
   }

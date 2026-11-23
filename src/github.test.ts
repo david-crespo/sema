@@ -550,10 +550,22 @@ describe("github client", () => {
     ).rejects.toMatchObject({ rateLimit: { retryAfterMs: null } })
   })
 
-  test("lists a pull request's changed files with each rename's old path, and none for 3000", async () => {
+  test("lists a pull request's changed files with their status and lines, and none for 3000 or a 422", async () => {
+    const file = (filename: string, status: string, extra = {}) => ({
+      filename,
+      status,
+      additions: 2,
+      deletions: 1,
+      patch: "@@ -1 +1 @@",
+      ...extra,
+    })
     const pages = [
-      [{ filename: "a.ts" }, { filename: "b/new.ts", previous_filename: "b/old.ts" }],
-      [{ filename: "c.ts" }],
+      [
+        file("a.ts", "modified"),
+        file("b/new.ts", "renamed", { previous_filename: "b/old.ts" }),
+        file("c.ts", "copied", { previous_filename: "a.ts" }),
+      ],
+      [file("d.ts", "removed"), file("e.ts", "changed")],
     ]
     const urls: string[] = []
     const client = createGitHubClient(ONE_TOKEN, async (input) => {
@@ -565,11 +577,14 @@ describe("github client", () => {
         headers: page < pages.length ? { link: next } : {},
       })
     })
+    const lines = { additions: 2, deletions: 1 }
+    // The patch is left out, and a copy is a new file
     expect(await client.getFiles("acme/core", 7)).toEqual([
-      "a.ts",
-      "b/new.ts",
-      "b/old.ts",
-      "c.ts",
+      { path: "a.ts", status: "modified", ...lines },
+      { path: "b/new.ts", previousPath: "b/old.ts", status: "renamed", ...lines },
+      { path: "c.ts", previousPath: "a.ts", status: "added", ...lines },
+      { path: "d.ts", status: "removed", ...lines },
+      { path: "e.ts", status: "modified", ...lines },
     ])
     expect(urls).toEqual([
       "/repos/acme/core/pulls/7/files?per_page=100",
@@ -577,9 +592,16 @@ describe("github client", () => {
     ])
 
     const many = createGitHubClient(ONE_TOKEN, async () =>
-      Response.json(Array.from({ length: 3000 }, (_, i) => ({ filename: `f${i}` }))),
+      Response.json(Array.from({ length: 3000 }, (_, i) => file(`f${i}`, "added"))),
     )
     expect(await many.getFiles("acme/core", 7)).toBeNull()
+    const refused = createGitHubClient(ONE_TOKEN, async () =>
+      Response.json(
+        { message: "Sorry, the diff exceeded the maximum number of files" },
+        { status: 422 },
+      ),
+    )
+    expect(await refused.getFiles("acme/core", 7)).toBeNull()
   })
 
   test("writes send exactly the two notification requests without following redirects", async () => {

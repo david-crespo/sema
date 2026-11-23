@@ -17,6 +17,7 @@ import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
 import {
   CLOSED,
+  type ChangedFile,
   type ThreadContent,
   type ThreadNotification,
   type TimelineEvent,
@@ -31,6 +32,10 @@ const storedWhy = (store: Store, id: string, i = 0) => {
   const a = store.actionsFor(id).at(i)
   return a && "why" in a ? a.why : null
 }
+
+/** Modified files at `paths`, each with one line added and one removed */
+const modified = (...paths: string[]): ChangedFile[] =>
+  paths.map((path) => ({ path, status: "modified", additions: 1, deletions: 1 }))
 
 /** Each of a thread's actions, as its actor and kind */
 const kinds = (store: Store, id: string) =>
@@ -181,6 +186,79 @@ describe("Inbox", () => {
       ["reviewed:50", undefined, undefined],
       ["review_comment:6", "reviewed:60", "review_comment:5"],
     ])
+  })
+
+  describe("a pull request's changed files", () => {
+    /** A notification of the pull request with nothing new in its timeline */
+    const quiet = (id: string) => {
+      const n = makeNotification(id)
+      return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
+    }
+
+    test("are stored at sync and sent with the thread, each linked to its place in the diff on GitHub", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [quiet("1")]
+      const files: ChangedFile[] = [
+        {
+          path: "pkg/cmd/run/shared/shared.go",
+          status: "modified",
+          additions: 3,
+          deletions: 1,
+        },
+        ...modified("README.md"),
+      ]
+      state.files["o/r#7"] = files
+      const { inbox, store } = makeInbox(client)
+      await inbox.sync()
+      expect(store.files("1", "c0ffee")).toEqual(files)
+      // GitHub's anchor for a file is the SHA-256 of its path
+      const shared =
+        "https://github.com/o/r/pull/7/files#diff-6c2f483a634def971f9c98b9b002dfdb5d43ee98f63ccc4f42f7849825130d94"
+      for (const storedOnly of [false, true]) {
+        const content = await inbox.thread("1", { storedOnly })
+        const list = content!.files && "list" in content!.files ? content!.files.list : null
+        expect(list?.map((f) => [f.path, f.url])).toEqual([
+          ["pkg/cmd/run/shared/shared.go", shared],
+          ["README.md", expect.stringMatching(/\/pull\/7\/files#diff-[0-9a-f]{64}$/)],
+        ])
+      }
+      expect(state.fileFetches).toBe(1)
+    })
+
+    test("are fetched for the page when none are stored for the newest head, with the error when that fails and the activity all the same", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [quiet("1")]
+      state.filesError = new Error("GitHub 502")
+      state.timelines["o/r#7"] = [
+        { event: "commented", id: 5, who: "bob", at: T0, body: "Hi" },
+      ]
+      const { inbox, store } = makeInbox(client)
+      await inbox.sync()
+      expect(await inbox.thread("1", { storedOnly: true })).toBeNull()
+      const failed = await inbox.thread("1")
+      expect(failed!.files).toEqual({ error: "GitHub 502" })
+      expect(failed!.items.map((e) => e.key)).toEqual(["commented:5"])
+      expect(await inbox.files("1")).toEqual({ error: "GitHub 502" })
+      expect(store.files("1", "c0ffee")).toBeUndefined()
+
+      // When GitHub gives no list, that is stored
+      state.filesError = null
+      state.files["o/r#7"] = null
+      expect(await inbox.files("1")).toEqual({ list: null })
+      expect((await inbox.thread("1", { storedOnly: true }))!.files).toEqual({ list: null })
+      expect(state.fileFetches).toBe(4)
+    })
+
+    test("are null for anything but a pull request", async () => {
+      const { state, client } = makeFakeGitHub()
+      const n = makeNotification("r", T0)
+      state.inbox = [{ ...n, subject: { ...n.subject, kind: "Release", url: null } }]
+      const { inbox } = makeInbox(client)
+      await inbox.sync()
+      expect((await inbox.thread("r"))!.files).toBeNull()
+      expect(await inbox.files("r")).toBeNull()
+      expect(state.fileFetches).toBe(0)
+    })
   })
 
   describe("resolved review threads", () => {
@@ -1605,32 +1683,38 @@ describe("Inbox", () => {
       const kept = (log: string[]) =>
         log.filter((l) => /^(stderr: )?(kept|gave up) /.test(l))
 
-      test("a keep rule keeps a thread an ordinary rule matches, logged once, with its files fetched once per sighting", async () => {
+      test("a keep rule keeps a thread an ordinary rule matches, logged once per sighting, with its files fetched once per head commit", async () => {
         const log = captureLog()
         const { sight, settle, actors, inbox, state } = setup([BUNDLES, NEXUS])
-        state.files["o/r#7"] = ["src/lib.rs", "openapi/nexus/nexus-1.json"]
+        state.files["o/r#7"] = modified("src/lib.rs", "openapi/nexus/nexus-1.json")
         expect(await sight(0, [], "subscribed", FIX)).toEqual(["t"])
         expect(await settle()).toEqual(["t"])
         expect(state.fileFetches).toBe(1)
         expect(actors()).toEqual([])
         expect(kept(log)).toEqual(["kept o/r#7: rule nexus"])
 
+        // At the same head, the stored files still decide
         inbox.act([{ id: "t", updatedAt: at(0) }], "done")
         await expect.poll(() => actors()).toEqual(["user done"])
-        state.files["o/r#7"] = ["src/lib.rs"]
-        expect(await sight(5, [], "subscribed", FIX)).toEqual([])
+        state.files["o/r#7"] = modified("src/lib.rs")
+        expect(await sight(5, [], "subscribed", FIX)).toEqual(["t"])
+        expect(state.fileFetches).toBe(1)
+        expect(kept(log)).toEqual(["kept o/r#7: rule nexus", "kept o/r#7: rule nexus"])
+
+        // A push brings a new head, whose files are fetched
+        inbox.act([{ id: "t", updatedAt: at(5) }], "done")
+        await expect.poll(() => actors()).toEqual(["user done", "user done"])
+        state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "beef" } }
+        expect(await sight(10, [], "subscribed", FIX)).toEqual([])
         expect(state.fileFetches).toBe(2)
-        expect(actors()).toEqual(["user done", "filter done"])
+        expect(actors()).toEqual(["user done", "user done", "filter done"])
       })
 
-      test("files are fetched only when an ordinary rule matches and a keep rule's other conditions do", async () => {
-        const none = setup([BUNDLES, NEXUS])
-        expect(await none.sight(0, [], "subscribed", "Other")).toEqual(["t"])
-        expect(none.state.fileFetches).toBe(0)
-
-        const elsewhere = setup([BUNDLES, { ...NEXUS, repo: "o/other" }])
-        expect(await elsewhere.sight(0, [], "subscribed", FIX)).toEqual([])
-        expect(elsewhere.state.fileFetches).toBe(0)
+      test("a pull request's files are fetched at each new head whatever the rules, and an issue's never", async () => {
+        const none = setup(null)
+        expect(await none.sight(0, [])).toEqual(["t"])
+        expect(await none.sight(5, [])).toEqual(["t"])
+        expect(none.state.fileFetches).toBe(1)
 
         const issue = setup([BUNDLES, NEXUS])
         const url = "https://api.github.com/repos/o/r/issues/8"
@@ -1645,9 +1729,9 @@ describe("Inbox", () => {
         expect(issue.state.fileFetches).toBe(0)
       })
 
-      test("a failed files fetch keeps the thread, and is tried at the next two syncs and no more", async () => {
+      test("a failed files fetch keeps the thread, and is tried at the next two syncs and no more, with nothing stored", async () => {
         const log = captureLog()
-        const { sight, settle, actors, state } = setup([BUNDLES, NEXUS])
+        const { sight, settle, actors, state, store, inbox } = setup([BUNDLES, NEXUS])
         state.filesError = new Error("GitHub 502")
         expect(await sight(0, [], "subscribed", FIX)).toEqual(["t"])
         expect(state.fileFetches).toBe(1)
@@ -1662,12 +1746,21 @@ describe("Inbox", () => {
           "stderr: gave up on the changed files of o/r#7 after 3 failed fetches: GitHub 502",
           "kept o/r#7: rule nexus",
         ])
+        // A failed fetch isn't GitHub giving no list, so the page fetches the
+        // files and stores them
+        expect(store.files("t", "c0ffee")).toBeUndefined()
+        state.files["o/r#7"] = modified("openapi/nexus/nexus.json")
+        expect((await inbox.thread("t"))!.files).toMatchObject({
+          list: [{ path: "openapi/nexus/nexus.json" }],
+        })
+        expect(store.files("t", "c0ffee")).toEqual(modified("openapi/nexus/nexus.json"))
+        expect(state.fileFetches).toBe(4)
       })
 
       test("an ordinary rule with files marks done a pull request that changes them, and keeps one whose files are unknown", async () => {
         const DOCS = { id: "docs", name: "docs", repo: "o/r", files: ["docs/**"] }
         const docs = setup([DOCS])
-        docs.state.files["o/r#7"] = ["docs/a/b.md"]
+        docs.state.files["o/r#7"] = modified("docs/a/b.md")
         expect(await docs.sight(0, [])).toEqual([])
         expect(storedWhy(docs.store, "t")).toMatchObject({
           rule: "docs",
@@ -1676,8 +1769,16 @@ describe("Inbox", () => {
         })
 
         const code = setup([DOCS])
-        code.state.files["o/r#7"] = ["src/a.rs"]
+        code.state.files["o/r#7"] = modified("src/a.rs")
         expect(await code.sight(0, [])).toEqual(["t"])
+
+        // A renamed file matches at its old path too
+        const moved = setup([DOCS])
+        moved.state.files["o/r#7"] = [
+          { ...modified("src/a.md")[0]!, status: "renamed", previousPath: "docs/a.md" },
+        ]
+        expect(await moved.sight(0, [])).toEqual([])
+        expect(storedWhy(moved.store, "t")).toMatchObject({ term: "docs/a.md" })
 
         const unknown = setup([DOCS])
         unknown.state.files["o/r#7"] = null

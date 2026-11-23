@@ -4,7 +4,13 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, test } from "vitest"
 import { SCHEMA_VERSION, Store, type FetchedSighting } from "./store.ts"
-import { MERGED, type ActionKind, type Mode, type ThreadNotification } from "./types.ts"
+import {
+  MERGED,
+  type ActionKind,
+  type ChangedFile,
+  type Mode,
+  type ThreadNotification,
+} from "./types.ts"
 
 const makeNotification = (
   overrides: Partial<ThreadNotification> = {},
@@ -360,6 +366,26 @@ describe("Store", () => {
     expect(store.timeline("t-1", "2026-11-20T11:00:00.000Z")).toBeNull()
   })
 
+  test("keeps a pull request's changed files for one head commit at a time", () => {
+    const store = makeStore()
+    const n = makeNotification({ id: "1" })
+    const files: ChangedFile[] = [
+      { path: "b.ts", previousPath: "a.ts", status: "renamed", additions: 1, deletions: 0 },
+    ]
+    record(store, n, makeSighting(n, { headSha: "c0ffee", files }))
+    expect(store.threadData("1")?.headSha).toBe("c0ffee")
+    expect(store.files("1", "c0ffee")).toEqual(files)
+    expect(store.files("1", "beef")).toBeUndefined()
+    expect(store.files("1", null)).toBeUndefined()
+
+    store.saveFiles("1", "beef", null)
+    expect(store.files("1", "beef")).toBeNull()
+    expect(store.files("1", "c0ffee")).toBeUndefined()
+    // A subject without a head, such as one GitHub can't return, has files too
+    store.saveFiles("1", null, [])
+    expect(store.files("1", null)).toEqual([])
+  })
+
   test("records the sighting a thread was last opened at, and never an older one", () => {
     const store = makeStore()
     const T1 = "2026-11-20T11:00:00.000Z"
@@ -440,7 +466,7 @@ describe("Store", () => {
     )
   })
 
-  test("migrates a version-7 database and keeps its rows", () => {
+  test("migrates a version-7 database through each later version and keeps its rows", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
     const created = new Store(dbPath, "live")
@@ -449,7 +475,7 @@ describe("Store", () => {
     write(created, "1", ["unsubscribe"])
     created.close()
     const old = new DatabaseSync(dbPath)
-    old.exec("DROP TABLE thread_opens; PRAGMA user_version = 7")
+    old.exec("DROP TABLE thread_opens; DROP TABLE pull_files; PRAGMA user_version = 7")
     old.close()
 
     const store = makeStore(dbPath)
@@ -458,6 +484,9 @@ describe("Store", () => {
     ])
     expect(store.markSeen("1", T0, [])).toBe(true)
     expect(store.inboxRows()[0]?.opened).toBe(true)
+    expect(store.files("1", null)).toBeUndefined()
+    store.saveFiles("1", null, [])
+    expect(store.files("1", null)).toEqual([])
     const raw = new DatabaseSync(dbPath, { readOnly: true })
     expect(raw.prepare("PRAGMA user_version").get()?.user_version).toBe(SCHEMA_VERSION)
     raw.close()

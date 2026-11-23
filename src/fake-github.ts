@@ -3,7 +3,7 @@
 // and PR files that the client serves, and records listing requests and writes.
 
 import type { GitHubClient, Listing, Subject } from "./github.ts"
-import type { ThreadNotification, TimelineEvent } from "./types.ts"
+import type { ChangedFile, ThreadNotification, TimelineEvent } from "./types.ts"
 
 export const PR_URL = "https://api.github.com/repos/o/r/pulls/7"
 export const COMMENT_URL = "https://api.github.com/repos/o/r/issues/comments/99"
@@ -68,8 +68,9 @@ export function makeFakeGitHub() {
     resolvedError: null as Error | null,
     timelineFetches: 0,
     timelineError: null as Error | null,
-    /** Each pull request's changed files, by "repo#number" */
-    files: {} as Record<string, string[] | null>,
+    /** Each pull request's changed files, by "repo#number", or null for one
+     *  that GitHub gives no list for */
+    files: {} as Record<string, ChangedFile[] | null>,
     fileFetches: 0,
     filesError: null as Error | null,
     writes: [] as string[],
@@ -106,7 +107,8 @@ export function makeFakeGitHub() {
     async getFiles(repo: string, number: number) {
       state.fileFetches++
       if (state.filesError) throw state.filesError
-      return state.files[`${repo}#${number}`] ?? []
+      const key = `${repo}#${number}`
+      return key in state.files ? state.files[key]! : []
     },
     async viewer() {
       return { login: "me", name: "Me Myself" }

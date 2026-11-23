@@ -191,6 +191,17 @@ export const ThreadSize = z.object({
 })
 export type ThreadSize = z.infer<typeof ThreadSize>
 
+/** A file a pull request changes, as stored. A renamed file has its old path
+ *  in `previousPath`. */
+export const ChangedFile = z.object({
+  path: z.string(),
+  previousPath: z.string().optional(),
+  status: z.enum(["added", "removed", "modified", "renamed"]),
+  additions: z.number(),
+  deletions: z.number(),
+})
+export type ChangedFile = z.infer<typeof ChangedFile>
+
 export const ThreadComment = z.object({
   author: z.string().nullable(),
   url: z.string().nullable(),
@@ -340,6 +351,19 @@ export const ThreadItem = TimelineEvent.pick({
 })
 export type ThreadItem = z.infer<typeof ThreadItem>
 
+/** A changed file as GET /api/thread has it, with a link to its diff on GitHub */
+export const ThreadFile = ChangedFile.extend({ url: z.string() })
+export type ThreadFile = z.infer<typeof ThreadFile>
+
+/** A pull request's changed files for its page, as GET /api/thread and GET
+ *  /api/files have them: the list in GitHub's order, null when GitHub gives
+ *  no list, or the error from fetching it */
+export const PullFiles = z.union([
+  z.object({ list: z.array(ThreadFile).nullable() }),
+  z.object({ error: z.string() }),
+])
+export type PullFiles = z.infer<typeof PullFiles>
+
 /** Full thread payload returned by GET /api/thread */
 export const ThreadContent = ThreadRow.extend({
   inbox: z.boolean(),
@@ -350,6 +374,8 @@ export const ThreadContent = ThreadRow.extend({
   bodyHtml: z.string().nullable(),
   comment: ThreadComment.nullable(),
   items: z.array(ThreadItem),
+  /** A pull request's changed files, or null for anything else */
+  files: PullFiles.nullable(),
 })
 export type ThreadContent = z.infer<typeof ThreadContent>
 

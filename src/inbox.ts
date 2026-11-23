@@ -1,12 +1,13 @@
-// Inbox coordinator: syncs GitHub notifications into Store and judges them
-// for the automatic rules (a thread the user merged or closed, unsubscribed
-// non-addressed, own-activity-only, and filters.json, which may need a pull
-// request's changed files), sweeps the inbox with the filter rules at each
-// sync, holds each user action in memory until its undo window ends, and
-// assembles thread content. One queue runs the syncs and the sends of held
-// actions one at a time, and in live mode a request is written as an action
-// only once GitHub accepts it.
+// Inbox coordinator: syncs GitHub notifications into Store, with each pull
+// request's changed files, and judges them for the automatic rules (a thread
+// the user merged or closed, unsubscribed non-addressed, own-activity-only,
+// and filters.json, which may need the changed files), sweeps the inbox with
+// the filter rules at each sync, holds each user action in memory until its
+// undo window ends, and assembles thread content. One queue runs the syncs
+// and the sends of held actions one at a time, and in live mode a request is
+// written as an action only once GitHub accepts it.
 
+import { createHash } from "node:crypto"
 import { stat } from "node:fs/promises"
 import { match } from "ts-pattern"
 import {
@@ -23,6 +24,7 @@ import {
   type FetchedSighting,
   type PreviousSighting,
   type RuleDone,
+  type StoredThread,
   type ThreadDetail,
   type ThreadRef,
   type TimelineTarget,
@@ -38,6 +40,7 @@ import {
   toThreadItem,
   whyOf,
   type ActionKind,
+  type ChangedFile,
   type ClearActor,
   type DoneView,
   type Health,
@@ -49,6 +52,7 @@ import {
   type ShownThread,
   type ThreadComment,
   type ThreadContent,
+  type PullFiles,
   type ThreadItem,
   type ThreadNotification,
   type ThreadSize,
@@ -70,6 +74,18 @@ const WAIT_MS = 25_000
 
 const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
   t.number !== null && (t.kind === "Issue" || t.kind === "PullRequest")
+
+const isPull = <T extends { kind: string; number: number | null }>(
+  t: T,
+): t is T & { number: number } => t.number !== null && t.kind === "PullRequest"
+
+/** A pull request whose changed files to get, at the head commit `headSha` */
+type FilesTarget = ThreadRef & { number: number; headSha: string | null }
+
+/** A file's place in a pull request's diff on GitHub, whose anchor is the
+ *  SHA-256 of the file's path */
+const diffUrl = (pullUrl: string, path: string) =>
+  `${pullUrl}/files#diff-${createHash("sha256").update(path).digest("hex")}`
 
 /** The new items of a thread with no timeline to judge: none for a release,
  *  which has no comments, and unknown (null) for any other kind, such as a
@@ -359,12 +375,8 @@ export class Inbox {
   #checkedClosed = new Set<string>()
   /** Failed timeline fetches for the merged rule, by `id@updatedAt` */
   #closedFailures = new Map<string, number>()
-  /** Each pull request's changed files at its sighting at `updatedAt` (see
-   *  #changedFiles), and the failed fetches for them */
-  #files = new Map<
-    string,
-    { updatedAt: string; paths?: readonly string[] | null; failures: number }
-  >()
+  /** Failed fetches of pull requests' changed files, by `id@headSha` */
+  #fileFailures = new Map<string, number>()
   /** The sighting at which each thread was last logged as kept */
   #keptAt = new Map<string, string>()
   #backfilling: Promise<void> | null = null
@@ -480,8 +492,9 @@ export class Inbox {
     }
     let unseen = this.#unseenItems.get(id)
     if (unseen === undefined) {
-      const content = await this.thread(id, { storedOnly: true })
-      unseen = !!content?.items.some((e) => !e.seen)
+      const t = this.#store.threadData(id)
+      const activity = t && (await this.#activity(t, true))
+      unseen = !!activity?.items.some((e) => !e.seen)
       if (this.#unseenVersion === version) this.#unseenItems.set(id, unseen)
     }
     return unseen
@@ -519,35 +532,75 @@ export class Inbox {
     if (this.#closed) throw new Error("Inbox is closed")
     const t = this.#store.threadData(id)
     if (!t) return null
-    const d = t.detail
+    const [activity, files] = await Promise.all([
+      this.#activity(t, storedOnly),
+      this.#pageFiles(t, storedOnly),
+    ])
+    if (!activity || files === undefined) return null
+    return { ...t.detail, ...activity, files }
+  }
 
-    let cleared = t.clearedSince !== null
-    let items: ThreadItem[] = []
-    if (isIssueOrPr(d)) {
-      const [me, events] = await Promise.all(
-        storedOnly
-          ? [this.#viewer, this.#store.timeline(id, t.newestUpdatedAt)]
-          : [
-              this.#who().catch(() => NOBODY),
-              this.#events({ ...d, number: d.number!, updatedAt: t.newestUpdatedAt }),
-            ],
-      )
-      if (!me || !events) return null
-      if (this.#closed) throw new Error("Inbox is closed")
-      const news = newItems(events, d, t.clearedSince, t.clearedActor, me)
-      cleared = news.cleared
-      const seen = this.#store.seenKeys(id)
-      // All the activity, with the user's own and what came before the last
-      // clear as seen
-      const fresh = new Set(news.items.map(itemKey))
-      const all = newsOf(events, null, me.login)
-      items = threadViewItems(
-        all.map((e) => toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e)))),
-        cleared,
-        all,
-      )
+  /** A pull request's changed files for its page (see #pageFiles), or null
+   *  for an unknown thread or anything but a pull request */
+  async files(id: string): Promise<PullFiles | null> {
+    if (this.#closed) throw new Error("Inbox is closed")
+    const t = this.#store.threadData(id)
+    return t && ((await this.#pageFiles(t, false)) ?? null)
+  }
+
+  /** Whether the user has cleared a thread, and the items its page lists.
+   *  With `storedOnly`, they come from what is already known, and are null
+   *  when that isn't enough. */
+  async #activity(
+    t: StoredThread,
+    storedOnly: boolean,
+  ): Promise<{ cleared: boolean; items: ThreadItem[] } | null> {
+    const d = t.detail
+    if (!isIssueOrPr(d)) return { cleared: t.clearedSince !== null, items: [] }
+    const [me, events] = await Promise.all(
+      storedOnly
+        ? [this.#viewer, this.#store.timeline(d.id, t.newestUpdatedAt)]
+        : [
+            this.#who().catch(() => NOBODY),
+            this.#events({ ...d, number: d.number!, updatedAt: t.newestUpdatedAt }),
+          ],
+    )
+    if (!me || !events) return null
+    if (this.#closed) throw new Error("Inbox is closed")
+    const { cleared, items: news } = newItems(events, d, t.clearedSince, t.clearedActor, me)
+    const seen = this.#store.seenKeys(d.id)
+    // All the activity, with the user's own and what came before the last
+    // clear as seen
+    const fresh = new Set(news.map(itemKey))
+    const all = newsOf(events, null, me.login)
+    const items = all.map((e) =>
+      toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e))),
+    )
+    return { cleared, items: threadViewItems(items, cleared, all) }
+  }
+
+  /** A pull request's changed files for its page, each with its place in the
+   *  diff on GitHub: stored for the head commit of its newest sighting, or
+   *  else fetched and stored, or the error from fetching them. Null for
+   *  anything but a pull request. With `storedOnly`, undefined when none are
+   *  stored. */
+  async #pageFiles(
+    t: StoredThread,
+    storedOnly: boolean,
+  ): Promise<PullFiles | null | undefined> {
+    const d = t.detail
+    if (!isPull(d)) return null
+    let files = this.#store.files(d.id, t.headSha)
+    if (files === undefined) {
+      if (storedOnly) return undefined
+      try {
+        files = await this.#github.getFiles(d.repo, d.number)
+      } catch (e) {
+        return { error: errorMessage(e) }
+      }
+      if (!this.#closed) this.#store.saveFiles(d.id, t.headSha, files)
     }
-    return { ...d, cleared, items }
+    return { list: files && files.map((f) => ({ ...f, url: diffUrl(d.url, f.path) })) }
   }
 
   /** A page of the threads that aren't in the inbox (see Store.doneRows) */
@@ -670,26 +723,22 @@ export class Inbox {
         try {
           const stored = db.threadData(n.id)
           const subject = await fetchThreadSubject(this.#github, n, stored?.detail)
-          const judged = await this.#judge({
-            id: n.id,
-            repo: subject.repo,
-            kind: subject.kind,
-            number: subject.number,
-            author: subject.author,
-            updatedAt: n.updatedAt,
-            latestCommentUrl: latestCommentOf(n),
-            headSha: subject.headSha,
-          })
-          const filter = await this.#filter({
-            ...subject,
-            id: n.id,
-            updatedAt: n.updatedAt,
-            reason: n.reason,
-            cleared: !!stored?.clearedSince,
-            items: judged.news,
-          })
+          const t = { ...subject, id: n.id, updatedAt: n.updatedAt }
+          const [judged, files] = await Promise.all([
+            this.#judge({ ...t, latestCommentUrl: latestCommentOf(n) }),
+            isPull(t) ? this.#changedFiles(t) : undefined,
+          ])
+          const filter = await this.#filter(
+            {
+              ...t,
+              reason: n.reason,
+              cleared: !!stored?.clearedSince,
+              items: judged.news,
+            },
+            async () => files,
+          )
           if (!this.#closed) {
-            const fetched = { ...subject, ...judged, filter }
+            const fetched = { ...subject, ...judged, filter, files }
             const { sighted, rule } = db.record(n, fetched)
             if (sighted) newSightings++
             if (rule) decided.push(rule)
@@ -804,7 +853,9 @@ export class Inbox {
       const news = t.events
         ? newsOf(t.events, previous, me.login)
         : newsWithoutTimeline(t.kind)
-      const match = await this.#filter({ ...t, items: news })
+      const match = await this.#filter({ ...t, items: news }, async () =>
+        isPull(t) ? this.#changedFiles(t) : null,
+      )
       if (match) {
         const why = whyOf(match, t, news)
         decided.push({ actor: "filter", id: t.id, updatedAt: t.updatedAt, why })
@@ -814,47 +865,59 @@ export class Inbox {
   }
 
   /** The filter rules' done for a sighting, or null. When the rules need a
-   *  pull request's changed files, they come from #changedFiles. A keep is
-   *  logged once per sighting, once no later fetch can change it. */
+   *  pull request's changed files, they come from `files` (see #changedFiles),
+   *  where a renamed file has its old path too. A keep is logged once per
+   *  sighting, once no later fetch can change it. */
   async #filter(
     t: Omit<FilterInput, "files"> & ThreadRef & { updatedAt: string },
+    files: () => Promise<ChangedFile[] | null | undefined>,
   ): Promise<RuleMatch | null> {
     const { rules } = this.#filters
     let result = evaluateFilters(rules, { ...t, files: null })
-    let files: readonly string[] | null | undefined = null
-    if (result.needsFiles && t.number !== null) {
-      files = await this.#changedFiles({ ...t, number: t.number })
-      if (files) result = evaluateFilters(rules, { ...t, files })
+    let known: ChangedFile[] | null | undefined = null
+    if (result.needsFiles) {
+      known = await files()
+      const paths = known?.flatMap((f) => [
+        f.path,
+        ...(f.previousPath ? [f.previousPath] : []),
+      ])
+      if (paths) result = evaluateFilters(rules, { ...t, files: paths })
     }
-    if (result.kept && files !== undefined && this.#keptAt.get(t.id) !== t.updatedAt) {
+    if (result.kept && known !== undefined && this.#keptAt.get(t.id) !== t.updatedAt) {
       this.#keptAt.set(t.id, t.updatedAt)
       log(`kept ${nameOf(t)}: rule ${result.kept}`)
     }
     return result.done
   }
 
-  /** A pull request's changed files at a sighting, fetched once and kept in
-   *  #files. They are null when unknown: for a list GitHub may have cut
-   *  short, or after the third failed fetch. They are undefined after an
-   *  earlier failed fetch or during a throttle, and a later sync tries again. */
-  async #changedFiles(t: TimelineTarget): Promise<readonly string[] | null | undefined> {
-    let known = this.#files.get(t.id)
-    if (known?.updatedAt !== t.updatedAt) {
-      known = { updatedAt: t.updatedAt, failures: 0 }
-      this.#files.set(t.id, known)
-    }
-    if (known.paths !== undefined) return known.paths
+  /** A pull request's changed files at the head commit `t.headSha` (see
+   *  Store.files): stored, or else fetched, and stored once the thread is.
+   *  They are undefined after a failed fetch or during a throttle, and a
+   *  later sync tries again. After the third failed fetch at the same head,
+   *  they are null, as when GitHub gives no list, and no sync fetches them
+   *  again. Nothing is stored, so the page still fetches them. */
+  async #changedFiles(t: FilesTarget): Promise<ChangedFile[] | null | undefined> {
+    const stored = this.#store.files(t.id, t.headSha)
+    if (stored !== undefined) return stored
+    const key = `${t.id}@${t.headSha}`
+    const failures = this.#fileFailures.get(key) ?? 0
+    if (failures >= 3) return null
     if (Date.now() < this.#notBefore) return undefined
+    let files: ChangedFile[] | null
     try {
-      known.paths = await this.#github.getFiles(t.repo, t.number)
+      files = await this.#github.getFiles(t.repo, t.number)
     } catch (e) {
-      if (++known.failures < 3) return undefined
+      this.#fileFailures.set(key, failures + 1)
+      if (failures < 2) return undefined
       logError(
         `gave up on the changed files of ${nameOf(t)} after 3 failed fetches: ${errorMessage(e)}`,
       )
-      known.paths = null
+      return null
     }
-    return known.paths
+    this.#fileFailures.delete(key)
+    if (!this.#closed && this.#store.hasThread(t.id))
+      this.#store.saveFiles(t.id, t.headSha, files)
+    return files
   }
 
   #who() {

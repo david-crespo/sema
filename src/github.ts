@@ -19,6 +19,7 @@ import { logError } from "./log.ts"
 import {
   CanonicalIso,
   type ActionKind,
+  type ChangedFile,
   type ThreadNotification,
   type TimelineEvent,
   type Mode,
@@ -76,9 +77,9 @@ export interface GitHubClient {
   getSubject(url: string): Promise<Subject | null>
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
-  /** The paths a pull request changes, a renamed file's old one too, or null
-   *  when GitHub's list may be cut short */
-  getFiles(repo: string, number: number): Promise<string[] | null>
+  /** The files a pull request changes, in GitHub's order, or null when GitHub
+   *  gives no list (422) or its list may be cut short */
+  getFiles(repo: string, number: number): Promise<ChangedFile[] | null>
   /** The REST ids of the first comments of a pull request's resolved review
    *  threads, or null without a read token for the repository's owner */
   getResolvedThreads(repo: string, number: number): Promise<number[] | null>
@@ -248,7 +249,26 @@ type RawEvent = z.infer<typeof RawEvent>
 
 const User = z.object({ login: z.string(), name: z.string().nullish() })
 
-const PullFile = z.object({ filename: z.string(), previous_filename: z.string().nullish() })
+/** A file GitHub lists for a pull request. Its status can also be `copied`,
+ *  which is a new file, and `changed` or `unchanged`, which count as modified. */
+const PullFile = z
+  .object({
+    filename: z.string(),
+    previous_filename: z.string().nullish(),
+    status: z.string(),
+    additions: z.number(),
+    deletions: z.number(),
+  })
+  .transform((f): ChangedFile => ({
+    path: f.filename,
+    ...(f.previous_filename && { previousPath: f.previous_filename }),
+    status: match(f.status)
+      .with("added", "removed", "renamed", (s) => s)
+      .with("copied", () => "added" as const)
+      .otherwise(() => "modified" as const),
+    additions: f.additions,
+    deletions: f.deletions,
+  }))
 /** The most files GitHub lists for a pull request */
 const MAX_FILES = 3000
 
@@ -452,13 +472,21 @@ export function createGitHubClient(
 ): GitHubClient {
   const ghFetch = gitHubFetch(tokens, fetchImpl)
 
-  async function getAll<T>(first: string, schema: z.ZodType<T>): Promise<T[]> {
+  /** Every page of a list, or with `none`, null when a page has that status */
+  async function getAll<T>(first: string, schema: z.ZodType<T>): Promise<T[]>
+  async function getAll<T>(
+    first: string,
+    schema: z.ZodType<T>,
+    none: number,
+  ): Promise<T[] | null>
+  async function getAll<T>(first: string, schema: z.ZodType<T>, none?: number) {
     const items: T[] = []
     let url: string | null = first
     while (url) {
       const res = await ghFetch(url, {
         headers: { accept: "application/vnd.github.full+json" },
       })
+      if (res.status === none) return null
       if (!res.ok) throw await readFailure(res, url)
       items.push(...z.array(schema).parse(await res.json()))
       // GitHub's link to the next page has the repo's id in place of its owner
@@ -548,15 +576,13 @@ export function createGitHubClient(
       return raw.map((e) => eventOf(e, repo, "review_comment"))
     },
 
-    async getFiles(repo: string, number: number): Promise<string[] | null> {
+    async getFiles(repo: string, number: number): Promise<ChangedFile[] | null> {
       const files = await getAll(
         `${API}/repos/${repo}/pulls/${number}/files?per_page=100`,
         PullFile,
+        422,
       )
-      if (files.length >= MAX_FILES) return null
-      return files.flatMap((f) =>
-        f.previous_filename ? [f.filename, f.previous_filename] : [f.filename],
-      )
+      return files && files.length < MAX_FILES ? files : null
     },
 
     async getResolvedThreads(repo: string, number: number): Promise<number[] | null> {

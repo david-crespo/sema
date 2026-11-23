@@ -368,7 +368,14 @@ describe("HTTP server", () => {
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
 
-    for (const path of ["/", "/done", "/thread/t1", "/thread/nope", "/?x=1"]) {
+    for (const path of [
+      "/",
+      "/done",
+      "/thread/t1",
+      "/thread/t1/files",
+      "/thread/nope",
+      "/?x=1",
+    ]) {
       const res = await fetch(`${base}${path}`)
       expect(res.status, path).toBe(200)
       expect(res.headers.get("cache-control")).toBe("no-store")
@@ -387,6 +394,7 @@ describe("HTTP server", () => {
       "/thread/",
       "/thread/t1/",
       "/thread/t1/x",
+      "/thread/t1/files/",
       "/thread/t.1",
       "/thread/t%201",
       "/threads/t1",
@@ -405,7 +413,7 @@ describe("HTTP server", () => {
     await inbox!.idle()
     const effects = [
       ...(["markSeen", "saveTimeline"] as const).map((m) => vi.spyOn(store, m)),
-      ...(["getTimeline", "getReviewComments", "viewer"] as const).map((m) =>
+      ...(["getTimeline", "getReviewComments", "getFiles", "viewer"] as const).map((m) =>
         vi.spyOn(github, m),
       ),
     ]
@@ -419,16 +427,55 @@ describe("HTTP server", () => {
       body: hostile,
       bodyHtml: hostile,
     })
+    expect(pageThread(await (await fetch(`${base}/thread/t1/files`)).text())).toEqual(
+      thread,
+    )
     for (const path of ["/", "/thread/nope"]) {
       expect(pageThread(await (await fetch(`${base}${path}`)).text()), path).toBeNull()
     }
-    // A thread whose timeline isn't stored yet comes without its content
-    const stored = vi.spyOn(store, "timeline").mockReturnValue(null)
-    expect(pageThread(await (await fetch(`${base}/thread/t1`)).text())).toBeNull()
-    stored.mockRestore()
+    // A thread whose timeline or changed files aren't stored yet comes without
+    // its content
+    for (const method of ["timeline", "files"] as const) {
+      const stored = vi
+        .spyOn(store, method)
+        .mockReturnValue(method === "files" ? undefined : null)
+      expect(pageThread(await (await fetch(`${base}/thread/t1`)).text()), method).toBeNull()
+      stored.mockRestore()
+    }
     for (const spy of effects) expect(spy).not.toHaveBeenCalled()
 
     expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=t1`)).json())
+  })
+
+  test("sends a thread's activity when its files fail to load, and the files on their own when asked again", async () => {
+    const { port, github } = await start()
+    const base = `http://127.0.0.1:${port}`
+    let error: Error | null = new Error("GitHub 502")
+    github.getFiles = async () => {
+      if (error) throw error
+      return [{ path: "a.ts", status: "added", additions: 1, deletions: 0 }]
+    }
+    await inbox!.sync()
+    const thread = (await (await fetch(`${base}/api/thread?id=t1`)).json()) as ThreadContent
+    expect(thread.files).toEqual({ error: "GitHub 502" })
+    expect(thread.items.map((e) => e.key)).toEqual(["commented:77"])
+
+    error = null
+    const files = await fetch(`${base}/api/files?id=t1`)
+    expect(files.status).toBe(200)
+    expect(await files.json()).toEqual({
+      list: [
+        {
+          path: "a.ts",
+          status: "added",
+          additions: 1,
+          deletions: 0,
+          url: expect.stringMatching(
+            /^https:\/\/github.com\/acme\/core\/pull\/5\/files#diff-/,
+          ),
+        },
+      ],
+    })
   })
 
   test("puts replacement patterns in a thread's text into the page as they are", async () => {
@@ -592,6 +639,11 @@ describe("HTTP server", () => {
     expect(await refused(fetch(`${base}/api/thread?id=nope`))).toEqual([
       404,
       "Thread not found",
+    ])
+    expect(await refused(fetch(`${base}/api/files`))).toEqual([400, "Missing id parameter"])
+    expect(await refused(fetch(`${base}/api/files?id=nope`))).toEqual([
+      404,
+      "Pull request not found",
     ])
     expect(await refused(post("act", '{"act":"merge","threads":[]}'))).toEqual([
       400,
