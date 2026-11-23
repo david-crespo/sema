@@ -745,7 +745,7 @@ describe("Inbox", () => {
         "done m",
         ...(cleared ? ["done m"] : []),
       ])
-      expect(store.journalFor("m").filter((e) => e.actor === "rule")).toHaveLength(
+      expect(store.journalFor("m").filter((e) => e.actor === "unsubscribed")).toHaveLength(
         cleared ? 1 : 0,
       )
     })
@@ -1002,7 +1002,7 @@ describe("Inbox", () => {
       expect(unsub.actors()).toEqual([
         "user unsubscribe sent",
         "user done sent",
-        "rule done sent",
+        "unsubscribed done sent",
       ])
     })
 

@@ -2,7 +2,7 @@
 //
 // Notifications are kept as sightings, one per (thread_id, updated_at), and
 // every user or rule action is appended to the journal so any action can be
-// reversed via liveIds. Thread state (inbox membership, the sighting a row
+// reversed via standingIds. Thread state (inbox membership, the sighting a row
 // shows, and unsubscribed) is derived from sightings and journal entries by
 // #refresh.
 
@@ -12,9 +12,9 @@ import { DatabaseSync, type SQLOutputValue } from "node:sqlite"
 import { match, P } from "ts-pattern"
 import { z } from "zod"
 import {
-  Act,
+  ActionKind,
   Actor,
-  Call,
+  CallKind,
   ClearActor,
   DIRECT_REASONS,
   GithubState,
@@ -72,7 +72,7 @@ const TABLES = `
     inbox INTEGER NOT NULL DEFAULT 0,
     unsubscribed INTEGER NOT NULL DEFAULT 0,
     -- Where the user last cleared the thread: the sighting and actor of the
-    -- last live done by the user or by a rule that clears for them
+    -- last standing done by the user or by a rule that clears for them
     cleared_through TEXT,
     cleared_by TEXT
   );
@@ -238,34 +238,34 @@ function readWhy(v: Value): Why | null {
   }
 }
 
-/** Return IDs of entries not reversed by another live entry. Entries must be
+/** Return IDs of entries not reversed by another standing entry. Entries must be
  *  ordered ascending by ID so each entry's reversers appear after it. */
-export function liveIds(
+export function standingIds(
   entries: readonly { id: number; reverses: number | null }[],
 ): Set<number> {
-  const live = new Set<number>()
+  const standing = new Set<number>()
   const reversed = new Set<number>()
   for (const e of entries.toReversed()) {
     if (reversed.has(e.id)) continue
-    live.add(e.id)
+    standing.add(e.id)
     if (e.reverses !== null) reversed.add(e.reverses)
   }
-  return live
+  return standing
 }
 
 function channelOf(e: JournalEntry, byId: Map<number, JournalEntry>): Channel {
-  return match<Act, Channel>(e.what)
+  return match<ActionKind, Channel>(e.what)
     .with("undo", () => channelOf(byId.get(e.reverses!)!, byId))
     .with("done", () => "done")
     .with("unsubscribe", () => "subscription")
     .exhaustive()
 }
 
-/** Whether a live done by `actor` is where the user last cleared the thread */
+/** Whether a standing done by `actor` is where the user last cleared the thread */
 const clears = (actor: Actor): boolean =>
   match(actor)
     .with("user", "own", "merged", () => true)
-    .with("rule", "filter", () => false)
+    .with("unsubscribed", "filter", () => false)
     .exhaustive()
 
 export class Store {
@@ -352,11 +352,11 @@ export class Store {
         threadId: text(r.thread_id),
         at: text(r.at),
         actor: Actor.parse(r.actor),
-        what: Act.parse(r.what),
+        what: ActionKind.parse(r.what),
         sightingId: Number(r.sighting_id),
         reverses: r.reverses === null ? null : Number(r.reverses),
         // A call sema doesn't know reads as no call, which write() refuses
-        call: Call.nullable().catch(null).parse(r.call),
+        call: CallKind.nullable().catch(null).parse(r.call),
         github: GithubState.parse(r.github),
         sendAt: r.send_at === null ? null : Number(r.send_at),
         sentAt: str(r.sent_at),
@@ -381,11 +381,11 @@ export class Store {
 
     const entries = this.#entries("thread_id = ?", threadId)
     const byId = new Map(entries.map((e) => [e.id, e]))
-    const live = liveIds(entries)
+    const standing = standingIds(entries)
 
-    const done = entries.findLast((e) => live.has(e.id) && e.what === "done")
+    const done = entries.findLast((e) => standing.has(e.id) && e.what === "done")
     const clearedThrough = done ? updatedAtById.get(done.sightingId)! : null
-    // Every sighting after the last live done is in the inbox, own activity
+    // Every sighting after the last standing done is in the inbox, own activity
     // included: the own rule's done is what clears it, so undoing that done
     // brings the thread back.
     const unresolved = sightings.filter((n) => text(n.updated_at) > (clearedThrough ?? ""))
@@ -394,9 +394,9 @@ export class Store {
     // unresolved ones when the thread is in the inbox.
     const candidates = inbox ? unresolved : sightings
     const shown = candidates.findLast((n) => n.own !== 1) ?? candidates.at(-1)!
-    const unsubscribed = entries.some((e) => live.has(e.id) && e.what === "unsubscribe")
+    const unsubscribed = entries.some((e) => standing.has(e.id) && e.what === "unsubscribe")
     const userDone = entries.findLast(
-      (e) => live.has(e.id) && e.what === "done" && clears(e.actor),
+      (e) => standing.has(e.id) && e.what === "done" && clears(e.actor),
     )
 
     const gone = entries.filter((e) => GONE.includes(e.github))
@@ -414,7 +414,7 @@ export class Store {
       const e = byId.get(added.id)!
       const channel = channelOf(e, byId)
       const { kind } = db.prepare("SELECT kind FROM threads WHERE id = ?").get(threadId)!
-      e.call = match<Channel, Call | null>(channel)
+      e.call = match<Channel, CallKind | null>(channel)
         .with("subscription", () =>
           kind === "Release" || unsubscribed === (subscription === "unsubscribe")
             ? null
@@ -467,7 +467,7 @@ export class Store {
 
   #append(
     actor: Actor,
-    entries: { threadId: string; what: Act; reverses?: number; why?: Why }[],
+    entries: { threadId: string; what: ActionKind; reverses?: number; why?: Why }[],
     delayMs: number,
   ): number {
     const batch = this.#nextBatch()
@@ -592,7 +592,7 @@ export class Store {
         fetched.mergedOwn && !addressed && !this.#hasMergedDone(n.id)
           ? ["merged", MERGED]
           : sole && unsubscribed && quiet
-            ? ["rule", UNSUBSCRIBED]
+            ? ["unsubscribed", UNSUBSCRIBED]
             : sole && fetched.own && !addressed
               ? ["own", OWN]
               : sole && filter
@@ -841,7 +841,7 @@ export class Store {
         else stale.push(id)
       }
       if (stale.length || unknown.length) return { batch: null, stale, unknown }
-      const acts = match<UserAct, Act[]>(act)
+      const acts = match<UserAct, ActionKind[]>(act)
         .with("unsubscribe", () => ["unsubscribe", "done"])
         .with("done", () => ["done"])
         .exhaustive()
@@ -856,14 +856,14 @@ export class Store {
     })
   }
 
-  /** Reverse the live entries of `batch` and say what that did per thread */
+  /** Reverse the standing entries of `batch` and say what that did per thread */
   undo(batch: number, delayMs: number): UndoResult[] {
     return this.#tx(() => {
       const threadIds = new Set(this.#entries("batch = ?", batch).map((e) => e.threadId))
       const results = [...threadIds].map((id) => {
         const entries = this.#entries("thread_id = ?", id)
-        const live = liveIds(entries)
-        const targets = entries.filter((e) => e.batch === batch && live.has(e.id))
+        const standing = standingIds(entries)
+        const targets = entries.filter((e) => e.batch === batch && standing.has(e.id))
         const outcome: UndoOutcome = !targets.length
           ? "nothing"
           : targets.some((e) => GONE_OR_SIMULATED.includes(e.github))

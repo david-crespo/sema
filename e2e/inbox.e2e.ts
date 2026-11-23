@@ -954,7 +954,7 @@ test.describe("acting on threads", () => {
 
     addEvents(github, "u", [comment("dave", "Small typo fix", 3)], "subscribed")
     await sema.sync()
-    expect(journal(sema, "u")).toContainEqual(["done", "rule"])
+    expect(journal(sema, "u")).toContainEqual(["done", "unsubscribed"])
     await expect(row(page, "Plugin API proposal")).toHaveCount(0)
 
     addEvents(

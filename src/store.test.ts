@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, test } from "vitest"
-import { SCHEMA_VERSION, Store, liveIds, type FetchedSighting } from "./store.ts"
+import { SCHEMA_VERSION, Store, standingIds, type FetchedSighting } from "./store.ts"
 import type { Mode, ThreadNotification } from "./types.ts"
 
 const makeNotification = (
@@ -77,9 +77,9 @@ describe("Store", () => {
     expect(store.due()).toEqual([])
   })
 
-  test("liveIds resolves nested reversals", () => {
+  test("standingIds resolves nested reversals", () => {
     expect(
-      liveIds([
+      standingIds([
         { id: 1, reverses: null },
         { id: 2, reverses: 1 },
         { id: 3, reverses: 2 },
@@ -183,7 +183,7 @@ describe("Store", () => {
     })
     store.record(u2, makeSighting(u2), 0)
     expect(store.threadData("u-1")?.detail.inbox).toBe(false)
-    expect(store.journalFor("u-1").at(-1)?.actor).toBe("rule")
+    expect(store.journalFor("u-1").at(-1)?.actor).toBe("unsubscribed")
 
     const u3 = makeNotification({
       id: "u-1",

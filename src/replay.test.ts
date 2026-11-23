@@ -10,7 +10,7 @@ import { makeFakeGitHub, makeNotification, T0, T1 } from "./fake-github.ts"
 import type { GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
-import type { Call, ThreadNotification, TimelineEvent } from "./types.ts"
+import type { CallKind, ThreadNotification, TimelineEvent } from "./types.ts"
 
 const IDS = [
   "own",
@@ -71,7 +71,7 @@ test("a scripted history sends exactly these calls and journals exactly these en
   const failures = new Map<string, Error>()
   const github: GitHubClient = {
     ...client,
-    async write(op: Call, id: string) {
+    async write(op: CallKind, id: string) {
       const key = `${op} ${id}`
       attempts.push(key)
       const error = failures.get(key)
@@ -207,7 +207,7 @@ test("a scripted history sends exactly these calls and journals exactly these en
         "stale: user done done stale",
         "muted: user unsubscribe unsubscribe sent",
         "muted: user done done sent",
-        "muted: rule done done sent",
+        "muted: unsubscribed done done sent",
         "filtered: filter done done sent",
       ],
     }

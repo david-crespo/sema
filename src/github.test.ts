@@ -7,7 +7,7 @@ import {
   type RateLimited,
   type Tokens,
 } from "./github.ts"
-import type { Call } from "./types.ts"
+import type { CallKind } from "./types.ts"
 
 const ONE_TOKEN: Tokens = { notifications: "tok", read: new Map() }
 
@@ -384,9 +384,10 @@ describe("github client", () => {
       "constructor",
       "__proto__",
     ]) {
-      await expect(client.write(op as unknown as Call, "1"), String(op)).rejects.toThrow(
-        /operation/,
-      )
+      await expect(
+        client.write(op as unknown as CallKind, "1"),
+        String(op),
+      ).rejects.toThrow(/operation/)
     }
     expect(sent).toEqual([])
   })

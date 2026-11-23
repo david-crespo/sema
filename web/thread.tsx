@@ -51,13 +51,13 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
 
   useEffect(() => {
     if (!view.value || content !== null) return
-    let live = true
+    let current = true
     fetchThread(id).then(
-      (d) => live && setContent(d),
-      (e: unknown) => live && setContent(errorText(e)),
+      (d) => current && setContent(d),
+      (e: unknown) => current && setContent(errorText(e)),
     )
     return () => {
-      live = false
+      current = false
     }
   }, [content])
 

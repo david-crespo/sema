@@ -51,9 +51,8 @@ export const UNADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReas
 export const Mode = z.enum(["simulate", "live"])
 export type Mode = z.infer<typeof Mode>
 
-/** Who recorded a journal entry: the user, or an automatic rule (`rule` is
- *  the unsubscribed rule) */
-export const Actor = z.enum(["user", "own", "merged", "rule", "filter"])
+/** Who recorded a journal entry: the user, or an automatic rule */
+export const Actor = z.enum(["user", "own", "merged", "unsubscribed", "filter"])
 export type Actor = z.infer<typeof Actor>
 
 /** Actors whose done is where the user last cleared a thread, so that what is
@@ -91,12 +90,12 @@ export const Acted = z.object({
 export const Undone = z.object({ ok: z.literal(true), threads: z.array(UndoResult) })
 
 /** Journal action kinds */
-export const Act = z.enum([...USER_ACTS, "undo"])
-export type Act = z.infer<typeof Act>
+export const ActionKind = z.enum([...USER_ACTS, "undo"])
+export type ActionKind = z.infer<typeof ActionKind>
 
 /** Outbound GitHub API write calls */
-export const Call = z.enum(["done", "unsubscribe", "subscribe"])
-export type Call = z.infer<typeof Call>
+export const CallKind = z.enum(["done", "unsubscribe", "subscribe"])
+export type CallKind = z.infer<typeof CallKind>
 
 /** Delivery state for a journal entry's GitHub call. `simulated` is a call
  *  completed locally without any GitHub delivery; `sent` is a confirmed one;
@@ -155,10 +154,10 @@ export interface JournalEntry {
   threadId: string
   at: string
   actor: Actor
-  what: Act
+  what: ActionKind
   sightingId: number
   reverses: number | null
-  call: Call | null
+  call: CallKind | null
   github: GithubState
   sendAt: number | null
   sentAt: string | null
@@ -335,7 +334,7 @@ export type ThreadContent = z.infer<typeof ThreadContent>
 export const SendFailure = z.object({
   threadId: z.string(),
   title: z.string(),
-  call: Call.nullable(),
+  call: CallKind.nullable(),
   github: GithubState.extract(["failed", "expired", "unknown"]),
   error: z.string().nullable(),
 })

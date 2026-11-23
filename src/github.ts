@@ -15,7 +15,7 @@ import { match } from "ts-pattern"
 import { z } from "zod"
 import {
   canonicalIso,
-  type Call,
+  type CallKind,
   type ThreadNotification,
   type TimelineEvent,
   type Mode,
@@ -74,7 +74,7 @@ export interface GitHubClient {
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
   viewer(): Promise<{ login: string; name: string | null }>
-  write(op: Call, threadId: string): Promise<void>
+  write(op: CallKind, threadId: string): Promise<void>
 }
 
 const DONE_PATH = /^\/notifications\/threads\/[0-9]+$/
@@ -107,7 +107,7 @@ export function checkToken(method: string, token: string, tokens: Tokens) {
 }
 
 /** Method, URL, and body for one notification-thread write */
-function writeRequest(op: Call, threadId: string) {
+function writeRequest(op: CallKind, threadId: string) {
   if (!/^[0-9]+$/.test(threadId)) throw new Error("Refusing write: bad thread ID")
   const thread = `${API}/notifications/threads/${threadId}`
   return match(op)
@@ -357,7 +357,7 @@ export function createGitHubClient(
     return items
   }
 
-  async function write(op: Call, threadId: string): Promise<void> {
+  async function write(op: CallKind, threadId: string): Promise<void> {
     const { method, url, body } = writeRequest(op, threadId)
     const res = await ghFetch(url, {
       method,

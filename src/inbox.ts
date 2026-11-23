@@ -747,7 +747,7 @@ export class Inbox {
         continue
       }
       // An error here ends the drain with the entry still `sending`, which the
-      // next startup records as unknown for a live entry
+      // next startup records as unknown in live mode
       this.#store.finish(e, delivered)
       this.#changed()
     }
