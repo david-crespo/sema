@@ -28,8 +28,9 @@ export class SeenQueue {
     this.#timer ??= setTimeout(() => this.flush(false), SEEN_BATCH_MS)
   }
 
-  /** Send pending keys, keeping each until the server acknowledges it. A 4xx
-   *  can never succeed, so only a server error or no response is retried. */
+  /** Send pending keys, keeping each until the server acknowledges it. An
+   *  acknowledgement removes only the keys it was for. A 4xx can never
+   *  succeed, so only a server error or no response is retried. */
   flush(keepalive: boolean) {
     if (this.#timer) clearTimeout(this.#timer)
     this.#timer = null
@@ -38,8 +39,9 @@ export class SeenQueue {
       this.#send(thread, items, keepalive)
         .then((status) => {
           if (status >= 500) throw new Error(`HTTP ${status}`)
-          for (const key of items) keys.delete(key)
-          if (!keys.size) this.pending.delete(thread)
+          const left = this.pending.get(thread)
+          for (const key of items) left?.delete(key)
+          if (left?.size === 0) this.pending.delete(thread)
         })
         .catch(() => {
           this.#timer ??= setTimeout(() => this.flush(false), SEEN_RETRY_MS)

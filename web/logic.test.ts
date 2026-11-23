@@ -321,6 +321,31 @@ describe("seen queue", () => {
     expect(queue.pending.size).toBe(0)
   })
 
+  test("a late acknowledgement leaves keys added since it was sent", async () => {
+    const replies: PromiseWithResolvers<number>[] = []
+    const sent: string[][] = []
+    const queue = new SeenQueue((_thread, items) => {
+      sent.push(items)
+      replies.push(Promise.withResolvers())
+      return replies.at(-1)!.promise
+    })
+    // Resolve a send and let its acknowledgement land
+    const reply = (i: number) => {
+      replies[i]!.resolve(200)
+      return new Promise((r) => setTimeout(r))
+    }
+    queue.add("t", "a")
+    queue.flush(false)
+    queue.flush(true)
+    await reply(0)
+    expect(queue.pending.size).toBe(0)
+    queue.add("t", "b")
+    await reply(1)
+    expect([...(queue.pending.get("t") ?? [])]).toEqual(["b"])
+    queue.flush(false)
+    expect(sent).toEqual([["a"], ["a"], ["b"]])
+  })
+
   test("drops keys the server refuses, since a 4xx can't succeed", async () => {
     const queue = new SeenQueue(async () => 404)
     queue.add("t", "a")
