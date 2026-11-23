@@ -154,21 +154,21 @@ function Head(props: {
         {post && <BodyPreview html={post.bodyHtml} text={post.body} clamp={!solo} />}
       </div>
       <div class="thread-actions row">
+        <a class="btn btn-external" href={thread.url} target="_blank" rel="noreferrer">
+          GitHub ↗
+        </a>
         {props.canAct && (
           <>
-            <button type="button" class="btn btn-primary" onClick={act("done")}>
-              Done
-            </button>
             {thread.kind !== "Release" && (
               <button type="button" class="btn" onClick={act("unsubscribe")}>
                 Unsubscribe
               </button>
             )}
+            <button type="button" class="btn btn-primary" onClick={act("done")}>
+              Done
+            </button>
           </>
         )}
-        <a class="btn btn-external" href={thread.url} target="_blank" rel="noreferrer">
-          Open on GitHub ↗
-        </a>
       </div>
     </section>
   )
