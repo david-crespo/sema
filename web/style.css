@@ -1,73 +1,30 @@
 :root {
   color-scheme: light dark;
-  --page-bg: #ffffff;
-  --surface: #f6f8fa;
-  --hover: #f6f8fa;
-  --selected: #e4e8ec;
-  --ink: #1f2328;
-  --ink-strong: #1f2328;
-  --muted: #59636e;
-  --border: #d8dee4;
-  --link: #0969da;
-  --state-open: #1a7f37;
-  --state-done: #8250df;
-  --state-closed: #cf222e;
-  --state-gray: #656d76;
-  --mode-ink: #9a6700;
-  --mode-bg: #fff8c5;
-  --mode-border: #d4a72c;
-  --danger: #cf222e;
-  --btn-primary-bg: #1f2328;
-  --btn-primary-ink: #ffffff;
-  --diff-add: rgba(46, 160, 67, 0.14);
-  --diff-del: rgba(248, 81, 73, 0.14);
-  --bar-bg: #1f2328;
-  --bar-ink: #ffffff;
-  --swipe-done-soft: #eaeef2;
-  --swipe-done-soft-ink: #59636e;
-  --swipe-done-bg: #1f2328;
-  --swipe-done-ink: #ffffff;
-  --swipe-unsub-soft: #fff1e5;
-  --swipe-unsub-soft-ink: #9a3412;
-  --swipe-unsub-bg: #c2410c;
-  --swipe-unsub-ink: #ffffff;
+  --page-bg: light-dark(#ffffff, #0d1117);
+  /* Filled bars, code blocks, and hovered rows and buttons */
+  --surface: light-dark(#f6f8fa, #161b22);
+  --avatar-bg: light-dark(#e4e8ec, #2a313c);
+  --ink: light-dark(#1f2328, #d1d7e0);
+  --ink-strong: light-dark(#1f2328, #f0f6fc);
+  /* A fill in the ink's color, with text in the page's */
+  --inverse: light-dark(#1f2328, #e6edf3);
+  --muted: light-dark(#59636e, #8b949e);
+  --border: light-dark(#d8dee4, #262c36);
+  --link: light-dark(#0969da, #4493f8);
+  --state-open: light-dark(#1a7f37, #3fb950);
+  --state-done: light-dark(#8250df, #a371f7);
+  --state-closed: light-dark(#cf222e, #f85149);
+  --state-gray: light-dark(#656d76, #8b949e);
+  --danger: light-dark(#cf222e, #f85149);
+  --mode-ink: light-dark(#9a6700, #e3b341);
+  --mode-bg: light-dark(#fff8c5, rgba(187, 128, 9, 0.15));
+  --mode-border: light-dark(#d4a72c, rgba(210, 153, 34, 0.5));
+  --diff-add: light-dark(rgba(46, 160, 67, 0.14), rgba(46, 160, 67, 0.2));
+  --diff-del: light-dark(rgba(248, 81, 73, 0.14), rgba(248, 81, 73, 0.2));
+  --swipe-done-soft: light-dark(#eaeef2, #21262d);
+  --swipe-unsub-soft: light-dark(#fff1e5, #3b1d12);
+  --swipe-unsub-soft-ink: light-dark(#9a3412, #f0883e);
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --page-bg: #0d1117;
-    --surface: #161b22;
-    --hover: #161b22;
-    --selected: #2a313c;
-    --ink: #d1d7e0;
-    --ink-strong: #f0f6fc;
-    --muted: #8b949e;
-    --border: #262c36;
-    --link: #4493f8;
-    --state-open: #3fb950;
-    --state-done: #a371f7;
-    --state-closed: #f85149;
-    --state-gray: #8b949e;
-    --mode-ink: #e3b341;
-    --mode-bg: rgba(187, 128, 9, 0.15);
-    --mode-border: rgba(210, 153, 34, 0.5);
-    --danger: #f85149;
-    --btn-primary-bg: #e6edf3;
-    --btn-primary-ink: #0d1117;
-    --diff-add: rgba(46, 160, 67, 0.2);
-    --diff-del: rgba(248, 81, 73, 0.2);
-    --bar-bg: #e6edf3;
-    --bar-ink: #0d1117;
-    --swipe-done-soft: #21262d;
-    --swipe-done-soft-ink: #8b949e;
-    --swipe-done-bg: #e6edf3;
-    --swipe-done-ink: #0d1117;
-    --swipe-unsub-soft: #3b1d12;
-    --swipe-unsub-soft-ink: #f0883e;
-    --swipe-unsub-bg: #c2410c;
-    --swipe-unsub-ink: #ffffff;
-  }
 }
 
 html,
@@ -179,7 +136,7 @@ body {
 }
 
 .btn:hover {
-  background: var(--hover);
+  background: var(--surface);
 }
 
 .btn:disabled {
@@ -188,14 +145,14 @@ body {
 }
 
 #inbox-app .btn-primary {
-  background: var(--btn-primary-bg);
-  border-color: var(--btn-primary-bg);
-  color: var(--btn-primary-ink);
+  background: var(--inverse);
+  border-color: var(--inverse);
+  color: var(--page-bg);
   font-weight: 600;
 }
 
 #inbox-app .btn-primary:hover {
-  background: var(--btn-primary-bg);
+  background: var(--inverse);
   opacity: 0.9;
 }
 
@@ -216,7 +173,7 @@ body {
 }
 
 #inbox-app .btn-back:hover {
-  background: var(--hover);
+  background: var(--surface);
 }
 
 .banner-error {
@@ -267,7 +224,7 @@ body {
 .swipe-done {
   justify-content: flex-start;
   background: var(--swipe-done-soft);
-  color: var(--swipe-done-soft-ink);
+  color: var(--muted);
 }
 
 .swipe-unsub {
@@ -285,13 +242,13 @@ body {
 }
 
 .row-wrap.armed .swipe-done {
-  background: var(--swipe-done-bg);
-  color: var(--swipe-done-ink);
+  background: var(--inverse);
+  color: var(--page-bg);
 }
 
 .row-wrap.armed .swipe-unsub {
-  background: var(--swipe-unsub-bg);
-  color: var(--swipe-unsub-ink);
+  background: #c2410c;
+  color: #ffffff;
 }
 
 .swipe-inner {
@@ -347,7 +304,7 @@ body {
 }
 
 #inbox-app .thread-row:hover {
-  background: var(--hover);
+  background: var(--surface);
 }
 
 .row-wrap.swiping .thread-row:hover {
@@ -647,7 +604,7 @@ body {
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  background: var(--selected);
+  background: var(--avatar-bg);
   font-size: 12px;
   font-weight: 600;
   line-height: 1;
@@ -879,8 +836,8 @@ body {
   align-items: center;
   gap: 10px;
   padding: 8px 10px 8px 14px;
-  background: var(--bar-bg);
-  color: var(--bar-ink);
+  background: var(--inverse);
+  color: var(--page-bg);
   border-radius: 8px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
   font-size: 13.5px;
