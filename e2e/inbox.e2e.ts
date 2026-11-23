@@ -921,6 +921,28 @@ test.describe("acting on threads", () => {
     expect(journal(sema, "a")).toEqual([])
   })
 
+  test("an action sema refuses leaves the thread in the list and says so plainly", async ({
+    page,
+    github,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/status of 400/)
+    putThread(github, { id: "a", title: "Crash on save", kind: "Issue" })
+    const sema = await start()
+    await page.route("**/api/act", (route) =>
+      route.fulfill({ status: 400, json: { ok: false, unknown: ["a"] } }),
+    )
+    await page.goto(sema.url)
+    await openThread(page, "Crash on save")
+
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(toast(page)).toContainText(/couldn't mark done/i)
+    await expect(toast(page)).not.toContainText("{")
+    await expect(row(page, "Crash on save")).toBeVisible()
+    expect(journal(sema, "a")).toEqual([])
+  })
+
   test("threads acted on stay out of the list while sema is slow to record them, as other threads arrive", async ({
     page,
     github,

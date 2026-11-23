@@ -27,9 +27,13 @@ export class HttpError extends Error {
   }
 }
 
-/** An error with the server's message for a failed response */
-export const httpError = async (res: Response) =>
-  new HttpError(res.status, (await res.text()) || `HTTP ${res.status}`)
+/** An error with the server's message for a failed response, or with its
+ *  status when the body is JSON rather than a message */
+export async function httpError(res: Response) {
+  const text = await res.text()
+  const json = res.headers.get("content-type")?.includes("json")
+  return new HttpError(res.status, (!json && text) || `HTTP ${res.status}`)
+}
 
 export const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
