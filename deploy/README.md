@@ -29,9 +29,13 @@ Then from the laptop:
 2. Point the link at the other one, for example: `sudo ln --symbolic --no-dereference --force a /opt/sema/current`
 3. `sudo systemctl restart sema`
 
-## Change the mode, tokens, or filters
+## Change the filters
 
-1. From the repo on the laptop: `deploy/settings.sh <simulate|live>`. It rewrites the settings from the checkout's `.env` and the laptop's `filters.json`, and restarts sema. Each mode has its own database, `/var/lib/sema/sema-<mode>.db`.
+1. Edit `filters.json` on the laptop, then from the repo: `deploy/filters.sh`. sema reads the new file at its next sync, without a restart.
+
+## Change the mode or tokens
+
+1. From the repo on the laptop: `deploy/settings.sh <simulate|live>`. It rewrites the settings from the checkout's `.env`, restarts sema, and copies the filters too. Each mode has its own database, `/var/lib/sema/sema-<mode>.db`.
 
 ## Restore a backup
 
