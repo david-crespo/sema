@@ -164,7 +164,7 @@ export function createApp(options: ServerOptions) {
     })
     .post(
       "/api/undo",
-      valid("json", z.object({ batch: z.int("batch must be an integer") })),
+      valid("json", z.object({ batch: nonEmpty("batch must be a non-empty string") })),
       (c) => {
         const threads = inbox.undo(c.req.valid("json").batch)
         return threads

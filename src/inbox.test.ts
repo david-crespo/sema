@@ -1548,10 +1548,25 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
     })
 
+    test("an undo of a batch from before a restart drops nothing", async () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const first = await start({ dbPath })
+      const stale = batchOf(first.inbox.act(shown("1"), "done"))
+      await first.inbox.close()
+
+      const { inbox } = await start({ dbPath, undoMs: 500 })
+      inbox.act(shown("1"), "done")
+      expect(inbox.undo(stale)).toBeNull()
+    })
+
     test("the page is told to stop offering Undo a second before the deadline", async () => {
       const { inbox } = makeInbox(makeFakeGitHub().client, { undoMs: 5000 })
       await inbox.sync()
-      expect(inbox.act(shown("1"), "done")).toEqual({ batch: 1, undoMs: 4000 })
+      expect(inbox.act(shown("1"), "done")).toEqual({
+        batch: expect.any(String),
+        undoMs: 4000,
+      })
     })
 
     test("a failed done writes nothing and brings the thread back with the error, until it is acted on again", async () => {

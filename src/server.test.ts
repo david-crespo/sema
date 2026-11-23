@@ -295,7 +295,7 @@ describe("HTTP server", () => {
     // Act (done) on the current sighting, written another way, and undo
     const actRes = await act("2026-11-20T10:00:00Z")
     expect(actRes.status).toBe(200)
-    const { batch, undoMs } = (await actRes.json()) as { batch: number; undoMs: number }
+    const { batch, undoMs } = (await actRes.json()) as { batch: string; undoMs: number }
     expect(undoMs).toBe(UNDO_MS - 1000)
     expect(
       ((await (await fetch(`${base}/api/inbox`)).json()) as { rows: unknown[] }).rows,
@@ -548,9 +548,9 @@ describe("HTTP server", () => {
       "Missing threads",
     ])
     expect((await post("act", "{not json")).status).toBe(400)
-    expect(await refused(post("undo", '{"batch":1.5}'))).toEqual([
+    expect(await refused(post("undo", '{"batch":1}'))).toEqual([
       400,
-      "batch must be an integer",
+      "batch must be a non-empty string",
     ])
     expect(await refused(post("seen", '{"thread":"t1","items":[""]}'))).toEqual([
       400,

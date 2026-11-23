@@ -316,8 +316,8 @@ export class Inbox {
   /** Until when GitHub throttles requests: no sync or send starts before then */
   #notBefore = 0
   #error: string | null = null
-  #held = new Map<number, Held>()
-  #batches = 0
+  /** Held actions, by a random id that the page has for Undo */
+  #held = new Map<string, Held>()
   /** Each thread's last failed user request, until the user acts on it again */
   #errors = new Map<string, SendError>()
   #closed = false
@@ -857,7 +857,7 @@ export class Inbox {
     const hidden = this.#hidden()
     stale.push(...threads.flatMap((t) => (hidden.has(t.id) ? [t.id] : [])))
     if (stale.length) return { stale }
-    const batch = ++this.#batches
+    const batch = crypto.randomUUID()
     const held: Held = { act, threads, undoable: true, timer: undefined }
     held.timer = setTimeout(() => this.#due(batch, held), this.#undoMs)
     this.#held.set(batch, held)
@@ -868,7 +868,7 @@ export class Inbox {
 
   /** Drop a held action before its deadline. Returns its threads, or null
    *  when it is past its deadline or unknown. */
-  undo(batch: number): string[] | null {
+  undo(batch: string): string[] | null {
     if (this.#closed) throw new Error("Inbox is closed")
     const held = this.#held.get(batch)
     if (!held?.undoable) return null
@@ -895,7 +895,7 @@ export class Inbox {
 
   /** At a held action's deadline, queue its send, or wait until GitHub's
    *  throttle ends */
-  #due(batch: number, held: Held) {
+  #due(batch: string, held: Held) {
     held.undoable = false
     const wait = this.#notBefore - Date.now()
     if (wait > 0) {
@@ -918,7 +918,7 @@ export class Inbox {
    *  skipped repo. A throttle holds the threads not yet sent until GitHub's
    *  time. In simulate, nothing is synced or sent, and the actions are
    *  written. */
-  async #send(batch: number, held: Held) {
+  async #send(batch: string, held: Held) {
     if (this.#closed) return
     if (Date.now() < this.#notBefore) return this.#due(batch, held)
     const live = this.mode === "live"

@@ -13,7 +13,7 @@ import {
 interface Toast {
   text: string
   /** The batch that Undo undoes, or null when the toast has no Undo */
-  batch: number | null
+  batch: string | null
   /** When the toast goes, which for an undo is when the server stops
    *  accepting one for the batch */
   deadline: number
@@ -33,7 +33,7 @@ let motion = 0
 /** Show a toast for `ms`, or with 0 until another replaces it */
 export function showToast(
   text: string,
-  { ms = 5000, batch = null }: { ms?: number; batch?: number | null } = {},
+  { ms = 5000, batch = null }: { ms?: number; batch?: string | null } = {},
 ) {
   clearTimeout(timer)
   gen++

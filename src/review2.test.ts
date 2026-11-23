@@ -212,21 +212,6 @@ describe("second review", () => {
     expect(await h.sight(0, [comment(1, "ci[bot]", 0), undated])).toEqual(["t"])
   })
 
-  // Finding 14
-  test.fails("14: an Undo with a batch from before a restart drops nothing made after it", async () => {
-    const dbPath = join(tmp, "sema.db")
-    const first = setup({ dbPath })
-    expect(await first.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-    const stale = first.act(0)
-    await first.inbox.close()
-
-    const second = setup({ dbPath, undoMs: 500 })
-    second.list(0)
-    await second.settle()
-    second.act(0)
-    expect(second.inbox.undo(stale)).toBeNull()
-  })
-
   // Finding 15, the view during a rule's done
   test.fails("15: a thread a filter is clearing isn't shown while its done is in flight", async () => {
     const h = setup({ rules: [BUMPS] })

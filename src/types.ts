@@ -75,11 +75,12 @@ export interface ShownThread {
   updatedAt: string
 }
 
-/** Responses to POST /api/act and POST /api/undo. `undoMs` is how long the
- *  page may offer Undo, and an undo returns the threads it brought back. */
+/** Responses to POST /api/act and POST /api/undo. `batch` is the held
+ *  action's random id, `undoMs` is how long the page may offer Undo, and an
+ *  undo returns the threads it brought back. */
 export const Acted = z.object({
   ok: z.literal(true),
-  batch: z.number(),
+  batch: z.string(),
   undoMs: z.number(),
 })
 export const Undone = z.object({ ok: z.literal(true), threads: z.array(z.string()) })
