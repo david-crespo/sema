@@ -10,11 +10,10 @@ import {
   Store,
   type FetchedSighting,
   type SendOptions,
-  type StoredThread,
+  type ThreadDetail,
   type TimelineTarget,
 } from "./store.ts"
 import {
-  canonicalIso,
   errorMessage,
   itemKey,
   newsOf,
@@ -76,8 +75,7 @@ export function mergedByUserAt(
   if (t.kind !== "PullRequest") return null
   return (
     events
-      .filter((e) => e.event === "merged" && e.who === login && e.at)
-      .map((e) => canonicalIso(e.at) ?? e.at!)
+      .flatMap((e) => (e.event === "merged" && e.who === login && e.at ? [e.at] : []))
       .sort()
       .at(-1) ?? null
   )
@@ -118,9 +116,7 @@ export function mergedByOwn(
 ): boolean {
   const mergedAt = mergedByUserAt(events, t, me.login)
   if (!mergedAt) return false
-  return events.every(
-    (e) => byMe(e, me) || (e.at !== null && (canonicalIso(e.at) ?? e.at) < mergedAt),
-  )
+  return events.every((e) => byMe(e, me) || (e.at !== null && e.at < mergedAt))
 }
 
 /** True when the timeline shows `me` acting between `previous` and `updatedAt`
@@ -133,13 +129,9 @@ export function onlyOwn(
   me: Me,
 ): boolean {
   if (!previous && t.author !== me.login) return false
-  const prevIso = canonicalIso(previous) ?? ""
-  const upIso = canonicalIso(t.updatedAt) ?? t.updatedAt
-  const inWindow = events.filter((e) => {
-    if (!e.at) return true
-    const at = canonicalIso(e.at) ?? e.at
-    return at > prevIso && at <= upIso
-  })
+  const inWindow = events.filter(
+    (e) => !e.at || (e.at > (previous ?? "") && e.at <= t.updatedAt),
+  )
   return inWindow.some((e) => e.at && byMe(e, me)) && inWindow.every((e) => byMe(e, me))
 }
 
@@ -176,7 +168,7 @@ function normalizeState(s: Subject | null, kind: string): ThreadState | null {
 export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
-  stored: StoredThread | null = null,
+  stored: ThreadDetail | null = null,
 ): Promise<Omit<FetchedSighting, "mentioned" | "own" | "mergedOwn" | "events">> {
   const { subject, repo } = n
   const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
@@ -385,37 +377,32 @@ export class Inbox {
     if (this.#closed) throw new Error("Inbox is closed")
     const t = this.#store.threadData(id)
     if (!t) return null
+    const d = t.detail
 
     const loaded = await this.#loadFilters()
     let cleared = t.clearedSince !== null
     let items: ThreadItem[] = []
     let filteredBy = null
 
-    if (isIssueOrPr(t)) {
+    if (isIssueOrPr(d)) {
       const [me, events] = await Promise.all(
         storedOnly
-          ? [this.#viewer, this.#store.timeline(t.id, t.newestUpdatedAt)]
+          ? [this.#viewer, this.#store.timeline(id, t.newestUpdatedAt)]
           : [
               this.#who().catch(() => NOBODY),
-              this.#events({
-                id: t.id,
-                repo: t.repo,
-                kind: t.kind,
-                number: t.number!,
-                updatedAt: t.newestUpdatedAt,
-              }),
+              this.#events({ ...d, number: d.number!, updatedAt: t.newestUpdatedAt }),
             ],
       )
       if (!me || !events) return null
-      const computed = newItems(events, t, t.clearedSince, t.clearedActor, me)
+      const computed = newItems(events, d, t.clearedSince, t.clearedActor, me)
       cleared = computed.cleared
       const evalResult = loaded.rules.length
         ? evaluateFilters(loaded.rules, {
-            repo: t.repo,
-            reason: t.reason,
-            title: t.title,
-            author: t.author,
-            body: t.body ?? "",
+            repo: d.repo,
+            reason: d.reason,
+            title: d.title,
+            author: d.author,
+            body: d.body ?? "",
             cleared,
             items: computed.items,
           })
@@ -428,38 +415,17 @@ export class Inbox {
       items = threadViewItems(allItems, cleared, newsOf(events, null, me.login))
     } else if (loaded.rules.length) {
       filteredBy = evaluateFilters(loaded.rules, {
-        repo: t.repo,
-        reason: t.reason,
-        title: t.title,
-        author: t.author,
-        body: t.body ?? "",
+        repo: d.repo,
+        reason: d.reason,
+        title: d.title,
+        author: d.author,
+        body: d.body ?? "",
         cleared,
         items: null,
       }).filteredBy
     }
 
-    return {
-      id: t.id,
-      repo: t.repo,
-      kind: t.kind,
-      number: t.number,
-      title: t.title,
-      url: t.url,
-      reason: t.reason,
-      updatedAt: t.updatedAt,
-      state: t.state,
-      author: t.author,
-      labels: t.labels,
-      size: t.size,
-      inbox: t.inbox,
-      unsubscribed: t.unsubscribed,
-      filteredBy,
-      cleared,
-      body: t.body,
-      bodyHtml: t.bodyHtml,
-      comment: t.comment,
-      items,
-    }
+    return { ...d, filteredBy, cleared, items }
   }
 
   /** Trigger a GitHub inbox sync if none is running. `force` bypasses
@@ -526,7 +492,11 @@ export class Inbox {
       await pool(changed, 8, async (n) => {
         fetchedIds.add(n.id)
         try {
-          const subject = await fetchThreadSubject(this.#github, n, db.threadData(n.id))
+          const subject = await fetchThreadSubject(
+            this.#github,
+            n,
+            db.threadData(n.id)?.detail,
+          )
           const judged = await this.#judge({
             id: n.id,
             repo: subject.repo,
@@ -744,7 +714,7 @@ export class Inbox {
   /** Send a claimed entry, or simulate it in simulate mode */
   async #deliver(e: JournalEntry): Promise<"sent" | "simulated"> {
     if (e.origin !== this.mode) throw new Error(`Entry ${e.id} is from ${e.origin} mode`)
-    const repo = this.#store.threadData(e.threadId)?.repo.toLowerCase()
+    const repo = this.#store.threadData(e.threadId)?.detail.repo.toLowerCase()
     if (!repo || this.#skipRepos.has(repo))
       throw new Error(`Not sent: ${repo} is in skipRepos`)
     return match<WriteMode, Promise<"sent" | "simulated">>(this.mode)

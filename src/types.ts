@@ -322,7 +322,9 @@ export const errorMessage = (e: unknown): string =>
   e instanceof Error ? e.message : String(e)
 
 /** Normalize an ISO-8601 timestamp to canonical UTC (YYYY-MM-DDTHH:mm:ss.sssZ)
- *  so lexicographical comparisons and SQLite ORDER BY match chronological order. */
+ *  so lexicographical comparisons and SQLite ORDER BY match chronological order.
+ *  Timestamps are normalized where they enter: in GitHub responses and in
+ *  request bodies. */
 export function canonicalIso(raw: string | null | undefined): string | null {
   if (!raw) return null
   const ms = Date.parse(raw)
@@ -363,20 +365,17 @@ export function newsOf(
   since: string | null,
   login: string,
 ): NewsItem[] {
-  const sinceIso = canonicalIso(since) ?? ""
   const mention = login
     ? new RegExp(`(^|[^\\w/])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w/-])`, "i")
     : null
   return events
-    .filter((e) => {
-      if (!NEWS_EVENTS.has(e.event) || !e.at) return false
-      return (canonicalIso(e.at) ?? e.at) > sinceIso
-    })
-    .map((e) => ({ e, at: canonicalIso(e.at) ?? e.at! }))
+    .filter(
+      (e): e is TimelineEvent & { at: string } =>
+        NEWS_EVENTS.has(e.event) && e.at !== null && e.at > (since ?? ""),
+    )
     .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
-    .map(({ e, at }) => ({
+    .map((e) => ({
       ...e,
-      at,
       mentionsYou: !mention
         ? false
         : e.event === "review_requested"
@@ -440,7 +439,7 @@ export function toThreadItem(
     key: itemKey(e),
     event: e.event,
     who: e.who,
-    at: canonicalIso(e.at),
+    at: e.at,
     body: e.body ?? null,
     bodyHtml: e.bodyHtml ?? null,
     url: e.url ?? null,

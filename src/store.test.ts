@@ -108,15 +108,15 @@ describe("Store", () => {
     } as const)
     expect(batch).not.toBeNull()
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2"])
-    expect(store.threadData("1")?.unsubscribed).toBe(true)
-    expect(store.threadData("1")?.inbox).toBe(false)
+    expect(store.threadData("1")?.detail.unsubscribed).toBe(true)
+    expect(store.threadData("1")?.detail.inbox).toBe(false)
 
     // Undo before send supersedes waiting calls without queueing subscribe
     const undone = store.undo(batch!, { delayMs: 5000, origin: "live" } as const)
     expect(undone).toEqual([{ id: "1", outcome: "undone" }])
     expect(store.undo(batch!, LIVE)).toEqual([{ id: "1", outcome: "nothing" }])
     expect(store.inboxRows().map((r) => r.id)).toEqual(["2", "1"])
-    expect(store.threadData("1")?.unsubscribed).toBe(false)
+    expect(store.threadData("1")?.detail.unsubscribed).toBe(false)
     expect(store.journalFor("1").map((e) => [e.what, e.call, e.github])).toEqual([
       ["unsubscribe", "unsubscribe", "superseded"],
       ["done", "done", "superseded"],
@@ -190,7 +190,7 @@ describe("Store", () => {
       updatedAt: "2026-11-20T11:00:00.000Z",
     })
     store.record(u2, makeSighting(u2), LIVE)
-    expect(store.threadData("u-1")?.inbox).toBe(false)
+    expect(store.threadData("u-1")?.detail.inbox).toBe(false)
     expect(store.journalFor("u-1").at(-1)?.actor).toBe("rule")
 
     const u3 = makeNotification({
@@ -199,7 +199,7 @@ describe("Store", () => {
       updatedAt: "2026-11-20T12:00:00.000Z",
     })
     store.record(u3, makeSighting(u3), LIVE)
-    expect(store.threadData("u-1")?.inbox).toBe(true)
+    expect(store.threadData("u-1")?.detail.inbox).toBe(true)
     expect(store.threadData("u-1")?.clearedSince).toBe("2026-11-20T10:00:00.000Z")
   })
 
@@ -238,7 +238,7 @@ describe("Store", () => {
       updatedAt: "2026-11-20T11:00:00.000Z",
     })
     store.record(n2, makeSighting(n2), LIVE)
-    expect(store.threadData("1")?.repo).toBe("acme/renamed")
+    expect(store.threadData("1")?.detail.repo).toBe("acme/renamed")
   })
 
   test("claim marks stale done instead of sending when newer sighting arrived", () => {
@@ -305,12 +305,12 @@ describe("Store", () => {
     expect(store.seenKeys("t-1")).toEqual(new Set(["commented:1", "commented:2"]))
 
     expect(store.missingTimelines().map((t) => t.id)).toEqual(["t-1"])
-    store.saveTimeline("t-1", "2026-11-20T10:00:00Z", [
-      { event: "commented", id: 1, who: "bob", at: "2026-11-20T10:00:00Z", body: "hi" },
+    store.saveTimeline("t-1", "2026-11-20T10:00:00.000Z", [
+      { event: "commented", id: 1, who: "bob", at: "2026-11-20T10:00:00.000Z", body: "hi" },
     ])
     expect(store.missingTimelines()).toEqual([])
-    expect(store.timeline("t-1", "2026-11-20T10:00:00Z")).toHaveLength(1)
-    expect(store.timeline("t-1", "2026-11-20T11:00:00Z")).toBeNull()
+    expect(store.timeline("t-1", "2026-11-20T10:00:00.000Z")).toHaveLength(1)
+    expect(store.timeline("t-1", "2026-11-20T11:00:00.000Z")).toBeNull()
   })
 
   test("refuses a database with another schema version and leaves it as it is", () => {

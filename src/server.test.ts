@@ -284,8 +284,8 @@ describe("HTTP server", () => {
     expect(await staleRes.json()).toEqual({ ok: false, stale: ["t1"] })
     expect(store.journalFor("t1")).toEqual([])
 
-    // Act (done) and undo
-    const actRes = await act(T0)
+    // Act (done) on the current sighting, written another way, and undo
+    const actRes = await act("2026-11-20T10:00:00Z")
     expect(actRes.status).toBe(200)
     const { batch, undoMs } = (await actRes.json()) as { batch: number; undoMs: number }
     expect(undoMs).toBeGreaterThan(0)

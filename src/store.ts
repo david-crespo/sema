@@ -23,11 +23,10 @@ import {
   ThreadState,
   TimelineEvent,
   UNADDRESSED_REASONS,
-  canonicalIso,
   errorMessage,
   type JournalEntry,
-  type NotificationReason,
   type ShownThread,
+  type ThreadContent,
   type ThreadKind,
   type ThreadNotification,
   type ThreadRow,
@@ -53,9 +52,11 @@ const TABLES = `
     body TEXT,
     body_html TEXT,
     comment_json TEXT,
-    -- Derived from notifications + journal by Store.#refresh
+    -- Derived from notifications + journal by Store.#refresh: the sighting a
+    -- row shows and its time, and the newest sighting's time
     latest INTEGER,
     updated_at TEXT,
+    newest_at TEXT,
     inbox INTEGER NOT NULL DEFAULT 0,
     unsubscribed INTEGER NOT NULL DEFAULT 0,
     -- Where the user last cleared the thread: the sighting and actor of the
@@ -140,25 +141,14 @@ export interface FetchedSighting {
   events?: TimelineEvent[] | null
 }
 
+/** A thread's content as GET /api/thread has it, without the timeline */
+export type ThreadDetail = Omit<ThreadContent, "cleared" | "items">
+
 export interface StoredThread {
-  id: string
-  repo: string
-  kind: ThreadKind
-  number: number | null
-  url: string
-  title: string
-  reason: NotificationReason
-  updatedAt: string
+  detail: ThreadDetail
+  /** The newest sighting, which may be newer than the one the row shows */
   newestUpdatedAt: string
-  state: ThreadState | null
-  author: string | null
-  labels: string[]
-  size: ThreadSize | null
-  inbox: boolean
-  unsubscribed: boolean
-  body: string | null
-  bodyHtml: string | null
-  comment: ThreadComment | null
+  /** Where the user last cleared the thread */
   clearedSince: string | null
   clearedActor: Actor | null
 }
@@ -192,6 +182,29 @@ const str = (v: Value): string | null => (v === null || v === undefined ? null :
 const json = <T>(schema: z.ZodType<T>, v: Value): T => schema.parse(JSON.parse(text(v)))
 const Labels = z.array(z.string())
 const Events = z.array(TimelineEvent)
+
+/** A thread row's columns: the thread, and the reason of the sighting it shows */
+const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, n.reason, t.updated_at,
+  t.state, t.author, t.labels_json, t.size_json, t.unsubscribed`
+
+function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
+  return {
+    id: text(r.id),
+    repo: text(r.repo),
+    kind: text(r.kind),
+    number: r.number === null ? null : Number(r.number),
+    title: text(r.title),
+    url: text(r.url),
+    reason: text(r.reason),
+    updatedAt: text(r.updated_at),
+    state: ThreadState.nullable().parse(r.state),
+    author: str(r.author),
+    labels: json(Labels, r.labels_json),
+    size: r.size_json ? json(ThreadSize, r.size_json) : null,
+    unsubscribed: r.unsubscribed === 1,
+    filteredBy: null,
+  }
+}
 
 /** Return IDs of entries not reversed by another live entry. Entries must be
  *  ordered ascending by ID so each entry's reversers appear after it. */
@@ -383,12 +396,13 @@ export class Store {
     }
 
     db.prepare(
-      `UPDATE threads SET latest = ?, updated_at = ?, inbox = ?, unsubscribed = ?,
-         cleared_through = ?, cleared_by = ?
+      `UPDATE threads SET latest = ?, updated_at = ?, newest_at = ?, inbox = ?,
+         unsubscribed = ?, cleared_through = ?, cleared_by = ?
        WHERE id = ?`,
     ).run(
       Number(latest.id),
       text(latest.updated_at),
+      text(notes.at(-1)!.updated_at),
       inbox ? 1 : 0,
       unsubscribed ? 1 : 0,
       userDone ? updatedAtById.get(userDone.notificationId)! : null,
@@ -438,30 +452,25 @@ export class Store {
 
   /** Previous sighting timestamp strictly before `updatedAt`, or null for first sighting */
   previousSeen(threadId: string, updatedAt: string): string | null {
-    const iso = canonicalIso(updatedAt) ?? updatedAt
     const row = this.#db
       .prepare(
         "SELECT max(updated_at) AS at FROM notifications WHERE thread_id = ? AND updated_at < ?",
       )
-      .get(threadId, iso)
+      .get(threadId, updatedAt)
     return str(row?.at)
   }
 
   /** Newest sighting timestamp per thread ID */
   updatedAts(): Map<string, string> {
-    const rows = this.#db
-      .prepare(
-        "SELECT thread_id AS id, max(updated_at) AS updated_at FROM notifications GROUP BY thread_id",
-      )
-      .all()
-    return new Map(rows.map((r) => [text(r.id), text(r.updated_at)]))
+    const rows = this.#db.prepare("SELECT id, newest_at FROM threads").all()
+    return new Map(rows.map((r) => [text(r.id), text(r.newest_at)]))
   }
 
   /** Record a fetched notification sighting, persist any timeline, and apply
    *  automatic rules (merged PR by user, non-addressed activity on unsubscribed
    *  thread, own-activity-only notification). */
   record(n: ThreadNotification, fetched: FetchedSighting, options: SendOptions) {
-    const updatedAt = canonicalIso(n.updatedAt) ?? n.updatedAt
+    const { updatedAt } = n
     this.#tx(() => {
       const now = new Date().toISOString()
       this.#db
@@ -558,7 +567,7 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT t.id, t.repo, t.kind, t.number,
-           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
+           t.newest_at
          FROM threads t
          WHERE t.inbox = 1
            AND t.kind = 'PullRequest'
@@ -586,7 +595,7 @@ export class Store {
     return this.#tx(() => {
       const check = this.#db.prepare(
         `SELECT t.inbox,
-           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
+           t.newest_at
          FROM threads t
          WHERE t.id = ?
            AND NOT EXISTS (
@@ -621,68 +630,34 @@ export class Store {
   inboxRows(): ThreadRow[] {
     return this.#db
       .prepare(
-        `SELECT t.id, t.repo, t.kind, t.number, t.title, t.url, n.reason,
-           t.updated_at, t.state, t.author, t.labels_json, t.size_json,
-           t.unsubscribed
-         FROM threads t
-           JOIN notifications n ON n.id = t.latest
+        `SELECT ${ROW_COLUMNS} FROM threads t JOIN notifications n ON n.id = t.latest
          WHERE t.inbox = 1
          ORDER BY t.updated_at DESC, t.id`,
       )
       .all()
-      .map((r) => ({
-        id: text(r.id),
-        repo: text(r.repo),
-        kind: text(r.kind),
-        number: r.number === null ? null : Number(r.number),
-        title: text(r.title),
-        url: text(r.url),
-        reason: text(r.reason),
-        updatedAt: text(r.updated_at),
-        state: ThreadState.nullable().parse(r.state),
-        author: str(r.author),
-        labels: json(Labels, r.labels_json),
-        size: r.size_json ? json(ThreadSize, r.size_json) : null,
-        unsubscribed: r.unsubscribed === 1,
-        filteredBy: null,
-      }))
+      .map(rowOf)
   }
 
-  /** Full stored data for one thread, including last user/own/merged clear time */
+  /** Full stored data for one thread */
   threadData(threadId: string): StoredThread | null {
     const r = this.#db
       .prepare(
-        `SELECT t.id, t.repo, t.kind, t.number, t.url, t.title, n.reason,
-           t.updated_at, t.state, t.author, t.labels_json, t.size_json,
-           t.inbox, t.unsubscribed, t.body, t.body_html, t.comment_json,
-           t.cleared_through, t.cleared_by,
-           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
-         FROM threads t
-           JOIN notifications n ON n.id = t.latest
+        `SELECT ${ROW_COLUMNS}, t.inbox, t.body, t.body_html, t.comment_json,
+           t.newest_at, t.cleared_through, t.cleared_by
+         FROM threads t JOIN notifications n ON n.id = t.latest
          WHERE t.id = ?`,
       )
       .get(threadId)
     if (!r) return null
-
     return {
-      id: text(r.id),
-      repo: text(r.repo),
-      kind: text(r.kind),
-      number: r.number === null ? null : Number(r.number),
-      url: text(r.url),
-      title: text(r.title),
-      reason: text(r.reason),
-      updatedAt: text(r.updated_at),
+      detail: {
+        ...rowOf(r),
+        inbox: r.inbox === 1,
+        body: str(r.body),
+        bodyHtml: str(r.body_html),
+        comment: r.comment_json ? json(ThreadComment, r.comment_json) : null,
+      },
       newestUpdatedAt: text(r.newest_at),
-      state: ThreadState.nullable().parse(r.state),
-      author: str(r.author),
-      labels: json(Labels, r.labels_json),
-      size: r.size_json ? json(ThreadSize, r.size_json) : null,
-      inbox: r.inbox === 1,
-      unsubscribed: r.unsubscribed === 1,
-      body: str(r.body),
-      bodyHtml: str(r.body_html),
-      comment: r.comment_json ? json(ThreadComment, r.comment_json) : null,
       clearedSince: str(r.cleared_through),
       clearedActor: Actor.nullable().parse(r.cleared_by),
     }
@@ -696,13 +671,12 @@ export class Store {
   timeline(threadId: string, minUpdatedAt: string): TimelineEvent[] | null {
     const row = this.#db
       .prepare("SELECT events_json FROM timelines WHERE thread_id = ? AND updated_at >= ?")
-      .get(threadId, canonicalIso(minUpdatedAt) ?? minUpdatedAt)
+      .get(threadId, minUpdatedAt)
     return row ? json(Events, row.events_json) : null
   }
 
   /** Persist a thread's timeline snapshot for notifications through `updatedAt` */
   saveTimeline(threadId: string, updatedAt: string, events: TimelineEvent[]) {
-    const iso = canonicalIso(updatedAt) ?? updatedAt
     this.#db
       .prepare(
         `INSERT INTO timelines (thread_id, updated_at, events_json)
@@ -712,7 +686,7 @@ export class Store {
            events_json = excluded.events_json
          WHERE excluded.updated_at >= timelines.updated_at`,
       )
-      .run(threadId, iso, JSON.stringify(events))
+      .run(threadId, updatedAt, JSON.stringify(events))
   }
 
   /** Inbox issues and PRs whose persisted timeline is missing or stale */
@@ -720,14 +694,14 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT t.id, t.repo, t.kind, t.number,
-           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
+           t.newest_at
          FROM threads t
            LEFT JOIN timelines tl ON tl.thread_id = t.id
          WHERE t.inbox = 1
            AND t.number IS NOT NULL
            AND t.kind IN ('Issue', 'PullRequest')
            AND (tl.updated_at IS NULL
-             OR tl.updated_at < (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id))
+             OR tl.updated_at < t.newest_at)
          ORDER BY t.updated_at DESC, t.id`,
       )
       .all()
@@ -745,7 +719,7 @@ export class Store {
     const threads = this.#db
       .prepare(
         `SELECT t.id, coalesce(t.body, '') AS body, t.cleared_through, t.cleared_by,
-           (SELECT max(updated_at) FROM notifications WHERE thread_id = t.id) AS newest_at
+           t.newest_at
          FROM threads t
          WHERE t.inbox = 1`,
       )
@@ -782,7 +756,7 @@ export class Store {
       for (const { id, updatedAt } of shown) {
         const row = current.get(id)
         if (!row) unknown.push(id)
-        else if (row.updated_at === (canonicalIso(updatedAt) ?? updatedAt)) ids.add(id)
+        else if (row.updated_at === updatedAt) ids.add(id)
         else stale.push(id)
       }
       if (stale.length || unknown.length) return { batch: null, stale, unknown }
