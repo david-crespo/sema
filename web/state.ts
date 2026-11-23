@@ -7,7 +7,7 @@ import { checked, errorText, api, httpError, serial, HttpError } from "./api.ts"
 import { parseHash, sameRoute, undoMessage, undoWindowMs, type Route } from "./logic.ts"
 import { SeenQueue } from "./seen.ts"
 import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
-import type { InboxView, OpenWhat, ThreadRow, UserAct } from "../src/types.ts"
+import type { InboxView, ThreadRow, UserAct } from "../src/types.ts"
 
 export const view = signal<InboxView | null>(null)
 export const loadError = signal("")
@@ -39,14 +39,11 @@ interface Nav {
   scrollY: number
   /** Scroll position to restore after the next render */
   pendingScroll: number | null
-  /** The thread whose view was last recorded */
-  loggedOpen: string | null
 }
 export const nav: Nav = {
   fromList: false,
   scrollY: 0,
   pendingScroll: null,
-  loggedOpen: null,
 }
 
 export const findRow = (id: string) => view.value?.rows.find((r) => r.id === id) ?? null
@@ -65,29 +62,9 @@ export const seenQueue = new SeenQueue(async (thread, items, keepalive) => {
   return res.status
 })
 
-export function recordOpen(thread: string, what: OpenWhat, item: string | null = null) {
-  const body = item ? { thread, what, item } : { thread, what }
-  // A beacon survives the page unloading for a GitHub link
-  if (what === "github" && navigator.sendBeacon) {
-    const blob = new Blob([JSON.stringify(body)], { type: "application/json" })
-    try {
-      if (navigator.sendBeacon(api.opened.$url(), blob)) return
-    } catch {}
-  }
-  void api.opened.$post({ json: body }, { init: { keepalive: true } }).catch(() => {})
-}
-
-/** Record a thread view once per visit */
-export function noteOpen(id: string) {
-  if (nav.loggedOpen === id) return
-  nav.loggedOpen = id
-  recordOpen(id, "thread")
-}
-
 export function onRouteChange() {
   const next = routeAt(location.pathname)
   if (sameRoute(next, route.value)) return
-  nav.loggedOpen = null
   if (toast.value && !toast.value.canUndo) hideToast()
   if (route.value.kind === "inbox") nav.scrollY = scrollY
   nav.pendingScroll = next.kind === "thread" ? 0 : nav.scrollY
@@ -107,7 +84,6 @@ export function openThread(id: string) {
 }
 
 export function goToList(useHistoryBack: boolean) {
-  nav.loggedOpen = null
   const back = useHistoryBack && nav.fromList
   nav.fromList = false
   if (back) return history.back()

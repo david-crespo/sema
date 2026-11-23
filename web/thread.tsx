@@ -1,7 +1,7 @@
 // The thread view: header, opening post, and the activity since the user's
 // last visit, with seen tracking over the timeline.
 
-import { Fragment, type AnchorHTMLAttributes } from "preact"
+import { Fragment } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { api, checked, errorText, httpError } from "./api.ts"
 import {
@@ -27,8 +27,6 @@ import {
   goToList,
   load,
   loadError,
-  noteOpen,
-  recordOpen,
   seenQueue,
   view,
 } from "./state.ts"
@@ -75,16 +73,11 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
 
   useEffect(() => {
     if (!view.value) return
-    if (row) noteOpen(row.id)
     let live = true
     // Content from the page is handled the same as fetched content
     const loaded = data ? Promise.resolve(data) : fetchThread(id)
     loaded.then(
-      (d) => {
-        if (!live) return
-        noteOpen(d.id)
-        setContent(d)
-      },
+      (d) => live && setContent(d),
       (e: unknown) => live && setContent(errorText(e)),
     )
     return () => {
@@ -173,9 +166,9 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
               </button>
             </>
           )}
-          <GithubLink class="btn btn-external" href={thread.url} thread={id}>
+          <a class="btn btn-external" href={thread.url} target="_blank" rel="noreferrer">
             Open on GitHub ↗
-          </GithubLink>
+          </a>
         </div>
       </section>
       <section class="timeline" id="thread-timeline" ref={timelineRef}>
@@ -185,10 +178,10 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
           ) : items.length ? (
             <>
               <p class="timeline-label">New activity</p>
-              <Rows items={items} thread={id} />
+              <Rows items={items} />
             </>
           ) : comment ? (
-            <LatestComment comment={comment} thread={id} />
+            <LatestComment comment={comment} />
           ) : (
             !solo && <Status text="No unseen activity." />
           ))}
@@ -199,7 +192,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
 
 /** The timeline's rows, each review thread after the review it belongs to,
  *  with the date above the first row of each day more than a day ago */
-function Rows({ items, thread }: { items: ThreadItem[]; thread: string }) {
+function Rows({ items }: { items: ThreadItem[] }) {
   const rows = timeline(items).flatMap((u) =>
     u.kind === "item" ? [u.entry, ...u.threads] : [u.thread],
   )
@@ -209,28 +202,10 @@ function Rows({ items, thread }: { items: ThreadItem[]; thread: string }) {
       {rows.map((r, i) => (
         <Fragment key={("comments" in r ? r.comments[0]! : r).item.key || i}>
           {days[i] && days[i] !== days[i - 1] && <p class="timeline-day">{days[i]}</p>}
-          {"comments" in r ? (
-            <CommentThread t={r} thread={thread} />
-          ) : (
-            <Item entry={r} thread={thread} />
-          )}
+          {"comments" in r ? <CommentThread t={r} /> : <Item entry={r} />}
         </Fragment>
       ))}
     </>
-  )
-}
-
-/** A link to GitHub that records the open, including by middle click */
-function GithubLink({
-  thread,
-  item = null,
-  ...link
-}: AnchorHTMLAttributes<HTMLAnchorElement> & { thread: string; item?: string | null }) {
-  const record = (e: MouseEvent) => {
-    if (e.type === "click" || e.button === 1) recordOpen(thread, "github", item)
-  }
-  return (
-    <a {...link} target="_blank" rel="noreferrer" onClick={record} onAuxClick={record} />
   )
 }
 
@@ -267,7 +242,7 @@ function BodyPreview(props: { html: string | null; text: string | null; clamp: b
   )
 }
 
-function LatestComment({ comment, thread }: { comment: ThreadComment; thread: string }) {
+function LatestComment({ comment }: { comment: ThreadComment }) {
   return (
     <>
       <p class="timeline-label">Latest comment</p>
@@ -280,9 +255,9 @@ function LatestComment({ comment, thread }: { comment: ThreadComment; thread: st
             <span class="event-who">{comment.author || "someone"}</span>
             <span class="event-action">
               {comment.url ? (
-                <GithubLink href={comment.url} thread={thread}>
+                <a href={comment.url} target="_blank" rel="noreferrer">
                   commented
-                </GithubLink>
+                </a>
               ) : (
                 "commented"
               )}
@@ -306,7 +281,7 @@ const When = ({ at, dated }: { at: string | null; dated?: boolean }) =>
 
 /** A review thread: its location and diff once, then its comments, with the
  *  leading seen ones folded, or all of it on one line when nothing is new */
-function CommentThread({ t, thread }: { t: ReviewThread; thread: string }) {
+function CommentThread({ t }: { t: ReviewThread }) {
   const all = t.folded === t.comments.length
   const [collapsed, setCollapsed] = useState(all)
   const [unfolded, setUnfolded] = useState(all || !t.folded)
@@ -364,7 +339,6 @@ function CommentThread({ t, thread }: { t: ReviewThread; thread: string }) {
               <Item
                 key={c.item.key || i}
                 entry={i < t.folded ? { ...c, collapsed: false } : c}
-                thread={thread}
                 reply
               />
             ),
@@ -376,8 +350,8 @@ function CommentThread({ t, thread }: { t: ReviewThread; thread: string }) {
 
 /** A timeline item, or with `reply` a comment inside a review thread, which
  *  has its date and no verb */
-function Item(props: { entry: TimelineEntry; thread: string; reply?: boolean }) {
-  const { entry, thread } = props
+function Item(props: { entry: TimelineEntry; reply?: boolean }) {
+  const { entry } = props
   const { item: e } = entry
   const [collapsed, setCollapsed] = useState(entry.collapsed)
   const who = <span class="event-who">{e.who || "someone"}</span>
@@ -437,16 +411,16 @@ function Item(props: { entry: TimelineEntry; thread: string; reply?: boolean }) 
           <span class="event-chevron" aria-hidden="true"></span>
         </button>
         {e.url && (
-          <GithubLink
+          <a
             class="event-link"
             href={e.url}
-            thread={thread}
-            item={key}
+            target="_blank"
+            rel="noreferrer"
             title="Open on GitHub"
             aria-label="Open on GitHub"
           >
             {e.at ? when : "↗"}
-          </GithubLink>
+          </a>
         )}
       </div>
       <div class="event-card-content" hidden={collapsed}>
