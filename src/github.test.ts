@@ -255,6 +255,26 @@ describe("github client", () => {
     expect(await rateLimit()).toBeUndefined()
   })
 
+  test("rejects a listing or a timeline with a timestamp that isn't a date", async () => {
+    const respond = (body: unknown) =>
+      createGitHubClient(ONE_TOKEN, async () => new Response(JSON.stringify(body)))
+    const listing = respond([
+      {
+        id: "1",
+        reason: "mention",
+        updated_at: "soon",
+        repository: { full_name: "o/r" },
+        subject: { title: "One", type: "Issue", url: null, latest_comment_url: null },
+      },
+    ])
+    await expect(listing.listInbox(null)).rejects.toThrow(/ISO-8601/)
+    const timeline = respond([{ event: "commented", id: 1, created_at: "soon" }])
+    await expect(timeline.getTimeline("o/r", 1)).rejects.toThrow(/ISO-8601/)
+    // A missing timestamp is still allowed
+    const undated = respond([{ event: "commented", id: 1 }])
+    expect((await undated.getTimeline("o/r", 1)).map((e) => e.at)).toEqual([null])
+  })
+
   test("normalizes timeline timestamps, requested_team, and rename payloads", async () => {
     const client = createGitHubClient(
       ONE_TOKEN,

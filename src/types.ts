@@ -375,15 +375,14 @@ export const errorCode = (e: unknown): unknown =>
 export const errorMessage = (e: unknown): string =>
   e instanceof Error ? e.message : String(e)
 
-/** Normalize an ISO-8601 timestamp to canonical UTC (YYYY-MM-DDTHH:mm:ss.sssZ)
+/** An ISO-8601 timestamp normalized to canonical UTC (YYYY-MM-DDTHH:mm:ss.sssZ)
  *  so lexicographical comparisons and SQLite ORDER BY match chronological order.
- *  Timestamps are normalized where they enter: in GitHub responses and in
- *  request bodies. */
-export function canonicalIso(raw: string | null | undefined): string | null {
-  if (!raw) return null
-  const ms = Date.parse(raw)
-  return Number.isNaN(ms) ? raw : new Date(ms).toISOString()
-}
+ *  A string that doesn't parse as a date is rejected. Timestamps are
+ *  normalized where they enter: in GitHub responses and in request bodies. */
+export const CanonicalIso = z
+  .string()
+  .refine((raw) => !Number.isNaN(Date.parse(raw)), "Expected an ISO-8601 timestamp")
+  .transform((raw) => new Date(raw).toISOString())
 
 /** The notification's latest comment URL, or null when it only points to the subject */
 export const latestCommentOf = (n: ThreadNotification): string | null =>

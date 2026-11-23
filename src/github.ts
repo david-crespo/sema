@@ -14,7 +14,7 @@ import { promisify } from "node:util"
 import { match } from "ts-pattern"
 import { z } from "zod"
 import {
-  canonicalIso,
+  CanonicalIso,
   type CallKind,
   type ThreadNotification,
   type TimelineEvent,
@@ -125,7 +125,7 @@ const Notification = z
   .object({
     id: z.string(),
     reason: z.string(),
-    updated_at: z.string(),
+    updated_at: CanonicalIso,
     repository: z.object({ full_name: z.string() }),
     subject: z.object({
       title: z.string(),
@@ -137,7 +137,7 @@ const Notification = z
   .transform((n): ThreadNotification => ({
     id: n.id,
     reason: n.reason,
-    updatedAt: canonicalIso(n.updated_at) ?? n.updated_at,
+    updatedAt: n.updated_at,
     repo: n.repository.full_name,
     subject: {
       title: n.subject.title,
@@ -154,14 +154,14 @@ const RawEvent = z.object({
   sha: z.string().nullish(),
   actor: Login,
   user: Login,
-  created_at: z.string().nullish(),
-  submitted_at: z.string().nullish(),
+  created_at: CanonicalIso.nullish(),
+  submitted_at: CanonicalIso.nullish(),
   body: z.string().nullish(),
   body_html: z.string().nullish(),
   html_url: z.string().nullish(),
   state: z.string().nullish(),
   message: z.string().nullish(),
-  author: z.object({ name: z.string().nullish(), date: z.string().nullish() }).nullish(),
+  author: z.object({ name: z.string().nullish(), date: CanonicalIso.nullish() }).nullish(),
   requested_reviewer: Login,
   requested_team: z.object({ slug: z.string() }).nullish(),
   rename: z.object({ from: z.string(), to: z.string() }).nullish(),
@@ -190,7 +190,7 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
     ...(e.id != null && { id: e.id }),
     ...(e.sha && { sha: e.sha }),
     who: (e.actor ?? e.user)?.login ?? e.author?.name ?? null,
-    at: canonicalIso(e.created_at ?? e.submitted_at ?? e.author?.date),
+    at: e.created_at ?? e.submitted_at ?? e.author?.date ?? null,
     body: e.body ?? e.message ?? null,
     bodyHtml: e.body_html ?? null,
     url: e.html_url ?? null,

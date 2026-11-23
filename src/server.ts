@@ -16,7 +16,7 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
-import { USER_ACTS, canonicalIso } from "./types.ts"
+import { CanonicalIso, USER_ACTS } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SHUTDOWN_GRACE_MS = 1000
@@ -90,7 +90,7 @@ const ActBody = z.object({
       z.object(
         {
           id: z.string(THREADS_ERROR).trim().min(1, THREADS_ERROR),
-          updatedAt: z.string(THREADS_ERROR).transform((at) => canonicalIso(at) ?? at),
+          updatedAt: z.string(THREADS_ERROR).pipe(CanonicalIso),
         },
         THREADS_ERROR,
       ),

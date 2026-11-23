@@ -283,6 +283,12 @@ describe("HTTP server", () => {
     expect(await staleRes.json()).toEqual({ ok: false, stale: ["t1"] })
     expect(store.journalFor("t1")).toEqual([])
 
+    // An act on a sighting that isn't a date is refused
+    const badRes = await act("yesterday-ish")
+    expect(badRes.status).toBe(400)
+    expect(await badRes.text()).toBe("Expected an ISO-8601 timestamp")
+    expect(store.journalFor("t1")).toEqual([])
+
     // Act (done) on the current sighting, written another way, and undo
     const actRes = await act("2026-11-20T10:00:00Z")
     expect(actRes.status).toBe(200)
