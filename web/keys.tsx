@@ -2,20 +2,16 @@
 // lists them. One table has each key, its label, and what it does.
 
 import { leave } from "./list.tsx"
-import {
-  commitAction,
-  current,
-  listed,
-  openThread,
-  successor,
-  threadId,
-  undo,
-} from "./state.ts"
+import { current, listed, openThread, successor, threadId, undo } from "./state.ts"
 import { toast } from "./toast.tsx"
 import type { UserAct } from "../src/types.ts"
 
-/** The open thread, or else the highlighted one, if the list has it */
-const target = () => listed.value.find((r) => r.id === (threadId.value ?? current.value))
+/** The highlighted row */
+const target = () => listed.value.find((r) => r.id === current.value)
+
+/** Press a control of the open thread's action bar, if the bar has it */
+const press = (control: string) =>
+  document.querySelector<HTMLElement>(`.thread-actions ${control}`)?.click()
 
 /** Move the highlight `by` rows, to the first or last row when there is none */
 function move(by: 1 | -1) {
@@ -30,12 +26,13 @@ function move(by: 1 | -1) {
     ?.scrollIntoView({ block: "nearest" })
 }
 
-/** Act on the open thread, or on the highlighted row, moving the highlight
- *  to the row that takes its place */
+/** Act on the open thread through its action bar, or on the highlighted row,
+ *  moving the highlight to the row that takes its place */
 function act(kind: UserAct) {
+  if (threadId.value !== null)
+    return press(kind === "done" ? ".btn-primary" : "button:not(.btn-primary)")
   const row = target()
   if (!row || (kind === "unsubscribe" && row.kind === "Release")) return
-  if (threadId.value !== null) return void commitAction(row, kind, true)
   const ids = listed.value.map((r) => r.id)
   current.value = successor(
     ids,
@@ -62,7 +59,10 @@ const KEYS: { key: string; label: string; listOnly?: true; run: () => void }[] =
     key: "o",
     label: "Open on GitHub",
     run: () => {
-      const url = target()?.url
+      const url =
+        threadId.value === null
+          ? target()?.url
+          : document.querySelector<HTMLAnchorElement>(".thread-actions .btn-external")?.href
       if (url) open(url, "_blank", "noreferrer")
     },
   },
