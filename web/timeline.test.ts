@@ -1,5 +1,11 @@
 import { describe, expect, test } from "vitest"
-import { hunkLines, timeline, type ReviewThread, type TimelineUnit } from "./timeline.ts"
+import {
+  hunkLines,
+  permanentImages,
+  timeline,
+  type ReviewThread,
+  type TimelineUnit,
+} from "./timeline.ts"
 import type { ThreadItem } from "../src/types.ts"
 
 const item = (over: Partial<ThreadItem>): ThreadItem => ({
@@ -261,4 +267,18 @@ describe("timeline", () => {
       { cls: "del", text: "-   c" },
     ])
   })
+})
+
+test("permanentImages rewrites the signed URL of an image and its link to the upload's permanent address", () => {
+  const signed =
+    "https://private-user-images.githubusercontent.com/123/456-5502e7b8-98d8-4dcf-9218-83b0e3ed8f87.png?jwt=aB1.c-D_2.e3"
+  const permanent =
+    "https://github.com/user-attachments/assets/5502e7b8-98d8-4dcf-9218-83b0e3ed8f87"
+  expect(
+    permanentImages(
+      `<p>Before</p><a href="${signed}"><img alt="Shot" src="${signed}"></a>`,
+    ),
+  ).toBe(`<p>Before</p><a href="${permanent}"><img alt="Shot" src="${permanent}"></a>`)
+  const other = '<img src="https://example.com/a.png?jwt=x">'
+  expect(permanentImages(other)).toBe(other)
 })

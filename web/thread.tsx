@@ -22,6 +22,7 @@ import {
   hunkLines,
   itemLook,
   oneLineDesc,
+  permanentImages,
   timeline,
   type ReviewThread,
   type TimelineEntry,
@@ -234,7 +235,10 @@ function Rows({ items }: { items: ThreadItem[] }) {
 /** Props for an element showing GitHub's rendered Markdown, or else the plain text */
 const markdown = (html: string | null | undefined, text: string | null | undefined) =>
   html?.trim()
-    ? { class: "event-body markdown-body", dangerouslySetInnerHTML: { __html: html } }
+    ? {
+        class: "event-body markdown-body",
+        dangerouslySetInnerHTML: { __html: permanentImages(html) },
+      }
     : { class: "event-body markdown-body", children: <p>{text ?? ""}</p> }
 
 /** The opening post, clamped when activity follows unless its full height is
