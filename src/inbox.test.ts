@@ -298,10 +298,6 @@ describe("Inbox", () => {
     // The next sighting repeats the reason. The earlier sighting is still
     // unresolved, so the thread stays.
     const r3 = await sync(T2, "mention", 3)
-    console.log(
-      JSON.stringify(store.journalFor("1")),
-      JSON.stringify((await inbox.view()).rows),
-    )
     expect(r3).toEqual(["1"])
     expect(store.journalFor("1").map((e) => e.actor)).toEqual(["own"])
   })
