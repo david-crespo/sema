@@ -751,6 +751,13 @@ describe("Inbox", () => {
         events: [event("closed", "bob", 5)],
         cleared: null,
       },
+      {
+        name: "an open subject whose reopen isn't in the timeline yet",
+        kind: "PullRequest",
+        events: [closed],
+        state: "open",
+        cleared: null,
+      },
     ]
 
     const start = (kind: "Issue" | "PullRequest") => {

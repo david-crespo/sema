@@ -107,6 +107,9 @@ export const ThreadState = z.enum([
 ])
 export type ThreadState = z.infer<typeof ThreadState>
 
+/** The states of a merged or closed subject, the only ones the merged rule clears */
+export const ClosedState = ThreadState.exclude(["open", "draft"])
+
 /** Timeline events that count as news. GitHub sends many more, which a
  *  stored timeline keeps as they are. */
 export const NewsEventKind = z.enum([

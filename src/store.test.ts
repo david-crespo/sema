@@ -201,7 +201,7 @@ describe("Store", () => {
     expect(cleared()).toEqual([at(10), "user"])
     sight(11, { own: true })
     expect(cleared()).toEqual([at(11), "own"])
-    sight(12, { closedOwn: MERGED })
+    sight(12, { state: "merged", closedOwn: MERGED })
     expect(cleared()).toEqual([at(12), "merged"])
   })
 

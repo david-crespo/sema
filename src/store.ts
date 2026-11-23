@@ -18,6 +18,7 @@ import {
   ActionKind,
   Actor,
   ClearActor,
+  ClosedState,
   DIRECT_REASONS,
   OWN,
   ThreadComment,
@@ -494,7 +495,10 @@ export class Store {
       const quiet =
         UNADDRESSED_REASONS.has(n.reason) && !!news && news.every((e) => !e.mentionsYou)
       const [actor, ruleMatch]: [RuleActor, RuleMatch] | [null, null] =
-        fetched.closedOwn && !addressed && !this.#closeHandled(n.id)
+        fetched.closedOwn &&
+        ClosedState.safeParse(fetched.state).success &&
+        !addressed &&
+        !this.#closeHandled(n.id)
           ? ["merged", fetched.closedOwn]
           : sole && unsubscribed && quiet
             ? ["unsubscribed", UNSUBSCRIBED]
@@ -543,7 +547,7 @@ export class Store {
          WHERE ts.inbox = 1
            AND t.kind IN ('Issue', 'PullRequest')
            AND t.number IS NOT NULL
-           AND t.state NOT IN ('open', 'draft')
+           AND t.state IN (${list(ClosedState.options)})
            AND NOT ${closeHandled("t.id")}
          ORDER BY ts.shown_at`,
       )

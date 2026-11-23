@@ -41,7 +41,7 @@ Scheduled syncs are never closer together than GitHub's `X-Poll-Interval`, even 
 
 When a new notification arrives, `sema` may mark it done by itself, judging from the thread's timeline fetched fresh from GitHub. When the timeline can't be fetched, or doesn't have the comment the notification points to yet, no rule acts.
 
-- merged: you merged or closed the pull request or issue, nobody reopened it since, nobody else acted at or after the close, and the notification doesn't newly address you. Its why says `mergedByYou` for a merge and `closedByYou` for any other close. It acts once per close: not again until someone else acts on the thread, such as by reopening it.
+- merged: the pull request or issue is merged or closed, you merged or closed it, nobody reopened it since, nobody else acted at or after the close, and the notification doesn't newly address you. Its why says `mergedByYou` for a merge and `closedByYou` for any other close. It acts once per close: not again until someone else acts on the thread, such as by reopening it.
 - unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed`, `state_change`, or `ci_activity`, and nothing new mentions you.
 - own: everything since the previous notification is your own activity.
 - filter: a rule in `filtersPath` matches (see below).
