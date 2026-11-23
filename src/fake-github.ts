@@ -37,6 +37,8 @@ export function makeFakeGitHub() {
     listingError: null as Error | null,
     /** When each listing was requested, by Date.now() */
     listings: [] as number[],
+    /** The If-Modified-Since of each listing request */
+    listedSince: [] as (string | null)[],
     subjects: {
       [PR_URL]: {
         html_url: "https://github.com/o/r/pull/7",
@@ -66,6 +68,7 @@ export function makeFakeGitHub() {
   const client: GitHubClient = {
     async listInbox(since: string | null): Promise<Listing | null> {
       state.listings.push(Date.now())
+      state.listedSince.push(since)
       if (state.listingError) throw state.listingError
       if (since && state.unchanged) return null
       return {

@@ -316,7 +316,10 @@ export class Inbox {
   #viewer: Me | null = null
   /** Timeline fetches for display in flight, by `id@updatedAt` */
   #fetching = new Map<string, Promise<TimelineEvent[]>>()
+  /** Sightings, by `id@updatedAt`, that the merged rule has judged or gave up on */
   #checkedClosed = new Set<string>()
+  /** Failed timeline fetches for the merged rule, by `id@updatedAt` */
+  #closedFailures = new Map<string, number>()
   #backfilling: Promise<void> | null = null
   #backfillTried = new Set<string>()
 
@@ -493,6 +496,21 @@ export class Inbox {
     const fetchedIds = new Set<string>()
     let newSightings = 0
     const decided: RuleDone[] = []
+    const threads = (listing?.threads ?? []).filter(
+      (n) => !this.#skipRepos.has(n.repo.toLowerCase()),
+    )
+    const listed = new Map(threads.map((n) => [n.id, n]))
+    // Closed inbox issues and PRs that the merged rule hasn't judged at their
+    // newest sighting, while this listing still has that notification: one
+    // whose timeline couldn't be fetched, or whose done wasn't sent
+    const unjudged = () =>
+      db
+        .inboxClosed()
+        .filter(
+          (c) =>
+            listed.get(c.id)?.updatedAt === c.updatedAt &&
+            !this.#checkedClosed.has(`${c.id}@${c.updatedAt}`),
+        )
 
     if (listing) {
       this.#pollMs = listing.pollSeconds * 1000
@@ -500,9 +518,6 @@ export class Inbox {
       // Every listed thread, including those in skipped repos, so that a
       // request for a thread now listed in a skipped repo is not sent
       db.setListedRepos(listing.threads)
-      const threads = this.#skipRepos.size
-        ? listing.threads.filter((n) => !this.#skipRepos.has(n.repo.toLowerCase()))
-        : listing.threads
       const known = db.updatedAts()
       const changed = threads.filter((n) => known.get(n.id) !== n.updatedAt)
 
@@ -541,23 +556,16 @@ export class Inbox {
 
       if (this.#closed) return false
 
-      // Retry the merged rule on closed inbox issues and PRs it hasn't judged
-      // at their newest sighting, when this listing still has that
-      // notification, using a freshly fetched timeline.
-      const listed = new Map(threads.map((n) => [n.id, n]))
-      const candidates = db
-        .inboxClosed()
-        .filter(
-          (c) =>
-            listed.get(c.id)?.updatedAt === c.updatedAt &&
-            !fetchedIds.has(c.id) &&
-            !this.#checkedClosed.has(`${c.id}@${c.updatedAt}`),
-        )
+      // Judge again with a freshly fetched timeline, except a sighting this
+      // sync just tried
+      const candidates = unjudged().filter((c) => !fetchedIds.has(c.id))
       const me = candidates.length ? await this.#who().catch(() => null) : null
       if (me && !this.#closed) {
         await pool(candidates, 4, async (c) => {
           const n = listed.get(c.id)!
-          const events = await this.#fetchEvents(c, latestCommentOf(n)).catch(() => null)
+          const events = await this.#fetchEvents(c, latestCommentOf(n)).catch(
+            (e: unknown) => this.#closedFailed(c, e),
+          )
           if (!events) return
           this.#checkedClosed.add(`${c.id}@${c.updatedAt}`)
           const closed = closedByOwn(events, me)
@@ -570,12 +578,12 @@ export class Inbox {
     }
 
     if (!this.#closed) decided.push(...(await this.#sweepFilters()))
-    const { marked, retry } = await this.#markDone(decided)
+    const marked = await this.#markDone(decided)
 
     if (this.#closed) return false
-    // A full listing next time when the merged rule is to judge a thread again
-    if (listing && !failed.length && !retry) {
-      db.setMeta("last_modified", listing.lastModified)
+    // A full listing at the next sync while the merged rule has a thread to judge again
+    if (listing && !failed.length) {
+      db.setMeta("last_modified", unjudged().length ? null : listing.lastModified)
     }
     db.setMeta("synced_at", new Date().toISOString())
     this.#error = failed.length
@@ -602,12 +610,10 @@ export class Inbox {
    *  that may still stand (see Store.mayMark), and write it once GitHub
    *  accepts it, or at once in simulate. A failed done leaves the thread in
    *  the inbox, and a throttle stops the rest. A merged rule's done that
-   *  wasn't sent is judged again by the next sync, which then needs a full
-   *  listing (`retry`). Returns the dones written. */
-  async #markDone(decided: RuleDone[]): Promise<{ marked: RuleDone[]; retry: boolean }> {
+   *  wasn't sent is judged again by a later sync. Returns the dones written. */
+  async #markDone(decided: RuleDone[]): Promise<RuleDone[]> {
     const marked: RuleDone[] = []
     const tried = new Set<string>()
-    let retry = false
     for (const d of decided) {
       if (this.#closed || tried.has(d.id) || !this.#store.mayMark(d)) continue
       tried.add(d.id)
@@ -615,16 +621,14 @@ export class Inbox {
       const unsent =
         Date.now() < this.#notBefore ||
         (this.mode === "live" && (await this.#request("done", t)) !== null)
-      if (unsent && d.actor === "merged") {
+      if (unsent && d.actor === "merged")
         this.#checkedClosed.delete(`${d.id}@${d.updatedAt}`)
-        retry = true
-      }
       if (!unsent && this.#store.write(d)) {
         log(`action ${d.actor} done ${nameOf(t)}`)
         marked.push(d)
       }
     }
-    return { marked, retry }
+    return marked
   }
 
   /** Judge each inbox thread's newest sighting against the filter rules, as on
@@ -761,9 +765,25 @@ export class Inbox {
         closedOwn: closedByOwn(events, me),
         events,
       }
-    } catch {
+    } catch (e) {
+      this.#closedFailed(t, e)
       return { news: null, own: null, closedOwn: null }
     }
+  }
+
+  /** Count a sighting's failed timeline fetch for the merged rule, and give
+   *  up on it after the third, leaving the thread in the inbox. Returns null. */
+  #closedFailed(t: ThreadRef & { updatedAt: string }, error: unknown): null {
+    const key = `${t.id}@${t.updatedAt}`
+    const failures = (this.#closedFailures.get(key) ?? 0) + 1
+    this.#closedFailures.set(key, failures)
+    if (failures === 3) {
+      this.#checkedClosed.add(key)
+      logError(
+        `merged rule gave up on ${nameOf(t)} after 3 failed timeline fetches: ${errorMessage(error)}`,
+      )
+    }
+    return null
   }
 
   /** Hold a user action on threads as the page showed them, to be sent at

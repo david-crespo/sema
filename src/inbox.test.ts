@@ -582,10 +582,11 @@ describe("Inbox", () => {
 
     // Thread "p" is a merged PR first seen while its timeline fails, so the
     // per-sighting merge rule can't judge it. A stored timeline then ends at
-    // the user's merge. The next sync is a 304 or relists the same notification,
-    // and GitHub's timeline now has these events.
+    // the user's merge. The next sync relists the same notification, even when
+    // GitHub has nothing new, since the rule has it to judge, and GitHub's
+    // timeline now has these events.
     const cases = [
-      { name: "a 304 listing", unchanged: true, github: [merge], cleared: false },
+      { name: "nothing new on GitHub", unchanged: true, github: [merge], cleared: true },
       {
         name: "a newer reply on GitHub",
         unchanged: false,
@@ -810,6 +811,55 @@ describe("Inbox", () => {
           c.cleared ? ["merged"] : [],
         )
       })
+    })
+
+    test("a close judged without a timeline is judged again while the listing is unchanged", async () => {
+      const t = start("Issue")
+      t.subject("open")
+      t.list(0)
+      await t.sync()
+      t.subject("closed")
+      t.state.timelines["o/r#7"] = [closed]
+      t.list(10)
+      // On arrival, then in the sweep of the next sync
+      t.state.timelineError = new Error("GitHub 502")
+      await t.sync()
+      await t.sync()
+      expect(t.store.actionsFor("c")).toEqual([])
+      t.state.timelineError = null
+      t.state.unchanged = true
+      await t.sync()
+      expect(t.conditions()).toEqual(["closedByYou"])
+      expect(t.state.writes).toEqual(["done c"])
+    })
+
+    test("a close whose timeline fails three times is left to the user until its next sighting", async () => {
+      const log = captureLog()
+      const t = start("Issue")
+      t.subject("open")
+      t.list(0)
+      await t.sync()
+      t.subject("closed")
+      t.state.timelines["o/r#7"] = [closed]
+      t.list(10)
+      // On arrival, then in the sweeps of the next two syncs
+      t.state.timelineError = new Error("GitHub 502")
+      for (let i = 0; i < 3; i++) await t.sync()
+      expect(t.state.listedSince.slice(1)).toEqual(["etag-1", null, null])
+      expect(log.filter((l) => l.includes("gave up"))).toEqual([
+        "stderr: merged rule gave up on o/r#7 after 3 failed timeline fetches: GitHub 502",
+      ])
+
+      const fetches = t.state.timelineFetches
+      await t.sync()
+      expect(t.state.listedSince.at(-1)).toBe("etag-1")
+      expect(t.state.timelineFetches).toBe(fetches)
+      expect(await t.rows()).toEqual(["c"])
+
+      t.state.timelineError = null
+      t.list(20)
+      await t.sync()
+      expect(t.conditions()).toEqual(["closedByYou"])
     })
 
     test("a close after someone else reopened the thread clears it again", async () => {

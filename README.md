@@ -39,7 +39,7 @@ Scheduled syncs are never closer together than GitHub's `X-Poll-Interval`, even 
 
 ### Automatic rules
 
-When a new notification arrives, `sema` may mark it done by itself, judging from the thread's timeline fetched fresh from GitHub. When the timeline can't be fetched, or doesn't have the comment the notification points to yet, no rule acts.
+When a new notification arrives, `sema` may mark it done by itself, judging from the thread's timeline fetched fresh from GitHub. When the timeline can't be fetched, or doesn't have the comment the notification points to yet, no rule acts. For a merged or closed thread, the merged rule tries again at each later sync, even when GitHub has nothing new. After three failed tries, it leaves the thread in the inbox until its next notification, and the log says so.
 
 - merged: the pull request or issue is merged or closed, you merged or closed it, nobody reopened it since, nobody else acted at or after the close, and the notification doesn't newly address you. Its why says `mergedByYou` for a merge and `closedByYou` for any other close. It acts once per close: not again until someone else acts on the thread, such as by reopening it.
 - unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed`, `state_change`, or `ci_activity`, and nothing new mentions you.
