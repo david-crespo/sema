@@ -537,13 +537,12 @@ export class Inbox {
       const news = newItems(events, d, t.clearedSince, t.clearedActor, me)
       cleared = news.cleared
       const seen = this.#store.seenKeys(id)
-      // Everyone else's activity, with what came before the last clear as seen
+      // All the activity, with the user's own and what came before the last
+      // clear as seen
       const fresh = new Set(news.items.map(itemKey))
       const all = newsOf(events, null, me.login)
       items = threadViewItems(
-        all
-          .filter((e) => !byMe(e, me))
-          .map((e) => toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e)))),
+        all.map((e) => toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e)))),
         cleared,
         all,
       )

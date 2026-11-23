@@ -251,7 +251,7 @@ describe("Inbox", () => {
     })
   })
 
-  test("a thread view on the user's PR shows someone else's commit and leaves out the user's", async () => {
+  test("a thread view on the user's PR shows someone else's commit as new and the user's as seen", async () => {
     const { state, client } = makeFakeGitHub()
     state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
     const n = makeNotification("1", T0, "author")
@@ -268,7 +268,10 @@ describe("Inbox", () => {
     const { inbox } = makeInbox(client)
     await inbox.sync()
     const content = await inbox.thread("1")
-    expect(content!.items.map((e) => e.key)).toEqual(["committed:abc"])
+    expect(content!.items.map((e) => [e.key, e.seen])).toEqual([
+      ["committed:abc", false],
+      ["committed:def", true],
+    ])
   })
 
   test("a thread view gets a review thread whole, with what came before the clear as seen", async () => {

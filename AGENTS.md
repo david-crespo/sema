@@ -17,7 +17,7 @@ The server fetches a thread's whole timeline from GitHub and stores all of it. `
 - **Done**: the thread is out of the inbox. It comes back with its next sighting that no rule marks done.
 - **Clear**: a done by `user`, `own`, or `merged`. New activity is counted from the last clear. A done by the `filter` or `unsubscribed` rule isn't a clear, so a thread that a filter marked done still has its activity as new.
 - **Seen**: an item's end was on screen on the thread page for a second. Seen is stored per item. Marking a thread done doesn't mark its items seen, but the page treats items from before the last clear as seen.
-- **News**: the timeline events that the rules check, the user's own included. The thread page lists news without the user's own.
+- **News**: the timeline events that the rules check, the user's own included. The thread page lists all news, with the user's own marked as already seen.
 
 ## Where things are
 
