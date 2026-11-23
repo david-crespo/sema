@@ -103,6 +103,9 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     async getFiles() {
       return []
     },
+    async getResolvedThreads() {
+      return []
+    },
     async viewer() {
       return { login: "me", name: "Me Myself" }
     },

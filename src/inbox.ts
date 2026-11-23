@@ -385,6 +385,7 @@ export class Inbox {
       getTimeline: (repo, number) => read(github.getTimeline(repo, number)),
       getReviewComments: (repo, number) => read(github.getReviewComments(repo, number)),
       getFiles: (repo, number) => read(github.getFiles(repo, number)),
+      getResolvedThreads: (repo, number) => read(github.getResolvedThreads(repo, number)),
       viewer: () => read(github.viewer()),
       write: (op, threadId) => github.write(op, threadId),
     }

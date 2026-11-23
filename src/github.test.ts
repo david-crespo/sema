@@ -487,6 +487,69 @@ describe("github client", () => {
     ])
   })
 
+  test("reads the first comment ids of resolved review threads a page at a time, with the owner's read token", async () => {
+    const thread = (isResolved: boolean, databaseId: number | null) => ({
+      isResolved,
+      comments: { nodes: [{ databaseId }] },
+    })
+    const pages = [
+      { hasNextPage: true, endCursor: "c1", nodes: [thread(true, 5), thread(false, 6)] },
+      { hasNextPage: false, endCursor: "c2", nodes: [thread(true, null), thread(true, 8)] },
+    ]
+    const sent: { url: string; method: string; auth: string | null; body: unknown }[] = []
+    const client = createGitHubClient(TOKENS, async (input, init) => {
+      const body = JSON.parse(String(init?.body)) as { variables: { after: string | null } }
+      sent.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        auth: new Headers(init?.headers).get("authorization"),
+        body,
+      })
+      const page = pages[body.variables.after === null ? 0 : 1]!
+      const { nodes, ...pageInfo } = page
+      return Response.json({
+        data: { repository: { pullRequest: { reviewThreads: { pageInfo, nodes } } } },
+      })
+    })
+    expect(await client.getResolvedThreads("OxideComputer/omicron", 7)).toEqual([5, 8])
+    expect(sent.map((s) => [s.method, s.url, s.auth])).toEqual([
+      ["POST", "https://api.github.com/graphql", `Bearer ${OXIDE}`],
+      ["POST", "https://api.github.com/graphql", `Bearer ${OXIDE}`],
+    ])
+    const vars = { owner: "OxideComputer", name: "omicron", number: 7 }
+    expect(sent.map((s) => s.body)).toEqual([
+      { query: expect.stringMatching(/^query\(/), variables: { ...vars, after: null } },
+      { query: expect.stringMatching(/^query\(/), variables: { ...vars, after: "c1" } },
+    ])
+    expect(String((sent[0]!.body as { query: string }).query)).toMatch(
+      /reviewThreads\(first: 100, after: \$after\)[^]*isResolved[^]*comments\(first: 1\) \{ nodes \{ databaseId \} \}/,
+    )
+  })
+
+  test("asks nothing for resolved review threads without a read token, and fails on a GraphQL error", async () => {
+    const { client, sent } = tokenClient(TOKENS)
+    expect(await client.getResolvedThreads("rust-lang/rust", 1)).toBeNull()
+    const fallback = tokenClient({ notifications: FALLBACK, read: new Map() })
+    expect(await fallback.client.getResolvedThreads("oxidecomputer/omicron", 1)).toBeNull()
+    expect([...sent, ...fallback.sent]).toEqual([])
+
+    captureLog()
+    const answer = (res: Response) => createGitHubClient(TOKENS, async () => res)
+    const notFound = { data: { repository: null }, errors: [{ type: "NOT_FOUND" }] }
+    await expect(
+      answer(Response.json(notFound)).getResolvedThreads("oxidecomputer/r", 1),
+    ).rejects.toThrow(/GitHub 200 reading review threads/)
+    await expect(
+      answer(new Response("{}", { status: 502 })).getResolvedThreads("oxidecomputer/r", 1),
+    ).rejects.toThrow(/GitHub 502/)
+    const limited = {
+      errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }],
+    }
+    await expect(
+      answer(Response.json(limited)).getResolvedThreads("oxidecomputer/r", 1),
+    ).rejects.toMatchObject({ rateLimit: { retryAfterMs: null } })
+  })
+
   test("lists a pull request's changed files with each rename's old path, and none for 3000", async () => {
     const pages = [
       [{ filename: "a.ts" }, { filename: "b/new.ts", previous_filename: "b/old.ts" }],
@@ -646,6 +709,60 @@ describe("github client", () => {
     }
   })
 
+  test("checkRequest allows only the review-thread query, as the client writes it, to /graphql", async () => {
+    const bodies: string[] = []
+    const client = createGitHubClient(TOKENS, async (_input, init) => {
+      bodies.push(String(init?.body))
+      return Response.json({})
+    })
+    await client.getResolvedThreads("oxidecomputer/omicron", 7).catch(() => {})
+    const sent = bodies[0]!
+    const graphql = "https://api.github.com/graphql"
+    expect(() => checkRequest("POST", graphql, sent)).not.toThrow()
+
+    const { query, variables } = JSON.parse(sent) as {
+      query: string
+      variables: Record<string, unknown>
+    }
+    const body = (q: unknown, v: unknown, extra = {}) =>
+      JSON.stringify({ query: q, variables: v, ...extra })
+    const badBodies = [
+      undefined,
+      "",
+      "{}",
+      `${sent} `,
+      sent.replace("{", "{ "),
+      body(`mutation { addComment(input: {}) { clientMutationId } }`, variables),
+      body(query.replace(/^query/, "mutation"), variables),
+      body(`${query}\nmutation { x }`, variables),
+      body(query.replace("isResolved", "isResolved viewer { login }"), variables),
+      body(` ${query}`, variables),
+      body(query, { ...variables, extra: 1 }),
+      body(query, { ...variables, number: "7" }),
+      body(query, { owner: "o", name: "r", number: 7 }),
+      body(query, variables, { operationName: "x" }),
+      JSON.stringify({ variables, query }),
+      sent.replace('{"query":', '{"query":"mutation { x }","query":'),
+      JSON.stringify([JSON.parse(sent)]),
+    ]
+    for (const b of badBodies) {
+      expect(() => checkRequest("POST", graphql, b), String(b)).toThrow()
+    }
+    for (const [method, url] of [
+      ["POST", `${graphql}/`],
+      ["POST", `${graphql}?query=x`],
+      ["POST", `${graphql}#`],
+      ["POST", "https://api.github.com/repos/o/r/graphql"],
+      ["POST", "https://evil.example/graphql"],
+      ["PUT", graphql],
+      ["PATCH", graphql],
+      ["DELETE", graphql],
+      ["post", graphql],
+    ] as const) {
+      expect(() => checkRequest(method, url, sent), `${method} ${url}`).toThrow()
+    }
+  })
+
   test("authenticated GETs never leave the API origin", async () => {
     const { client, sent } = recordingClient(200)
     await expect(
@@ -681,10 +798,11 @@ describe("tokens", () => {
     ])
   })
 
-  test("checkToken refuses every read token on every request but a GET", () => {
+  test("checkToken refuses every read token on every request but a GET and the review-thread POST", () => {
     for (const token of TOKENS.read.values()) {
       expect(() => checkToken("GET", token, TOKENS)).not.toThrow()
-      for (const method of ["DELETE", "PUT", "POST", "PATCH", "get", ""]) {
+      expect(() => checkToken("POST", token, TOKENS)).not.toThrow()
+      for (const method of ["DELETE", "PUT", "PATCH", "get", "post", ""]) {
         expect(() => checkToken(method, token, TOKENS), method).toThrow(/read token/)
         try {
           checkToken(method, token, TOKENS)
@@ -695,6 +813,19 @@ describe("tokens", () => {
     }
     expect(() => checkToken("PUT", NOTIFICATIONS, TOKENS)).not.toThrow()
     expect(() => checkToken("DELETE", "some-other-token", TOKENS)).toThrow(/read token/)
+  })
+
+  test("the notifications token never carries a POST to /graphql", async () => {
+    expect(() => checkToken("POST", NOTIFICATIONS, TOKENS)).toThrow(/other than a read/)
+    expect(() => checkToken("POST", "some-other-token", TOKENS)).toThrow(
+      /other than a read/,
+    )
+    // A read token that is the notifications token too is refused
+    const same: Tokens = { notifications: OXIDE, read: new Map([["oxidecomputer", OXIDE]]) }
+    expect(() => checkToken("POST", OXIDE, same)).toThrow(/other than a read/)
+    const { client, sent } = tokenClient(same)
+    await expect(client.getResolvedThreads("oxidecomputer/omicron", 1)).rejects.toThrow()
+    expect(sent).toEqual([])
   })
 
   test("GETs under /repos/{owner}/ use the owner's read token, others the notifications token", async () => {

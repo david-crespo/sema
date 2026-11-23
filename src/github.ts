@@ -1,13 +1,15 @@
-// GitHub REST API client and token resolution.
+// GitHub API client and token resolution.
 //
 // A GET under /repos/{owner}/ uses that owner's read-only token when there is
-// one. Every other request, including all writes and everything under
+// one, and the one GraphQL query, for a pull request's review threads, uses
+// it always. Every other request, including all writes and everything under
 // /notifications, uses the notifications token: SEMA_NOTIFICATIONS_TOKEN, or
 // without it SEMA_GITHUB_TOKEN or `gh auth token`. Tokens are never logged.
 // Every request passes checkRequest and checkToken just before the
-// authenticated fetch: reads may only go to the API origin, the only requests
-// that change anything are the two notification-thread writes, and a
-// request other than a GET carries only the notifications token.
+// authenticated fetch: requests may only go to the API origin, the only
+// requests that change anything are the two notification-thread writes, the
+// only POST is the review-thread query, which carries only a read token, and
+// any other request but a GET carries only the notifications token.
 
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
@@ -75,6 +77,9 @@ export interface GitHubClient {
   /** The paths a pull request changes, a renamed file's old one too, or null
    *  when GitHub's list may be cut short */
   getFiles(repo: string, number: number): Promise<string[] | null>
+  /** The REST ids of the first comments of a pull request's resolved review
+   *  threads, or null without a read token for the repository's owner */
+  getResolvedThreads(repo: string, number: number): Promise<number[] | null>
   viewer(): Promise<{ login: string; name: string | null }>
   write(op: ActionKind, threadId: string): Promise<void>
 }
@@ -83,8 +88,66 @@ const DONE_PATH = /^\/notifications\/threads\/[0-9]+$/
 const SUBSCRIPTION_PATH = /^\/notifications\/threads\/[0-9]+\/subscription$/
 const IGNORED_BODY = '{"ignored":true}'
 
-/** Throw unless the request is a GET to the API origin or one of the two
- *  notification-thread writes, with no query, fragment, or other body. */
+/** The only GraphQL query sema sends: a page of a pull request's review
+ *  threads, each with whether it is resolved and its first comment's REST id */
+const REVIEW_THREADS = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { isResolved comments(first: 1) { nodes { databaseId } } }
+      }
+    }
+  }
+}`
+
+const ReviewThreadsBody = z.strictObject({
+  query: z.literal(REVIEW_THREADS),
+  variables: z.strictObject({
+    owner: z.string(),
+    name: z.string(),
+    number: z.number(),
+    after: z.string().nullable(),
+  }),
+})
+
+/** The variables of a body that is exactly a REVIEW_THREADS request as the
+ *  client writes it, or null for any other body */
+function reviewThreadsVariables(body: string | undefined) {
+  try {
+    const parsed = ReviewThreadsBody.parse(JSON.parse(body ?? ""))
+    return JSON.stringify(parsed) === body ? parsed.variables : null
+  } catch {
+    return null
+  }
+}
+
+const ReviewThreadsResponse = z.object({
+  data: z.object({
+    repository: z.object({
+      pullRequest: z.object({
+        reviewThreads: z.object({
+          pageInfo: z.object({
+            hasNextPage: z.boolean(),
+            endCursor: z.string().nullable(),
+          }),
+          nodes: z.array(
+            z.object({
+              isResolved: z.boolean(),
+              comments: z.object({
+                nodes: z.array(z.object({ databaseId: z.number().nullable() })),
+              }),
+            }),
+          ),
+        }),
+      }),
+    }),
+  }),
+})
+
+/** Throw unless the request is a GET to the API origin, one of the two
+ *  notification-thread writes, or the REVIEW_THREADS query POSTed to /graphql,
+ *  with no query, fragment, or other body. */
 export function checkRequest(method: string, url: string, body: string | undefined) {
   const u = new URL(url)
   if (u.origin !== API || u.username || u.password) {
@@ -95,15 +158,21 @@ export function checkRequest(method: string, url: string, body: string | undefin
   const allowed =
     exact &&
     ((method === "DELETE" && DONE_PATH.test(u.pathname) && body === undefined) ||
-      (method === "PUT" && SUBSCRIPTION_PATH.test(u.pathname) && body === IGNORED_BODY))
-  if (!allowed) throw new Error(`Refusing GitHub write ${method} ${u.pathname}`)
+      (method === "PUT" && SUBSCRIPTION_PATH.test(u.pathname) && body === IGNORED_BODY) ||
+      (method === "POST" && u.pathname === "/graphql" && !!reviewThreadsVariables(body)))
+  if (!allowed) throw new Error(`Refusing GitHub request ${method} ${u.pathname}`)
 }
 
-/** Throw unless the request is a GET or the token is the notifications token */
+/** Throw unless the token may carry the request: any token a GET, only a read
+ *  token a POST (the review-thread query), and only the notifications token
+ *  anything else */
 export function checkToken(method: string, token: string, tokens: Tokens) {
-  if (method !== "GET" && token !== tokens.notifications) {
-    throw new Error(`Refusing a read token on a ${method} request`)
-  }
+  const read = token !== tokens.notifications && [...tokens.read.values()].includes(token)
+  const refused = match(method)
+    .with("GET", () => null)
+    .with("POST", () => (read ? null : "a token other than a read token"))
+    .otherwise(() => (token === tokens.notifications ? null : "a read token"))
+  if (refused) throw new Error(`Refusing ${refused} on a ${method} request`)
 }
 
 /** Method, URL, and body for one notification-thread write */
@@ -280,12 +349,15 @@ async function checkScopes(tokens: Tokens, fetchImpl: typeof fetch) {
   )
 }
 
-/** Token for a request: the owner's read token for a GET under
- *  /repos/{owner}/ when there is one, otherwise the notifications token */
-function tokenFor(tokens: Tokens, method: string, url: string): string {
-  const owner = new URL(url).pathname.match(/^\/repos\/([^/]+)\//)?.[1]
-  const read = method === "GET" && owner ? tokens.read.get(owner.toLowerCase()) : undefined
-  return read ?? tokens.notifications
+/** Token for a request: the owner's read token, when there is one, for a GET
+ *  under /repos/{owner}/ or a review-thread query with that owner, otherwise
+ *  the notifications token */
+function tokenFor(tokens: Tokens, method: string, url: string, body: string | undefined) {
+  const owner = match(method)
+    .with("GET", () => new URL(url).pathname.match(/^\/repos\/([^/]+)\//)?.[1])
+    .with("POST", () => reviewThreadsVariables(body)?.owner)
+    .otherwise(() => undefined)
+  return (owner && tokens.read.get(owner.toLowerCase())) || tokens.notifications
 }
 
 /** Fetch with the token for each request, after checkRequest and checkToken */
@@ -293,7 +365,7 @@ function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
   return async (url: string, init: RequestInit & { body?: string } = {}) => {
     const method = init.method ?? "GET"
     checkRequest(method, url, init.body)
-    const token = tokenFor(tokens, method, url)
+    const token = tokenFor(tokens, method, url, init.body)
     checkToken(method, token, tokens)
     const headers = new Headers(init.headers)
     headers.set("authorization", `Bearer ${token}`)
@@ -337,10 +409,10 @@ async function failure(res: Response, method: string, url: string, what = "") {
   return { error, throttle: throttleOf(res, body) }
 }
 
-/** The error for a failed GET, with any throttle it asks for as its
+/** The error for a failed read, with any throttle it asks for as its
  *  `rateLimit` (see RequestError) */
-async function readFailure(res: Response, url: string, what = "") {
-  const { error, throttle } = await failure(res, "GET", url, what)
+async function readFailure(res: Response, url: string, what = "", method = "GET") {
+  const { error, throttle } = await failure(res, method, url, what)
   return throttle ? Object.assign(error, { rateLimit: throttle }) : error
 }
 
@@ -350,7 +422,8 @@ const seconds = (v: string) => (/^\d+$/.test(v.trim()) ? Number(v) * 1000 : NaN)
 /** Whether a failed response asks for a retry later: null when it doesn't,
  *  and otherwise how long to wait, with a null `retryAfterMs` when it gives
  *  no usable time. A response asks with Retry-After, with no requests left
- *  (x-ratelimit-remaining 0), or as a 429 or a 403 about a rate limit. */
+ *  (x-ratelimit-remaining 0), or as a 429, or as a 403 or a GraphQL error (a
+ *  200) about a rate limit. */
 function throttleOf(res: Response, text: string): { retryAfterMs: number | null } | null {
   const after = res.headers.get("retry-after")
   const reset = res.headers.get("x-ratelimit-reset")
@@ -359,7 +432,7 @@ function throttleOf(res: Response, text: string): { retryAfterMs: number | null 
     after !== null ||
     exhausted ||
     res.status === 429 ||
-    (res.status === 403 && /rate limit/i.test(text))
+    ((res.status === 403 || res.status === 200) && /rate limit/i.test(text))
   if (!throttled) return null
   const ms =
     after !== null
@@ -475,6 +548,36 @@ export function createGitHubClient(
       return files.flatMap((f) =>
         f.previous_filename ? [f.filename, f.previous_filename] : [f.filename],
       )
+    },
+
+    async getResolvedThreads(repo: string, number: number): Promise<number[] | null> {
+      const [owner = "", name = ""] = repo.split("/")
+      if (!tokens.read.has(owner.toLowerCase())) return null
+      const url = `${API}/graphql`
+      const ids: number[] = []
+      let after: string | null = null
+      do {
+        const variables = { owner, name, number, after }
+        const res = await ghFetch(url, {
+          method: "POST",
+          headers: { accept: "application/vnd.github+json" },
+          body: JSON.stringify({ query: REVIEW_THREADS, variables }),
+        })
+        // GraphQL answers an error, a rate limit among them, with a 200 and no data
+        const json: unknown = await res
+          .clone()
+          .json()
+          .catch(() => null)
+        const page = res.ok && ReviewThreadsResponse.safeParse(json).data
+        if (!page) throw await readFailure(res, url, "reading review threads", "POST")
+        const threads = page.data.repository.pullRequest.reviewThreads
+        for (const t of threads.nodes) {
+          const id = t.comments.nodes[0]?.databaseId
+          if (t.isResolved && id != null) ids.push(id)
+        }
+        after = threads.pageInfo.hasNextPage ? threads.pageInfo.endCursor : null
+      } while (after)
+      return ids
     },
 
     async viewer() {
