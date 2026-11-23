@@ -155,6 +155,37 @@ test.describe("keyboard", () => {
     ])
   })
 
+  test("y and the Copy GitHub link button each copy the open thread's link and show a check for a moment", async ({
+    page,
+    context,
+    github,
+    start,
+  }) => {
+    putThree(github)
+    const sema = await start()
+    await context.grantPermissions(["clipboard-read", "clipboard-write"])
+    await page.goto(sema.url)
+    const copied = () => page.evaluate(() => navigator.clipboard.readText())
+    await page.evaluate(() => navigator.clipboard.writeText("before"))
+
+    // In the list, y does nothing
+    await page.keyboard.press("j")
+    await page.keyboard.press("y")
+    expect(await copied()).toBe("before")
+
+    await openThread(page, "Add caching")
+    await page.keyboard.press("y")
+    await expect(page.getByRole("button", { name: "Link copied" })).toBeVisible()
+    expect(await copied()).toBe("https://github.com/acme/widgets/pull/101")
+    await expect(toast(page)).toBeHidden()
+    await expect(page.getByRole("button", { name: "Copy GitHub link" })).toBeVisible()
+
+    await page.evaluate(() => navigator.clipboard.writeText("before"))
+    await page.getByRole("button", { name: "Copy GitHub link" }).click()
+    await expect(page.getByRole("button", { name: "Link copied" })).toBeVisible()
+    expect(await copied()).toBe("https://github.com/acme/widgets/pull/101")
+  })
+
   test("Enter opens the highlighted thread; back in the list, its row or the one in its place is highlighted", async ({
     page,
     github,

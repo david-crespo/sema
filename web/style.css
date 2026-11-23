@@ -497,9 +497,22 @@ a.btn {
     .btn {
       padding: 0 12px;
     }
-    .btn-external {
+    .btn-copy {
       margin-right: auto;
     }
+  }
+}
+
+/* The check shown for a moment after a copy, which is green and pops in */
+.btn-copy.is-copied .icon {
+  color: var(--state-open);
+  animation: copied 220ms ease-out;
+}
+
+@keyframes copied {
+  from {
+    opacity: 0;
+    transform: scale(0.5);
   }
 }
 
@@ -1047,7 +1060,8 @@ kbd {
 /* After every transition above, so it wins over each */
 @media (prefers-reduced-motion: reduce) {
   .keys,
-  .keys::backdrop {
+  .keys::backdrop,
+  .btn-copy .icon {
     animation: none;
   }
   .event-card-content,

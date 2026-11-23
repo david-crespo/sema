@@ -115,6 +115,7 @@ In the list, `d`, `u`, and `o` act on the highlighted thread. In a thread, they 
 | `d`      | Marks the thread done                        |
 | `u`      | Unsubscribes from the thread                 |
 | `o`      | Opens the thread on GitHub in a new tab      |
+| `y`      | Copies the open thread's GitHub link         |
 | `z`      | Undoes the last action while Undo is showing |
 | `?`      | Shows these shortcuts                        |
 

@@ -16,6 +16,7 @@ import {
 } from "./parts.tsx"
 import { watchSeen } from "./seen.ts"
 import { commitAction, gone, goToList, load, loadError, seenQueue, view } from "./state.ts"
+import { showToast } from "./toast.tsx"
 import {
   hasText,
   hunkLines,
@@ -128,7 +129,8 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   )
 }
 
-/** The thread's kind, title, opening post, and actions */
+/** The thread's kind, title, opening post, and actions. Each action has its
+ *  shortcut key in `data-key`. */
 function Head(props: {
   thread: ThreadRow
   post: ThreadContent | null
@@ -138,6 +140,19 @@ function Head(props: {
   const { thread, post, solo } = props
   const k = kindInfo(thread)
   const act = (act: "done" | "unsubscribe") => () => void commitAction(thread, act, true)
+  // True for 1.5 s after a copy, while the button shows a check
+  const [copied, setCopied] = useState(false)
+  const copiedTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(thread.url)
+    } catch {
+      return showToast("Couldn't copy the link", { ms: 4000 })
+    }
+    setCopied(true)
+    clearTimeout(copiedTimer.current)
+    copiedTimer.current = setTimeout(() => setCopied(false), 1500)
+  }
   return (
     <section class={`thread-head${solo ? " is-solo" : ""}`}>
       <div class="thread-meta row muted">
@@ -154,17 +169,38 @@ function Head(props: {
         {post && <BodyPreview html={post.bodyHtml} text={post.body} clamp={!solo} />}
       </div>
       <div class="thread-actions row">
-        <a class="btn btn-external" href={thread.url} target="_blank" rel="noreferrer">
+        <a
+          class="btn btn-external"
+          data-key="o"
+          href={thread.url}
+          target="_blank"
+          rel="noreferrer"
+        >
           GitHub ↗
         </a>
+        <button
+          type="button"
+          class={copied ? "btn btn-copy is-copied" : "btn btn-copy"}
+          data-key="y"
+          title="Copy GitHub link"
+          aria-label={copied ? "Link copied" : "Copy GitHub link"}
+          onClick={() => void copy()}
+        >
+          <Icon key={String(copied)} name={copied ? "check" : "copy"} />
+        </button>
         {props.canAct && (
           <>
             {thread.kind !== "Release" && (
-              <button type="button" class="btn" onClick={act("unsubscribe")}>
+              <button type="button" class="btn" data-key="u" onClick={act("unsubscribe")}>
                 Unsubscribe
               </button>
             )}
-            <button type="button" class="btn btn-primary" onClick={act("done")}>
+            <button
+              type="button"
+              class="btn btn-primary"
+              data-key="d"
+              onClick={act("done")}
+            >
               Done
             </button>
           </>

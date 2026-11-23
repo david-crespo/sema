@@ -9,9 +9,9 @@ import type { UserAct } from "../src/types.ts"
 /** The highlighted row */
 const target = () => listed.value.find((r) => r.id === current.value)
 
-/** Press a control of the open thread's action bar, if the bar has it */
-const press = (control: string) =>
-  document.querySelector<HTMLElement>(`.thread-actions ${control}`)?.click()
+/** The open thread's action bar control for a key, if the bar has it */
+const control = (key: string) =>
+  document.querySelector<HTMLElement>(`.thread-actions [data-key="${key}"]`)
 
 /** Move the highlight `by` rows, to the first or last row when there is none */
 function move(by: 1 | -1) {
@@ -29,8 +29,7 @@ function move(by: 1 | -1) {
 /** Act on the open thread through its action bar, or on the highlighted row,
  *  moving the highlight to the row that takes its place */
 function act(kind: UserAct) {
-  if (threadId.value !== null)
-    return press(kind === "done" ? ".btn-primary" : "button:not(.btn-primary)")
+  if (threadId.value !== null) return control(kind === "done" ? "d" : "u")?.click()
   const row = target()
   if (!row || (kind === "unsubscribe" && row.kind === "Release")) return
   const ids = listed.value.map((r) => r.id)
@@ -42,13 +41,14 @@ function act(kind: UserAct) {
   void leave(row, kind)
 }
 
-const KEYS: { key: string; label: string; listOnly?: true; run: () => void }[] = [
-  { key: "j", label: "Next row", listOnly: true, run: () => move(1) },
-  { key: "k", label: "Previous row", listOnly: true, run: () => move(-1) },
+/** The shortcuts. `only` is the one view a key works in, when it isn't both. */
+const KEYS: { key: string; label: string; only?: "list" | "thread"; run: () => void }[] = [
+  { key: "j", label: "Next row", only: "list", run: () => move(1) },
+  { key: "k", label: "Previous row", only: "list", run: () => move(-1) },
   {
     key: "Enter",
     label: "Open thread",
-    listOnly: true,
+    only: "list",
     run: () => {
       if (current.value !== null) openThread(current.value)
     },
@@ -60,11 +60,15 @@ const KEYS: { key: string; label: string; listOnly?: true; run: () => void }[] =
     label: "Open on GitHub",
     run: () => {
       const url =
-        threadId.value === null
-          ? target()?.url
-          : document.querySelector<HTMLAnchorElement>(".thread-actions .btn-external")?.href
+        threadId.value === null ? target()?.url : control("o")?.getAttribute("href")
       if (url) open(url, "_blank", "noreferrer")
     },
+  },
+  {
+    key: "y",
+    label: "Copy GitHub link",
+    only: "thread",
+    run: () => control("y")?.click(),
   },
   {
     key: "z",
@@ -94,7 +98,8 @@ export function onKey(e: KeyboardEvent) {
   if (threadId.value !== null) current.value = threadId.value
   if (e.metaKey || e.ctrlKey || e.altKey) return
   if (document.querySelector("dialog")?.open && e.key !== "?") return
-  const k = KEYS.find((k) => k.key === e.key && !(k.listOnly && threadId.value !== null))
+  const here = threadId.value === null ? "list" : "thread"
+  const k = KEYS.find((k) => k.key === e.key && (k.only ?? here) === here)
   if (!k || (e.repeat && !"jk".includes(k.key))) return
   e.preventDefault()
   k.run()
@@ -102,7 +107,7 @@ export function onKey(e: KeyboardEvent) {
 
 /** The shortcuts for the view on screen, opened with `?` */
 export function KeyHelp() {
-  const inThread = threadId.value !== null
+  const here = threadId.value === null ? "list" : "thread"
   return (
     <dialog
       class="keys"
@@ -112,7 +117,7 @@ export function KeyHelp() {
       <div class="keys-body">
         <h2 id="keys-title">Keyboard</h2>
         <dl>
-          {KEYS.filter((k) => !(k.listOnly && inThread)).map((k) => (
+          {KEYS.filter((k) => (k.only ?? here) === here).map((k) => (
             <div key={k.key}>
               <dt>
                 <kbd>{k.key}</kbd>
