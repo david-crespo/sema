@@ -682,6 +682,26 @@ a.btn {
   text-align: left;
 }
 
+/* A verb that links to GitHub is underlined in the button, and the link
+   itself is an unseen copy of the text that lies over it */
+.event-action.is-link {
+  text-decoration: underline color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 3px;
+}
+
+.event-over {
+  grid-column: 2;
+  grid-row: 1;
+  z-index: 1;
+  visibility: hidden;
+  pointer-events: none;
+  > a {
+    visibility: visible;
+    pointer-events: auto;
+    color: transparent;
+  }
+}
+
 .event-link {
   grid-column: 3;
   grid-row: 1;

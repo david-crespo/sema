@@ -345,8 +345,13 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
   )
   const look = itemLook(e)
   const flags = ` is-${look.kind}`
+  // A comment in a review thread links from its date, and anything else from
+  // its verb
+  const verbLink = !props.reply && !!e.url
   const action = !props.reply && (
-    <span class={`event-action${look.tone ? ` state-${look.tone}` : ""}`}>
+    <span
+      class={`event-action${look.tone ? ` state-${look.tone}` : ""}${verbLink ? " is-link" : ""}`}
+    >
       {oneLineDesc(e)}
     </span>
   )
@@ -391,10 +396,25 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
             {who}
             {action}
           </span>
-          {!e.url && when}
+          {(!e.url || verbLink) && when}
           <span class="event-chevron row" aria-hidden="true"></span>
         </button>
-        {e.url && (
+        {verbLink && (
+          <span class="event-desc event-over">
+            {who}
+            <a
+              class="event-action"
+              href={e.url!}
+              target="_blank"
+              rel="noreferrer"
+              title="Open on GitHub"
+              aria-label="Open on GitHub"
+            >
+              {oneLineDesc(e)}
+            </a>
+          </span>
+        )}
+        {e.url && !verbLink && (
           <a
             class="event-link muted"
             href={e.url}
