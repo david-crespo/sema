@@ -1,16 +1,25 @@
 // A thread's content for its view: from the page the server sent, from a fetch
 // made ahead of the view, or fetched when the view opens. A fetch is made
 // ahead for a row that is hovered, pressed, focused, or highlighted, so that
-// the view opens with its activity in place.
+// the view opens with its activity in place. A pull request's files are
+// fetched again on their own after they fail to load.
 
 import { useEffect, useRef, useState } from "preact/hooks"
 import { api, checked, errorText, httpError, pageData } from "./api.ts"
-import type { ThreadContent } from "../src/types.ts"
+import type { PullFiles, ThreadContent } from "../src/types.ts"
 
 async function fetchThread(id: string) {
   const res = await api.thread.$get({ query: { id } }, { init: { cache: "no-store" } })
   if (!res.ok) throw await httpError(res)
   return checked((s) => s.ThreadContent, await res.json())
+}
+
+/** A pull request's changed files, fetched on their own */
+export async function fetchFiles(id: string) {
+  const res = await api.files.$get({ query: { id } }, { init: { cache: "no-store" } })
+  if (!res.ok) throw await httpError(res)
+  const files: PullFiles = checked((s) => s.PullFiles, await res.json())
+  return files
 }
 
 /** How long content fetched ahead is good for. Older content may be missing

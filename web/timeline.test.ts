@@ -1,5 +1,7 @@
 import { describe, expect, test } from "vitest"
 import {
+  fileLabel,
+  fileThreads,
   hunkLines,
   leftOut,
   permanentImages,
@@ -284,6 +286,44 @@ describe("timeline", () => {
       { cls: "add", text: "+ b" },
       { cls: "del", text: "-   c" },
     ])
+  })
+})
+
+describe("files", () => {
+  test("a file's review threads are counted as the timeline groups them, and are new while a comment is unseen, then or since", () => {
+    const at = (path: string) => ({ path, seen: true })
+    const items = [
+      review(1),
+      rc(10, 1, undefined, at("a.ts")),
+      rc(11, 1, 10, { path: "a.ts" }),
+      rc(12, 1, undefined, at("b.ts")),
+      // A later reply joins the thread it answers, which stands alone
+      rc(13, null, 12, at("b.ts")),
+      rc(14, null, undefined, at("a.ts")),
+      item({ key: "c" }),
+    ]
+    expect(Object.fromEntries(fileThreads(items, new Set()))).toEqual({
+      "a.ts": { count: 2, unseen: true },
+      "b.ts": { count: 1, unseen: false },
+    })
+    // A comment seen on this visit counts as seen
+    expect(fileThreads(items, new Set(["review_comment:11"])).get("a.ts")).toEqual({
+      count: 2,
+      unseen: false,
+    })
+  })
+
+  test("a file's label is its directory and name, with a rename's old name, or its old path when it moved", () => {
+    expect(fileLabel({ path: "src/a.ts" })).toEqual({ dir: "src/", name: "a.ts" })
+    expect(fileLabel({ path: "a.ts" })).toEqual({ dir: "", name: "a.ts" })
+    expect(fileLabel({ path: "src/b.ts", previousPath: "src/a.ts" })).toEqual({
+      dir: "src/",
+      name: "a.ts → b.ts",
+    })
+    expect(fileLabel({ path: "lib/a.ts", previousPath: "src/a.ts" })).toEqual({
+      dir: "src/a.ts → lib/",
+      name: "a.ts",
+    })
   })
 })
 

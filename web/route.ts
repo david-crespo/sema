@@ -1,7 +1,9 @@
-// The page's route: which list or thread is on screen, kept in step with the
-// address bar and history, and the scroll position a list returns to.
+// The page's route: which list or thread is on screen, and which tab of a
+// pull request's thread, kept in step with the address bar and history, and
+// the scroll position a list returns to.
 
 import { batch, signal } from "@preact/signals"
+import { z } from "zod"
 import { sleep } from "./gesture.ts"
 
 export type List = "inbox" | "done"
@@ -9,25 +11,40 @@ export const LIST_PATHS: Record<List, string> = { inbox: "/", done: "/done" }
 /** The list at a path: Done at its path, and the inbox at any other */
 const listAt = (path: string): List => (path === LIST_PATHS.done ? "done" : "inbox")
 
-export const threadPath = (id: string) => `/thread/${encodeURIComponent(id)}`
-/** The thread at a path, `/thread/<id>`, or null for a list at any other */
-function threadAt(path: string) {
-  const id = /^\/thread\/([^/]+)$/.exec(path)?.[1]
-  return id ? decodeURIComponent(id) : null
+/** The tabs of a pull request's thread page */
+export type Tab = "activity" | "files"
+
+export const threadPath = (id: string, tab: Tab = "activity") =>
+  `/thread/${encodeURIComponent(id)}${tab === "files" ? "/files" : ""}`
+/** The thread and tab at a path, `/thread/<id>` or `/thread/<id>/files`, or
+ *  null for a list at any other */
+function threadAt(path: string): { id: string; tab: Tab } | null {
+  const [, id, files] = /^\/thread\/([^/]+)(\/files)?$/.exec(path) ?? []
+  return id ? { id: decodeURIComponent(id), tab: files ? "files" : "activity" } : null
 }
+
+/** What the page keeps in a history entry it adds: how many entries back is
+ *  the list the thread was opened from, and whether the entry just before is
+ *  the same thread's Activity */
+const Entry = z.object({ list: z.number().optional(), activity: z.boolean().optional() })
+type Entry = z.infer<typeof Entry>
+const entry = () => Entry.catch({}).parse(history.state)
 
 // An old link to a thread, `#thread/<id>`, is replaced by `/thread/<id>`
 if (location.hash.startsWith("#thread/")) {
   history.replaceState(null, "", `/${location.hash.slice(1)}`)
 }
+const start = threadAt(location.pathname)
 /** The thread on screen, or null when a list is */
-export const threadId = signal(threadAt(location.pathname))
+export const threadId = signal(start?.id ?? null)
+/** The tab on screen, when the thread is a pull request */
+export const threadTab = signal<Tab>(start?.tab ?? "activity")
+/** Whether the thread on screen has tabs, which only a pull request's page
+ *  has. The thread view sets it. */
+export const tabbed = signal(false)
 /** The list on screen, or the one the open thread was opened from */
 export const list = signal(listAt(location.pathname))
 
-/** Whether the thread on screen was opened from the list, so that history's
- *  previous entry is the list */
-let fromList = false
 /** The list's scroll position when the user last left it */
 let listScrollY = 0
 /** The scroll position to give the view after a route change, until
@@ -41,17 +58,23 @@ export function takeScroll() {
   return y
 }
 
-/** Show the view for the page's path */
+/** Show the view for the page's path. Another tab of the same thread keeps
+ *  the scroll position. */
 export function onRouteChange() {
   going++
   const next = threadAt(location.pathname)
+  const nextId = next?.id ?? null
   const nextList = next === null ? listAt(location.pathname) : list.value
-  if (next === threadId.value && nextList === list.value) return
+  if (nextId === threadId.value && nextList === list.value) {
+    threadTab.value = next?.tab ?? "activity"
+    return
+  }
   if (threadId.value === null) listScrollY = scrollY
   // Back from a thread, its list scrolls to where it was
-  pendingScroll = next === null && nextList === list.value ? listScrollY : 0
+  pendingScroll = nextId === null && nextList === list.value ? listScrollY : 0
   batch(() => {
-    threadId.value = next
+    threadId.value = nextId
+    threadTab.value = next?.tab ?? "activity"
     list.value = nextList
   })
 }
@@ -62,42 +85,58 @@ const READY_WAIT_MS = 250
  *  still waiting for `ready`. */
 let going = 0
 
-/** Go to `path`. With `ready`, the view on screen stays up until `ready`
- *  settles, for up to READY_WAIT_MS, so that the next view has its data when
- *  it appears. Resolves to false when another `go` or a route change came
- *  first, and the page didn't go. */
-async function go(path: string, replace: boolean, ready?: Promise<unknown>) {
+/** Go to `path`, with `state` in its history entry. With `ready`, the view on
+ *  screen stays up until `ready` settles, for up to READY_WAIT_MS, so that
+ *  the next view has its data when it appears. */
+async function go(
+  path: string,
+  replace: boolean,
+  { ready, state = null }: { ready?: Promise<unknown>; state?: Entry | null } = {},
+) {
   const n = ++going
   if (ready) await Promise.race([ready.catch(() => {}), sleep(READY_WAIT_MS)])
-  if (n !== going) return false
-  if (replace) history.replaceState(null, "", path)
-  else history.pushState(null, "", path)
+  if (n !== going) return
+  if (replace) history.replaceState(state, "", path)
+  else history.pushState(state, "", path)
   onRouteChange()
-  return true
 }
 
 /** Go to a list, waiting up to READY_WAIT_MS for `ready` */
 export function toList(name: List, ready?: Promise<unknown>) {
   if (threadId.value === null && list.value === name) return
-  void go(LIST_PATHS[name], false, ready)
+  void go(LIST_PATHS[name], false, { ready })
 }
 
 /** Open a thread from a list, waiting up to READY_WAIT_MS for `ready`. Its
  *  back button then returns to the list. */
-export async function toThread(id: string, ready?: Promise<unknown>) {
-  if (await go(threadPath(id), false, ready)) fromList = true
+export function toThread(id: string, ready?: Promise<unknown>) {
+  void go(threadPath(id), false, { ready, state: { list: 1 } })
 }
 
 /** Show the list: back in history to it when the thread was opened from it,
  *  or else in place of the thread */
 export function goToList(useHistoryBack: boolean) {
-  const back = useHistoryBack && fromList
-  fromList = false
-  if (back) return history.back()
+  const back = useHistoryBack ? entry().list : undefined
+  if (back) return history.go(-back)
   void go(LIST_PATHS[list.value], true)
 }
 
 /** Show a thread in place of the view on screen */
 export function replaceWithThread(id: string) {
   void go(threadPath(id), true)
+}
+
+/** Show a tab of the open thread. Files is added to history after Activity,
+ *  so that back returns to Activity. Activity is back in history when Files
+ *  was added after it, and in place of Files otherwise. */
+export function showTab(tab: Tab) {
+  const id = threadId.value
+  if (id === null || tab === threadTab.value) return
+  const { list, activity } = entry()
+  if (tab === "files") {
+    void go(threadPath(id, tab), false, {
+      state: { ...(list && { list: list + 1 }), activity: true },
+    })
+  } else if (activity) history.back()
+  else void go(threadPath(id), true, { state: list ? { list } : null })
 }

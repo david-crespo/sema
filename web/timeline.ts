@@ -1,6 +1,6 @@
 // How a thread's activity is laid out, with no DOM or network access: items
 // grouped into units with review threads, the words and look of each item,
-// and diff hunks.
+// diff hunks, and a pull request's changed files with their review threads.
 
 import { match } from "ts-pattern"
 import type { IconName } from "./icons.ts"
@@ -191,6 +191,45 @@ export function leftOut(items: ThreadItem[]): string[] {
     ),
   )
   return items.flatMap((e) => (e.seen || listed.has(e.key) ? [] : [e.key]))
+}
+
+/** The review threads on each file, by path, as the timeline groups them:
+ *  how many there are, and whether one has a comment the user hasn't seen,
+ *  as the item has it or in `seenNow` */
+export function fileThreads(items: ThreadItem[], seenNow: ReadonlySet<string>) {
+  const files = new Map<string, { count: number; unseen: boolean }>()
+  const threads = timeline(items).flatMap((u) =>
+    u.kind === "item" ? u.threads : [u.thread],
+  )
+  for (const t of threads) {
+    const path = t.comments[0]!.item.path
+    if (!path) continue
+    const file = files.get(path) ?? { count: 0, unseen: false }
+    files.set(path, {
+      count: file.count + 1,
+      unseen:
+        file.unseen || t.comments.some((c) => !c.item.seen && !seenNow.has(c.item.key)),
+    })
+  }
+  return files
+}
+
+/** A path's directory, with its trailing slash, and its name */
+const splitPath = (path: string) => {
+  const i = path.lastIndexOf("/") + 1
+  return { dir: path.slice(0, i), name: path.slice(i) }
+}
+
+/** A changed file's path as its row has it: the directory, and the name. A
+ *  renamed file's name has the old name before it, or the directory has the
+ *  old path before it when the directory changed too. */
+export function fileLabel(f: { path: string; previousPath?: string }) {
+  const { dir, name } = splitPath(f.path)
+  if (!f.previousPath) return { dir, name }
+  const old = splitPath(f.previousPath)
+  return old.dir === dir
+    ? { dir, name: `${old.name} → ${name}` }
+    : { dir: `${f.previousPath} → ${dir}`, name }
 }
 
 /** Diff hunk lines without the @@ header, common indentation removed */

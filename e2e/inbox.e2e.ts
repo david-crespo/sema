@@ -363,7 +363,7 @@ test.describe("reading a thread", () => {
     await page.goto(sema.url)
     await openThread(page, "Speed up the parser")
 
-    await expect(page.getByText(/new activity/i)).toBeVisible()
+    await expect(page.getByTitle("New activity")).toBeVisible()
     await expect(item(page, /requested review from you/i)).toContainText("alice")
     await expect(item(page, /handle empty files/i)).toContainText("alice")
     await expect(item(page, /force-pushed/i)).toContainText("alice")

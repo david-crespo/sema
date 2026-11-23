@@ -108,6 +108,12 @@ After you choose Done or Unsubscribe, the page shows Undo for about four seconds
 
 The Done tab, at `/done`, lists the threads that aren't in the inbox, the most recently marked done first. Each row has a badge with who marked the thread done and why, such as `You · unsubscribed` or `Filter "omicron: internals" · title has "wicket"`. The row's time is when the thread was marked done. A done thread's page has "Done", who and why, and that time in a box under its title. A thread that comes back leaves the list until it is marked done again.
 
+## Files
+
+A pull request's page has two tabs under its description: Activity and Files, at `/thread/<id>/files`. Files lists the changed files in GitHub's order, each with whether it was added, removed, modified, or renamed and its lines added and removed. A file links to its place in the pull request's diff on GitHub. A file with review threads has a badge with their count, blue while one has a comment you haven't seen, that goes to the first of them under Activity. The page has no diffs.
+
+`sema` fetches a pull request's file list once for each head commit and keeps it, and the `files` filter rule uses the same list. GitHub gives no list for a pull request that changes 3,000 files or more, and the tab then links to the files on GitHub.
+
 ## Keyboard
 
 In a thread, `d`, `u`, and `o` act on that thread. In the inbox, they act on the highlighted thread. In the Done list, `o` does.
@@ -122,6 +128,7 @@ In a thread, `d`, `u`, and `o` act on that thread. In the inbox, they act on the
 | `u`      | Unsubscribes from the thread                 |
 | `o`      | Opens the thread on GitHub in a new tab      |
 | `y`      | Copies the open thread's GitHub link         |
+| `a`, `f` | Shows a pull request's Activity or Files     |
 | `z`      | Undoes the last action while Undo is showing |
 | `?`      | Shows these shortcuts                        |
 

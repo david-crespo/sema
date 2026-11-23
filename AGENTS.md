@@ -7,8 +7,9 @@ A single-user inbox for GitHub notifications. The README covers setup, tokens, m
 - **Inbox** (`/`): threads with a sighting newer than their last done, sorted by most recent activity, newest first. A thread the user just acted on is hidden while its undo window runs. A row has a blue dot unless the thread page was opened at or after the sighting the row shows and every item on the page has been seen.
 - **Done** (`/done`): the other threads that have been marked done, sorted by when they were last marked done, newest first. Each row shows what marked it done (the user or a rule) and why.
 - **Thread page** (`/thread/<id>`): the thread's activity, newest first, so earlier activity is below. Items from before the last clear are collapsed to one line. Later items are open unless already seen. The page has up to the newest 50 items (20 until the thread's first clear). The page stands in for the issue or pull request page on GitHub, so the user rarely has to go there. It isn't meant to match GitHub: build the small part that covers most visits and leave out the rest. List all activity the page can show, including the user's own. Whether an item has been seen only affects whether it is collapsed.
+- **Files tab** (`/thread/<id>/files`): on a pull request's page, the tabs Activity (the activity above) and Files. Files lists the changed files, each with its status, its lines added and removed, a link to its place in GitHub's diff, and a badge for its review threads that goes to the first under Activity. No diffs are fetched or stored. Items aren't marked seen while Files is on screen.
 
-The server fetches a thread's whole timeline from GitHub and stores all of it. `Inbox.thread` picks the items for the page from the stored timeline, so changing how much of a thread the page shows needs no new GitHub requests.
+The server fetches a thread's whole timeline from GitHub and stores all of it. `Inbox.thread` picks the items for the page from the stored timeline, so changing how much of a thread the page shows needs no new GitHub requests. It fetches a pull request's changed files at each new head commit and stores them in `pull_files`, which the Files tab and the `files` filter rule both read.
 
 ## Vocabulary
 
@@ -25,7 +26,7 @@ The server fetches a thread's whole timeline from GitHub and stores all of it. `
 - `src/store.ts`: the SQLite schema and queries. Use the best schema for the data. There is one user and one live instance, so don't bend a design to avoid a migration. When changing `TABLES`, increment `SCHEMA_VERSION` and add a step in `MIGRATIONS` to upgrade from the previous version. The server refuses to start on a database it can't migrate. `thread_state` is derived from sightings and actions by `#refresh`, and nothing else writes to it.
 - `src/inbox.ts`: the sync loop, the rules, held actions, and thread content.
 - `src/types.ts`: the Zod schemas for what `src/server.ts` sends, which the page also checks in development.
-- `web/state.ts`: page state, kept current by a long-poll of `/api/inbox`. `web/route.ts`: which view is on screen, and moving between views. `web/content.ts`: a thread's content, and fetching it before the thread opens. `web/timeline.ts`: how the thread page groups items.
+- `web/state.ts`: page state, kept current by a long-poll of `/api/inbox`. `web/route.ts`: which view and tab are on screen, and moving between them. `web/content.ts`: a thread's content, and fetching it before the thread opens. `web/timeline.ts`: how the thread page groups items.
 - `e2e/`: Playwright tests against a fake GitHub (`src/fake-github.ts`). The phone project runs only the tests tagged `@touch`.
 
 ## Working here

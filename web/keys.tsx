@@ -2,7 +2,7 @@
 // lists them. One table has each key, its label, and what it does.
 
 import { leave } from "./list.tsx"
-import { list, threadId, type List } from "./route.ts"
+import { list, showTab, tabbed, threadId, type List } from "./route.ts"
 import {
   current,
   listed,
@@ -50,9 +50,12 @@ function act(kind: UserAct) {
   void leave(row, kind)
 }
 
-type Here = List | "thread"
+/** A list, a thread, or a pull request's thread, which has tabs */
+type Here = List | "thread" | "pull"
 const LISTS: Here[] = ["inbox", "done"]
-const here = (): Here => (threadId.value === null ? list.value : "thread")
+const THREADS: Here[] = ["thread", "pull"]
+const here = (): Here =>
+  threadId.value === null ? list.value : tabbed.value ? "pull" : "thread"
 
 /** The shortcuts. A `key` with a space is two keys pressed in turn. `only` has
  *  the views a key works in, when it isn't all of them. */
@@ -68,13 +71,15 @@ const KEYS: { key: string; label: string; only?: Here[]; run: () => void }[] = [
       if (row) void openThread(row)
     },
   },
-  { key: "d", label: "Mark done", only: ["inbox", "thread"], run: () => act("done") },
+  { key: "d", label: "Mark done", only: ["inbox", ...THREADS], run: () => act("done") },
   {
     key: "u",
     label: "Unsubscribe",
-    only: ["inbox", "thread"],
+    only: ["inbox", ...THREADS],
     run: () => act("unsubscribe"),
   },
+  { key: "a", label: "Show activity", only: ["pull"], run: () => showTab("activity") },
+  { key: "f", label: "Show files", only: ["pull"], run: () => showTab("files") },
   {
     key: "o",
     label: "Open on GitHub",
@@ -87,7 +92,7 @@ const KEYS: { key: string; label: string; only?: Here[]; run: () => void }[] = [
   {
     key: "y",
     label: "Copy GitHub link",
-    only: ["thread"],
+    only: THREADS,
     run: () => control("y")?.click(),
   },
   { key: "g i", label: "Go to Inbox", run: () => showList("inbox") },

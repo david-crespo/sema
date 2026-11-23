@@ -1,5 +1,6 @@
 // Touch drags for row and toast swipes: one at a time, locked to an axis once
-// the pointer has moved LOCK_PX, with a smoothed velocity.
+// the pointer has moved LOCK_PX, with a smoothed velocity. And whether a
+// click on a link is for the page.
 
 /** Movement before a drag locks to an axis */
 const LOCK_PX = 10
@@ -89,6 +90,10 @@ export const isFlick = (delta: number, v: number, minPx = 48, minV = 0.55) =>
 
 export const prefersReducedMotion = () =>
   matchMedia("(prefers-reduced-motion: reduce)").matches
+
+/** Whether a click on a link is for the page, not for a new tab or window */
+export const plainClick = (e: MouseEvent) =>
+  e.button === 0 && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 

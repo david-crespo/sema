@@ -63,12 +63,13 @@ export class SeenQueue {
 }
 
 /** Watch the `.item-end[data-seen-key]` markers under `root` and queue each
- *  key as seen on the `thread` page after its dwell time. Returns a function
- *  that stops watching. */
+ *  key as seen on the `thread` page after its dwell time, and tell `onSeen`.
+ *  Returns a function that stops watching. */
 export function watchSeen(
   root: Element,
   thread: ShownThread,
   queue: SeenQueue,
+  onSeen: (key: string) => void,
 ): () => void {
   const markers = [...root.querySelectorAll<HTMLElement>(".item-end[data-seen-key]")]
   if (!markers.length || typeof IntersectionObserver === "undefined") return () => {}
@@ -88,6 +89,7 @@ export function watchSeen(
       intersecting.delete(key)
       observer.unobserve(el)
       queue.add(thread, [key])
+      onSeen(key)
     }, SEEN_DWELL_MS)
     dwell.set(key, timer)
   }

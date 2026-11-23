@@ -4,7 +4,7 @@
 
 import { test as base, expect, type Locator, type Page } from "@playwright/test"
 import { makeFakeGitHub } from "../src/fake-github.ts"
-import type { ThreadKind, TimelineEvent } from "../src/types.ts"
+import type { ChangedFile, ThreadKind, TimelineEvent } from "../src/types.ts"
 import { startSema, type Sema, type SemaOptions } from "./sema.ts"
 
 export { expect }
@@ -64,6 +64,11 @@ export interface ThreadSpec {
   /** Latest comment, which the page shows for a thread without a timeline */
   comment?: { who: string; body: string }
   updatedAt?: string
+  /** A pull request's changed files, which give it a head commit and a size,
+   *  or null for one too large for GitHub to list */
+  files?: ChangedFile[] | null
+  /** The pull request's head commit, when it has files */
+  head?: string
 }
 
 const html = (text: string) =>
@@ -94,7 +99,16 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
     draft: state === "draft",
     merged: state === "merged",
     state_reason: state === "not_planned" ? "not_planned" : null,
+    // Without a list, the pull request is too large for GitHub to return, so
+    // it has no head and no size
+    ...(spec.files && {
+      head: { sha: spec.head ?? "c0ffee" },
+      additions: spec.files.reduce((n, f) => n + f.additions, 0),
+      deletions: spec.files.reduce((n, f) => n + f.deletions, 0),
+      changed_files: spec.files.length,
+    }),
   }
+  if (spec.files !== undefined) github.state.files[`${repo}#${number}`] = spec.files
   if (spec.comment && commentUrl) {
     github.state.subjects[commentUrl] = {
       html_url: `https://github.com/${repo}/releases#comment`,
@@ -233,6 +247,15 @@ export function reply(
     { event: "reviewed", id, who, at, state: "COMMENTED", body: "", bodyHtml: "" },
   ]
 }
+
+/** A changed file at `path`, modified unless `extra` says otherwise */
+export const file = (path: string, extra: Partial<ChangedFile> = {}): ChangedFile => ({
+  path,
+  status: "modified",
+  additions: 3,
+  deletions: 1,
+  ...extra,
+})
 
 /** The inbox row for a thread, found by its title */
 export const row = (page: Page, title: string | RegExp) =>

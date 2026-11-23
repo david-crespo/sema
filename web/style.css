@@ -559,6 +559,12 @@ a.btn {
   }
 }
 
+/* A pull request's tabs take the place of the head's rule */
+.thread-head.has-tabs {
+  padding-bottom: 4px;
+  border-bottom: 0;
+}
+
 .thread-body {
   margin-top: 10px;
 }
@@ -749,6 +755,214 @@ a.btn {
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-strong);
+}
+
+/* A pull request's Activity and Files tabs, with the size of the pull
+   request at their right. A tab has a dot for new activity or a count. */
+.thread-tabs {
+  gap: 20px;
+  padding: 0 var(--gutter);
+  border-bottom: 1px solid var(--border);
+}
+
+.thread-tab {
+  gap: 6px;
+  min-height: 44px;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  font-weight: 500;
+  color: var(--muted);
+  text-decoration: none;
+  &:hover {
+    color: var(--ink-strong);
+  }
+  &[aria-current="page"] {
+    font-weight: 600;
+    color: var(--ink-strong);
+    border-bottom-color: var(--ink-strong);
+  }
+}
+
+.tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--link);
+}
+
+.tab-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.tabs-size {
+  margin-left: auto;
+}
+
+/* Lines added and removed, as +12 −3 */
+.lines {
+  font: 12px/18px var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lines-added {
+  color: var(--state-open);
+}
+
+.lines-removed {
+  margin-left: 6px;
+  color: var(--state-closed);
+}
+
+/* Under the tabs, the first row is a little further from the rule */
+.timeline.is-tabbed {
+  padding-top: 4px;
+}
+
+/* The Files tab: one box with a row for each file. The box reaches past the
+   edges as a timeline's box does, so its squares line up with the markers. */
+.file-panel {
+  padding: 12px var(--gutter) 0;
+  @media (max-width: 699px) {
+    padding-bottom: calc(76px + env(safe-area-inset-bottom));
+  }
+}
+
+.files-none {
+  margin: 0;
+  padding: 4px 0;
+}
+
+/* The rows share one grid, so the badges and the lines line up. A row is a
+   link to the file on GitHub, with its review threads' badge over it in the
+   badge column. */
+.file-list {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto auto;
+  column-gap: 8px;
+  margin: 0 -9px;
+  padding: 4px 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.file-row,
+.file-link {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+
+.file-link {
+  grid-row: 1;
+  min-height: 28px;
+  padding: 0 8px;
+  color: var(--muted);
+  text-decoration: none;
+  @media (max-width: 699px) {
+    min-height: 34px;
+  }
+  .file-row:hover & {
+    background: var(--surface);
+  }
+}
+
+/* GitHub's diff squares, a little smaller than the page's other icons, so the
+   square is as tall as the path's ascenders. Raised half a pixel, they center
+   on the text from its ascenders to its baseline. On a dark page, green and
+   red look heavier than gray, so they are a little fainter. */
+.file-status {
+  justify-content: center;
+  .icon {
+    width: 14px;
+    height: 14px;
+    transform: translateY(-0.5px);
+  }
+  @media (prefers-color-scheme: dark) {
+    .state-open,
+    .state-closed {
+      opacity: 0.85;
+    }
+  }
+}
+
+.file-path {
+  font: 12.5px/18px var(--mono);
+  direction: rtl;
+  text-align: left;
+  b {
+    font-weight: 600;
+    color: var(--ink-strong);
+  }
+}
+
+.file-lines {
+  grid-column: 4;
+  text-align: right;
+}
+
+.file-threads {
+  position: relative;
+  z-index: 1;
+  grid-column: 3;
+  grid-row: 1;
+  gap: 3px;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  &:hover {
+    color: var(--ink-strong);
+    background: color-mix(in srgb, var(--ink) 15%, transparent);
+  }
+  &.is-unseen {
+    color: var(--link);
+    background: color-mix(in srgb, var(--link) 12%, transparent);
+  }
+  .icon {
+    width: 12px;
+    height: 12px;
+  }
+  /* A taller target than the badge */
+  &::before {
+    content: "";
+    position: absolute;
+    inset: -8px -4px;
+  }
+}
+
+.files-more {
+  grid-column: 1 / -1;
+  min-height: 36px;
+  padding: 0 8px 0 40px;
+  background: none;
+  border: 0;
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  &:hover {
+    color: var(--ink);
+  }
+}
+
+/* A review thread that a file's badge went to */
+.review-thread.is-target {
+  animation: target 1.2s ease-out;
+}
+
+@keyframes target {
+  from {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--link) 55%, transparent);
+  }
 }
 
 /* The date over a day's rows, with a rule from it to the edge */

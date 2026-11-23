@@ -10,6 +10,7 @@ import { useEffect, useRef } from "preact/hooks"
 import {
   drag,
   isFlick,
+  plainClick,
   prefersReducedMotion,
   sleep,
   swallowSwipeClick,
@@ -44,10 +45,6 @@ const SWIPE_THRESHOLD = 0.35
 
 /** Rows mid-swipe or animating out; the list holds still while any are */
 const busy = signal(0)
-
-/** Whether a click on a link is for the page, not for a new tab or window */
-const plainClick = (e: MouseEvent) =>
-  e.button === 0 && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
 
 export function ListView() {
   const v = view.value

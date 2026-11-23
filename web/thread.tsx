@@ -1,10 +1,14 @@
 // The thread view: header, who marked the thread done when it isn't in the
 // inbox, opening post, and the thread's activity, with seen tracking over the
-// timeline.
+// timeline. A pull request's page has its activity and its changed files
+// under two tabs.
 
-import { Fragment } from "preact"
+import { useSignal, type Signal } from "@preact/signals"
+import { Fragment, type ComponentChildren, type Ref } from "preact"
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
-import { useThreadContent } from "./content.ts"
+import { errorText } from "./api.ts"
+import { fetchFiles, useThreadContent } from "./content.ts"
+import { plainClick } from "./gesture.ts"
 import {
   dayOf,
   doneBy,
@@ -16,11 +20,21 @@ import {
   timeOf,
   when,
 } from "./parts.tsx"
-import { goToList, list } from "./route.ts"
+import {
+  goToList,
+  list,
+  showTab,
+  tabbed,
+  threadPath,
+  threadTab,
+  type Tab,
+} from "./route.ts"
 import { watchSeen } from "./seen.ts"
 import { commitAction, gone, load, loadError, seenQueue, view } from "./state.ts"
 import { showToast } from "./toast.tsx"
 import {
+  fileLabel,
+  fileThreads,
   hasText,
   hunkLines,
   itemLook,
@@ -32,11 +46,14 @@ import {
   type TimelineEntry,
 } from "./timeline.ts"
 import type {
+  ChangedFile,
   Done,
+  PullFiles,
   ThreadComment,
   ThreadContent,
   ThreadItem,
   ThreadRow,
+  ThreadSize,
 } from "../src/types.ts"
 
 export function ThreadView({ id }: { id: string }) {
@@ -51,7 +68,14 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   // mounts Thread again under a new key
   const [content, reload] = useThreadContent(id, row?.updatedAt ?? null, !view.value)
   const timelineRef = useRef<HTMLElement>(null)
+  const tabsRef = useRef<HTMLElement>(null)
+  /** A file whose first review thread to show once Activity is on screen */
+  const jumpTo = useRef<string | null>(null)
   const data = typeof content === "string" ? null : content
+  /** The keys of the items seen on this visit, which clear the Activity tab's
+   *  dot and the files' badges. Which items are folded stays as it was when
+   *  the content loaded. */
+  const seenNow = useSignal<ReadonlySet<string>>(new Set())
 
   // Report the thread open with its content on screen, with the items the
   // timeline leaves out as seen, then each item as it is seen. Leaving sends
@@ -59,8 +83,11 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   useEffect(() => {
     const el = timelineRef.current
     if (!data) return
-    seenQueue.add(data, leftOut(data.items))
-    const stop = data.items.length && el ? watchSeen(el, data, seenQueue) : null
+    const left = leftOut(data.items)
+    seenQueue.add(data, left)
+    seenNow.value = new Set([...seenNow.value, ...left])
+    const onSeen = (key: string) => (seenNow.value = new Set([...seenNow.value, key]))
+    const stop = data.items.length && el ? watchSeen(el, data, seenQueue, onSeen) : null
     return () => {
       stop?.()
       seenQueue.flush(true)
@@ -69,6 +96,32 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
 
   // The content once it loads, and the row until then
   const thread = data ?? row
+  const pull = thread?.kind === "PullRequest"
+  const tab = pull ? threadTab.value : "activity"
+  useEffect(() => {
+    tabbed.value = pull
+    return () => void (tabbed.value = false)
+  }, [pull])
+
+  // Another tab keeps the tabs on screen. Activity from a file's badge shows
+  // the file's first review thread.
+  const shownTab = useRef(tab)
+  useLayoutEffect(() => {
+    if (tab === shownTab.current) return
+    shownTab.current = tab
+    const path = jumpTo.current
+    jumpTo.current = null
+    const target =
+      path &&
+      timelineRef.current?.querySelector(`.review-thread[data-path="${CSS.escape(path)}"]`)
+    const tabs = tabsRef.current
+    if (target) {
+      target.scrollIntoView({ block: "center" })
+      target.classList.remove("is-target")
+      void target.getBoundingClientRect()
+      target.classList.add("is-target")
+    } else if (tabs && tabs.getBoundingClientRect().top < 0) tabs.scrollIntoView()
+  })
   const canAct = (row !== null || Boolean(data?.inbox)) && !gone.value.has(id)
   const header = (
     <header class="topbar row">
@@ -97,6 +150,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
   }
 
   const items = data?.items ?? []
+  const unseen = items.some((e) => !e.seen)
   const c = data?.comment
   const comment = !items.length && c && hasText(c.bodyHtml, c.body) ? c : null
   const hasBody = hasText(data?.bodyHtml, data?.body)
@@ -109,29 +163,225 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
         thread={thread}
         post={hasBody ? data : null}
         solo={solo}
+        tabbed={pull}
         canAct={canAct}
         done={data?.done}
       />
-      <section class="timeline" ref={timelineRef}>
-        {failed ||
-          (!data ? (
-            <Status text="Loading activity…" />
-          ) : items.length ? (
-            <>
-              <p class="timeline-label">
-                {items.some((e) => !e.seen) ? "New activity" : "Activity"}
-              </p>
-              <Rows items={items} />
-            </>
-          ) : comment ? (
-            <LatestComment comment={comment} />
-          ) : (
-            !solo && <Status text="No activity." />
-          ))}
-      </section>
+      {pull && (
+        <Tabs
+          navRef={tabsRef}
+          id={id}
+          tab={tab}
+          items={items}
+          seenNow={seenNow}
+          count={thread.size?.files ?? null}
+          size={thread.size}
+        />
+      )}
+      {failed || (
+        <>
+          <section
+            class={pull ? "timeline is-tabbed" : "timeline"}
+            ref={timelineRef}
+            hidden={tab !== "activity"}
+          >
+            {!data ? (
+              <Status text="Loading activity…" />
+            ) : items.length ? (
+              <>
+                {!pull && (
+                  <p class="timeline-label">{unseen ? "New activity" : "Activity"}</p>
+                )}
+                <Rows items={items} />
+              </>
+            ) : comment ? (
+              <LatestComment comment={comment} />
+            ) : (
+              (pull || !solo) && <Status text="No activity." />
+            )}
+          </section>
+          {pull && (
+            <section class="file-panel" hidden={tab !== "files"}>
+              {!data ? (
+                <Status text="Loading files…" />
+              ) : (
+                <Files
+                  id={id}
+                  url={thread.url}
+                  files={data.files}
+                  items={items}
+                  seenNow={seenNow}
+                  onJump={(path) => {
+                    jumpTo.current = path
+                    showTab("activity")
+                  }}
+                />
+              )}
+            </section>
+          )}
+        </>
+      )}
     </>
   )
 }
+
+/** The Activity and Files tabs of a pull request's page, each a link to its
+ *  own address, and the size of the pull request at their right */
+function Tabs(props: {
+  navRef: Ref<HTMLElement>
+  id: string
+  tab: Tab
+  items: ThreadItem[]
+  seenNow: Signal<ReadonlySet<string>>
+  count: number | null
+  size: ThreadSize | null
+}) {
+  const seen = props.seenNow.value
+  const unseen = props.items.some((e) => !e.seen && !seen.has(e.key))
+  const link = (tab: Tab, key: string, label: string, extra: ComponentChildren) => (
+    <a
+      class="thread-tab row"
+      href={threadPath(props.id, tab)}
+      aria-current={props.tab === tab ? "page" : undefined}
+      data-key={key}
+      onClick={(e) => {
+        if (!plainClick(e)) return
+        e.preventDefault()
+        showTab(tab)
+      }}
+    >
+      {label}
+      {extra}
+    </a>
+  )
+  return (
+    <nav class="thread-tabs row" ref={props.navRef} aria-label="Pull request">
+      {link(
+        "activity",
+        "a",
+        "Activity",
+        unseen && <span class="tab-dot" title="New activity" />,
+      )}
+      {link(
+        "files",
+        "f",
+        "Files",
+        props.count !== null && <span class="tab-count">{props.count}</span>,
+      )}
+      {props.size && (
+        <Lines
+          class="tabs-size"
+          additions={props.size.additions}
+          deletions={props.size.deletions}
+        />
+      )}
+    </nav>
+  )
+}
+
+/** Lines added and removed, as `+12 −3` */
+const Lines = (props: { class: string; additions: number; deletions: number }) => (
+  <span class={`lines ${props.class}`}>
+    <span class="lines-added">{`+${props.additions}`}</span>
+    <span class="lines-removed">{`−${props.deletions}`}</span>
+  </span>
+)
+
+/** How many files the Files tab lists before "Show all" */
+const FILES_FIRST = 30
+
+/** A pull request's changed files, each a link to it in the diff on GitHub,
+ *  with a badge for its review threads that goes to the first one. Files
+ *  that failed to load have a retry, which fetches them again. */
+function Files(props: {
+  id: string
+  url: string
+  files: PullFiles | null
+  items: ThreadItem[]
+  seenNow: Signal<ReadonlySet<string>>
+  onJump: (path: string) => void
+}) {
+  const [all, setAll] = useState(false)
+  // Null while a retry loads
+  const [loaded, setLoaded] = useState(props.files)
+  if (!loaded) return <Status text="Loading files…" />
+  if ("error" in loaded) {
+    const retry = () => {
+      setLoaded(null)
+      fetchFiles(props.id).then(setLoaded, (e: unknown) =>
+        setLoaded({ error: errorText(e) }),
+      )
+    }
+    return <Status error text={`Couldn't load the files: ${loaded.error}`} retry={retry} />
+  }
+  const files = loaded.list
+  if (!files) {
+    return (
+      <p class="files-none muted">
+        {"GitHub gives no list of this pull request's files. "}
+        <a href={`${props.url}/files`} target="_blank" rel="noreferrer">
+          See them on GitHub ↗
+        </a>
+      </p>
+    )
+  }
+  if (!files.length) return <Status text="No files changed." />
+  const threads = fileThreads(props.items, props.seenNow.value)
+  const shown = all ? files : files.slice(0, FILES_FIRST)
+  return (
+    <div class="file-list">
+      {shown.map((f) => {
+        const { dir, name } = fileLabel(f)
+        const t = threads.get(f.path)
+        return (
+          <div key={f.path} class="file-row">
+            <a class="file-link" href={f.url} target="_blank" rel="noreferrer">
+              <FileStatus status={f.status} />
+              <code class="file-path truncate">
+                <bdi>
+                  {dir}
+                  <b>{name}</b>
+                </bdi>
+              </code>
+              <Lines class="file-lines" additions={f.additions} deletions={f.deletions} />
+            </a>
+            {t && (
+              <button
+                type="button"
+                class={t.unseen ? "file-threads row is-unseen" : "file-threads row"}
+                title={`Go to the review thread${t.count === 1 ? "" : "s"}`}
+                aria-label={`${t.count} review thread${t.count === 1 ? "" : "s"}${t.unseen ? ", new" : ""}`}
+                onClick={() => props.onJump(f.path)}
+              >
+                <Icon name="comment" />
+                {t.count}
+              </button>
+            )}
+          </div>
+        )
+      })}
+      {shown.length < files.length && (
+        <button type="button" class="files-more muted" onClick={() => setAll(true)}>
+          {`Show all ${files.length} files`}
+        </button>
+      )}
+    </div>
+  )
+}
+
+const STATUS_ICONS = {
+  added: { name: "diff-added", color: "open" },
+  removed: { name: "diff-removed", color: "closed" },
+  modified: { name: "diff-modified", color: "gray" },
+  renamed: { name: "diff-renamed", color: "gray" },
+} as const
+
+/** A square that says whether a file was added, removed, modified, or renamed */
+const FileStatus = ({ status }: { status: ChangedFile["status"] }) => (
+  <span class="file-status row">
+    <Icon {...STATUS_ICONS[status]} title={status} />
+  </span>
+)
 
 /** The thread's kind and title with its actions beside them, who marked it
  *  done when it isn't in the inbox, and its opening post */
@@ -139,13 +389,16 @@ function Head(props: {
   thread: ThreadRow
   post: ThreadContent | null
   solo: boolean
+  /** Whether tabs follow, which take the place of the head's rule */
+  tabbed: boolean
   canAct: boolean
   done?: Done | null
 }) {
   const { thread, post, solo } = props
   const k = kindInfo(thread)
+  const look = props.tabbed ? " has-tabs" : solo ? " is-solo" : ""
   return (
-    <section class={`thread-head${solo ? " is-solo" : ""}`}>
+    <section class={`thread-head${look}`}>
       <div class="thread-top">
         <div class="thread-heading">
           <div class="thread-meta row muted">
@@ -362,7 +615,10 @@ function CommentThread({ t }: { t: ReviewThread }) {
   const fresh = t.comments.filter((c) => !c.item.seen).length
   const who = last.who || "someone"
   return (
-    <article class={`event-card review-thread${collapsed ? " is-collapsed" : ""}`}>
+    <article
+      class={`event-card review-thread${collapsed ? " is-collapsed" : ""}`}
+      data-path={root.path}
+    >
       <div class="event-card-head">
         <button
           type="button"
