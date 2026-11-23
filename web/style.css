@@ -825,17 +825,33 @@ a.btn {
       display: table;
       width: 100%;
       margin: 0;
+      border-collapse: collapse;
+    }
+    tr {
+      border: 0;
+      background: none;
     }
   }
   .blob-num {
     display: none;
   }
+  /* A line of a suggested change, like a line of a diff hunk: marked with
+     its sign, unwrapped, and scrolled sideways with the rest */
   .blob-code-inner {
-    padding: 4px 8px;
+    padding: 0 8px;
     border: 0;
     font: 12px/18px var(--mono);
     color: var(--ink);
-    white-space: pre-wrap;
+    white-space: pre;
+    &::before {
+      content: "  ";
+    }
+  }
+  .blob-code-marker-deletion::before {
+    content: "- ";
+  }
+  .blob-code-marker-addition::before {
+    content: "+ ";
   }
   img,
   video {
