@@ -149,7 +149,9 @@ function Head(props: {
               {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
               {k.label}
             </span>
-            <span>{thread.number ? `${thread.repo} #${thread.number}` : thread.repo}</span>
+            <a class="thread-ref" href={thread.url} target="_blank" rel="noreferrer">
+              {thread.number ? `${thread.repo} #${thread.number}` : thread.repo}
+            </a>
             {thread.author && <span>{`by ${thread.author}`}</span>}
             <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
           </div>
