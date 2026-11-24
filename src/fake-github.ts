@@ -51,6 +51,10 @@ export function makeFakeGitHub() {
     listingError: null as Error | null,
     /** When each listing was requested, by Date.now() */
     listings: [] as number[],
+    /** Each listing requested sooner than the poll interval GitHub gave with
+     *  the one before, unless `pollExempt` was set for it */
+    pollViolations: [] as string[],
+    pollExempt: false,
     /** The If-Modified-Since of each listing request */
     listedSince: [] as (string | null)[],
     subjects: {
@@ -111,11 +115,19 @@ export function makeFakeGitHub() {
     writes: [] as string[],
   }
 
+  // The poll interval GitHub gave with the last listing
+  let polled = 0
   const client: GitHubClient = {
     async listInbox(since: string | null): Promise<Listing | null> {
+      const last = state.listings.at(-1)
+      if (last !== undefined && !state.pollExempt && Date.now() - last < polled * 1000)
+        state.pollViolations.push(
+          `listed ${(Date.now() - last) / 1000}s after the last listing, within its ${polled}s poll interval`,
+        )
       state.listings.push(Date.now())
       state.listedSince.push(since)
       if (state.listingError) throw state.listingError
+      polled = state.pollSeconds
       if (since && state.unchanged) return null
       return {
         threads: state.inbox,

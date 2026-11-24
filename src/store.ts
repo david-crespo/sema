@@ -781,9 +781,8 @@ export class Store {
       (r) => `notification ${r.notification_id} is in more than one thread`,
     )
     each(
-      `SELECT a.id FROM actions a JOIN sightings s ON s.id = a.sighting_id
-       WHERE s.thread_id != a.thread_id`,
-      (r) => `action ${r.id} isn't in the thread of its sighting`,
+      `SELECT sighting_id, kind FROM actions GROUP BY 1, 2 HAVING count(*) > 1`,
+      (r) => `sighting ${r.sighting_id} has more than one ${r.kind}`,
     )
     each(
       `SELECT a.id FROM actions a JOIN threads t ON t.id = a.thread_id
@@ -807,6 +806,12 @@ export class Store {
        END`,
       (r) => `thread ${r.id}'s kind or number doesn't fit its subject ${r.subject_key}`,
     )
+    each(
+      `SELECT t.id FROM threads t JOIN sightings s ON s.id = (SELECT id FROM sightings
+         WHERE thread_id = t.id ORDER BY updated_at, id LIMIT 1)
+       WHERE ${addsNothing("s")}`,
+      (r) => `thread ${r.id}'s first sighting adds nothing`,
+    )
     for (const r of all("SELECT id FROM threads")) {
       const id = Number(r.id)
       const { state } = this.#derive(id)
@@ -817,9 +822,6 @@ export class Store {
       ].map((s) => JSON.stringify(s))
       if (was !== is)
         problems.push(`thread ${id}'s stored state ${was} differs from the derived ${is}`)
-      for (const p of this.pending(id, ["unsubscribe", "done"]))
-        if (this.threadOf(p.notification) !== id)
-          problems.push(`thread ${id} has a ${p.kind} pending that can't be written`)
     }
     return problems
   }
@@ -896,11 +898,15 @@ export class Store {
     return str(row?.latest_comment_url)
   }
 
-  /** Newest sighting timestamp per notification, by GitHub's id */
-  notificationsAt(): Map<string, string> {
+  /** Newest sighting timestamp per notification, by GitHub's id, of every
+   *  thread or of the thread `threadId` */
+  notificationsAt(threadId: number | null = null): Map<string, string> {
     const rows = this.#db
-      .prepare("SELECT notification_id, max(updated_at) AS at FROM sightings GROUP BY 1")
-      .all()
+      .prepare(
+        `SELECT notification_id, max(updated_at) AS at FROM sightings
+         WHERE ?1 IS NULL OR thread_id = ?1 GROUP BY 1`,
+      )
+      .all(threadId)
     return new Map(rows.map((r) => [text(r.notification_id), text(r.at)]))
   }
 

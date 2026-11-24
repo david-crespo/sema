@@ -12,7 +12,13 @@ import type { GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
-import type { ThreadNotification, ThreadRow, WorkflowRun } from "./types.ts"
+import {
+  DIRECT_REASONS,
+  type ThreadNotification,
+  type ThreadRow,
+  type TimelineEvent,
+  type WorkflowRun,
+} from "./types.ts"
 
 /** Timestamp `minute` minutes and `second` seconds past 2026-11-20T10:00Z */
 const at = (minute: number, second = 0) =>
@@ -82,6 +88,16 @@ const shownOf = (row: ThreadRow) => ({ id: row.id, arrived: row.arrived })
 /** Open a thread's page as the page shows its row */
 const open = (inbox: Inbox, row: ThreadRow) => inbox.markSeen(row.id, row.arrived, [])
 
+interface Sighting {
+  id: number
+  thread_id: number
+  notification_id: string
+  updated_at: string
+  polled_at: string
+  reason: string
+  found: string | null
+}
+
 /** What a test database has, read from its own connection */
 function reader(path: string) {
   const db = new DatabaseSync(path, { readOnly: true })
@@ -89,23 +105,20 @@ function reader(path: string) {
     sightings: () =>
       db
         .prepare(
-          "SELECT id, thread_id, notification_id, updated_at, found FROM sightings ORDER BY id",
+          `SELECT id, thread_id, notification_id, updated_at, polled_at, reason, found
+           FROM sightings ORDER BY id`,
         )
-        .all() as {
-        id: number
-        thread_id: number
-        notification_id: string
-        updated_at: string
-        found: string | null
-      }[],
+        .all() as unknown as Sighting[],
     actions: () =>
       db
         .prepare(
-          `SELECT a.id, a.thread_id, a.actor, a.kind, a.sighting_id, s.notification_id, s.updated_at
+          `SELECT a.id, a.thread_id, a.at, a.actor, a.kind, a.sighting_id, s.notification_id,
+             s.updated_at
            FROM actions a JOIN sightings s ON s.id = a.sighting_id ORDER BY a.id`,
         )
         .all() as {
         id: number
+        at: string
         thread_id: number
         actor: string
         kind: string
@@ -274,107 +287,242 @@ function random(seed: number) {
 
 describe("interleavings", () => {
   const UNDO_MS = 1000
+  const POLL_MS = 60_000
+  /** How many syncs a failed run's notification waits for its run */
+  const RUN_TRIES = 3
   afterEach(() => vi.useRealTimers())
 
-  /** Run `steps` random steps for `seed` on one pull request with three
-   *  notifications, checking the invariants after each. Returns the steps
-   *  taken, for a failure's message. */
-  async function interleave(seed: number, steps: number) {
+  /** Timestamp `k` ten-second ticks past 2026-11-20T10:00Z */
+  const tick = (k: number) =>
+    new Date(Date.parse("2026-11-20T10:00:00.000Z") + k * 10_000).toISOString()
+
+  /** Run `steps` random steps for `seed` on pull request 7, with two of its
+   *  notifications, a failed run's notification on its branch, and one on
+   *  main, checking the invariants after each. Then check that quiet syncs
+   *  store what GitHub lists. */
+  async function interleave(seed: number, steps: number, lines: string[]) {
     const rand = random(seed)
     const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)]!
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date"],
+      now: Date.parse("2026-11-20T12:00:00.000Z"),
+    })
     const path = dbPath()
     const { state, client } = makeFakeGitHub()
-    const store = new Store(path, "live")
-    const inbox = new Inbox({ store, github: client, undoMs: UNDO_MS })
-    const db = reader(path)
+    state.pollSeconds = POLL_MS / 1000
     const pr = state.subjects["https://api.github.com/repos/o/r/pulls/7"]!
     pr.user = { login: "me" }
-    state.timelines["o/r#7"] = []
-    // A notification's updated_at never goes back. The thread's sightings
-    // come in any order of updated_at, with equal ones.
-    const listed = new Map<string, number>()
-    const reasons: Record<string, string> = {
-      p: "subscribed",
-      q: "mention",
-      c: "ci_activity",
-    }
-    let eventId = 1
-    /** The page's view: its rows, and the newest sighting it has */
-    let page = { rows: [] as ThreadRow[], through: 0 }
-    const newest = () => db.sightings().at(-1)?.id ?? 0
-    /** Held acts, each with the newest sighting the page had */
-    const acts: { batch: string; through: number }[] = []
-    let openedThrough = 0
-    const log: string[] = []
+    const timeline: TimelineEvent[] = []
+    state.timelines["o/r#7"] = timeline
+    state.runs["o/r"] = []
 
-    const sync = async () => {
-      state.inbox = [...listed].map(([id, minute]) => pull(id, at(minute), 7, reasons[id]))
-      await inbox.sync(true)
-      await inbox.idle()
+    // What GitHub lists now: each notification at its latest time, until it
+    // is marked done
+    const truth = new Map<string, ThreadNotification>()
+    const ticks = new Map<string, number>()
+    const publish = () => void (state.inbox = [...truth.values()])
+    const fail = { subject: false, writes: false }
+    const violations: string[] = []
+    let store: Store | null = null
+    // When each held act is due to be sent, and whether a refresh is running:
+    // the listings that may come sooner than GitHub's poll interval, since
+    // sema lists the inbox before it sends an act, and when the user asks
+    let sends: { batch: string; at: number }[] = []
+    let refreshing = false
+    // Sends due with the last listing's that may list again, after an
+    // incomplete sync, which a failed subject fetch makes
+    let owed = 0
+    let incomplete = false
+    // Notifications marked done on GitHub from elsewhere, which only the
+    // user's own Done may send a request for
+    const elsewhere = new Set<string>()
+    // For each request GitHub accepted, in order, the newest sighting sema
+    // had stored
+    const accepted: number[] = []
+    const github: GitHubClient = {
+      ...client,
+      async listInbox(since) {
+        const due = sends.filter((s) => s.at <= Date.now())
+        sends = sends.filter((s) => s.at > Date.now())
+        const retry = owed > 0 && incomplete
+        state.pollExempt = refreshing || due.length > 0 || retry
+        owed = due.length ? due.length - 1 : retry ? owed - 1 : 0
+        incomplete = false
+        return client.listInbox(since)
+      },
+      async getSubject(url) {
+        if (fail.subject) {
+          incomplete = true
+          throw new Error("GitHub 502 on a subject")
+        }
+        return client.getSubject(url)
+      },
+      async write(op, id) {
+        if (fail.writes && rand() < 0.5) throw new Error("GitHub 502 on a write")
+        // A request covers what GitHub has, so sema must have it all
+        const listed = truth.get(id)?.updatedAt
+        const stored = store!.notificationsAt().get(id)
+        if (listed && (!stored || listed > stored))
+          violations.push(`${op} ${id}, stored at ${stored}, while GitHub lists ${listed}`)
+        const thread = db.sightings().find((s) => s.notification_id === id)?.thread_id
+        if (elsewhere.has(id) && !acts.some((a) => a.thread === thread))
+          violations.push(`${op} ${id}, which was marked done elsewhere, by a rule`)
+        await client.write(op, id)
+        accepted.push(db.sightings().at(-1)?.id ?? 0)
+        if (op === "done") {
+          truth.delete(id)
+          publish()
+        }
+      },
     }
+    store = new Store(path, "live")
+    const inbox = new Inbox({ store, github, undoMs: UNDO_MS })
+    const db = reader(path)
+    const reasons: Record<string, string> = { p: "subscribed", q: "mention" }
+    let eventId = 1
+    let runId = 100
+    const notificationOf = (id: string, k: number) =>
+      id === "c" || id === "e"
+        ? checkSuite(id, tick(k), id === "c" ? "fix" : "main")
+        : pull(id, tick(k), 7, reasons[id])
+    /** A later listing of notification `id`, with a comment by `who` */
     const arrive = (id: string, who: string | null) => {
-      const minute = Math.max(listed.get(id) ?? 0, Math.floor(rand() * 12))
-      listed.set(id, minute)
+      const k = (ticks.get(id) ?? 0) + 1 + Math.floor(rand() * 3)
+      ticks.set(id, k)
+      truth.set(id, notificationOf(id, k))
+      elsewhere.delete(id)
+      publish()
       if (who)
-        state.timelines["o/r#7"]!.push({
+        timeline.push({
           event: "commented",
           id: eventId++,
           who,
-          at: at(minute),
+          at: tick(k),
+          body: `Comment ${eventId}`,
         })
-      return minute
+      // A failed run ends just before its notification, unless GitHub hasn't
+      // listed it yet. On the branch, it is for the pull request by its
+      // number or only by its head commit.
+      if ((id === "c" || id === "e") && rand() < 0.8) {
+        const ended = new Date(Date.parse(tick(k)) - 5000).toISOString()
+        const branch = id === "c" ? "fix" : "main"
+        const pull = id === "c" && rand() < 0.5 ? 7 : null
+        const head = id === "c" ? "c0ffee" : "deadbeef"
+        state.runs["o/r"] = [
+          failedRun(runId++, ended, branch, head, pull),
+          ...state.runs["o/r"]!,
+        ]
+      }
+      return k
     }
+    const advance = async (ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms)
+      await inbox.idle()
+    }
+    /** The page's view: its rows, and the newest sighting it has */
+    let page = { rows: [] as { id: number; arrived: number }[], through: 0 }
+    const newest = () => db.sightings().at(-1)?.id ?? 0
+    /** Held acts, each with the newest sighting the page had */
+    const acts: { batch: string; thread: number; through: number }[] = []
+    /** The sighting each thread's page was last opened at */
+    const opened = new Map<number, number>()
+    const log: string[] = []
 
     const step = async () =>
       pick([
         async () => {
-          const id = pick(["p", "q", "c"])
-          const who = id === "c" ? null : pick(["me", "bob"])
-          const minute = arrive(id, who)
-          const synced = rand() < 0.7
-          if (synced) await sync()
-          return `${id} at ${minute} by ${who}${synced ? "" : " (not synced)"}`
+          const id = pick(["p", "q", "c", "e"])
+          const who = id === "c" || id === "e" ? null : pick(["me", "bob"])
+          const k = arrive(id, who)
+          return `${id} at ${k} by ${who}`
+        },
+        async () => {
+          const bobs = timeline.filter((e) => e.event === "commented" && e.who === "bob")
+          if (!bobs.length) return "edit: nothing to edit"
+          const e = pick(bobs)
+          e.body = `${e.body} (edited)`
+          const id = pick(["p", "q"])
+          return `edit ${e.id}, ${id} at ${arrive(id, null)}`
         },
         async () => {
           const merging = pr.state === "open"
-          const minute = arrive("p", null)
-          state.timelines["o/r#7"]!.push(
+          const k = arrive("p", null)
+          timeline.push(
             ...(merging
               ? [
-                  { event: "merged", id: eventId++, who: "me", at: at(minute) },
-                  { event: "closed", id: eventId++, who: "me", at: at(minute) },
+                  { event: "merged", id: eventId++, who: "me", at: tick(k) },
+                  { event: "closed", id: eventId++, who: "me", at: tick(k) },
                 ]
-              : [{ event: "reopened", id: eventId++, who: "bob", at: at(minute) }]),
+              : [{ event: "reopened", id: eventId++, who: "bob", at: tick(k) }]),
           )
           pr.state = merging ? "closed" : "open"
           pr.merged = merging
-          await sync()
-          return `${merging ? "merged" : "reopened"} at ${minute}`
+          return `${merging ? "merged" : "reopened"} at ${k}`
         },
         async () => {
-          page = { rows: store.inboxRows(), through: newest() }
+          const id = pick([...truth.keys(), "none"])
+          if (!truth.delete(id)) return "done elsewhere: nothing listed"
+          elsewhere.add(id)
+          publish()
+          return `${id} done elsewhere`
+        },
+        async () => {
+          const which = pick(["subject", "writes", "timeline", "runs"] as const)
+          if (which === "timeline")
+            state.timelineError = state.timelineError ? null : new Error("GitHub 502")
+          else if (which === "runs")
+            state.runsError = state.runsError ? null : new Error("GitHub 403")
+          else fail[which] = !fail[which]
+          return `toggle ${which} failures`
+        },
+        async () => {
+          const ms = Math.floor(rand() * 2 * POLL_MS)
+          await inbox.view()
+          await advance(ms)
+          return `wait ${ms / 1000}s in view`
+        },
+        async () => {
+          inbox.wake()
+          await inbox.idle()
+          return "wake"
+        },
+        async () => {
+          refreshing = true
+          await inbox.sync(true)
+          refreshing = false
+          await inbox.idle()
+          return "refresh"
+        },
+        async () => {
+          page = { rows: (await inbox.view()).rows, through: newest() }
+          // A sync the view started ends before GitHub changes again, since
+          // a done can't help covering what arrives during it
+          await inbox.idle()
           return `view through ${page.through}`
         },
         async () => {
-          const row = page.rows[0]
-          if (!row) return "act: nothing to act on"
+          if (!page.rows.length) return "act: nothing to act on"
+          const row = pick(page.rows)
           const kind = pick(["done", "unsubscribe"] as const)
-          const acted = inbox.act([shownOf(row)], kind)
+          const acted = inbox.act([{ id: row.id, arrived: row.arrived }], kind)
           if (!acted.batch) return `${kind}: refused ${JSON.stringify(acted)}`
-          acts.push({ batch: acted.batch, through: page.through })
-          return `${kind} through ${page.through}`
+          acts.push({ batch: acted.batch, thread: row.id, through: page.through })
+          sends.push({ batch: acted.batch, at: Date.now() + UNDO_MS })
+          return `${kind} ${row.id} through ${page.through}`
         },
         async () => {
           const last = acts.at(-1)
           const undone = last && inbox.undo(last.batch)
-          if (undone) acts.pop()
+          if (undone) {
+            acts.pop()
+            sends = sends.filter((s) => s.batch !== last.batch)
+          }
           return undone ? "undo" : "undo: nothing to undo"
         },
         async () => {
           const before = new Set(db.actions().map((a) => a.id))
           const through = Math.max(0, ...acts.map((a) => a.through))
-          await vi.advanceTimersByTimeAsync(UNDO_MS + 1)
-          await inbox.idle()
+          await advance(UNDO_MS + 1)
           acts.length = 0
           // A user's done covers only what the page had: each sighting of
           // its notification arrived by then
@@ -394,49 +542,143 @@ describe("interleavings", () => {
           return "deadline"
         },
         async () => {
-          const row = page.rows[0]
-          if (!row) return "open: nothing to open"
-          open(inbox, row)
-          openedThrough = Math.max(openedThrough, page.through)
-          return `open through ${page.through}`
+          if (!page.rows.length) return "open: nothing to open"
+          const row = pick(page.rows)
+          inbox.markSeen(row.id, row.arrived, [])
+          opened.set(row.id, Math.max(opened.get(row.id) ?? 0, row.arrived))
+          return `open ${row.id} at ${row.arrived}`
         },
       ])()
 
+    /** Whether the sighting `s` newly addresses the user (see Store) */
+    const addressed = (s: Sighting, all: readonly Sighting[]) => {
+      if (s.reason === "ci_activity") return true
+      const before = all
+        .filter(
+          (p) => p.notification_id === s.notification_id && p.updated_at < s.updated_at,
+        )
+        .sort((a, b) => (a.updated_at < b.updated_at ? -1 : 1))
+        .at(-1)
+      return DIRECT_REASONS.has(s.reason) && before?.reason !== s.reason
+    }
     const check = () => {
       expect(store.check()).toEqual([])
+      if (violations.length)
+        throw new Error(`a request for what sema didn't have: ${violations}`)
+      if (state.pollViolations.length)
+        throw new Error(`a listing too soon: ${state.pollViolations}`)
       expect(unrecorded(state.writes, db), "requests without an action").toEqual([])
       // The unresolved sightings: those after their notification's last done
+      // that add something
       const done = new Map<string, string>()
       for (const a of db.actions())
         if (a.kind === "done" && a.updated_at > (done.get(a.notification_id) ?? ""))
           done.set(a.notification_id, a.updated_at)
-      const unresolved = db
-        .sightings()
-        .filter((s) => s.updated_at > (done.get(s.notification_id) ?? ""))
-      const row = store.inboxRows()[0]
-      expect(!!row, "in the inbox while a sighting is unresolved").toBe(
-        unresolved.length > 0,
+      const all = db.sightings()
+      const unresolved = all.filter(
+        (s) =>
+          s.updated_at > (done.get(s.notification_id) ?? "") &&
+          !(s.found === "changed" && !addressed(s, all)),
       )
-      const after = unresolved.filter((s) => s.found !== "own" && s.id > openedThrough)
-      if (row && openedThrough && after.length)
-        expect(row.opened, `opened through ${openedThrough}, before ${after[0]!.id}`).toBe(
-          false,
+      // The merged, own, and unsubscribed rules never act on a sighting that
+      // newly addresses the user: the newest unresolved one of the thread
+      // when they decide, which is what sema had stored when it sent the
+      // request, since nothing on the thread arrived after. A done is sent
+      // when they decide, or resent with nothing arrived since.
+      const actions = db.actions()
+      expect(actions.length, "an action for each accepted request").toBe(accepted.length)
+      for (const [i, a] of actions.entries()) {
+        if (!["merged", "own", "unsubscribed"].includes(a.actor)) continue
+        const bound = accepted[i]!
+        const thread = all.filter((s) => s.thread_id === a.thread_id)
+        const earlier = actions.slice(0, i).filter((b) => b.thread_id === a.thread_id)
+        const resent = earlier.some(
+          (b) =>
+            b.actor === a.actor &&
+            !thread.some((s) => s.id > accepted[actions.indexOf(b)]! && s.id <= bound),
         )
+        if (resent) continue
+        const doneAt = new Map<string, string>()
+        for (const b of earlier)
+          if (b.kind === "done" && b.updated_at > (doneAt.get(b.notification_id) ?? ""))
+            doneAt.set(b.notification_id, b.updated_at)
+        const judged = thread
+          .filter(
+            (s) =>
+              s.id <= bound &&
+              s.updated_at > (doneAt.get(s.notification_id) ?? "") &&
+              !(s.found === "changed" && !addressed(s, all)),
+          )
+          .sort((x, y) => x.updated_at.localeCompare(y.updated_at) || x.id - y.id)
+          .at(-1)
+        if (judged && addressed(judged, all))
+          throw new Error(
+            `${a.actor} marked thread ${a.thread_id} done at ${judged.notification_id}'s ${judged.updated_at}, which addresses the user`,
+          )
+      }
+      const rows = new Map(store.inboxRows().map((r) => [r.id, r]))
+      for (const thread of new Set(all.map((s) => s.thread_id))) {
+        const left = unresolved.filter((s) => s.thread_id === thread)
+        const row = rows.get(thread)
+        expect(!!row, `thread ${thread} in the inbox while a sighting is unresolved`).toBe(
+          left.length > 0,
+        )
+        const at = opened.get(thread) ?? 0
+        const after = left.filter((s) => s.found !== "own" && s.id > at)
+        if (row && at && after.length)
+          expect(
+            row.opened,
+            `thread ${thread} opened at ${at}, before ${after[0]!.id}`,
+          ).toBe(false)
+      }
+    }
+    /** Sync a few times with a page in view, as quiet time passes */
+    const quiet = async (syncs: number) => {
+      for (let i = 0; i < syncs; i++) {
+        await inbox.view()
+        await advance(POLL_MS + 1)
+        check()
+      }
+    }
+    /** The notifications GitHub lists that sema hasn't stored as listed */
+    const unstored = (only: (n: ThreadNotification) => boolean = () => true) => {
+      const stored = store.notificationsAt()
+      return [...truth.values()]
+        .filter((n) => only(n) && stored.get(n.id) !== n.updatedAt)
+        .map((n) => `${n.id} at ${n.updatedAt}`)
     }
 
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     try {
       arrive("p", "bob")
-      await sync()
+      await inbox.view()
+      await inbox.idle()
       check()
       for (let i = 0; i < steps; i++) {
         log.push(await step())
         check()
       }
+      // While runs can't be listed, a failed run's notification has a thread
+      // of its own after RUN_TRIES syncs
+      Object.assign(fail, { subject: false, writes: false })
+      state.timelineError = null
+      state.runsError = new Error("GitHub 403")
+      await quiet(RUN_TRIES + 1)
+      expect(
+        unstored((n) => n.subject.kind === "CheckSuite"),
+        "failed runs not stored",
+      ).toEqual([])
+      // With nothing failing, every notification is stored, or the view says
+      // why not
+      state.runsError = null
+      await quiet(RUN_TRIES + 1)
+      const { error } = await inbox.view()
+      if (!error) expect(unstored(), "notifications not stored").toEqual([])
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
+      // A replay shows sema's log too
+      const replay = process.env.SEED ? `\n${lines.join("\n")}` : ""
       throw new Error(
-        `seed ${seed} failed after: ${log.join("; ")}\n${message}\nReplay it with SEED=${seed}`,
+        `seed ${seed} failed after: ${log.join("; ")}\n${message}\nReplay it with SEED=${seed}${replay}`,
         { cause: e },
       )
     } finally {
@@ -447,10 +689,10 @@ describe("interleavings", () => {
   }
 
   test("keep the invariants for every seed", async () => {
-    captureLog()
+    const lines = captureLog()
     const seeds = process.env.SEED
       ? [Number(process.env.SEED)]
       : Array.from({ length: 150 }, (_, i) => i + 1)
-    for (const seed of seeds) await interleave(seed, 30)
+    for (const seed of seeds) await interleave(seed, 40, lines)
   }, 120_000)
 })

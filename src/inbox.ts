@@ -427,6 +427,8 @@ interface Held {
   threads: ShownThread[]
   /** Whether Undo can still drop it, which ends at its deadline */
   undoable: boolean
+  /** When it was past its deadline, by Date.now() */
+  dueAt: number
   timer: ReturnType<typeof setTimeout> | undefined
 }
 
@@ -461,6 +463,9 @@ export class Inbox {
   #pollMs = POLL_MS
   #lastAsked = 0
   #syncedAt = 0
+  /** When the last sync that listed the inbox started, and whether it
+   *  fetched everything */
+  #pulled = { at: -1, complete: false }
   /** Until when GitHub throttles requests: no sync or send starts before then */
   #notBefore = 0
   #error: string | null = null
@@ -490,6 +495,9 @@ export class Inbox {
    *  action or a throttle kept from being sent, by thread, to send at the
    *  next sync */
   #unfinished = new Map<number, RuleDone>()
+  /** The time of each notification in GitHub's latest listing, by GitHub's
+   *  id, including those in skipped repos */
+  #listed: Map<string, string> | null = null
   #backfilling: Promise<void> | null = null
   #backfillTried = new Set<string>()
   /** Whether each opened inbox thread's page shows an item the user hasn't
@@ -813,9 +821,14 @@ export class Inbox {
       return Promise.resolve(false)
     }
     const started = performance.now()
+    const at = Date.now()
     this.#syncing = true
     this.#changed()
     return this.#pull(force, started)
+      .then((complete) => {
+        this.#pulled = { at, complete }
+        return complete
+      })
       .catch((e: unknown) => {
         const message = errorMessage(e)
         this.#error = message
@@ -863,22 +876,22 @@ export class Inbox {
       (n) => !this.#skipRepos.has(n.repo.toLowerCase()),
     )
     const listed = new Map(threads.map((n) => [n.id, n]))
-    // Whether the sighting a rule judges is the one GitHub lists for its
-    // notification, so that a rule's done for it covers everything on the
-    // thread. A notification whose newer sighting couldn't be fetched is
-    // listed at that one. With nothing new from GitHub (304), the stored
-    // sightings are current.
-    const listedAt = (t: { notification: string; updatedAt: string }) =>
-      !listing || listed.get(t.notification)?.updatedAt === t.updatedAt
     // Closed inbox issues and PRs that the merged rule hasn't judged at the
-    // sighting it judges (see Store.inboxClosed), while this listing still has
-    // that notification: one whose timeline couldn't be fetched, or one whose
+    // sighting it judges (see Store.inboxClosed), while sema has all of the
+    // thread and this listing has the notifications a done would be for (see
+    // #unchanged): one whose timeline couldn't be fetched, or one whose
     // decision a later arrival voided
     const unjudged = () =>
-      db.inboxClosed().filter((c) => listedAt(c) && !this.#checkedClosed.has(c.sighting))
+      db
+        .inboxClosed()
+        .filter(
+          (c) =>
+            this.#unchanged(c.id, { listed: true }) && !this.#checkedClosed.has(c.sighting),
+        )
 
     if (listing) {
       this.#pollMs = listing.pollSeconds * 1000
+      this.#listed = new Map(listing.threads.map((n) => [n.id, n.updatedAt]))
       if (this.#closed) return false
       // Every listed thread, including those in skipped repos, so that a
       // request for a thread now listed in a skipped repo is not sent
@@ -995,7 +1008,7 @@ export class Inbox {
       }
     }
 
-    if (!this.#closed) decided.push(...(await this.#sweepFilters(listedAt, fetchedIds)))
+    if (!this.#closed) decided.push(...(await this.#sweepFilters(fetchedIds)))
     const marked = await this.#markDone(decided)
 
     if (this.#closed) return false
@@ -1030,9 +1043,30 @@ export class Inbox {
     return !failed.length
   }
 
+  /** Whether nothing has arrived on the thread `id` since the sighting
+   *  `arrived`, when given: sema stored none since (see Store.unchanged), and
+   *  GitHub's latest listing has none that sema couldn't store, since it
+   *  lists each of the thread's notifications at most at the time stored. A
+   *  thread in a skipped repo never is. A request sent for it then covers
+   *  only what sema has. With `listed`, the listing must also have each
+   *  notification that a done would be for (see Store.pending), once sema
+   *  has had a listing: GitHub drops a notification marked done elsewhere,
+   *  and a rule leaves those. */
+  #unchanged(id: number, { arrived, listed }: { arrived?: number; listed?: boolean } = {}) {
+    const t = this.#store.threadData(id)
+    if (!t || this.#skipRepos.has(t.detail.repo.toLowerCase())) return false
+    if (arrived !== undefined && !this.#store.unchanged(id, arrived)) return false
+    for (const [notification, at] of this.#store.notificationsAt(id)) {
+      const time = this.#listed?.get(notification)
+      if (time !== undefined && time !== at) return false
+    }
+    const pending = listed && this.#listed ? this.#store.pending(id, ["done"]) : []
+    return pending.every((p) => this.#listed!.has(p.notification))
+  }
+
   /** Mark done what the rules decided, and the unfinished dones of earlier
    *  syncs, one thread at a time: send each done on whose thread nothing has
-   *  arrived since it was decided (see Store.unchanged), and write it once
+   *  arrived since it was decided (see #unchanged), and write it once
    *  GitHub accepts it, or at once in simulate. Nothing arrives while it is
    *  sent, since syncs and sends take turns, so each accepted request is
    *  written. A done that a held action, a failed request, or a throttle
@@ -1049,13 +1083,15 @@ export class Inbox {
       if (this.#closed) break
       if (tried.has(d.id)) continue
       tried.add(d.id)
-      if (!this.#store.unchanged(d.id, d.arrived)) {
+      if (!this.#unchanged(d.id, { arrived: d.arrived, listed: true })) {
         if (d.actor === "merged") this.#checkedClosed.delete(d.sighting)
         continue
       }
       const t = this.#store.threadData(d.id)!.detail
       const held = this.#heldThreads().some((h) => h.id === d.id)
       const pending = held ? [] : this.#store.pending(d.id, ["done"])
+      // Another done, such as the user's, covered it
+      if (!held && !pending.length) continue
       const accepted: string[] = []
       for (const { notification } of pending) {
         if (this.#closed || Date.now() < this.#notBefore) break
@@ -1074,23 +1110,19 @@ export class Inbox {
   }
 
   /** Judge the sighting that the rules judge on each inbox thread (see
-   *  Store.ruleDone) against the filter rules, as on arrival, when `listedAt`
-   *  says it is the one GitHub lists, except the threads in `judged`, which
-   *  this sync judged on arrival. The items an issue or pull request is
+   *  Store.ruleDone) against the filter rules, as on arrival, when sema has
+   *  all of the thread (see #unchanged), except the threads in `judged`,
+   *  which this sync judged on arrival. The items an issue or pull request is
    *  judged on come from a timeline stored fresh for that sighting, with its
    *  latest comment; a thread without one is left as it is. Returns the
    *  dones the rules decide. */
-  async #sweepFilters(
-    listedAt: (t: { notification: string; updatedAt: string }) => boolean,
-    judged: ReadonlySet<number>,
-  ): Promise<RuleDone[]> {
+  async #sweepFilters(judged: ReadonlySet<number>): Promise<RuleDone[]> {
     if (!this.#filters.rules.length) return []
     const me = await this.#who().catch(() => null)
     if (!me || this.#closed) return []
     const decided: RuleDone[] = []
     await pool(this.#store.filterTargets(), 4, async (t) => {
-      if (this.#skipRepos.has(t.repo.toLowerCase()) || !listedAt(t) || judged.has(t.id))
-        return
+      if (judged.has(t.id) || !this.#unchanged(t.id, { listed: true })) return
       const complete =
         !!t.events &&
         (!t.latestCommentUrl || hasLatestComment(t.events, t.latestCommentUrl))
@@ -1434,7 +1466,7 @@ export class Inbox {
     stale.push(...threads.flatMap((t) => (hidden.has(t.id) ? [t.id] : [])))
     if (stale.length) return { stale }
     const batch = crypto.randomUUID()
-    const held: Held = { act, threads, undoable: true, timer: undefined }
+    const held: Held = { act, threads, undoable: true, dueAt: 0, timer: undefined }
     held.timer = setTimeout(() => this.#due(batch, held), this.#undoMs)
     this.#held.set(batch, held)
     for (const t of threads) this.#errors.delete(t.id)
@@ -1477,6 +1509,7 @@ export class Inbox {
   /** At a held action's deadline, queue its send, or wait until GitHub's
    *  throttle ends */
   #due(batch: string, held: Held) {
+    if (held.undoable) held.dueAt = Date.now()
     held.undoable = false
     const wait = this.#notBefore - Date.now()
     if (wait > 0) {
@@ -1490,9 +1523,10 @@ export class Inbox {
     })
   }
 
-  /** Send a held action's requests after a sync, thread by thread. A
-   *  thread's requests are sent only while nothing has arrived on it since
-   *  the page showed it (see Store.unchanged), one for each request
+  /** Send a held action's requests after a sync that started at or after
+   *  its deadline, thread by thread. A thread's requests are sent only while
+   *  nothing has arrived on it since the page showed it (see #unchanged),
+   *  one for each request
    *  Store.pending returns (for Unsubscribe, a notification's `unsubscribe`
    *  before its `done`). Each request GitHub accepts is written as an action
    *  at once. A thread whose requests GitHub only partly accepted stays in
@@ -1506,7 +1540,12 @@ export class Inbox {
     if (this.#closed) return
     if (Date.now() < this.#notBefore) return this.#due(batch, held)
     const live = this.mode === "live"
-    const synced = !live || (await this.#sync())
+    // A complete sync that started after the deadline, such as one for
+    // another held action due at the same time, will do
+    const synced =
+      !live ||
+      (this.#pulled.complete && this.#pulled.at >= held.dueAt) ||
+      (await this.#sync())
     for (let next = held.threads[0]; next && !this.#closed; next = held.threads[0]) {
       if (Date.now() < this.#notBefore) return this.#due(batch, held)
       const { detail } = this.#store.threadData(next.id)!
@@ -1514,21 +1553,20 @@ export class Inbox {
       const kinds: ActionKind[] =
         held.act === "unsubscribe" ? ["unsubscribe", "done"] : ["done"]
       const repo = detail.repo.toLowerCase()
-      const newer = !this.#store.unchanged(next.id, next.arrived)
       const skipped = this.#skipRepos.has(repo)
+      const newer = !skipped && !this.#unchanged(next.id, { arrived: next.arrived })
       const drop = !synced
         ? `the sync failed: ${this.#error}`
-        : newer
-          ? "newer activity"
-          : skipped
-            ? `${repo} is in skipRepos`
+        : skipped
+          ? `${repo} is in skipRepos`
+          : newer
+            ? "newer activity"
             : null
       const fail = (kind: ActionKind, error: string) =>
         this.#errors.set(next.id, { threadId: next.id, title: detail.title, kind, error })
       if (drop) log(`dropped ${name}: ${drop}`)
       if (!synced) fail(kinds[0]!, this.#error ?? "the sync failed")
-      else if (!newer && skipped)
-        fail(kinds[0]!, `${detail.repo} is in skipRepos, nothing was sent`)
+      else if (skipped) fail(kinds[0]!, `${detail.repo} is in skipRepos, nothing was sent`)
       for (const { notification, kind } of drop
         ? []
         : this.#store.pending(next.id, kinds)) {

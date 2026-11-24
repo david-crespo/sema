@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest"
 import {
   COMMENT_URL,
   makeFakeGitHub,
@@ -601,6 +601,21 @@ describe("Inbox", () => {
         ["merged", "done"],
         ["merged", "done"],
       ])
+    })
+
+    test("of a thread of their own aren't marked done by a held Done while a newer failure waits for its run", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [checkSuite("c1", 1)]
+      const { inbox, store } = makeInbox(client, { mode: "live" })
+      for (let i = 0; i < 3; i++) await syncIdle(inbox)
+      const [row] = (await inbox.view()).rows
+      expect(row).toMatchObject({ kind: "CheckSuite" })
+      inbox.act([{ id: row!.id, arrived: row!.arrived }], "done")
+      // A later failure, whose run the sync before the Done goes out can't find
+      state.inbox = [checkSuite("c1", 20)]
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual([])
+      expect(store.actionsFor(row!.id)).toEqual([])
     })
 
     test("of a pull request the user merged bring it back at each later failure", async () => {
@@ -2043,6 +2058,20 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
     })
 
+    test("a sweep leaves a thread whose notification GitHub no longer lists, since it was marked done elsewhere", async () => {
+      const { sight, settle, actors, filtersPath, state } = setup(null)
+      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
+      state.inbox = []
+      writeRules(filtersPath, [BOTS])
+      expect(await settle()).toEqual([id("t")])
+      expect(state.writes).toEqual([])
+      expect(actors()).toEqual([])
+      // Listed again, it is judged at once
+      state.inbox = [prSighting("t", 0)]
+      expect(await settle()).toEqual([])
+      expect(state.writes).toEqual(["done t"])
+    })
+
     test("a sweep leaves threads in skipped repos, and nothing is sent for them", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
@@ -2588,6 +2617,55 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([id("1")])
     })
 
+    test("two actions due together share a complete sync, and after an incomplete one the next syncs again", async () => {
+      // Fake timers, so that both deadlines pass at once
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+      onTestFinished(() => void vi.useRealTimers())
+      const deadline = async () => {
+        await vi.advanceTimersByTimeAsync(UNDO_MS + 10)
+        await inbox.idle()
+      }
+      let listings = 0
+      let failOnce = true
+      const { state, inbox, store } = await start({
+        wrap: (client) => ({
+          ...client,
+          async listInbox(since) {
+            listings++
+            return client.listInbox(since)
+          },
+          async getSubject(url) {
+            if (url.endsWith("/9") && failOnce) {
+              failOnce = false
+              throw new Error("GitHub 502")
+            }
+            return client.getSubject(url)
+          },
+        }),
+      })
+      // Due together, with a new thread whose subject fetch fails once
+      inbox.act(shown(id("1")), "done")
+      inbox.act(shown(id("2")), "done")
+      state.inbox = [...state.inbox, makeNotification("3", T1, "subscribed", "o/r", 9)]
+      const before = listings
+      await deadline()
+      // The first is dropped for its sync, and the second syncs again
+      expect(listings - before).toBe(2)
+      expect(state.writes).toEqual(["done 2"])
+      expect(store.actionsFor(id("1"))).toEqual([])
+      expect((await inbox.view()).failures).toMatchObject([
+        { threadId: id("1"), error: expect.stringContaining("GitHub 502") },
+      ])
+
+      // With nothing failing, one sync does for both
+      inbox.act(shown(id("1")), "done")
+      inbox.act([{ id: id("3"), arrived: arrivedAt(id("3"), T1) }], "done")
+      const again = listings
+      await deadline()
+      expect(listings - again).toBe(1)
+      expect(state.writes).toEqual(["done 2", "done 1", "done 3"])
+    })
+
     test("a thread with a held action is shown again once it has newer activity", async () => {
       const { state, inbox, rows } = await start({ undoMs: 500 })
       inbox.act(shown(id("1")), "done")
@@ -3035,6 +3113,29 @@ describe("Inbox", () => {
       return filtersPath
     }
 
+    test("that the user's held Done kept back and then covered is not logged or counted", async () => {
+      const log = captureLog()
+      const { state, client } = makeFakeGitHub()
+      const filtersPath = setup(state)
+      writeFileSync(filtersPath, JSON.stringify({ rules: [] }))
+      const { inbox, store } = makeInbox(client, { mode: "live", filtersPath })
+      await inbox.sync()
+      inbox.act(shown(id("filter")), "done")
+      // A filter that matches it, while the Done is held
+      writeFileSync(
+        filtersPath,
+        JSON.stringify({ rules: [{ id: "bumps", name: "bumps", title: ["bump"] }] }),
+      )
+      await inbox.sync()
+      await pastDeadline(inbox)
+      expect(kinds(store, id("filter"))).toEqual([["user", "done"]])
+      await inbox.sync()
+      expect(kinds(store, id("filter"))).toEqual([["user", "done"]])
+      expect(log.filter((l) => l.includes("filter done") || l.includes("(filter"))).toEqual(
+        [],
+      )
+    })
+
     test("is sent in the sync that decides it and written once GitHub accepts it", async () => {
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
@@ -3077,6 +3178,44 @@ describe("Inbox", () => {
       expect(state.writes.toSorted()).toEqual(["done filter", "done merged", "done own"])
       expect((await inbox.view()).rows).toEqual([])
       expect(kinds(store, id("own"))).toEqual([["own", "done"]])
+    })
+
+    test("that failed isn't sent again while GitHub lists a newer notification that sema couldn't fetch, or once its repo is skipped", async () => {
+      const { state, client } = makeFakeGitHub()
+      const filtersPath = setup(state)
+      let failing = true
+      const github: GitHubClient = {
+        ...client,
+        async write(op, id) {
+          state.writes.push(`${op} ${id}`)
+          if (failing) throw new Error("GitHub 422: nope")
+        },
+        async getSubject(url) {
+          if (url === prUrl(3) && !failing) throw new Error("GitHub 502")
+          return client.getSubject(url)
+        },
+      }
+      const { inbox } = makeInbox(github, {
+        mode: "live",
+        filtersPath,
+        skipRepos: ["o/secret"],
+      })
+      await inbox.sync()
+      failing = false
+      state.writes = []
+      // The filter's thread has a newer notification that can't be fetched,
+      // and the own rule's thread moved to a skipped repo
+      state.inbox = state.inbox.map((n) =>
+        n.id === "filter"
+          ? { ...n, updatedAt: T1 }
+          : n.id === "own"
+            ? { ...n, repo: "o/secret" }
+            : n,
+      )
+      await inbox.sync(true)
+      expect(state.writes).toEqual(["done merged"])
+      await inbox.sync(true)
+      expect(state.writes).toEqual(["done merged"])
     })
 
     describe("throttled", () => {
@@ -3183,8 +3322,14 @@ describe("Inbox", () => {
   describe("background sync", () => {
     const MIN = 60_000
     const IDLE = 15 * MIN
+    /** The fake GitHub of each test, whose listings no test makes too soon */
+    const fakes: ReturnType<typeof makeFakeGitHub>[] = []
     beforeEach(() => vi.useFakeTimers())
-    afterEach(() => vi.useRealTimers())
+    afterEach(() => {
+      vi.useRealTimers()
+      for (const { state } of fakes.splice(0))
+        expect(state.pollViolations, "listings too soon").toEqual([])
+    })
 
     /** An inbox that syncs every IDLE with no page open, and when it listed
      *  notifications, in ms since it started */
@@ -3193,6 +3338,7 @@ describe("Inbox", () => {
       setup: (state: ReturnType<typeof makeFakeGitHub>["state"]) => void = () => {},
     ) => {
       const fake = makeFakeGitHub()
+      fakes.push(fake)
       setup(fake.state)
       const t0 = Date.now()
       const { inbox, store } = makeInbox(fake.client, { idleSyncMs: IDLE, ...opts })
