@@ -79,7 +79,9 @@ export interface TimelineEntry {
   /** Shown as a card with its message, rather than a single line */
   card: boolean
   collapsed: boolean
-  /** Whether the page reports the item as seen once it has been on screen */
+  /** Whether the item is an unseen card, which the page reports as seen once
+   *  its end has been on screen for a second. The page reports the other
+   *  unseen items when the thread opens. */
   tracked: boolean
 }
 
@@ -102,7 +104,12 @@ export type TimelineUnit =
 
 function entry(item: ThreadItem): TimelineEntry {
   const card = MESSAGE_EVENTS.has(item.event) && hasText(item.bodyHtml, item.body)
-  return { item, card, collapsed: item.seen, tracked: !item.seen && Boolean(item.key) }
+  return {
+    item,
+    card,
+    collapsed: item.seen,
+    tracked: card && !item.seen && Boolean(item.key),
+  }
 }
 
 /** Group time-ordered items into units, newest first, with units at the same
@@ -169,19 +176,22 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
     .map(([, u]) => u)
 }
 
-/** The keys of the unseen items that the timeline leaves out, such as the
- *  close that comes with a merge. The page can't report them as seen once on
- *  screen, so it reports them when the thread opens. */
-export function leftOut(items: ThreadItem[]): string[] {
-  const listed = new Set(
-    timeline(items).flatMap((u) =>
-      (u.kind === "item"
-        ? [u.entry, ...u.threads.flatMap((t) => t.comments)]
-        : u.thread.comments
-      ).map((e) => e.item.key),
-    ),
+/** The keys of the unseen items that the page reports as seen when the
+ *  thread opens: those the timeline leaves out, such as the close that comes
+ *  with a merge, and those with nothing to read, such as a commit or an
+ *  approval with no body. A card is reported only once its end has been on
+ *  screen for a second. */
+export function seenOnOpen(items: ThreadItem[]): string[] {
+  const tracked = new Set(
+    timeline(items)
+      .flatMap((u) =>
+        u.kind === "item"
+          ? [u.entry, ...u.threads.flatMap((t) => t.comments)]
+          : u.thread.comments,
+      )
+      .flatMap((e) => (e.tracked ? [e.item.key] : [])),
   )
-  return items.flatMap((e) => (e.seen || listed.has(e.key) ? [] : [e.key]))
+  return items.flatMap((e) => (e.seen || !e.key || tracked.has(e.key) ? [] : [e.key]))
 }
 
 /** The review threads on each file, by path, as the timeline groups them:

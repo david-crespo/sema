@@ -3,7 +3,7 @@ import {
   fileLabel,
   fileThreads,
   hunkLines,
-  leftOut,
+  seenOnOpen,
   timeline,
   type ReviewThread,
   type TimelineUnit,
@@ -68,17 +68,21 @@ describe("timeline", () => {
     expect(shape(units)).toEqual([["m"], ["early"]])
   })
 
-  test("collapses seen items and tracks only unseen ones with keys", () => {
+  test("collapses seen items and tracks only unseen cards with keys", () => {
     const units = timeline([
       item({ key: "a" }),
       item({ key: "b", seen: true }),
       item({ key: "" }),
+      item({ key: "c", event: "committed", body: "Fix the build" }),
+      review(10, { state: "APPROVED" }),
     ])
     expect(
       units.map((u) => u.kind === "item" && [u.entry.collapsed, u.entry.tracked]),
     ).toEqual([
       [false, true],
       [true, false],
+      [false, false],
+      [false, false],
       [false, false],
     ])
   })
@@ -262,7 +266,7 @@ describe("timeline", () => {
     expect(threads[0] && threads[0].comments.map((c) => c.tracked)).toEqual([false, true])
   })
 
-  test("lists the unseen items it leaves out", () => {
+  test("counts as seen on open the unseen items it leaves out or that have nothing to read", () => {
     const at = "2026-11-22T01:49:37.000Z"
     const merge = (n: number, seen = false) => [
       item({ key: `m${n}`, event: "merged", who: "bob", at, seen }),
@@ -275,8 +279,21 @@ describe("timeline", () => {
       rc(2, 20, 1),
       ...merge(1),
       ...merge(2, true),
+      item({ key: "commit", event: "committed", body: "Fix the build" }),
+      item({ key: "old", event: "committed", body: "Start", seen: true }),
+      // An approval with no body hosts a thread whose comment is still to read
+      rc(3, 30),
+      review(30, { state: "APPROVED" }),
+      item({ key: "comment" }),
     ]
-    expect(leftOut(items)).toEqual(["reviewed:10", "reviewed:20", "c1"])
+    expect(seenOnOpen(items)).toEqual([
+      "reviewed:10",
+      "reviewed:20",
+      "m1",
+      "c1",
+      "commit",
+      "reviewed:30",
+    ])
   })
 
   test("hunk lines drop the header and the common indent", () => {

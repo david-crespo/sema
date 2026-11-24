@@ -38,8 +38,8 @@ import {
   hasText,
   hunkLines,
   itemLook,
-  leftOut,
   oneLineDesc,
+  seenOnOpen,
   timeline,
   type ReviewThread,
   type TimelineEntry,
@@ -76,15 +76,16 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
    *  the content loaded. */
   const seenNow = useSignal<ReadonlySet<string>>(new Set())
 
-  // Report the thread open with its content on screen, with the items the
-  // timeline leaves out as seen, then each item as it is seen. Leaving sends
-  // what is left at once, so the list is current when it shows.
+  // Once the content is on screen, report the thread open along with the
+  // items that count as seen on open, then report each card as it is seen.
+  // On leaving, send any pending reports at once, so the inbox is current
+  // when it shows.
   useEffect(() => {
     const el = timelineRef.current
     if (!data) return
-    const left = leftOut(data.items)
-    seenQueue.add(data, left)
-    seenNow.value = new Set([...seenNow.value, ...left])
+    const opened = seenOnOpen(data.items)
+    seenQueue.add(data, opened)
+    seenNow.value = new Set([...seenNow.value, ...opened])
     const onSeen = (key: string) => (seenNow.value = new Set([...seenNow.value, key]))
     const stop = data.items.length && el ? watchSeen(el, data, seenQueue, onSeen) : null
     return () => {

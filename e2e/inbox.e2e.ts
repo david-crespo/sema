@@ -763,6 +763,50 @@ test.describe("seen and new activity", () => {
     await expect(dot("Flaky test in CI")).toHaveCount(0)
   })
 
+  test("rows with nothing to read count as seen on open, and a comment only once it is on screen", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const commits = (n: number) =>
+      Array.from({ length: n }, (_, i) =>
+        event("committed", "alice", 100 - i, { sha: `c${i}`, body: `Step ${i + 1}.` }),
+      )
+    putThread(github, { id: "c", title: "Split the parser", events: commits(20) })
+    putThread(github, {
+      id: "m",
+      title: "Merge the caches",
+      events: [comment("bob", "Should this wait for the release?", 120), ...commits(19)],
+    })
+    const sema = await start()
+    // Short enough that the oldest of 20 items is below the fold
+    await page.setViewportSize({ width: 1280, height: 500 })
+    await page.goto(sema.url)
+    const dot = (title: string) =>
+      row(page, title).getByRole("img", { name: "Unseen activity" })
+
+    // The oldest commits are below the fold, and seen all the same
+    await openThread(page, "Split the parser")
+    await expect(item(page, "Step 1.")).not.toBeInViewport()
+    await expect.poll(() => sema.store.seenKeys("c").size).toBe(20)
+    await page.getByRole("button", { name: /inbox/i }).click()
+    await expect(dot("Split the parser")).toHaveCount(0)
+
+    // The comment below the fold keeps the dot until it has been on screen
+    await openThread(page, "Merge the caches")
+    const below = item(page, "Should this wait")
+    await expect(below).not.toBeInViewport()
+    await expect.poll(() => sema.store.seenKeys("m").size).toBe(19)
+    await page.getByRole("button", { name: /inbox/i }).click()
+    await expect(dot("Merge the caches")).toBeVisible()
+
+    await openThread(page, "Merge the caches")
+    await below.scrollIntoViewIfNeeded()
+    await expect.poll(() => sema.store.seenKeys("m").size).toBe(20)
+    await page.getByRole("button", { name: /inbox/i }).click()
+    await expect(dot("Merge the caches")).toHaveCount(0)
+  })
+
   test("seen items are sent again after the server fails to record them", async ({
     page,
     github,
