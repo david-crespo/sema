@@ -34,5 +34,6 @@ The server fetches a thread's whole timeline from GitHub and stores all of it. `
 - Run `npm run fmt`, then `npm run ci`, then `npm run e2e`. Run `npm run ci` and `npm run e2e` outside Claude Code's sandbox, which blocks binding a port, as the server tests and the browser tests do.
 - vitest reports some tests as "expected fail". They are `test.fails` cases in `src/review2.test.ts` for known gaps.
 - The server serves the built page from `dist/`. `npm run e2e` builds it first. Run `npm run build` before looking at a change to `web/` any other way.
+- Put nothing specific to a page in the header (the top bar). What a thread page says about its thread, such as its repo and number, goes in the page below.
 - For a UI change, look at it before reporting: take screenshots at desktop and phone widths with a small Playwright script that uses `startSema` from `e2e/sema.ts` and the fixtures in `e2e/fixtures.ts`.
 - A live instance runs against real GitHub on another machine and changes only through `deploy/`. Don't deploy, and don't send it a `POST`, unless asked.

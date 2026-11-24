@@ -401,6 +401,10 @@ function Head(props: {
     <section class={`thread-head${look}`}>
       <div class="thread-top">
         <div class="thread-heading">
+          <a class="thread-ref muted" href={thread.url} target="_blank" rel="noreferrer">
+            {thread.number ? `${thread.repo} #${thread.number}` : thread.repo}
+          </a>
+          <h1 class="thread-title">{thread.title}</h1>
           <div class="thread-meta row muted">
             {k.stateWord ? (
               <span class={`state-pill row pill-${k.color}`}>
@@ -413,13 +417,14 @@ function Head(props: {
                 {k.label}
               </span>
             )}
-            <a class="thread-ref" href={thread.url} target="_blank" rel="noreferrer">
-              {thread.number ? `${thread.repo} #${thread.number}` : thread.repo}
-            </a>
-            {thread.author && <span>{`by ${thread.author}`}</span>}
+            {thread.author && (
+              <span class="thread-author row">
+                <Avatar login={thread.author} />
+                {thread.author}
+              </span>
+            )}
             <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
           </div>
-          <h1 class="thread-title">{thread.title}</h1>
         </div>
         <Actions thread={thread} canAct={props.canAct} />
       </div>
