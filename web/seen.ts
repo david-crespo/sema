@@ -5,7 +5,7 @@
 
 import type { ShownThread } from "../src/types.ts"
 
-const SEEN_DWELL_MS = 1000
+const SEEN_DWELL_MS = 500
 export const SEEN_BATCH_MS = 1500
 export const SEEN_RETRY_MS = 10_000
 

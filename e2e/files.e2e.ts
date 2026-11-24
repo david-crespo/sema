@@ -240,7 +240,7 @@ test.describe("a pull request's tabs", () => {
     await page.goto(`${sema.url}thread/pr/files`)
     await expect(fileLink(page, "docs/sync.md")).toBeVisible()
     await expect.poll(() => sema.store.inboxRows()[0]?.opened).toBe(true)
-    // An item is seen after a second on screen
+    // An item is seen after half a second on screen
     await page.waitForTimeout(1500)
     expect(sema.store.seenKeys("pr").size).toBe(0)
 
