@@ -466,6 +466,22 @@ describe("Store", () => {
     )
   })
 
+  test("stores each login's avatar, or that GitHub has none, with when it was fetched", () => {
+    const store = makeStore()
+    expect(store.avatar("alice")).toBeUndefined()
+    const before = new Date().toISOString()
+    const png = { contentType: "image/png", bytes: new Uint8Array([137, 80, 78, 71]) }
+    store.saveAvatar("alice", png)
+    store.saveAvatar("ghost", null)
+    const alice = store.avatar("alice")!
+    expect(alice.image).toEqual(png)
+    expect(alice.fetchedAt >= before).toBe(true)
+    expect(store.avatar("ghost")?.image).toBeNull()
+    // A later fetch replaces it
+    store.saveAvatar("alice", null)
+    expect(store.avatar("alice")?.image).toBeNull()
+  })
+
   test("migrates a version-7 database through each later version and keeps its rows", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
@@ -475,7 +491,9 @@ describe("Store", () => {
     write(created, "1", ["unsubscribe"])
     created.close()
     const old = new DatabaseSync(dbPath)
-    old.exec("DROP TABLE thread_opens; DROP TABLE pull_files; PRAGMA user_version = 7")
+    old.exec(
+      "DROP TABLE thread_opens; DROP TABLE pull_files; DROP TABLE avatars; PRAGMA user_version = 7",
+    )
     old.close()
 
     const store = makeStore(dbPath)
@@ -487,6 +505,8 @@ describe("Store", () => {
     expect(store.files("1", null)).toBeUndefined()
     store.saveFiles("1", null, [])
     expect(store.files("1", null)).toEqual([])
+    store.saveAvatar("alice", null)
+    expect(store.avatar("alice")?.image).toBeNull()
     const raw = new DatabaseSync(dbPath, { readOnly: true })
     expect(raw.prepare("PRAGMA user_version").get()?.user_version).toBe(SCHEMA_VERSION)
     raw.close()

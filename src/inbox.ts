@@ -3,13 +3,15 @@
 // the user merged or closed, unsubscribed non-addressed, own-activity-only,
 // and filters.json, which may need the changed files), sweeps the inbox with
 // the filter rules at each sync, holds each user action in memory until its
-// undo window ends, and assembles thread content. One queue runs the syncs
-// and the sends of held actions one at a time, and in live mode a request is
-// written as an action only once GitHub accepts it.
+// undo window ends, assembles thread content, and serves avatars (see
+// avatars.ts). One queue runs the syncs and the sends of held actions one at
+// a time, and in live mode a request is written as an action only once GitHub
+// accepts it.
 
 import { createHash } from "node:crypto"
 import { stat } from "node:fs/promises"
 import { match } from "ts-pattern"
+import { Avatars } from "./avatars.ts"
 import {
   evaluateFilters,
   readFiltersFile,
@@ -385,6 +387,7 @@ export class Inbox {
    *  seen, for the inbox at #unseenVersion */
   #unseenItems = new Map<string, boolean>()
   #unseenVersion = -1
+  #avatars: Avatars
 
   constructor(options: InboxOptions) {
     this.mode = options.store.mode
@@ -405,7 +408,10 @@ export class Inbox {
       getResolvedThreads: (repo, number) => read(github.getResolvedThreads(repo, number)),
       viewer: () => read(github.viewer()),
       write: (op, threadId) => github.write(op, threadId),
+      // An avatar is a public image on github.com, outside the API's throttle
+      getAvatar: (login) => github.getAvatar(login),
     }
+    this.#avatars = new Avatars(this.#store, this.#github.getAvatar)
     this.#skipRepos = new Set((options.skipRepos ?? []).map((r) => r.toLowerCase()))
     this.#filtersPath = options.filtersPath ?? null
     this.#undoMs = options.undoMs ?? UNDO_MS
@@ -601,6 +607,12 @@ export class Inbox {
       if (!this.#closed) this.#store.saveFiles(d.id, t.headSha, files)
     }
     return { list: files && files.map((f) => ({ ...f, url: diffUrl(d.url, f.path) })) }
+  }
+
+  /** A login's avatar (see Avatars.get) */
+  avatar(login: string) {
+    if (this.#closed) throw new Error("Inbox is closed")
+    return this.#avatars.get(login)
   }
 
   /** A page of the threads that aren't in the inbox (see Store.doneRows) */

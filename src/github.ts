@@ -9,7 +9,9 @@
 // authenticated fetch: requests may only go to the API origin, the only
 // requests that change anything are the two notification-thread writes, the
 // only POST is the review-thread query, which carries only a read token, and
-// any other request but a GET carries only the notifications token.
+// any other request but a GET carries only the notifications token. The one
+// request outside the API is for a login's avatar, a public image on
+// github.com, which goes out with no token.
 
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
@@ -18,7 +20,9 @@ import { z } from "zod"
 import { logError } from "./log.ts"
 import {
   CanonicalIso,
+  GITHUB_LOGIN,
   type ActionKind,
+  type Avatar,
   type ChangedFile,
   type ThreadNotification,
   type TimelineEvent,
@@ -85,7 +89,15 @@ export interface GitHubClient {
   getResolvedThreads(repo: string, number: number): Promise<number[] | null>
   viewer(): Promise<{ login: string; name: string | null }>
   write(op: ActionKind, threadId: string): Promise<void>
+  /** A login's avatar at twice the size the page shows it, or null when
+   *  GitHub has none (404) */
+  getAvatar(login: string): Promise<Avatar | null>
 }
+
+/** The image types an avatar may have, none of which can run script */
+const AVATAR_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+/** More than any 48-pixel avatar needs */
+const AVATAR_MAX_BYTES = 200_000
 
 const DONE_PATH = /^\/notifications\/threads\/[0-9]+$/
 const SUBSCRIPTION_PATH = /^\/notifications\/threads\/[0-9]+\/subscription$/
@@ -625,5 +637,30 @@ export function createGitHubClient(
     },
 
     write,
+
+    async getAvatar(login: string): Promise<Avatar | null> {
+      if (!GITHUB_LOGIN.test(login)) throw new Error("Refusing avatar request: bad login")
+      // A public URL, so it gets no token, and its redirect to
+      // avatars.githubusercontent.com is followed
+      const url = `https://github.com/${login}.png?size=48`
+      const res = await fetchImpl(url, {
+        headers: { "user-agent": "sema" },
+        redirect: "follow",
+      }).catch((e: Error) => {
+        throw new Error(`GitHub request for the avatar of ${login} failed: ${e.message}`)
+      })
+      if (res.status === 404) return null
+      const contentType = res.headers.get("content-type")?.split(";")[0]!.trim() ?? ""
+      if (!res.ok || !AVATAR_TYPES.has(contentType)) {
+        throw new Error(
+          `GitHub ${res.status} for the avatar of ${login}, of type ${contentType || "none"}`,
+        )
+      }
+      const bytes = await res.bytes()
+      if (bytes.length > AVATAR_MAX_BYTES) {
+        throw new Error(`The avatar of ${login} is too large: ${bytes.length} bytes`)
+      }
+      return { contentType, bytes }
+    },
   }
 }
