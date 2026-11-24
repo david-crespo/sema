@@ -15,7 +15,7 @@ Requires Node.js 24.8 or later.
 
 2. Set the GitHub tokens in the environment, or in a `.env` file in the repo root, which `npm start` loads if it exists:
    - `SEMA_NOTIFICATIONS_TOKEN`: a classic personal access token whose only scope is `notifications`. GitHub's notification endpoints accept only classic tokens. It is required in `live` mode. `sema` uses it to list notifications, to mark threads done or unsubscribe from them, and to read the repositories of owners with no `SEMA_READ_TOKEN_<OWNER>`, which works only for public ones.
-   - `SEMA_READ_TOKEN_<OWNER>`: an optional fine-grained, read-only token for one owner's repositories, including private ones, with Issues, Pull requests, and Metadata set to read. `<OWNER>` is the owner's login in uppercase with each hyphen replaced by an underscore, so the token for `acme-corp` is `SEMA_READ_TOKEN_ACME_CORP`.
+   - `SEMA_READ_TOKEN_<OWNER>`: an optional fine-grained, read-only token for one owner's repositories, including private ones, with Actions, Issues, Pull requests, and Metadata set to read. `<OWNER>` is the owner's login in uppercase with each hyphen replaced by an underscore, so the token for `acme-corp` is `SEMA_READ_TOKEN_ACME_CORP`.
    - `SEMA_GITHUB_TOKEN`: an optional token for development in `simulate` mode, used for every request when `SEMA_NOTIFICATIONS_TOKEN` is unset. When both are unset in `simulate` mode, `sema` uses `gh auth token`.
 
 3. Start the server:
@@ -48,11 +48,11 @@ In `simulate` mode, the default, `sema` reads from GitHub and records what you a
 During a sync, `sema` checks each new notification against four rules, in this order, and marks the thread done when one matches:
 
 - merged: you merged or closed the pull request or issue, and nobody reopened it or acted on it at or after the close.
-- unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed`, `state_change`, or `ci_activity`, and nothing new mentions you.
+- unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed` or `state_change`, and nothing new mentions you.
 - own: everything since the previous notification is your own activity. On a pull request, nobody else has pushed to it since then. A commit counts as yours when its git author name is your GitHub profile name.
 - filter: a rule in `filters.json` matches (see below).
 
-The merged, unsubscribed, and own rules never mark a thread done when the notification newly mentions you, mentions your team, requests your review, or assigns you. A filter rule has this exception only when its `skipIfAddressed` is `true`. The unsubscribed, own, and filter rules act only when the thread has no earlier notification since it was last marked done. A thread that a rule marked done comes back with its next notification that no rule marks done. It then shows everything since you last marked it done yourself. When a rule marks a thread done and GitHub refuses the request, or a throttle or a pending action of yours delays it, `sema` sends it again at the next sync if no new notification for the thread has arrived.
+The merged, unsubscribed, and own rules never mark a thread done when the notification newly mentions you, mentions your team, requests your review, assigns you, or is about a failed workflow run of yours. A filter rule has this exception only when its `skipIfAddressed` is `true`. The unsubscribed, own, and filter rules act only when the thread has no earlier notification since it was last marked done. A thread that a rule marked done comes back with its next notification that no rule marks done. It then shows everything since you last marked it done yourself. When a rule marks a thread done and GitHub refuses the request, or a throttle or a pending action of yours delays it, `sema` sends it again at the next sync if no new notification for the thread has arrived.
 
 Some notifications have nothing new, only a change to what the thread already had: someone resolved a review thread, or edited a comment, review, review comment, or the opening post. Such a notification leaves the thread as it was. The thread stays in or out of the inbox, its row's blue dot stays on or off, and no rule judges the notification. A notification still counts as new activity when it newly mentions or otherwise addresses you, when `sema` doesn't have the thread as it was at the previous notification, or when `sema` finds no change at all, since that can't be told apart from a timeline that hasn't caught up yet.
 
@@ -115,6 +115,16 @@ The Done tab, at `/done`, lists the threads that aren't in the inbox, the most r
 A pull request's page has two tabs under its description: Activity and Files, at `/thread/<id>/files`. Files lists the changed files in GitHub's order, each with whether it was added, removed, modified, or renamed and its lines added and removed. A file links to its place in the pull request's diff on GitHub. A file with review threads has a badge with their count, blue while one has a comment you haven't seen, that goes to the first of them under Activity. The page has no diffs.
 
 `sema` fetches a pull request's file list once for each head commit and keeps it, and the `files` filter rule uses the same list. GitHub gives no list for a pull request that changes 3,000 files or more, and the tab then links to the files on GitHub.
+
+## Failed CI
+
+When a workflow run you started fails, GitHub sends a separate notification for that failure, of the kind `CheckSuite`. Its title has the workflow and the branch, such as "CI workflow run failed for fix branch". At each new one, `sema` lists the repository's 100 most recent completed runs, once per sync, and stores them. It finds the notification's run: the failed run of that workflow on that branch that ended nearest before the notification, within five minutes. When it finds no run, it looks again at the next sync. After three syncs list the runs without finding a match, the notification is a thread of its own.
+
+When the run is for a pull request, the notification goes in the pull request's thread, which `sema` starts if it has none. The pull request is the one GitHub lists for the run, or else one that `sema` has seen with the run's head commit. Otherwise, the failures of a workflow on a branch, such as CI on main, are one thread. Its title has the workflow, the branch, and the newest failed run's commit. Its row and page link to that run. A notification that is already in a pull request's thread stays there at its later updates, even when `sema` finds no run.
+
+A pull request whose newest completed run of a workflow failed has a red ✕ beside its number in the list. Its page has a line under the title with each workflow that failed, linking to the run on GitHub. While such a pull request is in the inbox, `sema` lists its repository's runs at each sync, so the ✕ goes away once a re-run or a newer run passes.
+
+A failed run brings a done thread back. Since it counts as addressing you, the own and unsubscribed rules never mark it done. Filters judge it like any other notification. Done marks a thread's failed-run notifications done with the rest. Unsubscribe applies to the pull request's own notifications, so a thread with only failed-run notifications doesn't offer it.
 
 ## Keyboard
 

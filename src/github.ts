@@ -23,6 +23,7 @@ import {
   type ThreadNotification,
   type TimelineEvent,
   type Mode,
+  type WorkflowRun,
 } from "./types.ts"
 
 const execFileAsync = promisify(execFile)
@@ -33,6 +34,7 @@ const Login = z.object({ login: z.string() }).nullish()
 /** GitHub subject fields used for issues, PRs, comments, and releases */
 const Subject = z.object({
   html_url: z.string().nullish(),
+  title: z.string().nullish(),
   body: z.string().nullish(),
   body_html: z.string().nullish(),
   user: Login,
@@ -92,6 +94,8 @@ export interface GitHubClient {
   /** The REST ids of the first comments of a pull request's resolved review
    *  threads, or null without a read token for the repository's owner */
   getResolvedThreads(repo: string, number: number): Promise<number[] | null>
+  /** A repo's most recent completed workflow runs, newest first */
+  listRuns(repo: string): Promise<WorkflowRun[]>
   viewer(): Promise<{ login: string; name: string | null }>
   /** Mark done or unsubscribe from the notification thread with GitHub's id
    *  `threadId` */
@@ -281,6 +285,58 @@ const PullFile = z
     additions: f.additions,
     deletions: f.deletions,
   }))
+/** The workflow runs GitHub lists for `repo`, those with a conclusion */
+const WorkflowRuns = (repo: string) =>
+  z.object({
+    workflow_runs: z.array(
+      z
+        .object({
+          id: z.number(),
+          name: z.string().nullish(),
+          display_title: z.string(),
+          event: z.string(),
+          head_branch: z.string().nullish(),
+          head_sha: z.string(),
+          pull_requests: z
+            .array(z.object({ number: z.number(), url: z.string() }))
+            .nullish(),
+          conclusion: z.string().nullish(),
+          run_attempt: z.number().nullish(),
+          created_at: CanonicalIso,
+          updated_at: CanonicalIso,
+          html_url: z.string(),
+        })
+        .transform((r): WorkflowRun[] =>
+          r.conclusion
+            ? [
+                {
+                  id: r.id,
+                  name: r.name ?? r.display_title,
+                  title: r.display_title,
+                  event: r.event,
+                  branch: r.head_branch ?? null,
+                  headSha: r.head_sha,
+                  // GitHub can list a fork's pull request into its parent here
+                  pullNumber:
+                    r.pull_requests?.find((p) =>
+                      p.url
+                        .toLowerCase()
+                        .endsWith(`/repos/${repo.toLowerCase()}/pulls/${p.number}`),
+                    )?.number ?? null,
+                  conclusion: r.conclusion,
+                  attempt: r.run_attempt ?? 1,
+                  url: r.html_url,
+                  createdAt: r.created_at,
+                  updatedAt: r.updated_at,
+                },
+              ]
+            : [],
+        ),
+    ),
+  })
+/** How many completed runs to list for a repo, the most GitHub lists at once */
+const RUNS = 100
+
 /** The most files GitHub lists for a pull request */
 const MAX_FILES = 3000
 
@@ -639,6 +695,15 @@ export function createGitHubClient(
         after = threads.pageInfo.hasNextPage ? threads.pageInfo.endCursor : null
       } while (after)
       return ids
+    },
+
+    async listRuns(repo: string): Promise<WorkflowRun[]> {
+      const url = `${API}/repos/${repo}/actions/runs?status=completed&per_page=${RUNS}`
+      const res = await ghFetch(url, { headers: { accept: "application/vnd.github+json" } })
+      if (!res.ok) throw await readFailure(res, url, "listing workflow runs")
+      return WorkflowRuns(repo)
+        .parse(await res.json())
+        .workflow_runs.flat()
     },
 
     async viewer() {

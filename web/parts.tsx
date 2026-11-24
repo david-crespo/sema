@@ -74,8 +74,12 @@ export function kindInfo(row: Pick<ThreadRow, "kind" | "state">) {
     .with("Issue", () => s.issue)
     .with("Discussion", () => "discussion")
     .with("Release", () => "release")
+    .with("CheckSuite", () => "play")
     .otherwise(() => null)
-  const kindWord = row.kind === "PullRequest" ? "PR" : row.kind
+  const kindWord = match(row.kind)
+    .with("PullRequest", () => "PR")
+    .with("CheckSuite", () => "Workflow run")
+    .otherwise((kind) => kind)
   const label = [s.word, kindWord].filter(Boolean).join(" ")
   return { icon, color: s.color, stateWord: s.word, kindWord, label }
 }

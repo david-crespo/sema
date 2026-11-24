@@ -40,7 +40,7 @@ function move(by: 1 | -1) {
 function act(kind: UserAct) {
   if (threadId.value !== null) return control(kind === "done" ? "d" : "u")?.click()
   const row = target()
-  if (!row || (kind === "unsubscribe" && row.kind === "Release")) return
+  if (!row || (kind === "unsubscribe" && !row.unsubscribable)) return
   const ids = listed.value.map((r) => r.id)
   current.value = successor(
     ids,

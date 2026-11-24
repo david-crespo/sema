@@ -1,7 +1,10 @@
 // Inbox coordinator: syncs GitHub notifications into Store, with each pull
-// request's changed files, and judges them for the automatic rules (a thread
-// the user merged or closed, unsubscribed non-addressed, own-activity-only,
-// and filters.json, which may need the changed files), sweeps the inbox with
+// request's changed files and the workflow runs of each repo with a new
+// workflow run notification or a failed run on an inbox pull request. It puts
+// each failed run's notification in its pull request's thread or a thread for
+// its workflow and branch, judges the notifications for the automatic rules (a thread the user
+// merged or closed, unsubscribed non-addressed, own-activity-only, and
+// filters.json, which may need the changed files), sweeps the inbox with
 // the filter rules at each sync, holds each user action in memory until its
 // undo window ends, and assembles thread content. One queue runs the syncs
 // and the sends of held actions one at a time, and in live mode a request is
@@ -62,6 +65,7 @@ import {
   type ThreadState,
   type TimelineEvent,
   type UserAct,
+  type WorkflowRun,
 } from "./types.ts"
 
 /** How long after a user action its requests are sent */
@@ -74,6 +78,38 @@ export const POLL_MS = 60_000
 const RATE_LIMIT_MS = 60_000
 const OPEN_MS = 90_000
 const WAIT_MS = 25_000
+/** How long before a workflow run notification its run can have ended. GitHub
+ *  lists the notification about 25 seconds after the run. */
+const RUN_MATCH_MS = 5 * 60_000
+/** How many syncs look for a workflow run notification's run before it is a
+ *  thread of its own */
+const RUN_TRIES = 3
+
+/** The workflow and branch from a workflow run notification's title (such
+ *  as "CI workflow run failed for main branch"), or null */
+export function failedRunTitle(title: string): { workflow: string; branch: string } | null {
+  const [, workflow, branch] =
+    title.match(/^(.+) workflow run failed for (.+) branch$/) ?? []
+  return workflow && branch ? { workflow, branch } : null
+}
+
+/** What sema keeps about a failed `run` that is for no pull request, the
+ *  subject of the notification `n` */
+const runSubject = (n: ThreadNotification, run: WorkflowRun) => ({
+  repo: n.repo,
+  kind: n.subject.kind,
+  number: null,
+  title: `${run.name} failed on ${run.branch} at ${run.headSha.slice(0, 7)}`,
+  url: run.url,
+  state: null,
+  author: null,
+  labels: [],
+  size: null,
+  body: null,
+  bodyHtml: null,
+  comment: null,
+  headSha: run.headSha,
+})
 
 const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
   t.number !== null && (t.kind === "Issue" || t.kind === "PullRequest")
@@ -361,7 +397,7 @@ export async function fetchThreadSubject(
     repo,
     kind: subject.kind,
     number,
-    title: subject.title,
+    title: s?.title ?? stored?.title ?? subject.title,
     ...detail,
     comment: c || !commentUrl || !stored ? comment : stored.comment,
     headSha: s?.head?.sha ?? null,
@@ -445,6 +481,9 @@ export class Inbox {
   #closedFailures = new Map<number, number>()
   /** Failed fetches of pull requests' changed files, by `owner/repo#number@headSha` */
   #fileFailures = new Map<string, number>()
+  /** How many syncs have found no run for a workflow run notification, by
+   *  `notification@updatedAt` */
+  #runTries = new Map<string, number>()
   /** The sighting at which each notification was last logged as kept */
   #keptAt = new Map<string, string>()
   /** Rules' dones that GitHub accepted only some requests of, or that a held
@@ -476,6 +515,7 @@ export class Inbox {
       getReviewComments: (repo, number) => read(github.getReviewComments(repo, number)),
       getFiles: (repo, number) => read(github.getFiles(repo, number)),
       getResolvedThreads: (repo, number) => read(github.getResolvedThreads(repo, number)),
+      listRuns: (repo) => read(github.listRuns(repo)),
       viewer: () => read(github.viewer()),
       write: (op, notificationId) => github.write(op, notificationId),
     }
@@ -843,59 +883,95 @@ export class Inbox {
       // Every listed thread, including those in skipped repos, so that a
       // request for a thread now listed in a skipped repo is not sent
       db.setListedRepos(listing.threads)
-      const known = db.notificationsAt()
-      const changed = threads.filter((n) => known.get(n.id) !== n.updatedAt)
+    }
+    const known = db.notificationsAt()
+    const changed = threads.filter((n) => known.get(n.id) !== n.updatedAt)
+    const runs = await this.#listRuns(changed)
+    // Workflow run notifications whose run this sync didn't find
+    let waiting = 0
 
-      await pool(changed, 8, async (n) => {
-        if (this.#closed) return
-        const storedId = db.threadOf(n.id, subjectKey(n))
-        if (storedId !== null) fetchedIds.add(storedId)
+    // Workflow run notifications go after the others, so that a pull request
+    // in the same listing has its head commit stored. Notifications about the
+    // same subject go one after another, so that each is judged with the one
+    // before it stored.
+    const isRun = (n: ThreadNotification) => n.subject.kind === "CheckSuite"
+    const batches = [changed.filter((n) => !isRun(n)), changed.filter(isRun)]
+    for (const batch of listing ? batches : []) {
+      const bySubject = new Map<string, { n: ThreadNotification; run?: WorkflowRun }[]>()
+      for (const listed of batch) {
         if (Date.now() < this.#notBefore) {
           failed.push("held until GitHub's retry time")
-          return
+          continue
         }
-        try {
-          const stored = storedId === null ? null : db.threadData(storedId)
-          const subject = await fetchThreadSubject(this.#github, n, stored?.detail)
-          const t = { ...subject, id: storedId, updatedAt: n.updatedAt }
-          const [judged, files] = await Promise.all([
-            this.#judge({
-              ...t,
-              latestCommentUrl: latestCommentOf(n),
-              previousBody: stored?.detail.body ?? null,
-            }),
-            isPull(t) ? this.#changedFiles(t) : undefined,
-          ])
-          const filter = await this.#filter(
-            {
-              ...t,
-              notification: n.id,
-              reason: n.reason,
-              cleared: !!stored?.clearedSince,
-              items: judged.news,
-            },
-            async () => files,
-          )
+        const about = isRun(listed)
+          ? this.#runOf(listed, runs.tried.has(listed.repo))
+          : { n: listed }
+        if (!about) {
+          waiting++
+          continue
+        }
+        const key = subjectKey(about.n, about.run)
+        bySubject.set(key, [...(bySubject.get(key) ?? []), about])
+      }
+      await pool([...bySubject], 8, async ([key, group]) => {
+        for (const { n, run } of group) {
           if (this.#closed) return
-          const fetched = { ...subject, ...judged, filter, files }
-          const { id, sighting, rule } = db.record(n, fetched)
-          fetchedIds.add(id)
-          if (sighting !== null) {
-            newSightings++
-            // The closed-thread sweep retries only a sighting that couldn't
-            // be judged here
-            if (judged.events) this.#checkedClosed.add(sighting)
-            else if (judged.failure)
-              this.#closedFailed({ ...t, id }, sighting, judged.failure)
+          const storedId = db.threadOf(n.id, key)
+          if (storedId !== null) fetchedIds.add(storedId)
+          if (Date.now() < this.#notBefore) {
+            failed.push("held until GitHub's retry time")
+            continue
           }
-          if (rule) decided.push(rule)
-        } catch (e) {
-          failed.push(errorMessage(e))
+          try {
+            const stored = storedId === null ? null : db.threadData(storedId)
+            const subject = run
+              ? runSubject(n, run)
+              : await fetchThreadSubject(this.#github, n, stored?.detail)
+            const t = { ...subject, id: storedId, updatedAt: n.updatedAt }
+            const [judged, files] = await Promise.all([
+              this.#judge({
+                ...t,
+                reason: n.reason,
+                latestCommentUrl: latestCommentOf(n),
+                previousBody: stored?.detail.body ?? null,
+              }),
+              isPull(t) ? this.#changedFiles(t) : undefined,
+            ])
+            const filter = await this.#filter(
+              {
+                ...t,
+                notification: n.id,
+                reason: n.reason,
+                cleared: !!stored?.clearedSince,
+                items: judged.news,
+              },
+              async () => files,
+            )
+            if (this.#closed) return
+            // A failed run is activity by someone other than the user,
+            // whatever else the timeline has
+            const found = n.reason === "ci_activity" ? "activity" : judged.found
+            const fetched = { ...subject, ...judged, found, filter, files }
+            const { id, sighting, rule } = db.record(n, fetched, key)
+            fetchedIds.add(id)
+            if (sighting !== null) {
+              newSightings++
+              // The closed-thread sweep retries only a sighting that couldn't
+              // be judged here
+              if (judged.events) this.#checkedClosed.add(sighting)
+              else if (judged.failure)
+                this.#closedFailed({ ...t, id }, sighting, judged.failure)
+            }
+            if (rule) decided.push(rule)
+          } catch (e) {
+            failed.push(errorMessage(e))
+          }
         }
       })
+    }
 
-      if (this.#closed) return false
-
+    if (this.#closed) return false
+    if (listing) {
       // Judge again with a freshly fetched timeline, except a sighting this
       // sync just tried
       const candidates = unjudged().filter((c) => !fetchedIds.has(c.id))
@@ -923,19 +999,25 @@ export class Inbox {
     const marked = await this.#markDone(decided)
 
     if (this.#closed) return false
-    // A full listing at the next sync while the merged rule has a thread to judge again
+    // A full listing at the next sync while the merged rule has a thread to
+    // judge again or a notification has no run yet
     if (listing && !failed.length) {
-      db.setMeta("last_modified", unjudged().length ? null : listing.lastModified)
+      const again = unjudged().length || waiting
+      db.setMeta("last_modified", again ? null : listing.lastModified)
     }
     db.setMeta("synced_at", new Date().toISOString())
-    this.#error = failed.length
-      ? `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
-      : null
+    // A failed listing of runs is shown, but the sync still counts as
+    // complete, since it has every notification it could have
+    const fetchError =
+      failed.length &&
+      `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
+    this.#error = [fetchError || [], ...runs.errors].flat().join("; ") || null
     const rules = Object.entries(Object.groupBy(marked, (r) => r.actor)).map(
       ([actor, dones]) => `${actor} ${dones?.length}`,
     )
     const parts = [
       listing ? `${listing.threads.length} listed, ${newSightings} new` : "not modified",
+      ...(waiting ? [`${waiting} waiting for their workflow run`] : []),
       ...(marked.length
         ? [`rules marked ${marked.length} done (${rules.join(", ")})`]
         : []),
@@ -1088,6 +1170,82 @@ export class Inbox {
     return files
   }
 
+  /** List and store the workflow runs of each repo with a workflow run
+   *  notification in `changed` or an inbox pull request that shows a failed
+   *  run, so that a re-run that passed clears it. Each repo is listed once,
+   *  except during a throttle. A failed listing leaves the stored runs as
+   *  they were. Returns the repos it tried to list, which a throttle leaves
+   *  out, and an error for each failed listing. */
+  async #listRuns(
+    changed: readonly ThreadNotification[],
+  ): Promise<{ tried: Set<string>; errors: string[] }> {
+    const repos = new Set([
+      ...changed.flatMap((n) => (n.subject.kind === "CheckSuite" ? [n.repo] : [])),
+      ...this.#store
+        .inboxRows()
+        .flatMap((r) =>
+          r.failedRuns.length && !this.#skipRepos.has(r.repo.toLowerCase()) ? [r.repo] : [],
+        ),
+    ])
+    const tried = new Set<string>()
+    const errors: string[] = []
+    await pool([...repos], 4, async (repo) => {
+      if (this.#closed || Date.now() < this.#notBefore) return
+      tried.add(repo)
+      try {
+        const runs = await this.#github.listRuns(repo)
+        if (!this.#closed) this.#store.saveRuns(repo, runs)
+      } catch (e) {
+        errors.push(`Couldn't list the workflow runs of ${repo}: ${errorMessage(e)}`)
+      }
+    })
+    return { tried, errors }
+  }
+
+  /** What the workflow run notification `n` is about: the pull request whose
+   *  thread has it already, or else the pull request its failed run is for,
+   *  as a notification of that pull request, or else the run (see
+   *  subjectKey). The pull request is the one GitHub lists for the run, or
+   *  else a stored open one with the run's head commit. A notification in a
+   *  thread that isn't a pull request's stays there. It is null while no
+   *  stored run matches, so that a later sync looks again, and a try counts
+   *  only when this sync `tried` to list the repo's runs, which a throttle
+   *  prevents. After RUN_TRIES tries, or with a title that has no workflow
+   *  and branch, the notification is about itself. */
+  #runOf(
+    n: ThreadNotification,
+    tried: boolean,
+  ): { n: ThreadNotification; run?: WorkflowRun } | null {
+    const asPull = (number: number) => {
+      const url = `https://api.github.com/repos/${n.repo}/pulls/${number}`
+      return { n: { ...n, subject: { ...n.subject, kind: "PullRequest", url } } }
+    }
+    const storedId = this.#store.threadOf(n.id)
+    const stored = storedId === null ? null : this.#store.threadData(storedId)!.detail
+    if (stored && isPull(stored)) return asPull(stored.number)
+    const title = failedRunTitle(n.subject.title)
+    const run =
+      title &&
+      this.#store.failedRunAt(
+        n.repo,
+        title.workflow,
+        title.branch,
+        n.updatedAt,
+        RUN_MATCH_MS,
+      )
+    const key = `${n.id}@${n.updatedAt}`
+    if (title && !run) {
+      if (!tried) return null
+      const tries = (this.#runTries.get(key) ?? 0) + 1
+      this.#runTries.set(key, tries)
+      if (tries < RUN_TRIES) return null
+    }
+    this.#runTries.delete(key)
+    if (!run) return { n }
+    const pull = stored ? null : (run.pullNumber ?? this.#store.pullAt(n.repo, run.headSha))
+    return pull === null ? { n, run } : asPull(pull)
+  }
+
   #who() {
     return (this.#me ??= this.#github
       .viewer()
@@ -1205,6 +1363,7 @@ export class Inbox {
     number: number | null
     author: string | null
     updatedAt: string
+    reason: string
     latestCommentUrl: string | null
     headSha: string | null
     body: string | null
@@ -1229,7 +1388,8 @@ export class Inbox {
         events: before,
         body: t.previousBody,
       })
-      if (since)
+      // A failed run is activity whatever the timeline has (see #pull)
+      if (since && t.reason !== "ci_activity")
         log(
           `nothing new on ${nameOf(t)} at ${t.updatedAt}, ${since === "changed" ? "only changes" : "and no change found"}`,
         )
@@ -1352,9 +1512,7 @@ export class Inbox {
       const { detail } = this.#store.threadData(next.id)!
       const name = `user ${held.act} ${nameOf(detail)}`
       const kinds: ActionKind[] =
-        held.act === "unsubscribe" && detail.kind !== "Release"
-          ? ["unsubscribe", "done"]
-          : ["done"]
+        held.act === "unsubscribe" ? ["unsubscribe", "done"] : ["done"]
       const repo = detail.repo.toLowerCase()
       const newer = !this.#store.unchanged(next.id, next.arrived)
       const skipped = this.#skipRepos.has(repo)

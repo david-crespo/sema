@@ -13,6 +13,7 @@ import {
   type Mode,
   type NewsItem,
   type ThreadNotification,
+  type WorkflowRun,
 } from "./types.ts"
 
 /** The pull request of each notification id, so that each is about its own */
@@ -45,7 +46,8 @@ const makeSighting = (
 ): FetchedSighting => ({
   repo: n.repo,
   kind: n.subject.kind,
-  number: 42,
+  // The number in the subject's URL, as GitHub has it
+  number: Number(n.subject.url?.match(/\/(\d+)$/)?.[1] ?? 42),
   url: "https://github.com/acme/core/pull/42",
   title: n.subject.title,
   state: "open",
@@ -826,6 +828,154 @@ describe("Store", () => {
     // A subject without a head, such as one GitHub can't return, has files too
     store.saveFiles(id("1"), null, [])
     expect(store.files(id("1"), null)).toEqual([])
+  })
+
+  test("a pull request's row shows each workflow whose newest completed run for it failed, by its number or its head commit", () => {
+    const store = makeStore()
+    const n = makeNotification({ id: "1" })
+    record(store, n, makeSighting(n, { headSha: "c0ffee" }))
+    const url = (id: number) => `https://github.com/acme/core/actions/runs/${id}`
+    const run = (
+      id: number,
+      {
+        name = "CI",
+        pull = 42 as number | null,
+        headSha = "beef",
+        conclusion = "failure",
+      } = {},
+    ): WorkflowRun => ({
+      id,
+      name,
+      title: "Fix widget",
+      event: "pull_request",
+      branch: "fix",
+      headSha,
+      pullNumber: pull,
+      conclusion,
+      attempt: 1,
+      url: url(id),
+      createdAt: at(10 + id),
+      updatedAt: at(10 + id),
+    })
+    const shown = () => store.inboxRows()[0]!.failedRuns.map((r) => [r.name, r.url])
+
+    // By the pull request's number, or else by its head commit, as for a fork
+    store.saveRuns("acme/core", [
+      run(1),
+      run(2, { name: "Lint", pull: null, headSha: "c0ffee" }),
+      run(3, { name: "Docs", pull: null }),
+      run(4, { name: "Other", pull: 7 }),
+      // Another pull request's run at the same head is that pull request's
+      run(8, { name: "Theirs", pull: 9, headSha: "c0ffee" }),
+    ])
+    expect(shown()).toEqual([
+      ["CI", url(1)],
+      ["Lint", url(2)],
+    ])
+    expect(store.threadData(id("1"))?.detail.failedRuns).toEqual(
+      store.inboxRows()[0]!.failedRuns,
+    )
+    // Only each workflow's newest completed run counts, so a re-run that
+    // passed clears an earlier failure
+    store.saveRuns("acme/core", [run(5), run(2, { name: "Lint", conclusion: "success" })])
+    expect(shown()).toEqual([["CI", url(5)]])
+    store.saveRuns("acme/core", [run(6, { conclusion: "success" })])
+    store.saveRuns("acme/other", [{ ...run(7), url: "elsewhere" }])
+    expect(shown()).toEqual([])
+  })
+
+  test("finds the failed run that ended nearest before a time, and a stored pull request by a head commit", () => {
+    const store = makeStore()
+    const n = makeNotification({ id: "1" })
+    record(store, n, makeSighting(n, { headSha: "c0ffee" }))
+    const run = (id: number, hour: number, conclusion = "failure"): WorkflowRun => ({
+      id,
+      name: "CI",
+      title: "Fix widget",
+      event: "push",
+      branch: "main",
+      headSha: `sha${id}`,
+      pullNumber: null,
+      conclusion,
+      attempt: 1,
+      url: `run/${id}`,
+      createdAt: at(hour),
+      updatedAt: at(hour),
+    })
+    store.saveRuns("acme/core", [run(1, 11), run(2, 13), run(3, 14, "success")])
+    const near = (hour: number, branch = "main") =>
+      store.failedRunAt("acme/core", "CI", branch, at(hour), 2 * 3600_000)?.id ?? null
+    expect([near(12), near(13), near(15), near(19), near(10), near(13, "fix")]).toEqual([
+      1,
+      2,
+      2,
+      null,
+      null,
+      null,
+    ])
+    expect(store.pullAt("acme/core", "c0ffee")).toBe(42)
+    expect(store.pullAt("acme/core", "beef")).toBeNull()
+    expect(store.pullAt("acme/other", "c0ffee")).toBeNull()
+    // A pull request that isn't open has no new runs
+    const merged = makeNotification({ id: "2" })
+    record(store, merged, makeSighting(merged, { headSha: "dead", state: "merged" }))
+    expect(store.pullAt("acme/core", "dead")).toBeNull()
+  })
+
+  test("drops runs that ended over four weeks ago, except those of inbox pull requests", () => {
+    const store = makeStore()
+    const n = makeNotification({ id: "1" })
+    record(store, n, makeSighting(n, { headSha: "c0ffee" }))
+    const old = "2026-10-01T10:00:00.000Z"
+    const run = (id: number, pullNumber: number): WorkflowRun => ({
+      id,
+      name: `CI${id}`,
+      title: "Fix widget",
+      event: "pull_request",
+      branch: "fix",
+      headSha: "beef",
+      pullNumber,
+      conclusion: "failure",
+      attempt: 1,
+      url: `run/${id}`,
+      createdAt: old,
+      updatedAt: old,
+    })
+    store.saveRuns("acme/core", [run(1, 42), run(2, 43)])
+    const kept = (id: number) => store.failedRunAt("acme/core", `CI${id}`, "fix", old, 0)
+    expect([kept(1)?.id, kept(2)]).toEqual([1, null])
+  })
+
+  test("migrates a version-14 database by adding the workflow runs table", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    const fresh = new Store(dbPath, "live")
+    const n = makeNotification({ id: "1" })
+    record(fresh, n, makeSighting(n, { headSha: "c0ffee" }))
+    fresh.close()
+    const old = new DatabaseSync(dbPath)
+    old.exec("DROP TABLE workflow_runs; PRAGMA user_version = 14")
+    old.close()
+
+    const store = makeStore(dbPath)
+    expect(store.inboxRows().map((r) => r.failedRuns)).toEqual([[]])
+    store.saveRuns("acme/core", [
+      {
+        id: 9,
+        name: "CI",
+        title: "Fix widget",
+        event: "pull_request",
+        branch: "fix",
+        headSha: "c0ffee",
+        pullNumber: null,
+        conclusion: "failure",
+        attempt: 1,
+        url: "run/9",
+        createdAt: T0,
+        updatedAt: T0,
+      },
+    ])
+    expect(store.inboxRows()[0]!.failedRuns).toEqual([{ name: "CI", url: "run/9" }])
   })
 
   test("records the sighting a thread was last opened at, and never an older one", () => {

@@ -7,6 +7,8 @@ import {
   comment,
   event,
   expect,
+  failRun,
+  file,
   holdLiveUpdates,
   inboxCount,
   openThread,
@@ -350,6 +352,66 @@ test.describe("reading a thread", () => {
     await expect(thread(page, "Off by one here")).toContainText("let i = 0")
     await expect(item(page, /approved/i)).toContainText("carol")
     await expect(item(page, /merged/i)).toContainText("carol")
+  })
+
+  test("a pull request whose CI fails has a red cross beside its number and a link to each failed run on its page, until a re-run passes", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const { number } = putThread(github, {
+      id: "pr",
+      title: "Fix the widget",
+      files: [file("src/widget.ts")],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(row(page, "Fix the widget")).toBeVisible()
+    await expect(page.locator(".ci-cross")).toHaveCount(0)
+
+    const ci = failRun(github, "CI", { pull: number })
+    const lint = failRun(github, "Lint", { pull: number })
+    await sema.sync()
+    await expect(
+      row(page, "Fix the widget").getByRole("img", { name: "CI failed: CI, Lint" }),
+    ).toHaveText("✕")
+    // The failed runs' notifications are in the pull request's thread
+    await expect(page.locator(".thread-row")).toHaveCount(1)
+
+    await openThread(page, "Fix the widget")
+    const failed = page.locator(".ci-failed")
+    await expect(failed).toHaveText("✕CI failed: CI, Lint")
+    await expect(failed.getByRole("link", { name: "CI" })).toHaveAttribute("href", ci.url)
+    await expect(failed.getByRole("link", { name: "Lint" })).toHaveAttribute(
+      "href",
+      lint.url,
+    )
+
+    github.state.runs["acme/widgets"] = github.state.runs["acme/widgets"]!.map((r) =>
+      r.id === ci.id ? { ...r, conclusion: "success", attempt: 2 } : r,
+    )
+    await sema.sync()
+    await expect(failed).toHaveText("✕CI failed: Lint")
+  })
+
+  test("a failed run for no pull request is a row of its own that links to the run, which the next failure of the workflow on its branch joins", async ({
+    page,
+    github,
+    start,
+  }) => {
+    failRun(github, "CI", { branch: "main", head: "1234567890" })
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(row(page, "CI failed on main at 1234567")).toBeVisible()
+
+    const next = failRun(github, "CI", { branch: "main", head: "abcdef0123" })
+    await sema.sync()
+    await expect(page.locator(".thread-row")).toHaveCount(1)
+    await openThread(page, "CI failed on main at abcdef0")
+    await expect(page.locator(".thread-ref")).toHaveAttribute("href", next.url)
+    // A workflow run has no subscription to leave, so only Done is offered
+    await expect(page.getByRole("button", { name: "Done", exact: true })).toBeVisible()
+    await expect(page.getByRole("button", { name: "Unsubscribe" })).toHaveCount(0)
   })
 
   test("a long opening post is cut off until Show more; one that nearly fits, or one with no activity, is shown whole", async ({

@@ -1,10 +1,15 @@
 // In-memory GitHub client for tests: a mutable `state` holds the notification
 // listing, subjects, timelines, PR review comments, resolved review threads,
-// PR files, and bodies' fresh HTML that the client serves, and records listing
-// requests and writes.
+// PR files, bodies' fresh HTML, and failed workflow runs that the client
+// serves, and records listing requests and writes.
 
 import type { GitHubClient, Listing, Subject } from "./github.ts"
-import type { ChangedFile, ThreadNotification, TimelineEvent } from "./types.ts"
+import type {
+  ChangedFile,
+  ThreadNotification,
+  TimelineEvent,
+  WorkflowRun,
+} from "./types.ts"
 
 export const PR_URL = "https://api.github.com/repos/o/r/pulls/7"
 const PR_8_URL = "https://api.github.com/repos/o/r/pulls/8"
@@ -98,6 +103,11 @@ export function makeFakeGitHub() {
     /** Each fetch of a body's HTML, keyed like `bodyHtml` */
     bodyHtmlFetches: [] as string[],
     bodyHtmlError: null as Error | null,
+    /** Each repo's completed workflow runs, newest first */
+    runs: {} as Record<string, WorkflowRun[]>,
+    /** The repo of each listing of runs */
+    runFetches: [] as string[],
+    runsError: null as Error | null,
     writes: [] as string[],
   }
 
@@ -140,6 +150,11 @@ export function makeFakeGitHub() {
       if (state.filesError) throw state.filesError
       const key = `${repo}#${number}`
       return key in state.files ? state.files[key]! : []
+    },
+    async listRuns(repo: string) {
+      state.runFetches.push(repo)
+      if (state.runsError) throw state.runsError
+      return state.runs[repo] ?? []
     },
     async viewer() {
       return { login: "me", name: "Me Myself" }

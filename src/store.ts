@@ -30,6 +30,7 @@ import {
   ClearActor,
   ClosedState,
   DIRECT_REASONS,
+  FailedRun,
   OWN,
   ThreadComment,
   ThreadSize,
@@ -44,6 +45,7 @@ import {
   whyOf,
   type Done,
   type DoneRow,
+  FAILED_CONCLUSIONS,
   type Mode,
   type NewsItem,
   type RuleActor,
@@ -53,9 +55,10 @@ import {
   type ThreadKind,
   type ThreadNotification,
   type ThreadRow,
+  type WorkflowRun,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 14
+export const SCHEMA_VERSION = 15
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -100,6 +103,10 @@ export type Found = (typeof FOUND)[number]
 /** The sightings column for what sema found. Schema 13 added it in place of
  *  the column `own`, which had only whether the user alone acted. */
 const FOUND_COLUMN = `found TEXT CHECK (found IN (${list(FOUND)}))`
+
+/** How long a workflow run stays stored after it ended, unless an inbox pull
+ *  request has it */
+const RUN_DAYS = 28
 
 /** The tables keyed by thread. Schema 14 rebuilt them when threads got ids of
  *  their own (see MIGRATIONS). */
@@ -233,8 +240,36 @@ const THREAD_TABLES = `
   ) STRICT;
 `
 
+const WORKFLOW_RUNS = `
+  -- The completed workflow runs GitHub listed for each repo, as GitHub has
+  -- them at the latest listing
+  CREATE TABLE workflow_runs (
+    id INTEGER PRIMARY KEY,
+    repo TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    -- The workflow's name, such as 'CI'
+    name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    branch TEXT,
+    -- What started the run, such as 'pull_request' or 'push'
+    event TEXT NOT NULL,
+    -- The pull request in the repo that GitHub lists the run for, if any
+    pull_number INTEGER,
+    -- How it ended, such as 'success' or 'failure'
+    conclusion TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX workflow_runs_pull ON workflow_runs (repo, pull_number);
+  CREATE INDEX workflow_runs_head ON workflow_runs (repo, head_sha);
+  CREATE INDEX workflow_runs_workflow ON workflow_runs (repo, name, branch, updated_at);
+`
+
 const TABLES = `
   ${THREAD_TABLES}
+  ${WORKFLOW_RUNS}
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) STRICT;
 `
 
@@ -300,15 +335,17 @@ const MIGRATIONS: Record<number, string> = {
     UPDATE sightings SET found = CASE own WHEN 1 THEN 'own' WHEN 0 THEN 'activity' END;
     ALTER TABLE sightings DROP COLUMN own;`,
   13: OWN_IDS,
+  14: WORKFLOW_RUNS,
 }
 
 /** Whether the sighting `s` (an SQL alias) newly addresses the user: its
  *  reason is a direct one, and its notification has no earlier sighting or
  *  one with another reason. GitHub repeats a direct reason on later
  *  notifications, so only a first one or a change to one means a new address,
- *  which may have no timeline event. */
+ *  which may have no timeline event. A failed run's sighting (`ci_activity`)
+ *  always addresses the user, since each is of a new failure. */
 const addressed = (s: string) =>
-  `(${s}.reason IN (${list([...DIRECT_REASONS])}) AND ${s}.reason IS NOT (
+  `(${s}.reason = 'ci_activity' OR ${s}.reason IN (${list([...DIRECT_REASONS])}) AND ${s}.reason IS NOT (
      SELECT p.reason FROM sightings p
      WHERE p.notification_id = ${s}.notification_id AND p.updated_at < ${s}.updated_at
      ORDER BY p.updated_at DESC LIMIT 1))`
@@ -340,12 +377,19 @@ const closeHandled = (thread: string) =>
 /** The key of a notification's subject, which decides its thread:
  *  - `owner/repo#123` for an issue or a pull request, which share numbers
  *  - `owner/repo/releases/456` for a release, by the release's id
+ *  - `owner/repo/actions?workflow=CI&branch=main` for the failed `run` of a
+ *    workflow run notification whose run is for no pull request, by its
+ *    workflow and branch, URL-encoded
  *  - `notification/789` for anything else, by GitHub's id for the
  *    notification
  *
  *  The number or release id is parsed from the subject URL. A subject with
  *  no URL is keyed by its notification. */
-export function subjectKey(n: ThreadNotification): string {
+export function subjectKey(n: ThreadNotification, run?: WorkflowRun): string {
+  if (run) {
+    const query = new URLSearchParams({ workflow: run.name, branch: run.branch ?? "" })
+    return `${n.repo}/actions?${query}`
+  }
   const [, path, id] =
     n.subject.url?.match(/\/repos\/[^/]+\/[^/]+\/(issues|pulls|releases)\/(\d+)$/) ?? []
   return match(path)
@@ -494,13 +538,43 @@ const json = <T>(schema: z.ZodType<T>, v: Value): T => schema.parse(JSON.parse(t
 const Labels = z.array(z.string())
 const Events = z.array(TimelineEvent)
 const Files = z.array(ChangedFile)
+const Runs = z.array(FailedRun)
+
+/** Whether the run `r` (an SQL alias) is for the pull request of the thread
+ *  `t`: GitHub lists it for the pull request, or for no pull request and it
+ *  ran at the head commit of the thread's newest sighting, as a run for a
+ *  fork's pull request does */
+const runOfPull = (r: string) => `(${r}.repo = t.repo AND (${r}.pull_number = t.number
+  OR ${r}.pull_number IS NULL
+    AND ${r}.head_sha = (SELECT head_sha FROM sightings WHERE id = ts.newest_sighting_id)))`
+
+/** A thread row's failed runs: for a pull request, each workflow's newest
+ *  completed run for it that failed, by name */
+const FAILED_RUNS_JSON = `(SELECT json_group_array(json_object('name', r.name, 'url', r.url)
+    ORDER BY r.name)
+  FROM workflow_runs r
+  WHERE t.kind = 'PullRequest' AND ${runOfPull("r")}
+    AND r.conclusion IN (${list([...FAILED_CONCLUSIONS])})
+    AND NOT EXISTS (SELECT 1 FROM workflow_runs n WHERE n.name = r.name AND ${runOfPull("n")}
+      AND (n.created_at, n.id) > (r.created_at, r.id))) AS failed_runs_json`
+
 /** Whether the sighting `s` (an SQL alias) is its notification's newest */
 const newestOf = (s: string) => `${s}.id = (SELECT id FROM sightings
   WHERE notification_id = ${s}.notification_id ORDER BY updated_at DESC, id DESC LIMIT 1)`
 
-/** A thread row's columns: the thread, and the reason of the sighting it shows */
+/** Whether Unsubscribe has a request to send for the notification of the
+ *  sighting `n` (an SQL alias), its newest, in the thread `t`: the thread
+ *  isn't a release, which has no subscription, and the notification isn't of
+ *  a failed workflow run, since Unsubscribe is from the pull request */
+const unsubscribable = (n: string) =>
+  `(t.kind IS NOT 'Release' AND ${n}.reason IS NOT 'ci_activity')`
+
+/** A thread row's columns: the thread, the reason of the sighting it shows,
+ *  and its failed runs */
 const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, s.reason, ts.shown_at,
-  ts.arrived_sighting_id, t.state, t.author, t.labels_json, t.size_json, ts.unsubscribed`
+  ts.arrived_sighting_id, t.state, t.author, t.labels_json, t.size_json, ts.unsubscribed,
+  ${FAILED_RUNS_JSON}, EXISTS (SELECT 1 FROM sightings n WHERE n.thread_id = t.id
+    AND ${newestOf("n")} AND ${unsubscribable("n")}) AS unsubscribable`
 
 /** Threads with their derived state */
 const THREADS = "threads t JOIN thread_state ts ON ts.thread_id = t.id"
@@ -509,10 +583,14 @@ const THREADS = "threads t JOIN thread_state ts ON ts.thread_id = t.id"
 const LATEST_DONE = `actions a ON ts.inbox = 0
   AND a.id = (SELECT max(id) FROM actions WHERE thread_id = t.id AND kind = 'done')`
 
-/** A latest done's columns, with whether the user unsubscribed at its sighting */
+/** A latest done's columns, with whether the user unsubscribed from the
+ *  thread once the done's sighting had arrived, as Unsubscribe does with the
+ *  thread's dones */
 const DONE_COLUMNS = `a.id AS done_id, a.at AS done_at, a.actor AS done_actor,
   a.why AS done_why, EXISTS (SELECT 1 FROM actions u
-    WHERE u.sighting_id = a.sighting_id AND u.kind = 'unsubscribe') AS done_unsubscribed`
+    WHERE u.thread_id = a.thread_id AND u.kind = 'unsubscribe'
+      AND u.at >= (SELECT polled_at FROM sightings WHERE id = a.sighting_id))
+    AS done_unsubscribed`
 
 const doneOf = (r: Record<string, SQLOutputValue>): Done => ({
   actionId: Number(r.done_id),
@@ -538,6 +616,8 @@ function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
     labels: json(Labels, r.labels_json),
     size: r.size_json ? json(ThreadSize, r.size_json) : null,
     unsubscribed: r.unsubscribed === 1,
+    unsubscribable: r.unsubscribable === 1,
+    failedRuns: json(Runs, r.failed_runs_json),
   }
 }
 
@@ -705,6 +785,28 @@ export class Store {
        WHERE s.thread_id != a.thread_id`,
       (r) => `action ${r.id} isn't in the thread of its sighting`,
     )
+    each(
+      `SELECT a.id FROM actions a JOIN threads t ON t.id = a.thread_id
+         JOIN sightings n ON n.id = a.sighting_id
+       WHERE a.kind = 'unsubscribe' AND NOT ${unsubscribable("n")}`,
+      (r) => `action ${r.id} unsubscribes from a notification that has no subscription`,
+    )
+    // A thread keyed by its notification has only that notification, and is
+    // a failed run's when that is. Schema 14 keyed an issue's or pull
+    // request's thread so when an earlier thread had its number.
+    each(
+      `SELECT t.id, t.subject_key FROM threads t WHERE NOT CASE
+         WHEN t.subject_key LIKE 'notification/%' THEN NOT EXISTS (
+           SELECT 1 FROM sightings s WHERE s.thread_id = t.id
+             AND (s.notification_id != substr(t.subject_key, 14)
+               OR s.reason = 'ci_activity' AND t.kind != 'CheckSuite'))
+         WHEN t.subject_key LIKE '%/actions?%' THEN t.kind = 'CheckSuite' AND t.number IS NULL
+         WHEN t.subject_key LIKE '%/releases/%' THEN t.kind = 'Release'
+         ELSE t.kind IN ('Issue', 'PullRequest')
+           AND substr(t.subject_key, instr(t.subject_key, '#') + 1) = CAST(t.number AS TEXT)
+       END`,
+      (r) => `thread ${r.id}'s kind or number doesn't fit its subject ${r.subject_key}`,
+    )
     for (const r of all("SELECT id FROM threads")) {
       const id = Number(r.id)
       const { state } = this.#derive(id)
@@ -827,19 +929,20 @@ export class Store {
   record(
     n: ThreadNotification,
     fetched: FetchedSighting,
+    key = subjectKey(n),
   ): { id: number; sighting: number | null; rule: RuleDone | null } {
     const { updatedAt } = n
     return this.#tx(() => {
       // A new thread's columns are set below
       const id =
-        this.threadOf(n.id, subjectKey(n)) ??
+        this.threadOf(n.id, key) ??
         Number(
           this.#db
             .prepare(
               `INSERT INTO threads (subject_key, repo, kind, url, title, labels_json)
                VALUES (?, '', '', '', '', '[]') RETURNING id`,
             )
-            .get(subjectKey(n))!.id,
+            .get(key)!.id,
         )
       this.#db
         .prepare(
@@ -971,7 +1074,8 @@ export class Store {
 
   /** The requests not yet sent for a thread's action of each of `kinds`,
    *  ordered by notification and then by kind: one for each notification
-   *  with no action of that kind at its newest sighting */
+   *  with no action of that kind at its newest sighting, and for
+   *  `unsubscribe`, only those with a subscription (see unsubscribable) */
   pending(
     threadId: number,
     kinds: readonly ActionKind[],
@@ -979,8 +1083,9 @@ export class Store {
     return this.#db
       .prepare(
         `SELECT n.notification_id, k.value AS kind
-         FROM sightings n, json_each(?2) k
-         WHERE n.thread_id = ?1 AND ${newestOf("n")}
+         FROM threads t JOIN sightings n ON n.thread_id = t.id, json_each(?2) k
+         WHERE t.id = ?1 AND ${newestOf("n")}
+           AND (k.value IS NOT 'unsubscribe' OR ${unsubscribable("n")})
            AND NOT EXISTS (SELECT 1 FROM actions a WHERE a.kind = k.value AND a.sighting_id = n.id)
          ORDER BY (SELECT min(id) FROM sightings WHERE notification_id = n.notification_id),
            k.key`,
@@ -1138,6 +1243,92 @@ export class Store {
            files_json = excluded.files_json`,
       )
       .run(threadId, headSha, files && JSON.stringify(files))
+  }
+
+  /** Store the runs GitHub lists for a repo, in place of what was stored for
+   *  the same runs, and drop the repo's runs that ended over RUN_DAYS ago,
+   *  except those of inbox pull requests */
+  saveRuns(repo: string, runs: readonly WorkflowRun[]) {
+    const put = this.#db.prepare(
+      `INSERT OR REPLACE INTO workflow_runs (id, repo, head_sha, name, title, branch, event,
+         pull_number, conclusion, attempt, url, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    this.#tx(() => {
+      for (const r of runs) {
+        put.run(
+          r.id,
+          repo,
+          r.headSha,
+          r.name,
+          r.title,
+          r.branch,
+          r.event,
+          r.pullNumber,
+          r.conclusion,
+          r.attempt,
+          r.url,
+          r.createdAt,
+          r.updatedAt,
+        )
+      }
+      this.#db
+        .prepare(
+          `DELETE FROM workflow_runs AS r WHERE r.repo = ? AND r.updated_at < ?
+             AND NOT EXISTS (SELECT 1 FROM ${THREADS}
+               WHERE ts.inbox = 1 AND t.kind = 'PullRequest' AND ${runOfPull("r")})`,
+        )
+        .run(repo, new Date(Date.now() - RUN_DAYS * 86_400_000).toISOString())
+    })
+  }
+
+  /** The stored run of the workflow `workflow` on `branch` that failed
+   *  nearest before `at`, within `withinMs`, or null */
+  failedRunAt(
+    repo: string,
+    workflow: string,
+    branch: string,
+    at: string,
+    withinMs: number,
+  ): WorkflowRun | null {
+    const r = this.#db
+      .prepare(
+        `SELECT * FROM workflow_runs WHERE repo = ? AND name = ? AND branch = ?
+           AND conclusion IN (${list([...FAILED_CONCLUSIONS])})
+           AND updated_at <= ? AND updated_at >= ?
+         ORDER BY updated_at DESC, id DESC LIMIT 1`,
+      )
+      .get(repo, workflow, branch, at, new Date(Date.parse(at) - withinMs).toISOString())
+    return r
+      ? {
+          id: Number(r.id),
+          name: text(r.name),
+          title: text(r.title),
+          event: text(r.event),
+          branch: str(r.branch),
+          headSha: text(r.head_sha),
+          pullNumber: num(r.pull_number),
+          conclusion: text(r.conclusion),
+          attempt: Number(r.attempt),
+          url: text(r.url),
+          createdAt: text(r.created_at),
+          updatedAt: text(r.updated_at),
+        }
+      : null
+  }
+
+  /** The number of the stored open or draft pull request in `repo` with the
+   *  newest sighting at the head commit `sha`, or null */
+  pullAt(repo: string, sha: string): number | null {
+    const r = this.#db
+      .prepare(
+        `SELECT t.number FROM threads t JOIN sightings s ON s.thread_id = t.id
+         WHERE t.repo = ? AND t.kind = 'PullRequest' AND t.number IS NOT NULL
+           AND t.state IN ('open', 'draft') AND s.head_sha = ?
+         ORDER BY s.updated_at DESC LIMIT 1`,
+      )
+      .get(repo, sha)
+    return num(r?.number)
   }
 
   /** Inbox issues and PRs whose persisted timeline is missing or stale */

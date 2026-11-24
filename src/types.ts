@@ -34,16 +34,17 @@ export const DIRECT_REASONS: ReadonlySet<string> = new Set<NotificationReason>([
   "team_mention",
   "review_requested",
   "assign",
+  // A workflow run of the user's failed. GitHub lists each failure as a
+  // notification of its own.
+  "ci_activity",
 ])
 
-/** Notification reasons that never address the user: watching the repository,
- *  the user's own state change, and the user's own workflow run. The
- *  unsubscribed rule clears only these. `author` and `comment` are left out
+/** Notification reasons that never address the user: watching the repository
+ *  and the user's own state change. The unsubscribed rule clears only these. `author` and `comment` are left out
  *  because other people's activity on those threads is still relevant. */
 export const UNADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReason>([
   "subscribed",
   "state_change",
-  "ci_activity",
 ])
 
 /** The write mode of a process and of the database it created: `simulate`
@@ -206,6 +207,37 @@ export const ChangedFile = z.object({
 })
 export type ChangedFile = z.infer<typeof ChangedFile>
 
+/** A completed workflow run as GitHub lists it, and as stored */
+export interface WorkflowRun {
+  id: number
+  /** The workflow's name, such as "CI" */
+  name: string
+  title: string
+  /** What started it, such as `pull_request` or `push` */
+  event: string
+  branch: string | null
+  headSha: string
+  /** The pull request in the run's repo that GitHub lists it for, if any */
+  pullNumber: number | null
+  /** How it ended, such as `success` or `failure` */
+  conclusion: string
+  attempt: number
+  url: string
+  createdAt: string
+  updatedAt: string
+}
+
+/** The conclusions with which a workflow run counts as failed */
+export const FAILED_CONCLUSIONS: ReadonlySet<string> = new Set([
+  "failure",
+  "timed_out",
+  "startup_failure",
+])
+
+/** A failed workflow run of a pull request, as its row has it */
+export const FailedRun = z.object({ name: z.string(), url: z.string() })
+export type FailedRun = z.infer<typeof FailedRun>
+
 export const ThreadComment = z.object({
   author: z.string().nullable(),
   url: z.string().nullable(),
@@ -307,6 +339,12 @@ export const ThreadRow = z.object({
   labels: z.array(z.string()),
   size: ThreadSize.nullable(),
   unsubscribed: z.boolean(),
+  /** Whether Unsubscribe has a notification to unsubscribe from: false for a
+   *  release and for a thread whose only notifications are of workflow runs */
+  unsubscribable: z.boolean(),
+  /** For a pull request, each workflow whose newest completed run for it
+   *  failed, by name */
+  failedRuns: z.array(FailedRun),
 })
 export type ThreadRow = z.infer<typeof ThreadRow>
 

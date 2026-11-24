@@ -1,10 +1,11 @@
 // Shared steps for the end-to-end tests: a `test` whose page fails on any
 // uncaught error or console error, a fake GitHub to describe threads in, and
-// helpers to start sema, add activity, open a thread, and swipe.
+// helpers to start sema, add activity, fail a workflow run, open a thread, and
+// swipe.
 
 import { test as base, expect, type Locator, type Page } from "@playwright/test"
 import { makeFakeGitHub } from "../src/fake-github.ts"
-import type { ChangedFile, ThreadKind, TimelineEvent } from "../src/types.ts"
+import type { ChangedFile, ThreadKind, TimelineEvent, WorkflowRun } from "../src/types.ts"
 import { startSema, type Sema, type SemaOptions } from "./sema.ts"
 
 export { expect }
@@ -91,6 +92,7 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
     : null
   github.state.subjects[url] = {
     html_url: `https://github.com/${repo}/${kind === "Issue" ? "issues" : "pull"}/${number}`,
+    title,
     body: spec.body ?? null,
     body_html: spec.body ? html(spec.body) : null,
     user: { login: spec.author ?? "alice" },
@@ -163,6 +165,49 @@ export function addEvents(
 }
 
 let eventId = 1000
+
+/** Fail a run of `workflow` on the fake GitHub, at the head commit `head` of
+ *  `branch` and for the pull request `pull`, if any, with the CheckSuite
+ *  notification GitHub sends for it, without syncing */
+export function failRun(
+  github: FakeGitHub,
+  workflow: string,
+  { head = "c0ffee", branch = "fix", pull = null as number | null } = {},
+) {
+  const repo = "acme/widgets"
+  const id = eventId++
+  const at = minutesAgo(1)
+  const run: WorkflowRun = {
+    id,
+    name: workflow,
+    title: "Fix the widget",
+    event: pull === null ? "push" : "pull_request",
+    branch,
+    headSha: head,
+    pullNumber: pull,
+    conclusion: "failure",
+    attempt: 1,
+    url: `https://github.com/${repo}/actions/runs/${id}`,
+    createdAt: at,
+    updatedAt: at,
+  }
+  github.state.runs[repo] = [run, ...(github.state.runs[repo] ?? [])]
+  github.state.inbox.push({
+    id: `run-${id}`,
+    reason: "ci_activity",
+    // GitHub lists the notification about 25 seconds after the run ends
+    updatedAt: new Date(Date.parse(at) + 25_000).toISOString(),
+    repo,
+    privateRepo: false,
+    subject: {
+      title: `${workflow} workflow run failed for ${branch} branch`,
+      kind: "CheckSuite",
+      url: null,
+      latestCommentUrl: null,
+    },
+  })
+  return run
+}
 
 /** A comment by `who`, `minutes` ago */
 export const comment = (who: string, body: string, minutes = 5): TimelineEvent => ({

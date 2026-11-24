@@ -88,6 +88,44 @@ function recordingClient(status = 204, headers: Record<string, string> = {}) {
 }
 
 describe("github client", () => {
+  test("lists a repo's completed runs, each with the pull request in the repo that GitHub lists it for", async () => {
+    const run = (id: number, pulls: string[], conclusion: string | null = "failure") => ({
+      id,
+      name: "CI",
+      display_title: "Fix",
+      event: "pull_request",
+      head_branch: "fix",
+      head_sha: "c0ffee",
+      pull_requests: pulls.map((url) => ({ number: Number(url.split("/").at(-1)), url })),
+      conclusion,
+      run_attempt: 1,
+      created_at: "2026-11-20T10:00:00Z",
+      updated_at: "2026-11-20T10:00:00Z",
+      html_url: `https://github.com/O/R/actions/runs/${id}`,
+    })
+    const { client, sent } = tokenClient(ONE_TOKEN, () =>
+      Response.json({
+        total_count: 3,
+        workflow_runs: [
+          run(1, [
+            "https://api.github.com/repos/Fork/r/pulls/3",
+            "https://api.github.com/repos/o/r/pulls/9",
+          ]),
+          run(2, ["https://api.github.com/repos/fork/r/pulls/3"]),
+          run(3, [], null),
+        ],
+      }),
+    )
+    const runs = await client.listRuns("O/R")
+    expect(sent.map((s) => s.split(" ")[1])).toEqual([
+      "/repos/O/R/actions/runs?status=completed&per_page=100",
+    ])
+    expect(runs.map((r) => [r.id, r.pullNumber, r.conclusion])).toEqual([
+      [1, 9, "failure"],
+      [2, null, "failure"],
+    ])
+  })
+
   test("sends the token with every request", async () => {
     const seen: { url: string; auth: string | null; method: string }[] = []
     const client = createGitHubClient(ONE_TOKEN, async (input, init) => {

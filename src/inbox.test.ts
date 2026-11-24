@@ -12,7 +12,14 @@ import {
   T1,
 } from "./fake-github.ts"
 import { createGitHubClient, type GitHubClient } from "./github.ts"
-import { closedByOwn, hasLatestComment, Inbox, onlyOwn, sinceStored } from "./inbox.ts"
+import {
+  closedByOwn,
+  failedRunTitle,
+  hasLatestComment,
+  Inbox,
+  onlyOwn,
+  sinceStored,
+} from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
 import {
@@ -23,6 +30,7 @@ import {
   type ThreadNotification,
   type TimelineEvent,
   type Mode,
+  type WorkflowRun,
 } from "./types.ts"
 
 /** The store the last test inbox was made with */
@@ -330,6 +338,354 @@ describe("Inbox", () => {
       expect((await inbox.thread(id("r")))!.files).toBeNull()
       expect(await inbox.files(id("r"))).toBeNull()
       expect(state.fileFetches).toBe(0)
+    })
+  })
+
+  describe("failed workflow runs", () => {
+    /** The notification GitHub lists 25 seconds after a failed run of
+     *  `workflow` on `branch` that ended at `minute` */
+    const checkSuite = (
+      id: string,
+      minute: number,
+      { repo = "o/r", workflow = "CI", branch = "fix" } = {},
+    ): ThreadNotification => ({
+      ...makeNotification(
+        id,
+        at(minute).replace(":00.000Z", ":25.000Z"),
+        "ci_activity",
+        repo,
+      ),
+      subject: {
+        title: `${workflow} workflow run failed for ${branch} branch`,
+        kind: "CheckSuite",
+        url: null,
+        latestCommentUrl: null,
+      },
+    })
+    const url = (id: number) => `https://github.com/o/r/actions/runs/${id}`
+    /** A run that ended at `minute`, by default a failed CI run for pull
+     *  request 7 at its head */
+    const run = (
+      id: number,
+      {
+        minute = id,
+        name = "CI",
+        branch = "fix",
+        headSha = "c0ffee",
+        pull = 7 as number | null,
+        conclusion = "failure",
+      } = {},
+    ): WorkflowRun => ({
+      id,
+      name,
+      title: "Fix the widget",
+      event: pull === null ? "push" : "pull_request",
+      branch,
+      headSha,
+      pullNumber: pull,
+      conclusion,
+      attempt: 1,
+      url: url(id),
+      createdAt: at(minute),
+      updatedAt: at(minute),
+    })
+    const rowOf = async (inbox: Inbox, notification: string) =>
+      (await inbox.view()).rows.find((r) => r.id === id(notification))
+
+    test("have the workflow and branch in a notification's title", () => {
+      expect(failedRunTitle("CI workflow run failed for main branch")).toEqual({
+        workflow: "CI",
+        branch: "main",
+      })
+      expect(
+        failedRunTitle("Build and test workflow run failed for feature/x branch"),
+      ).toEqual({ workflow: "Build and test", branch: "feature/x" })
+      expect(failedRunTitle("Bump the widget")).toBeNull()
+    })
+
+    test("go in the thread of their pull request, by the number GitHub lists or else by its head commit, which shows each failed workflow", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [
+        prSighting("1"),
+        checkSuite("c1", 1),
+        checkSuite("c2", 2, { workflow: "Lint" }),
+        checkSuite("c3", 3, { repo: "o/other" }),
+      ]
+      state.runs["o/r"] = [run(2, { name: "Lint", pull: null }), run(1)]
+      const { inbox } = makeInbox(client)
+      await syncIdle(inbox)
+      expect(state.runFetches.toSorted()).toEqual(["o/other", "o/r"])
+      expect([id("c1"), id("c2")]).toEqual([id("1"), id("1")])
+      const shown = [
+        { name: "CI", url: url(1) },
+        { name: "Lint", url: url(2) },
+      ]
+      expect(await rowOf(inbox, "1")).toMatchObject({
+        reason: "ci_activity",
+        updatedAt: checkSuite("c2", 2).updatedAt,
+        unsubscribable: true,
+        failedRuns: shown,
+      })
+      expect((await inbox.thread(id("1")))!.failedRuns).toEqual(shown)
+    })
+
+    test("each match the run that ended nearest before them, and those for no pull request are one thread for each workflow and branch", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [checkSuite("c1", 1, { branch: "main" })]
+      const onMain = { branch: "main", pull: null }
+      state.runs["o/r"] = [run(2, { ...onMain, minute: 3, headSha: "b2" }), run(1, onMain)]
+      const { inbox } = makeInbox(client)
+      await syncIdle(inbox)
+      expect(await rowOf(inbox, "c1")).toMatchObject({
+        kind: "CheckSuite",
+        number: null,
+        title: "CI failed on main at c0ffee",
+        url: url(1),
+        unsubscribable: false,
+        failedRuns: [],
+      })
+
+      state.inbox = [...state.inbox, checkSuite("c3", 3, { branch: "main" })]
+      await syncIdle(inbox)
+      expect(id("c3")).toBe(id("c1"))
+      expect((await inbox.view()).rows).toHaveLength(1)
+      expect(await rowOf(inbox, "c1")).toMatchObject({
+        title: "CI failed on main at b2",
+        url: url(2),
+      })
+    })
+
+    test("a notification waits for a later sync to find its run, and after three syncs that don't, it is a thread of its own", async () => {
+      const log = captureLog()
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [checkSuite("a", 10), checkSuite("b", 10, { workflow: "Lint" })]
+      state.runsError = new Error("GitHub 502")
+      const { inbox } = makeInbox(client)
+      await syncIdle(inbox)
+      expect((await inbox.view()).rows).toEqual([])
+      // A failed listing of runs is the view's error, and counts as a sync
+      // that found no run
+      expect((await inbox.view()).error).toBe(
+        "Couldn't list the workflow runs of o/r: GitHub 502",
+      )
+      expect(log).toContainEqual(
+        expect.stringContaining("2 waiting for their workflow run"),
+      )
+
+      state.runsError = null
+      state.runs["o/r"] = [run(1, { minute: 10 })]
+      await syncIdle(inbox)
+      // A run found at a later sync still matches. While a notification has no
+      // run, the next sync lists the whole inbox.
+      expect(state.listedSince.at(-1)).toBeNull()
+      expect(await rowOf(inbox, "a")).toMatchObject({ number: 7 })
+      expect(id("b")).toBe(0)
+      expect((await inbox.view()).error).toBeNull()
+      await syncIdle(inbox)
+      expect(await rowOf(inbox, "b")).toMatchObject({
+        kind: "CheckSuite",
+        title: "Lint workflow run failed for fix branch",
+        unsubscribable: false,
+      })
+    })
+
+    test("a notification whose runs can't be listed is a thread of its own after three syncs, and then the listing is conditional again", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [checkSuite("a", 10)]
+      state.runsError = new Error("GitHub 403: Resource not accessible")
+      const { inbox } = makeInbox(client)
+      for (let i = 0; i < 3; i++) await syncIdle(inbox)
+      expect(await rowOf(inbox, "a")).toMatchObject({ kind: "CheckSuite" })
+      expect((await inbox.view()).error).toContain("GitHub 403")
+      await syncIdle(inbox)
+      await syncIdle(inbox)
+      expect(state.listedSince.at(-1)).not.toBeNull()
+      expect(state.runFetches).toHaveLength(3)
+      expect((await inbox.view()).error).toBeNull()
+    })
+
+    test("of a pull request with no thread start one, with its subject, timeline, and files, which the pull request's own notification joins", async () => {
+      const log = captureLog()
+      const { state, client } = makeFakeGitHub()
+      const pr9 = prUrl(9)
+      state.subjects[pr9] = {
+        html_url: "https://github.com/o/r/pull/9",
+        title: "Speed up the widget",
+        body: "Faster",
+        user: { login: "alice" },
+        state: "open",
+        head: { sha: "f00d" },
+      }
+      state.timelines["o/r#9"] = [comment(5, "bob", 0, "Looks slow")]
+      state.files["o/r#9"] = []
+      state.inbox = [checkSuite("c", 1), checkSuite("c2", 2, { workflow: "Lint" })]
+      state.runs["o/r"] = [
+        run(1, { pull: 9, headSha: "f00d" }),
+        run(2, { name: "Lint", pull: 9, headSha: "f00d" }),
+      ]
+      const { inbox } = makeInbox(client)
+      await syncIdle(inbox)
+      expect(id("c2")).toBe(id("c"))
+      expect(await rowOf(inbox, "c")).toMatchObject({
+        kind: "PullRequest",
+        number: 9,
+        title: "Speed up the widget",
+        url: "https://github.com/o/r/pull/9",
+        reason: "ci_activity",
+        unsubscribable: false,
+        failedRuns: [
+          { name: "CI", url: url(1) },
+          { name: "Lint", url: url(2) },
+        ],
+      })
+      const thread = (await inbox.thread(id("c")))!
+      expect(thread.items.map((e) => e.key)).toEqual(["commented:5"])
+      // The second notification is judged after the first is stored, at the
+      // same head
+      expect(state.fileFetches).toBe(1)
+      expect(log.filter((line) => line.includes("nothing new"))).toEqual([])
+
+      state.inbox = [...state.inbox, makeNotification("p", at(5), "subscribed", "o/r", 9)]
+      await syncIdle(inbox)
+      expect(id("p")).toBe(id("c"))
+      expect(await rowOf(inbox, "p")).toMatchObject({ unsubscribable: true })
+    })
+
+    test("once in their pull request's thread stay in it, and keep its subject when GitHub can't return it", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [prSighting("1"), checkSuite("c1", 1)]
+      state.runs["o/r"] = [run(1)]
+      const { inbox } = makeInbox(client)
+      await syncIdle(inbox)
+      expect(id("c1")).toBe(id("1"))
+      // A later failure has no stored run, and GitHub can't return the pull
+      // request
+      delete state.subjects[PR_URL]
+      state.runs["o/r"] = []
+      state.inbox = [prSighting("1"), checkSuite("c1", 20)]
+      await syncIdle(inbox)
+      expect(await rowOf(inbox, "1")).toMatchObject({
+        kind: "PullRequest",
+        number: 7,
+        title: "Thread 1",
+        updatedAt: checkSuite("c1", 20).updatedAt,
+      })
+    })
+
+    test("of a pull request the user merged are marked done with it, and a done GitHub refused is sent again at the next sync", async () => {
+      const { state, client } = makeFakeGitHub()
+      let refused = ["done c1"]
+      const github: GitHubClient = {
+        ...client,
+        async write(op, id) {
+          state.writes.push(`${op} ${id}`)
+          if (refused.includes(`${op} ${id}`)) throw new Error("GitHub 502")
+        },
+      }
+      state.inbox = [prSighting("1", 0), checkSuite("c1", 1)]
+      state.runs["o/r"] = [run(1)]
+      const { inbox, store } = makeInbox(github, { mode: "live" })
+      await syncIdle(inbox)
+      // The user merges
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed", merged: true }
+      state.timelines["o/r#7"] = [event("merged", "me", 5), event("closed", "me", 5)]
+      state.inbox = [prSighting("1", 5), checkSuite("c1", 1)]
+      await syncIdle(inbox)
+      expect(state.writes).toEqual(["done 1", "done c1"])
+      expect(await rowIds(inbox)).toEqual([id("1")])
+      refused = []
+      await syncIdle(inbox)
+      expect(state.writes).toEqual(["done 1", "done c1", "done c1"])
+      expect(await rowIds(inbox)).toEqual([])
+      expect(kinds(store, id("1"))).toEqual([
+        ["merged", "done"],
+        ["merged", "done"],
+      ])
+    })
+
+    test("of a pull request the user merged bring it back at each later failure", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [prSighting("1", 0), checkSuite("c1", 1)]
+      state.runs["o/r"] = [run(1)]
+      const { inbox, store } = makeInbox(client, { mode: "live" })
+      await syncIdle(inbox)
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed", merged: true }
+      state.timelines["o/r#7"] = [event("merged", "me", 5), event("closed", "me", 5)]
+      state.inbox = [prSighting("1", 5), checkSuite("c1", 1)]
+      await syncIdle(inbox)
+      expect(state.writes).toEqual(["done 1", "done c1"])
+      // The same notification, at a later failure
+      state.runs["o/r"] = [run(20), run(1)]
+      state.inbox = [prSighting("1", 5), checkSuite("c1", 20)]
+      await syncIdle(inbox)
+      expect(state.writes).toEqual(["done 1", "done c1"])
+      expect(await rowIds(inbox)).toEqual([id("1")])
+      expect(kinds(store, id("1"))).toEqual([
+        ["merged", "done"],
+        ["merged", "done"],
+      ])
+    })
+
+    test("of a thread of their own stay in it when a later failure is for a pull request", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [prSighting("1"), checkSuite("c1", 1)]
+      const { inbox } = makeInbox(client)
+      for (let i = 0; i < 3; i++) await syncIdle(inbox)
+      expect(await rowOf(inbox, "c1")).toMatchObject({ kind: "CheckSuite" })
+      state.runs["o/r"] = [run(20)]
+      state.inbox = [prSighting("1"), checkSuite("c1", 20)]
+      await syncIdle(inbox)
+      expect(id("c1")).not.toBe(id("1"))
+      expect(await rowOf(inbox, "c1")).toMatchObject({ kind: "CheckSuite", number: null })
+      expect(await rowOf(inbox, "1")).toMatchObject({ kind: "PullRequest", number: 7 })
+    })
+
+    test("show until a re-run passes, since a repo with a failure in the inbox has its runs listed at each sync, and a failed listing leaves them as they were", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [prSighting("1"), checkSuite("c", 1)]
+      state.runs["o/r"] = [run(1)]
+      const { inbox } = makeInbox(client)
+      await syncIdle(inbox)
+      await syncIdle(inbox)
+      expect(state.runFetches).toEqual(["o/r", "o/r"])
+
+      state.runsError = new Error("GitHub 403: Resource not accessible")
+      // The sync is complete, and the view has the error
+      expect(await inbox.sync()).toBe(true)
+      expect((await inbox.view()).error).toBe(
+        "Couldn't list the workflow runs of o/r: GitHub 403: Resource not accessible",
+      )
+      expect((await rowOf(inbox, "1"))!.failedRuns).toEqual([{ name: "CI", url: url(1) }])
+
+      state.runsError = null
+      state.runs["o/r"] = [{ ...run(1, { conclusion: "success" }), attempt: 2 }]
+      await syncIdle(inbox)
+      expect((await rowOf(inbox, "1"))!.failedRuns).toEqual([])
+      await syncIdle(inbox)
+      expect(state.runFetches).toHaveLength(4)
+    })
+
+    test("address the user, so they bring a done thread back and the own rule leaves them, even after the user's own push", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [prSighting("1")]
+      const { inbox, store } = makeInbox(client)
+      await syncIdle(inbox)
+      store.write({
+        actor: "user",
+        id: id("1"),
+        arrived: arrivedAt(id("1"), T0),
+        kind: "done",
+      })
+      expect((await inbox.view()).rows).toEqual([])
+
+      state.timelines["o/r#7"] = [
+        { event: "committed", sha: "abc", who: "Me Myself", at: at(0) },
+      ]
+      state.inbox = [prSighting("1"), checkSuite("c", 1)]
+      state.runs["o/r"] = [run(1)]
+      await syncIdle(inbox)
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual([id("1")])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
   })
 
@@ -2289,6 +2645,53 @@ describe("Inbox", () => {
       ])
       expect(await failures()).toEqual([])
       expect(await rows()).toEqual([id("2")])
+    })
+
+    test("Done on a pull request with two failed runs sends three dones, Unsubscribe sends its subscription only for the pull request, and Undo cancels all", async () => {
+      const { state, inbox, store } = await start()
+      const failed = (id: string, minute: number) => ({
+        ...makeNotification(id, at(minute).replace(":00.000Z", ":25.000Z"), "ci_activity"),
+        subject: {
+          title: `CI${id} workflow run failed for fix branch`,
+          kind: "CheckSuite" as const,
+          url: null,
+          latestCommentUrl: null,
+        },
+      })
+      state.runs["o/r"] = [1, 2].map((n) => ({
+        id: n,
+        name: `CIc${n}`,
+        title: "Fix",
+        event: "pull_request",
+        branch: "fix",
+        headSha: "c0ffee",
+        pullNumber: 7,
+        conclusion: "failure",
+        attempt: 1,
+        url: `run/${n}`,
+        createdAt: at(n),
+        updatedAt: at(n),
+      }))
+      state.inbox = [makeNotification("1"), failed("c1", 1), failed("c2", 2)]
+      await inbox.sync()
+      expect([id("c1"), id("c2")]).toEqual([id("1"), id("1")])
+      const newest = [
+        { id: id("1"), arrived: arrivedAt(id("1"), failed("c2", 2).updatedAt) },
+      ]
+
+      const batch = batchOf(inbox.act(newest, "done"))
+      expect(inbox.undo(batch)).toEqual([id("1")])
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual([])
+      expect(store.actionsFor(id("1"))).toEqual([])
+
+      inbox.act(newest, "unsubscribe")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["unsubscribe 1", "done 1", "done c1", "done c2"])
+      // The latest done is a failed run's, and the Done list and the thread
+      // page still have the Unsubscribe
+      expect(store.doneRows(null, 10).rows[0]?.done.unsubscribed).toBe(true)
+      expect((await inbox.thread(id("1")))?.done?.unsubscribed).toBe(true)
     })
 
     test("an Unsubscribe from a page that missed another device's Done is sent", async () => {

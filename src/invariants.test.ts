@@ -12,7 +12,7 @@ import type { GitHubClient } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
-import type { ThreadNotification, ThreadRow } from "./types.ts"
+import type { ThreadNotification, ThreadRow, WorkflowRun } from "./types.ts"
 
 /** Timestamp `minute` minutes and `second` seconds past 2026-11-20T10:00Z */
 const at = (minute: number, second = 0) =>
@@ -23,6 +23,39 @@ const pull = (id: string, when: string, number = 7, reason = "subscribed") => {
   const n = makeNotification(id, when, reason, "o/r", number)
   return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
 }
+
+/** The notification of a failed CI run on `branch` that ended at `when` */
+const checkSuite = (id: string, when: string, branch: string): ThreadNotification => ({
+  ...makeNotification(id, when, "ci_activity"),
+  subject: {
+    title: `CI workflow run failed for ${branch} branch`,
+    kind: "CheckSuite",
+    url: null,
+    latestCommentUrl: null,
+  },
+})
+
+/** A failed CI run on `branch` at `headSha` that ended at `when` */
+const failedRun = (
+  id: number,
+  when: string,
+  branch: string,
+  headSha: string,
+  pullNumber: number | null,
+): WorkflowRun => ({
+  id,
+  name: "CI",
+  title: "Fix the widget",
+  event: "pull_request",
+  branch,
+  headSha,
+  pullNumber,
+  conclusion: "failure",
+  attempt: 1,
+  url: `https://github.com/o/r/actions/runs/${id}`,
+  createdAt: when,
+  updatedAt: when,
+})
 
 /** `client`, calling `before` with each request's number, from 1, and name
  *  before making it. A request fails when `before` throws. */
@@ -108,8 +141,9 @@ const dbPath = () => {
 
 describe("fault sweep", () => {
   /** Sync once with pull request 7 in the inbox, then make the sync under
-   *  test: a new sighting of 7 that merges it, a second notification of 7, a
-   *  new pull request 8, and a second notification of 8. `during` is called before each request of
+   *  test: a new sighting of 7 that merges it, a failed run that joins 7 by
+   *  its pull request number, a new pull request 8, and a failed run that
+   *  joins 8 by its head commit. `during` is called before each request of
    *  the sync under test. Returns the inbox after that sync, and the number
    *  of requests it made. */
   async function representative(path: string, during: (n: number, inbox: Inbox) => void) {
@@ -133,12 +167,16 @@ describe("fault sweep", () => {
       { event: "closed", id: 3, who: "me", at: at(5) },
     )
     state.timelines["o/r#8"] = [{ event: "commented", id: 4, who: "bob", at: at(5) }]
+    state.runs["o/r"] = [
+      failedRun(11, at(4), "fix", "c0ffee", 7),
+      failedRun(12, at(6), "other", "decaf", null),
+    ]
     const first = state.inbox
     state.inbox = [
       pull("1", at(5)),
-      pull("3", at(4, 25), 7, "mention"),
+      checkSuite("c7", at(4, 25), "fix"),
       pull("2", at(5), 8),
-      pull("4", at(6, 25), 8, "review_requested"),
+      checkSuite("c8", at(6, 25), "other"),
     ]
     let requests = 0
     before = (n) => {
@@ -258,7 +296,7 @@ describe("interleavings", () => {
     const reasons: Record<string, string> = {
       p: "subscribed",
       q: "mention",
-      c: "review_requested",
+      c: "ci_activity",
     }
     let eventId = 1
     /** The page's view: its rows, and the newest sighting it has */

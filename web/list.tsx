@@ -1,8 +1,10 @@
 // The inbox and Done lists, under their tabs. An inbox row swipes right for
 // Done and left for Unsubscribe. Under a mouse, it has buttons for the same
 // actions. It has a dot before its time when the thread has activity the user
-// hasn't seen. A Done row has a badge with who marked the thread done and why,
-// and its time is when the thread was marked done.
+// hasn't seen, and a pull request's row has a red mark beside its number when
+// the newest completed run of a workflow for it failed. A Done row has a badge
+// with who marked the thread done and why, and its time is when the thread was
+// marked done.
 
 import { signal } from "@preact/signals"
 import type { ComponentChildren } from "preact"
@@ -182,8 +184,9 @@ function swipe(e: PointerEvent, row: HTMLElement, thread: ThreadRow) {
       return "x"
     },
     move(_, x) {
-      // A release has no subscription, so its row only swipes to Done
-      dx = Math.max(thread.kind === "Release" ? 0 : -width, Math.min(width, x))
+      // A row with nothing to unsubscribe from, such as a release's, only
+      // swipes to Done
+      dx = Math.max(thread.unsubscribable ? -width : 0, Math.min(width, x))
       row.style.transform = `translate3d(${dx}px, 0, 0)`
       wrap.classList.toggle("swiping-right", dx > 0)
       wrap.classList.toggle("swiping-left", dx < 0)
@@ -235,6 +238,17 @@ export async function leave(thread: ThreadRow, act: UserAct) {
   void commitAction(thread, act, false)
 }
 
+/** A red cross beside a pull request's number when the newest completed run
+ *  of a workflow for it failed */
+function FailedMark({ row }: { row: ThreadRow }) {
+  const label = `CI failed: ${row.failedRuns.map((r) => r.name).join(", ")}`
+  return (
+    <span class="ci-cross shrink-0" role="img" aria-label={label} title={label}>
+      ✕
+    </span>
+  )
+}
+
 /** A thread's row. A done thread's row has a badge with who marked it done,
  *  the time of that in place of the thread's latest activity, and no actions. */
 function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boolean }) {
@@ -252,7 +266,7 @@ function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boole
           </span>
         </div>
       )}
-      {!done && row.kind !== "Release" && (
+      {!done && row.unsubscribable && (
         <div class="swipe-bg swipe-unsub row" aria-hidden="true">
           <span class="swipe-inner row">
             <span>Unsubscribe</span>
@@ -283,6 +297,7 @@ function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boole
             <span class="shrink-0">
               {row.number ? `#${row.number}` : k.kindWord.toLowerCase()}
             </span>
+            {row.failedRuns.length > 0 && <FailedMark row={row} />}
             {k.stateWord && k.stateWord !== "open" && (
               <span class={`row-state shrink-0 state-${k.color}`}>{k.stateWord}</span>
             )}
@@ -299,7 +314,7 @@ function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boole
       </a>
       {!done && (
         <div class="row-actions row">
-          {row.kind !== "Release" && (
+          {row.unsubscribable && (
             <button
               type="button"
               class="btn"

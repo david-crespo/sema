@@ -448,6 +448,13 @@ a.btn {
   overflow-wrap: anywhere;
 }
 
+/* The cross for failed workflow runs, beside a pull request's number and
+   on its page */
+.ci-cross {
+  color: var(--state-closed);
+  font-weight: 600;
+}
+
 /* Who marked a thread done and why, as a badge */
 .done-badge {
   display: inline-flex;
@@ -499,6 +506,15 @@ a.btn {
 .list-more {
   display: flex;
   margin: 14px auto;
+}
+
+/* Under a pull request's title: the workflows whose newest run failed */
+.ci-failed {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 10px 0 0;
+  font-size: 13.5px;
 }
 
 /* The box under a done thread's title, with "Done", who and why, and the time */

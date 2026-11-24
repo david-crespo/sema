@@ -1,5 +1,5 @@
-// The thread view: header, who marked the thread done when it isn't in the
-// inbox, opening post, and the thread's activity, with seen tracking over the
+// The thread view: header, a pull request's failed workflow runs, who marked
+// the thread done when it isn't in the inbox, opening post, and the thread's activity, with seen tracking over the
 // timeline. A pull request's page has its activity and its changed files
 // under two tabs.
 
@@ -48,6 +48,7 @@ import {
 import type {
   ChangedFile,
   Done,
+  FailedRun,
   PullFiles,
   ThreadComment,
   ThreadContent,
@@ -167,6 +168,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
         tabbed={pull}
         canAct={canAct}
         done={data?.done}
+        failedRuns={(row ?? thread).failedRuns}
       />
       {pull && (
         <Tabs
@@ -384,8 +386,10 @@ const FileStatus = ({ status }: { status: ChangedFile["status"] }) => (
   </span>
 )
 
-/** The thread's kind and title with its actions beside them, who marked it
- *  done when it isn't in the inbox, and its opening post */
+/** The thread's kind and title with its actions beside them, a pull
+ *  request's `failedRuns` (from the inbox row when there is one, since it
+ *  can be newer than the content), who marked it done when it isn't in the
+ *  inbox, and its opening post */
 function Head(props: {
   thread: ThreadRow
   post: ThreadContent | null
@@ -394,6 +398,7 @@ function Head(props: {
   tabbed: boolean
   canAct: boolean
   done?: Done | null
+  failedRuns: FailedRun[]
 }) {
   const { thread, post, solo } = props
   const k = kindInfo(thread)
@@ -429,6 +434,24 @@ function Head(props: {
         </div>
         <Actions thread={thread} canAct={props.canAct} />
       </div>
+      {props.failedRuns.length > 0 && (
+        <p class="ci-failed">
+          <span class="ci-cross" aria-hidden="true">
+            ✕
+          </span>
+          <span>
+            {"CI failed: "}
+            {props.failedRuns.map((r, i) => (
+              <Fragment key={r.url}>
+                {i > 0 && ", "}
+                <a href={r.url} target="_blank" rel="noreferrer">
+                  {r.name}
+                </a>
+              </Fragment>
+            ))}
+          </span>
+        </p>
+      )}
       {props.done && (
         <p class="done-callout">
           <Icon name="check" />
@@ -490,7 +513,7 @@ function Actions({ thread, canAct }: { thread: ThreadRow; canAct: boolean }) {
       </span>
       {canAct && (
         <>
-          {thread.kind !== "Release" && (
+          {thread.unsubscribable && (
             <button
               type="button"
               class="btn"
