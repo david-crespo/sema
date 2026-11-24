@@ -9,14 +9,15 @@ On the VM (`tailscale ssh <user>@<host>`; in check mode, open the link it prints
 1. Create the user: `sudo useradd --system --home-dir /var/lib/sema --no-create-home --shell /usr/sbin/nologin sema`
 2. Create the directories: `sudo mkdir --parents /opt/sema /etc/sema`
 3. If there is a data disk for sema, mount it at `/var/lib/sema`.
+4. Install the SQLite CLI, for looking at the database: `sudo apt-get install --yes sqlite3`. Always open the live database with `-readonly`: `sudo sqlite3 -readonly /var/lib/sema/sema-live.db "<query>"`.
 
 In the checkout's `.env` on the laptop, set `SEMA_DEPLOY_HOST=<user>@<full tailnet name>`, such as `debian@box.tail1234.ts.net`. `deploy/settings.sh` sets `SEMA_ALLOWED_HOSTS` to the part after the `@`, the `Host` header sema accepts, so a short name won't work.
 
 Then from the laptop:
 
-4. Write the settings: `deploy/settings.sh simulate` (or `live`). It writes `/etc/sema/sema.env` from the mode, the allowed host, and the token lines of the checkout's `.env`, and copies the laptop's `filters.json`.
-5. Deploy (below). The first deploy installs the units and enables `sema.service` and `sema-backup.timer`.
-6. On the VM, put sema on the tailnet: `sudo tailscale serve --bg --https=443 7440` replaces the app at the root, or use another HTTPS port such as `--https=8443`.
+5. Write the settings: `deploy/settings.sh simulate` (or `live`). It writes `/etc/sema/sema.env` from the mode, the allowed host, and the token lines of the checkout's `.env`, and copies the laptop's `filters.json`.
+6. Deploy (below). The first deploy installs the units and enables `sema.service` and `sema-backup.timer`.
+7. On the VM, put sema on the tailnet: `sudo tailscale serve --bg --https=443 7440` replaces the app at the root, or use another HTTPS port such as `--https=8443`.
 
 ## Deploy
 
