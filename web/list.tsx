@@ -1,10 +1,6 @@
 // The inbox and Done lists, under their tabs. An inbox row swipes right for
 // Done and left for Unsubscribe. Under a mouse, it has buttons for the same
-// actions. It has a dot before its time when the thread has activity the user
-// hasn't seen, and a pull request's row has a red mark beside its number when
-// the newest completed run of a workflow for it failed. A Done row has a badge
-// with who marked the thread done and why, and its time is when the thread was
-// marked done.
+// actions.
 
 import { signal } from "@preact/signals"
 import type { ComponentChildren } from "preact"
@@ -37,7 +33,7 @@ import {
 } from "./state.ts"
 import { fetchAhead } from "./content.ts"
 import { LIST_PATHS, list, threadPath, type List } from "./route.ts"
-import { ago, DoneBadge, fullTime, Icon, kindInfo, ModePill, Status } from "./parts.tsx"
+import { Icon, ModePill, RowSummary, Status } from "./parts.tsx"
 import type { DoneRow, InboxRow, ThreadRow, UserAct } from "../src/types.ts"
 
 /** Touches this close to the screen edge are left to the browser's gestures */
@@ -238,24 +234,9 @@ export async function leave(thread: ThreadRow, act: UserAct) {
   void commitAction(thread, act, false)
 }
 
-/** A red cross beside a pull request's number when the newest completed run
- *  of a workflow for it failed */
-function FailedMark({ row }: { row: ThreadRow }) {
-  const label = `CI failed: ${row.failedRuns.map((r) => r.name).join(", ")}`
-  return (
-    <span class="ci-cross shrink-0" role="img" aria-label={label} title={label}>
-      ✕
-    </span>
-  )
-}
-
-/** A thread's row. A done thread's row has a badge with who marked it done,
- *  the time of that in place of the thread's latest activity, and no actions. */
+/** A thread's row, which has no actions when the thread is done */
 function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boolean }) {
-  const k = kindInfo(row)
   const done = "done" in row ? row.done : null
-  // A done row's time is when it was marked done, which the list is ordered by
-  const at = done?.at ?? row.updatedAt
   return (
     <div class="row-wrap" data-thread={row.id}>
       {!done && (
@@ -286,31 +267,7 @@ function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boole
           void openThread(row)
         }}
       >
-        <span class="row-icon row shrink-0">
-          {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
-        </span>
-        <span class="row-main">
-          <span class="row-top muted">
-            <span class="row-repo truncate" title={row.repo}>
-              {row.repo.split("/").at(-1)}
-            </span>
-            <span class="shrink-0">
-              {row.number ? `#${row.number}` : k.kindWord.toLowerCase()}
-            </span>
-            {row.failedRuns.length > 0 && <FailedMark row={row} />}
-            {k.stateWord && k.stateWord !== "open" && (
-              <span class={`row-state shrink-0 state-${k.color}`}>{k.stateWord}</span>
-            )}
-            {"unseen" in row && row.unseen && (
-              <span class="row-unseen shrink-0" role="img" aria-label="Unseen activity" />
-            )}
-            <time class="row-time nowrap shrink-0" title={fullTime(at)}>
-              {ago(at)}
-            </time>
-          </span>
-          <div class="row-subject">{row.title}</div>
-          {done && <DoneBadge done={done} />}
-        </span>
+        <RowSummary row={row} />
       </a>
       {!done && (
         <div class="row-actions row">

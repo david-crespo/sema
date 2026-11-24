@@ -4,11 +4,16 @@
 import { leave } from "./list.tsx"
 import { list, showTab, tabbed, threadId, type List } from "./route.ts"
 import {
+  closePeek,
   current,
   listed,
   listRows,
+  openId,
   openThread,
+  peek,
+  peekOrStep,
   showList,
+  step,
   successor,
   undo,
 } from "./state.ts"
@@ -58,10 +63,19 @@ const here = (): Here =>
   threadId.value === null ? list.value : tabbed.value ? "pull" : "thread"
 
 /** The shortcuts. A `key` with a space is two keys pressed in turn. `only` has
- *  the views a key works in, when it isn't all of them. */
-const KEYS: { key: string; label: string; only?: Here[]; run: () => void }[] = [
+ *  the views a key works in, when it isn't all of them, and `when` says
+ *  whether it does something there now. */
+const KEYS: {
+  key: string
+  label: string
+  only?: Here[]
+  when?: () => boolean
+  run: () => void
+}[] = [
   { key: "j", label: "Next row", only: LISTS, run: () => move(1) },
   { key: "k", label: "Previous row", only: LISTS, run: () => move(-1) },
+  { key: "j", label: "Next thread", only: THREADS, run: () => peekOrStep(1) },
+  { key: "k", label: "Previous thread", only: THREADS, run: () => peekOrStep(-1) },
   {
     key: "Enter",
     label: "Open thread",
@@ -70,6 +84,20 @@ const KEYS: { key: string; label: string; only?: Here[]; run: () => void }[] = [
       const row = target()
       if (row) void openThread(row)
     },
+  },
+  {
+    key: "Enter",
+    label: "Go to the thread shown",
+    only: THREADS,
+    when: () => peek.value !== null,
+    run: () => peek.value && step(peek.value),
+  },
+  {
+    key: "Escape",
+    label: "Close the thread shown",
+    only: THREADS,
+    when: () => peek.value !== null,
+    run: closePeek,
   },
   { key: "d", label: "Mark done", only: ["inbox", ...THREADS], run: () => act("done") },
   {
@@ -130,7 +158,7 @@ export function onKey(e: KeyboardEvent) {
     (t.isContentEditable || t.matches("input, textarea, select"))
   if (editing || e.isComposing) return
   // A key pressed in a thread leaves its row highlighted when the list is back
-  if (threadId.value !== null) current.value = threadId.value
+  if (openId.value !== null) current.value = openId.value
   if (e.metaKey || e.ctrlKey || e.altKey) return
   if (document.querySelector("dialog")?.open && e.key !== "?") return
   const after = prefix.key && Date.now() - prefix.at < PREFIX_MS ? prefix.key : ""
@@ -139,11 +167,27 @@ export function onKey(e: KeyboardEvent) {
     prefix = { key: e.key, at: Date.now() }
     return e.preventDefault()
   }
-  const k = KEYS.find((k) => k.key === (after ? `${after} ${e.key}` : e.key) && works(k))
-  if (!k || (e.repeat && !"jk".includes(k.key))) return
+  const k = KEYS.find(
+    (k) =>
+      k.key === (after ? `${after} ${e.key}` : e.key) && works(k) && (k.when?.() ?? true),
+  )
+  // A scroll closes the thread shown, as does any key here but j, k, and Enter
+  if (SCROLL_KEYS.has(e.key) || (k && !["j", "k", "Enter"].includes(k.key))) closePeek()
+  // Only a list's highlight moves while j or k is held
+  if (!k || (e.repeat && !("jk".includes(k.key) && k.only === LISTS))) return
   e.preventDefault()
   k.run()
 }
+
+const SCROLL_KEYS = new Set([
+  " ",
+  "ArrowUp",
+  "ArrowDown",
+  "PageUp",
+  "PageDown",
+  "Home",
+  "End",
+])
 
 /** The shortcuts for the view on screen, opened with `?` */
 export function KeyHelp() {

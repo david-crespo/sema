@@ -1,9 +1,12 @@
 // Keyboard shortcuts at desktop size: moving a highlight through the list,
-// acting on the highlighted or open thread, and the dialog that lists them.
+// acting on the highlighted or open thread, moving between threads, and the
+// dialog that lists them.
 
 import {
   actions,
+  comment,
   expect,
+  file,
   minutesAgo,
   openThread,
   putThread,
@@ -186,8 +189,6 @@ test.describe("keyboard", () => {
     await page.keyboard.press("j")
     await page.keyboard.press("Enter")
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Add caching")
-    // j and k do nothing in a thread
-    await page.keyboard.press("j")
     await page.goBack()
     await expectHighlight(page, "Add caching")
 
@@ -197,6 +198,196 @@ test.describe("keyboard", () => {
     await expect(row(page, "Add caching")).toHaveCount(0)
     await expectHighlight(page, "Release checklist")
     expect(await actions(sema, "b")).toEqual([["done", "user"]])
+  })
+
+  test("in a thread, j and k show the next or previous thread and pressed again go to it; Enter goes, and Escape, a scroll, a click, or another key closes it", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save", updatedAt: minutesAgo(10) })
+    // Long enough to scroll
+    const events = Array.from({ length: 20 }, (_, i) =>
+      comment("bob", `Comment ${i}`, 20 + i),
+    ).reverse()
+    putThread(github, { id: "b", title: "Add caching", events, updatedAt: minutesAgo(20) })
+    putThread(github, { id: "c", title: "Release checklist", updatedAt: minutesAgo(30) })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Add caching")
+    const title = page.getByRole("heading", { level: 1 })
+    const next = page.getByRole("complementary", { name: "Next thread" })
+    const previous = page.getByRole("complementary", { name: "Previous thread" })
+
+    await page.keyboard.press("j")
+    await expect(next).toContainText("Release checklist")
+    await expect(title).toHaveText("Add caching")
+    await page.keyboard.press("j")
+    await expect(title).toHaveText("Release checklist")
+    await expect(next).toContainText("Already at last item")
+    await page.keyboard.press("j")
+    await expect(title).toHaveText("Release checklist")
+    await expect(next).toContainText("Already at last item")
+
+    // k turns the card without moving
+    await page.keyboard.press("k")
+    await expect(previous).toContainText("Add caching")
+    await expect(title).toHaveText("Release checklist")
+    await page.keyboard.press("Enter")
+    await expect(title).toHaveText("Add caching")
+    await expect(previous).toContainText("Crash on save")
+
+    await page.keyboard.press("Escape")
+    await expect(previous).toBeHidden()
+    await page.keyboard.press("j")
+    await expect(next).toContainText("Release checklist")
+    await expect(title).toHaveText("Add caching")
+
+    await page.mouse.wheel(0, 400)
+    await expect(next).toBeHidden()
+    await page.keyboard.press("j")
+    await expect(next).toBeVisible()
+    await title.click()
+    await expect(next).toBeHidden()
+    await page.keyboard.press("j")
+    await expect(next).toBeVisible()
+    await page.keyboard.press("?")
+    await expect(next).toBeHidden()
+    await page.keyboard.press("Escape")
+
+    await page.keyboard.press("k")
+    await page.keyboard.press("k")
+    await expect(title).toHaveText("Crash on save")
+    await expect(previous).toContainText("Already at first item")
+    expect(await actions(sema, "a")).toEqual([])
+  })
+
+  test("the thread j or k shows goes away by itself, unless a key keeps it up or the pointer is over it; j then shows it again without moving", async ({
+    page,
+    github,
+    start,
+  }) => {
+    for (const [i, id] of ["a", "b", "c", "d", "e"].entries()) {
+      putThread(github, { id, title: `Thread ${id}`, updatedAt: minutesAgo(10 * (i + 1)) })
+    }
+    const sema = await start()
+    // The page's clock, to pass the two seconds the thread stays shown
+    await page.clock.install()
+    await page.goto(sema.url)
+    await openThread(page, "Thread a")
+    const title = page.getByRole("heading", { level: 1 })
+    const next = page.getByRole("complementary", { name: "Next thread" })
+
+    await page.keyboard.press("j")
+    await expect(next).toContainText("Thread b")
+    // A j before the time is up goes, and the thread after is shown for a
+    // full period more, so the next j goes too
+    await page.clock.fastForward(1200)
+    await page.keyboard.press("j")
+    await expect(title).toHaveText("Thread b")
+    await page.clock.fastForward(1200)
+    await page.keyboard.press("j")
+    await expect(title).toHaveText("Thread c")
+    await expect(next).toContainText("Thread d")
+
+    await page.clock.fastForward(2100)
+    await expect(next).toBeHidden()
+    await page.keyboard.press("j")
+    await expect(next).toContainText("Thread d")
+    await expect(title).toHaveText("Thread c")
+
+    // It stays while the pointer is over it, and goes once the pointer leaves
+    await next.hover()
+    await page.clock.fastForward(5000)
+    await page.keyboard.press("j")
+    await expect(title).toHaveText("Thread d")
+    await expect(next).toContainText("Thread e")
+    await page.clock.fastForward(5000)
+    await expect(next).toBeVisible()
+    await page.mouse.move(5, 5)
+    await page.clock.fastForward(2100)
+    await expect(next).toBeHidden()
+    await expect(title).toHaveText("Thread d")
+  })
+
+  test("after j or k move between threads, from Activity or Files, Back returns to the list with the last one highlighted", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const files = [file("src/cache.ts")]
+    putThread(github, { id: "a", title: "Crash on save", files, updatedAt: minutesAgo(10) })
+    putThread(github, { id: "b", title: "Add caching", files, updatedAt: minutesAgo(20) })
+    putThread(github, {
+      id: "c",
+      title: "Release checklist",
+      files,
+      updatedAt: minutesAgo(30),
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    const title = page.getByRole("heading", { level: 1 })
+
+    await openThread(page, "Crash on save")
+    await page.keyboard.press("j")
+    await page.keyboard.press("j")
+    await expect(title).toHaveText("Add caching")
+    await page.goBack()
+    await expect(page).toHaveURL(sema.url)
+    await expectHighlight(page, "Add caching")
+
+    await page.keyboard.press("Enter")
+    await expect(title).toHaveText("Add caching")
+    await page.keyboard.press("f")
+    await expect(page).toHaveURL(/\/files$/)
+    // j, j, and a at once, so a comes while the move goes back past Files,
+    // when it is too late to count
+    await page.evaluate(() => {
+      for (const key of ["j", "j", "a"]) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key }))
+      }
+    })
+    await expect(title).toHaveText("Release checklist")
+    await expect(page).not.toHaveURL(/\/files$/)
+    await page.goBack()
+    await expect(page).toHaveURL(sema.url)
+    await expectHighlight(page, "Release checklist")
+  })
+
+  test("keys typed in a text field go to the field, in the list and in a thread", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThree(github)
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    const typeInField = async () => {
+      await page.evaluate(() => document.body.append(document.createElement("textarea")))
+      const field = page.locator("body > textarea")
+      await field.focus()
+      await page.keyboard.type("jk d?")
+      await page.keyboard.press("Escape")
+      await expect(field).toHaveValue("jk d?")
+      await field.evaluate((el) => el.remove())
+    }
+    const help = page.getByRole("dialog", { name: "Keyboard" })
+
+    await typeInField()
+    await expectHighlight(page, null)
+    await expect(help).toBeHidden()
+
+    await openThread(page, "Add caching")
+    await page.keyboard.press("j")
+    const next = page.getByRole("complementary", { name: "Next thread" })
+    await expect(next).toContainText("Release checklist")
+    await typeInField()
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Add caching")
+    await expect(next).toContainText("Release checklist")
+    await expect(help).toBeHidden()
+    await expect(toast(page)).toBeHidden()
+    expect(await actions(sema, "b")).toEqual([])
   })
 
   test("? shows the shortcuts for the view, and other keys wait until it closes", async ({
@@ -228,7 +419,8 @@ test.describe("keyboard", () => {
     await openThread(page, "Add caching")
     await page.keyboard.press("?")
     await expect(help.getByText("Mark done")).toBeVisible()
-    await expect(help.locator("kbd", { hasText: /^j$/ })).toHaveCount(0)
+    await expect(help.getByText("Next thread")).toBeVisible()
+    await expect(help.getByText("Next row")).toHaveCount(0)
     // Escape closes the dialog and stays in the thread
     await page.keyboard.press("Escape")
     await expect(help).toBeHidden()

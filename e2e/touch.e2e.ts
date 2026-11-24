@@ -1,10 +1,12 @@
-// Scenarios at phone size with touch input: swiping rows and the toast.
+// Scenarios at phone size with touch input: swiping rows and the toast, and
+// moving between threads.
 
 import {
   actions,
   addEvents,
   comment,
   expect,
+  minutesAgo,
   putThread,
   row,
   startSwipe,
@@ -123,4 +125,32 @@ test.describe("swiping @touch", () => {
     await expect(row(page, "Crash on save")).toBeVisible()
     expect(await actions(sema, "s")).toEqual([])
   })
+})
+
+test("on a thread page, a tap on the line for the thread before or after goes to it, and Back returns to the list @touch", async ({
+  page,
+  github,
+  start,
+}) => {
+  putThread(github, { id: "a", title: "Crash on save", updatedAt: minutesAgo(10) })
+  putThread(github, { id: "b", title: "Add caching", updatedAt: minutesAgo(20) })
+  putThread(github, { id: "c", title: "Release checklist", updatedAt: minutesAgo(30) })
+  const sema = await start()
+  await page.goto(sema.url)
+  const title = page.getByRole("heading", { level: 1 })
+  const lines = page.getByRole("navigation", { name: "Threads before and after" })
+
+  await row(page, "Add caching").tap()
+  await expect(title).toHaveText("Add caching")
+  await lines.getByRole("link", { name: /Release checklist/ }).tap()
+  await expect(title).toHaveText("Release checklist")
+  await expect(lines).toContainText("Last in the inbox")
+  await lines.getByRole("link", { name: /Add caching/ }).tap()
+  await lines.getByRole("link", { name: /Crash on save/ }).tap()
+  await expect(title).toHaveText("Crash on save")
+  await expect(lines).toContainText("First in the inbox")
+
+  await page.goBack()
+  await expect(page).toHaveURL(sema.url)
+  await expect(row(page, "Release checklist")).toBeVisible()
 })

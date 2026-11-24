@@ -66,6 +66,13 @@ export class SeenQueue {
   }
 }
 
+/** How much of the bottom of the window is covered: at phone width, the
+ *  action bar, and the lines for the threads before and after above it */
+function covered() {
+  if (window.innerWidth >= 700) return 0
+  return 66 + (document.querySelector<HTMLElement>(".strip")?.offsetHeight ?? 0)
+}
+
 /** Watch the `.item-end[data-seen-key]` markers under `root` and queue each
  *  key as seen on the `thread` page after its dwell time, and tell `onSeen`.
  *  Returns a function that stops watching. */
@@ -114,7 +121,7 @@ export function watchSeen(
         }
       }
     },
-    { rootMargin: window.innerWidth < 700 ? "0px 0px -66px 0px" : "0px", threshold: 0 },
+    { rootMargin: `0px 0px -${covered()}px 0px`, threshold: 0 },
   )
 
   const onVisibility = () => {

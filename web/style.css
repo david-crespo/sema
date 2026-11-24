@@ -37,6 +37,12 @@
 @media (max-width: 699px) {
   :root {
     --gutter: 16px;
+    /* Room at the bottom of a thread page for what is fixed there: the
+       action bar, and the neighbors' lines above it */
+    --bar-room: 76px;
+    &:has(.strip) {
+      --bar-room: 158px;
+    }
   }
 }
 
@@ -437,6 +443,12 @@ a.btn {
   + .row-time {
     margin-left: 0;
   }
+  /* In a row's top line, level with the middle of the digits and the ✕
+     there, which is above the middle of the line */
+  .row-top > & {
+    align-self: baseline;
+    translate: 0 -1px;
+  }
 }
 
 .row-subject {
@@ -570,7 +582,7 @@ a.btn {
       padding-bottom: 6px;
     }
     &.is-solo {
-      padding-bottom: calc(76px + env(safe-area-inset-bottom));
+      padding-bottom: calc(var(--bar-room) + env(safe-area-inset-bottom));
     }
   }
 }
@@ -808,7 +820,7 @@ a.btn {
 .timeline {
   padding: 0 var(--gutter);
   @media (max-width: 699px) {
-    padding-bottom: calc(76px + env(safe-area-inset-bottom));
+    padding-bottom: calc(var(--bar-room) + env(safe-area-inset-bottom));
   }
 }
 
@@ -891,7 +903,7 @@ a.btn {
 .file-panel {
   padding: 12px var(--gutter) 0;
   @media (max-width: 699px) {
-    padding-bottom: calc(76px + env(safe-area-inset-bottom));
+    padding-bottom: calc(var(--bar-room) + env(safe-area-inset-bottom));
   }
 }
 
@@ -1532,12 +1544,212 @@ kbd {
   border-radius: 5px;
 }
 
+/* The thread j or k goes to, docked at the bottom of the window at the
+   column's right edge */
+.peek-dock {
+  position: fixed;
+  z-index: 14;
+  bottom: calc(16px + env(safe-area-inset-bottom));
+  /* On a whole pixel at any window width, so its edges are sharp */
+  right: max(var(--gutter), round(down, (100% - 760px) / 2, 1px) + var(--gutter));
+}
+
+/* One card. The dock is the size of the one that is up, and a card that
+   another takes the place of leaves from the same corner. */
+.peek {
+  --card: light-dark(#ffffff, #1c222b);
+  --card-border: light-dark(#d0d7de, #3d444d);
+  position: relative;
+  display: flex;
+  width: min(460px, calc(100vw - 2 * var(--gutter)));
+  background: var(--card);
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.06),
+    0 8px 24px rgba(0, 0, 0, 0.14);
+  overflow: clip;
+  animation: peek-first 160ms ease-out;
+  /* In place of another card, up from below and over it */
+  &.is-swap {
+    animation: peek-in 300ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  /* On its way out, quickly when closed and a little slower by itself */
+  &.is-leaving {
+    pointer-events: none;
+    animation: peek-out 110ms ease-in forwards;
+    &.is-expired {
+      animation-duration: 150ms;
+    }
+    /* Under the card that takes its place, to the back of the stack */
+    &.is-replaced {
+      position: absolute;
+      right: 0;
+      bottom: 0;
+      transform-origin: 50% 0;
+      animation: peek-back 300ms ease-out forwards;
+    }
+  }
+  /* After k, both go the other way: the card comes forward from behind, and
+     the one it takes the place of slides away below */
+  &.is-backward.is-swap:not(.is-leaving) {
+    transform-origin: 50% 0;
+    animation: peek-forward 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  &.is-backward.is-replaced {
+    z-index: 1;
+    animation: peek-down 320ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+  }
+  &:has(a:hover) {
+    background: color-mix(in srgb, var(--ink) 4%, var(--card));
+  }
+  .row-subject {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+}
+
+/* The thread's row */
+.peek-row {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  min-height: 68px;
+  padding: 14px 16px;
+  color: inherit;
+  text-decoration: none;
+}
+
+/* At an end of the list, a notice as wide as its words */
+.peek.is-end {
+  width: auto;
+  border-radius: 8px;
+}
+
+.peek-end {
+  margin: 0;
+  padding: 9px 14px;
+  font-size: 13.5px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--ink-strong);
+  white-space: nowrap;
+}
+
+/* The card slides up from below. One that another takes the place of steps
+   back and up, as the card behind in a stack does, and then fades. */
+@keyframes peek-first {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@keyframes peek-in {
+  from {
+    opacity: 0;
+    transform: translateY(36px);
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes peek-back {
+  40% {
+    opacity: 1;
+    transform: translateY(-10px) scale(0.96);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-14px) scale(0.95);
+  }
+}
+
+@keyframes peek-forward {
+  from {
+    opacity: 0;
+    transform: translateY(-18px) scale(0.96);
+  }
+  40% {
+    opacity: 1;
+  }
+}
+
+@keyframes peek-down {
+  to {
+    opacity: 0;
+    transform: translateY(36px);
+  }
+}
+
+@keyframes peek-out {
+  to {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+
+/* At phone width, in place of the card, the threads before and after the
+   open one as two lines above the action bar */
+.strip {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: calc(65px + env(safe-area-inset-bottom));
+  z-index: 11;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  @media (min-width: 700px) {
+    display: none;
+  }
+}
+
+.strip-line {
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 var(--gutter);
+  color: inherit;
+  text-decoration: none;
+  + .strip-line {
+    border-top: 1px solid var(--border);
+  }
+  > :not(.strip-title) {
+    flex-shrink: 0;
+  }
+  > .icon:first-child {
+    color: var(--muted);
+  }
+  .row-unseen {
+    margin-left: 0;
+  }
+}
+
+.strip-title {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-strong);
+}
+
 /* After every transition above, so it wins over each */
 @media (prefers-reduced-motion: reduce) {
+  /* With no fade to end, the card on its way out goes at once */
+  .peek.is-leaving {
+    display: none;
+  }
   .keys,
   .keys::backdrop,
   .btn-copy .icon {
     animation: none;
+  }
+  /* Over each of the card's ways in */
+  .peek {
+    animation: none !important;
   }
   .event-card-content,
   .event-summary,

@@ -1,5 +1,6 @@
 // Page state and the actions that change it: the inbox view from the
-// long-poll, the Done list, the highlighted row, and threads acted on.
+// long-poll, the Done list, the highlighted row, threads acted on, and on a
+// thread page, the neighbor shown and moving to it.
 
 import { computed, effect, signal } from "@preact/signals"
 import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
@@ -10,6 +11,7 @@ import {
   replaceWithThread,
   threadId,
   toList,
+  toSibling,
   toThread,
   type List,
 } from "./route.ts"
@@ -65,6 +67,98 @@ effect(() => {
   const row = listRows.value.find((r) => r.id === current.value)
   if (row && threadId.value === null) void fetchAhead(row)
 })
+
+/** The thread a step is on its way to, until the route shows it, so that a
+ *  second step taken before then goes on from it */
+const stepping = signal<number | null>(null)
+/** The open thread, or the one a step is on its way to */
+export const openId = computed(() => stepping.value ?? threadId.value)
+
+/** The threads before and after the open one in its list, as the list is
+ *  now, or null when the list doesn't have it */
+export const neighbors = computed(() => {
+  const id = openId.value
+  const rows = listRows.value
+  const i = id === null ? -1 : rows.findIndex((r) => r.id === id)
+  return i < 0 ? null : { prev: rows[i - 1] ?? null, next: rows[i + 1] ?? null }
+})
+
+/** After the open thread with 1, before it with -1 */
+export type Direction = 1 | -1
+/** Which neighbor the thread page shows, after with 1 and before with -1, or
+ *  null when it shows neither */
+export const peek = signal<Direction | null>(null)
+/** How long a neighbor stays shown with no key pressed and no pointer over it */
+const PEEK_MS = 2000
+let peekTimer: ReturnType<typeof setTimeout> | undefined
+/** Whether the pointer is over the neighbor shown, which keeps it up */
+let peekHeld = false
+/** Whether the neighbor last shown went away by itself and not by a key, a
+ *  scroll, or a click */
+export const peekExpired = signal(false)
+
+/** Show the neighbor in direction `by` for a full period from now */
+function showPeek(by: Direction) {
+  clearTimeout(peekTimer)
+  peekExpired.value = false
+  peek.value = by
+  if (peekHeld) return
+  peekTimer = setTimeout(() => {
+    peekExpired.value = true
+    peek.value = null
+  }, PEEK_MS)
+}
+
+export function closePeek() {
+  clearTimeout(peekTimer)
+  peekHeld = false
+  peekExpired.value = false
+  peek.value = null
+}
+
+/** The pointer has come over the neighbor shown, or has left it */
+export function holdPeek(held: boolean) {
+  peekHeld = held
+  if (peek.value) showPeek(peek.value)
+}
+
+effect(() => {
+  // A step has arrived, and the peek ends with the thread page
+  if (threadId.value === null) closePeek()
+  stepping.value = null
+})
+
+// The thread the peek shows is the one j or k goes to, so its content is fetched
+effect(() => {
+  const by = peek.value
+  const n = neighbors.value
+  const row = by && n && (by > 0 ? n.next : n.prev)
+  if (row) void fetchAhead(row)
+})
+
+/** j or k on a thread page: show the neighbor in that direction, or once it
+ *  shows, go to it, leaving its own neighbor in that direction shown. The
+ *  neighbor goes away by itself a while after the last of these. At
+ *  phone width, where the page always shows both neighbors, go at once. */
+export function peekOrStep(by: Direction) {
+  // A thread opened from its address may not be in the list
+  if (!neighbors.value) return
+  if (peek.value === by || matchMedia("(max-width: 699px)").matches) step(by)
+  else showPeek(by)
+}
+
+/** Show the neighbor in direction `by`, with its row highlighted for when
+ *  the list is back */
+export function step(by: Direction) {
+  // A neighbor that is shown stays up, whether or not there is one to go to
+  if (peek.value) showPeek(peek.value)
+  const n = neighbors.value
+  const row = n && (by > 0 ? n.next : n.prev)
+  if (!row) return
+  stepping.value = row.id
+  current.value = row.id
+  toSibling(row.id, fetchAhead(row))
+}
 
 /** Hide a thread until the server drops it at `arrived` or something new
  *  arrives on it, or show it again when `arrived` is null */

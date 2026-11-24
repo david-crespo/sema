@@ -7,7 +7,7 @@ import { useLayoutEffect } from "preact/hooks"
 import { resetClickSuppression } from "./gesture.ts"
 import { KeyHelp, onKey } from "./keys.tsx"
 import { ListView } from "./list.tsx"
-import { onRouteChange, takeScroll, threadId } from "./route.ts"
+import { onPopState, takeScroll, threadId } from "./route.ts"
 import { applyPageView, current, seenQueue, undo, watch } from "./state.ts"
 import { ThreadView } from "./thread.tsx"
 import { UndoBar } from "./toast.tsx"
@@ -34,7 +34,7 @@ if (root) {
   root.addEventListener("pointerdown", resetClickSuppression)
   render(<App />, root)
 }
-addEventListener("popstate", onRouteChange)
+addEventListener("popstate", onPopState)
 document.addEventListener("keydown", onKey)
 // A click or touch ends the keyboard's highlight
 document.addEventListener("pointerdown", () => (current.value = null))

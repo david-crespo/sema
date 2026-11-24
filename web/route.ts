@@ -58,9 +58,26 @@ export function takeScroll() {
   return y
 }
 
+/** While toSibling goes back one entry without showing it, a promise that
+ *  settles when it arrives, and the function that settles it */
+let goingBack: Promise<void> | null = null
+let quietBack: (() => void) | null = null
+
+/** Run `fn`, which reads or moves through history, once any back that
+ *  toSibling started has arrived */
+const afterBack = (fn: () => void) => void (goingBack ? goingBack.then(fn) : fn())
+
+/** A move through history: show the view for its entry, unless toSibling
+ *  went back to it on the way to another */
+export function onPopState() {
+  if (!quietBack) return onRouteChange()
+  quietBack()
+  quietBack = goingBack = null
+}
+
 /** Show the view for the page's path. Another tab of the same thread keeps
  *  the scroll position. */
-export function onRouteChange() {
+function onRouteChange() {
   going++
   const next = threadAt(location.pathname)
   const nextId = next?.id ?? null
@@ -95,6 +112,9 @@ async function go(
 ) {
   const n = ++going
   if (ready) await Promise.race([ready.catch(() => {}), sleep(READY_WAIT_MS)])
+  // Only when there is a back to wait for, since without `ready` the route
+  // changes at once
+  if (goingBack) await goingBack
   if (n !== going) return
   if (replace) history.replaceState(state, "", path)
   else history.pushState(state, "", path)
@@ -116,9 +136,26 @@ export function toThread(id: number, ready?: Promise<unknown>) {
 /** Show the list: back in history to it when the thread was opened from it,
  *  or else in place of the thread */
 export function goToList(useHistoryBack: boolean) {
-  const back = useHistoryBack ? entry().list : undefined
-  if (back) return history.go(-back)
-  void go(LIST_PATHS[list.value], true)
+  afterBack(() => {
+    const back = useHistoryBack ? entry().list : undefined
+    if (back) return history.go(-back)
+    void go(LIST_PATHS[list.value], true)
+  })
+}
+
+/** Show another thread of the list in place of the open one, waiting up to
+ *  READY_WAIT_MS for `ready`. From Files, the entry before it, the same
+ *  thread's Activity, goes too, so Back returns to where it did before. */
+export function toSibling(id: number, ready?: Promise<unknown>) {
+  const { list: back, activity } = entry()
+  if (activity) {
+    goingBack ??= new Promise((resolve) => {
+      quietBack = resolve
+      history.back()
+    })
+  }
+  const state = back ? { list: activity ? back - 1 : back } : null
+  void go(threadPath(id), true, { ready, state })
 }
 
 /** Show a thread in place of the view on screen */
@@ -131,7 +168,8 @@ export function replaceWithThread(id: number) {
  *  was added after it, and in place of Files otherwise. */
 export function showTab(tab: Tab) {
   const id = threadId.value
-  if (id === null || tab === threadTab.value) return
+  // Once toSibling has started, this thread is on its way out
+  if (id === null || tab === threadTab.value || goingBack) return
   const { list, activity } = entry()
   if (tab === "files") {
     void go(threadPath(id, tab), false, {

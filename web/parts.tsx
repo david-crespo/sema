@@ -1,9 +1,18 @@
 // Presentation shared by the list and thread views: times, a thread's kind
-// and state, who marked it done, icons, the mode pill, and status messages.
+// and state, who marked it done, what a thread's row says, icons, the mode
+// pill, and status messages.
 
 import { match } from "ts-pattern"
 import { ICONS, type IconName } from "./icons.ts"
-import type { Done, RuleActor, ThreadRow, ThreadState, Mode } from "../src/types.ts"
+import type {
+  Done,
+  DoneRow,
+  InboxRow,
+  RuleActor,
+  ThreadRow,
+  ThreadState,
+  Mode,
+} from "../src/types.ts"
 
 export function ago(iso: string | null): string {
   if (!iso) return ""
@@ -121,6 +130,58 @@ export function DoneBadge({ done }: { done: Done }) {
       <Icon name="check" />
       <span>{doneBy(done)}</span>
     </span>
+  )
+}
+
+/** A red cross beside a pull request's number when the newest completed run
+ *  of a workflow for it failed */
+export function FailedMark({ row }: { row: ThreadRow }) {
+  const label = `CI failed: ${row.failedRuns.map((r) => r.name).join(", ")}`
+  return (
+    <span class="ci-cross shrink-0" role="img" aria-label={label} title={label}>
+      ✕
+    </span>
+  )
+}
+
+/** What a thread's row in a list says: its kind, repo, and number, a red
+ *  cross when the newest completed run of a workflow for it failed, a dot
+ *  before its time when it has activity the user hasn't seen, and its title.
+ *  A done thread's row has a badge with who marked it done and why, and the
+ *  time of that in place of its latest activity. */
+export function RowSummary({ row }: { row: InboxRow | DoneRow }) {
+  const k = kindInfo(row)
+  const done = "done" in row ? row.done : null
+  // A done row's time is when it was marked done, which the list is ordered by
+  const at = done?.at ?? row.updatedAt
+  return (
+    <>
+      <span class="row-icon row shrink-0">
+        {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
+      </span>
+      <span class="row-main">
+        <span class="row-top muted">
+          <span class="row-repo truncate" title={row.repo}>
+            {row.repo.split("/").at(-1)}
+          </span>
+          <span class="shrink-0">
+            {row.number ? `#${row.number}` : k.kindWord.toLowerCase()}
+          </span>
+          {row.failedRuns.length > 0 && <FailedMark row={row} />}
+          {k.stateWord && k.stateWord !== "open" && (
+            <span class={`row-state shrink-0 state-${k.color}`}>{k.stateWord}</span>
+          )}
+          {"unseen" in row && row.unseen && (
+            <span class="row-unseen shrink-0" role="img" aria-label="Unseen activity" />
+          )}
+          <time class="row-time nowrap shrink-0" title={fullTime(at)}>
+            {ago(at)}
+          </time>
+        </span>
+        <div class="row-subject">{row.title}</div>
+        {done && <DoneBadge done={done} />}
+      </span>
+    </>
   )
 }
 
