@@ -6,7 +6,7 @@
 // changed or deleted. Thread state (inbox membership, the sighting a row
 // shows, and unsubscribed) is derived from sightings and actions by #refresh
 // into thread_state, so threads has only what GitHub says about each
-// thread's subject. The avatars the page shows are kept here too.
+// thread's subject.
 
 import { mkdirSync, rmSync } from "node:fs"
 import { dirname } from "node:path"
@@ -33,7 +33,6 @@ import {
   errorMessage,
   latestCommentOf,
   whyOf,
-  type Avatar,
   type Done,
   type DoneRow,
   type Mode,
@@ -47,7 +46,7 @@ import {
   type ThreadRow,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -74,17 +73,13 @@ const PULL_FILES = `
   ) STRICT;
 `
 
+/** Schema 10's table of stored avatars, which schema 11 drops */
 const AVATARS = `
-  -- Each GitHub login's avatar as last fetched
   CREATE TABLE avatars (
-    -- The login in lowercase
     login TEXT PRIMARY KEY,
     fetched_at TEXT NOT NULL,
-    -- The image and its content type, both null when GitHub has no avatar
-    -- for the login
     content_type TEXT,
-    image BLOB,
-    CHECK ((content_type IS NULL) = (image IS NULL))
+    image BLOB
   ) STRICT;
 `
 
@@ -173,12 +168,16 @@ const TABLES = `
     events_json TEXT NOT NULL
   ) STRICT;
   ${PULL_FILES}
-  ${AVATARS}
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) STRICT;
 `
 
 /** The SQL that brings a database at each schema version to the next one */
-const MIGRATIONS: Record<number, string> = { 7: THREAD_OPENS, 8: PULL_FILES, 9: AVATARS }
+const MIGRATIONS: Record<number, string> = {
+  7: THREAD_OPENS,
+  8: PULL_FILES,
+  9: AVATARS,
+  10: "DROP TABLE avatars;",
+}
 
 /** Whether the merged rule has marked the thread `thread` (an SQL expression)
  *  done since someone else last acted on it: at or after its newest sighting
@@ -837,36 +836,6 @@ export class Store {
            files_json = excluded.files_json`,
       )
       .run(threadId, headSha, files && JSON.stringify(files))
-  }
-
-  /** A login's stored avatar, with when it was fetched: the image, or null
-   *  when GitHub has none. Undefined when none is stored. */
-  avatar(login: string): { fetchedAt: string; image: Avatar | null } | undefined {
-    const row = this.#db
-      .prepare("SELECT fetched_at, content_type, image FROM avatars WHERE login = ?")
-      .get(login)
-    if (!row) return undefined
-    const image =
-      row.image instanceof Uint8Array
-        ? { contentType: text(row.content_type), bytes: row.image }
-        : null
-    return { fetchedAt: text(row.fetched_at), image }
-  }
-
-  /** Store a login's avatar as just fetched, or that GitHub has none, in
-   *  place of any stored before */
-  saveAvatar(login: string, image: Avatar | null) {
-    this.#db
-      .prepare(
-        `INSERT OR REPLACE INTO avatars (login, fetched_at, content_type, image)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(
-        login,
-        new Date().toISOString(),
-        image?.contentType ?? null,
-        image?.bytes ?? null,
-      )
   }
 
   /** Inbox issues and PRs whose persisted timeline is missing or stale */

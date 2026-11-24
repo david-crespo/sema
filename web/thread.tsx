@@ -800,8 +800,7 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
   )
 }
 
-/** A GitHub avatar, served by sema at 48 pixels for every size the page
- *  shows, or the login's first letter when there is no image */
+/** A GitHub avatar, or the login's first letter when there is no image */
 function Avatar({ login }: { login: string | null }) {
   const [failed, setFailed] = useState(false)
   if (!login || failed || !/^[A-Za-z0-9-]+$/.test(login))
@@ -809,7 +808,7 @@ function Avatar({ login }: { login: string | null }) {
   return (
     <img
       class="avatar"
-      src={`/avatar/${login}`}
+      src={`https://github.com/${login}.png?size=48`}
       alt=""
       width={24}
       height={24}

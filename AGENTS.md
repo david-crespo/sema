@@ -25,7 +25,6 @@ The server fetches a thread's whole timeline from GitHub and stores all of it. `
 - `src/github.ts`: every GitHub request.
 - `src/store.ts`: the SQLite schema and queries. Use the best schema for the data. There is one user and one live instance, so don't bend a design to avoid a migration. When changing `TABLES`, increment `SCHEMA_VERSION` and add a step in `MIGRATIONS` to upgrade from the previous version. The server refuses to start on a database it can't migrate. `thread_state` is derived from sightings and actions by `#refresh`, and nothing else writes to it.
 - `src/inbox.ts`: the sync loop, the rules, held actions, and thread content.
-- `src/avatars.ts`: the avatars the page shows, which the server serves at `/avatar/<login>` from the store and fetches again from GitHub once they are a week old.
 - `src/types.ts`: the Zod schemas for what `src/server.ts` sends, which the page also checks in development.
 - `web/state.ts`: page state, kept current by a long-poll of `/api/inbox`. `web/route.ts`: which view and tab are on screen, and moving between them. `web/content.ts`: a thread's content, and fetching it before the thread opens. `web/timeline.ts`: how the thread page groups items.
 - `e2e/`: Playwright tests against a fake GitHub (`src/fake-github.ts`). The phone project runs only the tests tagged `@touch`.
@@ -35,6 +34,7 @@ The server fetches a thread's whole timeline from GitHub and stores all of it. `
 - Run `npm run fmt`, then `npm run ci`, then `npm run e2e`. Run `npm run ci` and `npm run e2e` outside Claude Code's sandbox, which blocks binding a port, as the server tests and the browser tests do.
 - vitest reports some tests as "expected fail". They are `test.fails` cases in `src/review2.test.ts` for known gaps.
 - The server serves the built page from `dist/`. `npm run e2e` builds it first. Run `npm run build` before looking at a change to `web/` any other way.
+- Before adding stored state or a new table, make sure to consider ways to avoid it.
 - Put nothing specific to a page in the header (the top bar). What a thread page says about its thread, such as its repo and number, goes in the page below.
 - For a UI change, look at it before reporting: take screenshots at desktop and phone widths with a small Playwright script that uses `startSema` from `e2e/sema.ts` and the fixtures in `e2e/fixtures.ts`.
 - A live instance runs against real GitHub on another machine and changes only through `deploy/`. Don't deploy, and don't send it a `POST`, unless asked.

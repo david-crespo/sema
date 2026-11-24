@@ -604,52 +604,6 @@ describe("github client", () => {
     expect(await refused.getFiles("acme/core", 7)).toBeNull()
   })
 
-  test("getAvatar fetches a login's image from github.com with no token, following the redirect", async () => {
-    const sent: { url: string; auth: string | null; redirect: unknown }[] = []
-    const png = new Uint8Array([137, 80, 78, 71])
-    const answer = (res: () => Response) =>
-      createGitHubClient(TOKENS, async (input, init) => {
-        sent.push({
-          url: String(input),
-          auth: new Headers(init?.headers).get("authorization"),
-          redirect: init?.redirect,
-        })
-        return res()
-      })
-    const image = (type: string, bytes = png) =>
-      new Response(bytes, { headers: { "content-type": type } })
-
-    expect(await answer(() => image("image/png")).getAvatar("alice")).toEqual({
-      contentType: "image/png",
-      bytes: png,
-    })
-    expect(sent).toEqual([
-      { url: "https://github.com/alice.png?size=48", auth: null, redirect: "follow" },
-    ])
-    expect(
-      await answer(() => new Response("Not Found", { status: 404 })).getAvatar("ghost"),
-    ).toBeNull()
-
-    // Anything else is an error: another status, an image type that could
-    // run script on sema's origin, something that isn't an image, or an
-    // image too large to be an avatar
-    const failures = [
-      () => new Response("", { status: 502 }),
-      () => image("image/svg+xml"),
-      () => image("text/html; charset=utf-8"),
-      () => image("image/jpeg", new Uint8Array(200_001)),
-    ]
-    for (const res of failures) {
-      await expect(answer(res).getAvatar("alice")).rejects.toThrow(/avatar of alice/)
-    }
-    // A login GitHub wouldn't allow is refused before any request
-    sent.length = 0
-    await expect(answer(() => image("image/png")).getAvatar("../me")).rejects.toThrow(
-      "Refusing avatar request: bad login",
-    )
-    expect(sent).toEqual([])
-  })
-
   test("writes send exactly the two notification requests without following redirects", async () => {
     const { client, sent } = recordingClient()
     await client.write("done", "42")

@@ -9,7 +9,6 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { afterEach, describe, expect, test, vi } from "vitest"
-import { PNG } from "./fake-github.ts"
 import type { GitHubClient, Listing, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { createApp, normalizeHost } from "./server.ts"
@@ -112,9 +111,6 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
       return { login: "me", name: "Me Myself" }
     },
     async write() {},
-    async getAvatar(login) {
-      return login === "ghost" ? null : PNG
-    },
   }
 }
 
@@ -407,55 +403,6 @@ describe("HTTP server", () => {
       expect(res.status, path).toBe(404)
       expect(res.headers.get("content-security-policy")).toBeNull()
     }
-  })
-
-  test("serves a login's avatar from the store for the browser to keep, and a 404 without one", async () => {
-    const { port, store, github } = await start()
-    const fetched = vi.spyOn(github, "getAvatar")
-    const base = `http://127.0.0.1:${port}`
-
-    for (let i = 0; i < 2; i++) {
-      const res = await fetch(`${base}/avatar/Alice`)
-      expect(res.status).toBe(200)
-      expect(res.headers.get("content-type")).toBe("image/png")
-      expect(res.headers.get("cache-control")).toBe(
-        "public, max-age=86400, stale-while-revalidate=604800",
-      )
-      expect(res.headers.get("x-content-type-options")).toBe("nosniff")
-      expect(new Uint8Array(await res.arrayBuffer())).toEqual(PNG.bytes)
-    }
-    // The second came from the store
-    expect(fetched.mock.calls).toEqual([["alice"]])
-    expect(store.avatar("alice")?.image).toEqual(PNG)
-
-    // GitHub has none for this login, which the browser can keep too
-    const none = await fetch(`${base}/avatar/ghost`)
-    expect([none.status, none.headers.get("cache-control")]).toEqual([
-      404,
-      "public, max-age=86400, stale-while-revalidate=604800",
-    ])
-
-    // A failed fetch is a 404 the browser doesn't keep
-    fetched.mockRejectedValueOnce(new Error("GitHub 502"))
-    captureLog()
-    const failed = await fetch(`${base}/avatar/bob`)
-    expect([failed.status, failed.headers.get("cache-control")]).toEqual([404, "no-store"])
-
-    // A login GitHub wouldn't allow is a 404 without a fetch
-    fetched.mockClear()
-    for (const path of [
-      "/avatar/a.b",
-      "/avatar/a_b",
-      "/avatar/a%20b",
-      `/avatar/${"a".repeat(40)}`,
-      "/avatar/",
-      "/avatar/alice/x",
-    ]) {
-      const res = await fetch(`${base}${path}`)
-      expect(res.status, path).toBe(404)
-      expect(res.headers.get("cache-control"), path).toBe("no-store")
-    }
-    expect(fetched).not.toHaveBeenCalled()
   })
 
   test("serves a thread's page with its stored content in it, escaped, and with no side effects", async () => {

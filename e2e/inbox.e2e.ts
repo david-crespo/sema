@@ -375,42 +375,6 @@ test.describe("reading a thread", () => {
     await expect(item(page, /merged/i)).toContainText("carol")
   })
 
-  test("shows each person's avatar from sema, and a letter for a login with none", async ({
-    page,
-    github,
-    start,
-    allowErrors,
-  }) => {
-    // The browser reports the 404 for the login with no avatar
-    allowErrors(/404/)
-    github.state.avatars.ghost = null
-    putThread(github, {
-      id: "iss",
-      title: "Crash on save",
-      kind: "Issue",
-      author: "alice",
-      events: [comment("bob", "Same here", 30), comment("ghost", "Me too", 20)],
-    })
-    const sema = await start()
-    await page.goto(sema.url)
-    await openThread(page, "Crash on save")
-
-    /** Whether an avatar image has loaded */
-    const loaded = (img: HTMLImageElement) => img.complete && img.naturalWidth > 0
-    for (const [where, login] of [
-      [page.locator(".thread-author"), "alice"],
-      [item(page, "Same here"), "bob"],
-    ] as const) {
-      const img = where.locator("img.avatar")
-      await expect(img).toHaveAttribute("src", `/avatar/${login}`)
-      await expect.poll(() => img.evaluate(loaded)).toBe(true)
-    }
-    const ghost = item(page, "Me too")
-    await expect(ghost.locator("span.avatar")).toHaveText("G")
-    await expect(ghost.locator("img")).toHaveCount(0)
-    expect(github.state.avatarFetches.toSorted()).toEqual(["alice", "bob", "ghost"])
-  })
-
   test("an issue closed and reopened shows the comments and both changes", async ({
     page,
     github,

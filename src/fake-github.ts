@@ -1,18 +1,9 @@
 // In-memory GitHub client for tests: a mutable `state` holds the notification
 // listing, subjects, timelines, PR review comments, resolved review threads,
-// PR files, and avatars that the client serves, and records listing requests
-// and writes.
+// and PR files that the client serves, and records listing requests and writes.
 
 import type { GitHubClient, Listing, Subject } from "./github.ts"
-import type { Avatar, ChangedFile, ThreadNotification, TimelineEvent } from "./types.ts"
-
-/** A 1-by-1 PNG, the avatar of every login the fake has no other for */
-export const PNG: Avatar = {
-  contentType: "image/png",
-  bytes: Uint8Array.fromBase64(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-  ),
-}
+import type { ChangedFile, ThreadNotification, TimelineEvent } from "./types.ts"
 
 export const PR_URL = "https://api.github.com/repos/o/r/pulls/7"
 export const COMMENT_URL = "https://api.github.com/repos/o/r/issues/comments/99"
@@ -83,9 +74,6 @@ export function makeFakeGitHub() {
     fileFetches: 0,
     filesError: null as Error | null,
     writes: [] as string[],
-    /** Avatars by login, null for a login GitHub has none for */
-    avatars: {} as Record<string, Avatar | null>,
-    avatarFetches: [] as string[],
   }
 
   const client: GitHubClient = {
@@ -127,10 +115,6 @@ export function makeFakeGitHub() {
     },
     async write(op, id) {
       state.writes.push(`${op} ${id}`)
-    },
-    async getAvatar(login) {
-      state.avatarFetches.push(login)
-      return login in state.avatars ? state.avatars[login]! : PNG
     },
   }
 

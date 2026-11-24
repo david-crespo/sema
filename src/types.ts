@@ -147,15 +147,6 @@ export interface ThreadNotification {
   }
 }
 
-/** A GitHub login as GitHub allows one: letters, digits, and hyphens, at most 39 */
-export const GITHUB_LOGIN = /^[A-Za-z0-9-]{1,39}$/
-
-/** A login's avatar image as GitHub serves it */
-export interface Avatar {
-  contentType: string
-  bytes: Uint8Array<ArrayBuffer>
-}
-
 /** Normalized timeline event or PR review comment, as stored */
 export const TimelineEvent = z.object({
   event: z.string(),

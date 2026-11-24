@@ -1,10 +1,9 @@
 // HTTP layer for sema: logs each request, checks the Host header against an
 // allowlist and Sec-Fetch-Site on POSTs, validates each route's input, calls
 // Inbox, and serves the page at /, /done, /thread/<id>, and /thread/<id>/files,
-// with the current inbox view in it, under a Content-Security-Policy, each
-// login's avatar at /avatar/<login>, and the sync status at /api/health for
-// monitoring. Responses are compressed when the client accepts it. The
-// chained app's type is the page's typed API client.
+// with the current inbox view in it, under a Content-Security-Policy, and the
+// sync status at /api/health for monitoring. Responses are compressed when
+// the client accepts it. The chained app's type is the page's typed API client.
 // exitOnSignals closes the server and the inbox on SIGINT and SIGTERM.
 
 import type { ServerType } from "@hono/node-server"
@@ -19,7 +18,7 @@ import { join } from "node:path"
 import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
 import { log } from "./log.ts"
-import { CanonicalIso, GITHUB_LOGIN, USER_ACTS, type Health } from "./types.ts"
+import { CanonicalIso, USER_ACTS, type Health } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SHUTDOWN_GRACE_MS = 1000
@@ -27,9 +26,6 @@ const SHUTDOWN_GRACE_MS = 1000
 const THREAD_ID = "[\\w-]+"
 const THREAD_PAGE = `/thread/:id{${THREAD_ID}}`
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
-/** How long the browser keeps an avatar, and a login's lack of one, before
- *  asking again. It may use one for a week more while it asks. */
-const AVATAR_CACHE = "public, max-age=86400, stale-while-revalidate=604800"
 const PAGE_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; media-src *; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
 
@@ -223,14 +219,6 @@ export function createApp(options: ServerOptions) {
       return inbox.markSeen(thread, updatedAt, items)
         ? c.json({ ok: true }, 200)
         : c.text("Thread not found", 404)
-    })
-    .get("/avatar/:login", async (c) => {
-      const login = c.req.param("login")
-      const avatar = GITHUB_LOGIN.test(login) ? await inbox.avatar(login) : undefined
-      if (avatar === undefined) return c.text("Avatar not found", 404)
-      c.header("cache-control", AVATAR_CACHE)
-      if (!avatar) return c.text("GitHub has no avatar for this login", 404)
-      return c.body(avatar.bytes, 200, { "content-type": avatar.contentType })
     })
     .on("GET", ["/", "/done", THREAD_PAGE, `${THREAD_PAGE}/files`], async (c) => {
       // Read on each request, so the page from the latest build is served
