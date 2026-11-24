@@ -594,6 +594,35 @@ a.btn {
   font-weight: 600;
 }
 
+/* An issue's or pull request's state, as GitHub has it: a pill filled with
+   the state's color, with the kind's icon and the state in white */
+.state-pill {
+  gap: 5px;
+  padding: 4px 11px 4px 9px;
+  border-radius: 999px;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 20px;
+  color: #ffffff;
+  text-transform: capitalize;
+  &.pill-open {
+    background: light-dark(#1f883d, #238636);
+  }
+  &.pill-done {
+    background: light-dark(#8250df, #8957e5);
+  }
+  &.pill-closed {
+    background: light-dark(#cf222e, #da3633);
+  }
+  &.pill-gray {
+    background: light-dark(#7d8590, #656c76);
+  }
+  .icon {
+    width: 16px;
+    height: 16px;
+  }
+}
+
 .thread-title {
   margin: 6px 0 0;
   font-size: 19px;

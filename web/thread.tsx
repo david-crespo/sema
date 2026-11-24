@@ -402,10 +402,17 @@ function Head(props: {
       <div class="thread-top">
         <div class="thread-heading">
           <div class="thread-meta row muted">
-            <span class={`thread-kind row state-${k.color}`}>
-              {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
-              {k.label}
-            </span>
+            {k.stateWord ? (
+              <span class={`state-pill row pill-${k.color}`}>
+                {k.icon && <Icon name={k.icon} title={k.label} />}
+                {k.stateWord}
+              </span>
+            ) : (
+              <span class={`thread-kind row state-${k.color}`}>
+                {k.icon && <Icon name={k.icon} color={k.color} title={k.label} />}
+                {k.label}
+              </span>
+            )}
             <a class="thread-ref" href={thread.url} target="_blank" rel="noreferrer">
               {thread.number ? `${thread.repo} #${thread.number}` : thread.repo}
             </a>
