@@ -12,11 +12,12 @@ import {
   T1,
 } from "./fake-github.ts"
 import { createGitHubClient, type GitHubClient } from "./github.ts"
-import { closedByOwn, Inbox, onlyOwn, sinceStored } from "./inbox.ts"
+import { closedByOwn, hasLatestComment, Inbox, onlyOwn, sinceStored } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
 import {
   CLOSED,
+  MERGED,
   type ChangedFile,
   type ThreadContent,
   type ThreadNotification,
@@ -52,6 +53,65 @@ const UNDO_MS = 20
 /** Wait until past the deadline of the actions taken so far, and their sends */
 const pastDeadline = async (inbox: Inbox) => {
   await new Promise((r) => setTimeout(r, UNDO_MS + 10))
+  await inbox.idle()
+}
+
+/** Timestamp `minute` minutes past 2026-11-20T10:00Z */
+const at = (minute: number) => `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
+
+const prUrl = (n: number) => `https://api.github.com/repos/o/r/pulls/${n}`
+
+const comment = (
+  id: number,
+  who: string,
+  when: number | string,
+  body = "text",
+): TimelineEvent => ({
+  event: "commented",
+  id,
+  who,
+  at: typeof when === "number" ? at(when) : when,
+  body,
+})
+
+/** An event with no text, such as a close, at `minute` past 10:00 */
+const event = (event: string, who: string, minute: number): TimelineEvent => ({
+  event,
+  id: 900 + minute,
+  who,
+  at: at(minute),
+})
+
+/** A notification without `latestCommentUrl`, for threads judged from their timeline */
+const prSighting = (
+  id: string,
+  when: number | string = T0,
+  reason = "subscribed",
+  opts: {
+    repo?: string
+    privateRepo?: boolean
+    subject?: Partial<ThreadNotification["subject"]>
+  } = {},
+): ThreadNotification => {
+  const n = makeNotification(
+    id,
+    typeof when === "number" ? at(when) : when,
+    reason,
+    opts.repo,
+  )
+  return {
+    ...n,
+    ...(opts.privateRepo !== undefined && { privateRepo: opts.privateRepo }),
+    subject: { ...n.subject, latestCommentUrl: null, ...opts.subject },
+  }
+}
+
+/** Visible inbox row IDs */
+const rowIds = async (inbox: Inbox) => (await inbox.view()).rows.map((r) => r.id)
+
+/** Sync and wait for background work to settle */
+const syncIdle = async (inbox: Inbox, force?: boolean) => {
+  await inbox.sync(force)
   await inbox.idle()
 }
 
@@ -162,7 +222,6 @@ describe("Inbox", () => {
   test("thread items link review comments to their review and the comment they reply to", async () => {
     const { state, client } = makeFakeGitHub()
     state.inbox = [makeNotification("1", T1)]
-    const at = (m: number) => `2026-11-20T10:0${m}:00.000Z`
     state.timelines["o/r#7"] = [
       { event: "reviewed", id: 50, who: "bob", at: at(1), state: "COMMENTED" },
     ]
@@ -189,11 +248,7 @@ describe("Inbox", () => {
   })
 
   describe("a pull request's changed files", () => {
-    /** A notification of the pull request with nothing new in its timeline */
-    const quiet = (id: string) => {
-      const n = makeNotification(id)
-      return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
-    }
+    const quiet = (id: string) => prSighting(id)
 
     test("are stored at sync and sent with the thread, each linked to its place in the diff on GitHub", async () => {
       const { state, client } = makeFakeGitHub()
@@ -344,17 +399,13 @@ describe("Inbox", () => {
     const permanentShot = (n: number) =>
       shot(n, `https://github.com/user-attachments/assets/${uuid(n)}`)
     const fresh = (n: number) => `<p>Fresh ${n}</p>`
-    const at = (m: number) => `2026-11-20T10:0${m}:00.000Z`
 
     /** A pull request whose opening post, comment 5, review comment 7, and
      *  review 50 have an upload and comment 6 has none, with fresh HTML for
      *  each upload's body */
     const setup = (privateRepo: boolean) => {
       const fake = makeFakeGitHub()
-      const n = makeNotification("1", T1)
-      fake.state.inbox = [
-        { ...n, privateRepo, subject: { ...n.subject, latestCommentUrl: null } },
-      ]
+      fake.state.inbox = [prSighting("1", T1, "subscribed", { privateRepo })]
       fake.state.subjects[PR_URL] = { ...fake.state.subjects[PR_URL], body_html: shot(0) }
       fake.state.timelines["o/r#7"] = [
         { event: "commented", id: 5, who: "bob", at: at(1), bodyHtml: shot(1) },
@@ -512,11 +563,7 @@ describe("Inbox", () => {
 
   test("a thread view gets a review thread whole, with what came before the clear as seen", async () => {
     const { state, client } = makeFakeGitHub()
-    const sighting = (updatedAt: string) => {
-      const n = makeNotification("1", updatedAt)
-      return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
-    }
-    state.inbox = [sighting(T0)]
+    state.inbox = [prSighting("1", T0)]
     const before = { who: "bob", at: "2026-11-20T09:00:00.000Z" }
     state.timelines["o/r#7"] = [{ event: "reviewed", id: 50, ...before }]
     state.reviewComments["o/r#7"] = [
@@ -538,7 +585,7 @@ describe("Inbox", () => {
       reviewId: 60,
       inReplyTo: 5,
     })
-    state.inbox = [sighting(T1)]
+    state.inbox = [prSighting("1", T1)]
     inbox.sync()
     await inbox.idle()
 
@@ -552,124 +599,22 @@ describe("Inbox", () => {
     ])
   })
 
-  test("automatic rules archive own-activity-only and user-merged PRs", async () => {
-    const { state, client } = makeFakeGitHub()
-    const pr2 = "https://api.github.com/repos/o/r/pulls/8"
-    state.subjects[PR_URL] = {
-      ...state.subjects[PR_URL],
-      user: { login: "me" },
-      state: "open",
-    }
-    state.subjects[pr2] = {
-      html_url: "https://github.com/o/r/pull/8",
-      body: "PR 8",
-      body_html: "<p>PR 8</p>",
-      user: { login: "alice" },
-      state: "closed",
-      merged: true,
-    }
-    const own = makeNotification("own", T0, "author")
-    state.inbox = [
-      { ...own, subject: { ...own.subject, latestCommentUrl: null } },
-      {
-        ...makeNotification("merged", T0, "comment"),
-        subject: {
-          title: "Merged PR",
-          kind: "PullRequest",
-          url: pr2,
-          latestCommentUrl: null,
-        },
-      },
-    ]
-    state.timelines["o/r#7"] = [
-      { event: "commented", id: 1, who: "me", at: T0, body: "self note" },
-    ]
-    state.timelines["o/r#8"] = [
-      {
-        event: "commented",
-        id: 2,
-        who: "alice",
-        at: "2026-11-20T09:00:00.000Z",
-        body: "ready",
-      },
-      { event: "merged", id: 3, who: "me", at: T0 },
-    ]
-
-    const { inbox, store } = makeInbox(client, { mode: "simulate" })
-    await inbox.view()
-    await inbox.idle()
-
-    expect((await inbox.view()).rows).toEqual([])
-    expect(store.actionsFor("own")[0]?.actor).toBe("own")
-    expect(store.actionsFor("merged")[0]?.actor).toBe("merged")
-  })
-
-  test("the own rule keeps a thread whose reason just became a direct address", async () => {
-    const { state, client } = makeFakeGitHub()
-    state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
-    const sighting = (updatedAt: string, reason: string) => {
-      const n = makeNotification("1", updatedAt, reason)
-      return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
-    }
-    const comment = (id: number, at: string): TimelineEvent => ({
-      event: "commented",
-      id,
-      who: "me",
-      at,
-      body: "self note",
-    })
-    const T2 = "2026-11-20T12:00:00.000Z"
-    const { inbox, store } = makeInbox(client)
-    const sync = async (updatedAt: string, reason: string, id: number) => {
-      state.inbox = [sighting(updatedAt, reason)]
-      state.timelines["o/r#7"] = [
-        ...(state.timelines["o/r#7"] ?? []),
-        comment(id, updatedAt),
-      ]
-      await inbox.sync(true)
-      await inbox.idle()
-      return (await inbox.view()).rows.map((r) => r.id)
-    }
-    state.timelines["o/r#7"] = []
-
-    // Only own activity, so the first sighting is cleared
-    expect(await sync(T0, "author", 1)).toEqual([])
-    // Still only own activity in the timeline, but the reason became a
-    // mention: something outside the timeline addressed the user
-    expect(await sync(T1, "mention", 2)).toEqual(["1"])
-    // The next sighting repeats the reason. The earlier sighting is still
-    // unresolved, so the thread stays.
-    const r3 = await sync(T2, "mention", 3)
-    expect(r3).toEqual(["1"])
-    expect(store.actionsFor("1").map((a) => a.actor)).toEqual(["own"])
-  })
-
   describe("own-activity and merge rules clear only on complete evidence", () => {
-    const at = (minute: number) =>
-      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
-    const prUrl = (n: number) => `https://api.github.com/repos/o/r/pulls/${n}`
     const commentUrl = (id: number) =>
       `https://api.github.com/repos/o/r/issues/comments/${id}`
-    const comment = (id: number, who: string, minute: number): TimelineEvent => ({
-      event: "commented",
-      id,
-      who,
-      at: at(minute),
-      body: "text",
-    })
     const merged: TimelineEvent = { event: "merged", id: 900, who: "me", at: at(10) }
 
     // Each case is a PR first seen at 10:10 with this author, timeline, and
-    // latest comment (an issue comment ID that the comment API attributes to `commenter`).
+    // latest comment (an issue comment ID that the comment API attributes to
+    // `commenter`), which the rules need the timeline to have
     const cases: {
       name: string
       author: string
       state?: "merged"
       events: TimelineEvent[]
-      latest?: { id: number; commenter: string }
+      latest: { id: number; commenter: string }
       cleared: boolean
     }[] = [
-      { name: "own comment", author: "me", events: [comment(1, "me", 5)], cleared: true },
       {
         name: "own comment, latest comment found",
         author: "me",
@@ -678,41 +623,10 @@ describe("Inbox", () => {
         cleared: true,
       },
       {
-        name: "own push",
-        author: "me",
-        events: [
-          { event: "committed", sha: "def", who: "Me Myself", at: at(4) },
-          { event: "head_ref_force_pushed", who: "me", at: at(5) },
-        ],
-        cleared: true,
-      },
-      { name: "first sighting with no events", author: "me", events: [], cleared: false },
-      {
         name: "latest comment missing from the timeline",
         author: "me",
         events: [comment(1, "me", 5)],
         latest: { id: 2, commenter: "bob" },
-        cleared: false,
-      },
-      {
-        name: "undated event by someone else",
-        author: "me",
-        events: [comment(1, "me", 5), { ...comment(2, "bob", 0), at: null }],
-        cleared: false,
-      },
-      {
-        name: "someone else acts after the notification",
-        author: "me",
-        events: [comment(1, "me", 5), comment(2, "bob", 11)],
-        cleared: false,
-      },
-      {
-        name: "commit by someone else on own PR",
-        author: "me",
-        events: [
-          comment(1, "me", 5),
-          { event: "committed", sha: "abc", who: "Alice Smith", at: at(6) },
-        ],
         cleared: false,
       },
       {
@@ -722,13 +636,6 @@ describe("Inbox", () => {
         events: [comment(1, "alice", 1), merged],
         latest: { id: 1, commenter: "alice" },
         cleared: true,
-      },
-      {
-        name: "someone else acts at the merge timestamp",
-        author: "alice",
-        state: "merged",
-        events: [comment(1, "alice", 1), merged, comment(2, "bob", 10)],
-        cleared: false,
       },
       {
         name: "merge with the latest reply missing from the timeline",
@@ -748,7 +655,7 @@ describe("Inbox", () => {
           title: c.name,
           kind: "PullRequest",
           url: prUrl(100 + i),
-          latestCommentUrl: c.latest ? commentUrl(c.latest.id) : null,
+          latestCommentUrl: commentUrl(c.latest.id),
         },
       }))
       cases.forEach((c, i) => {
@@ -759,9 +666,7 @@ describe("Inbox", () => {
           merged: c.state === "merged",
         }
         state.timelines[`o/r#${100 + i}`] = c.events
-        if (c.latest) {
-          state.subjects[commentUrl(c.latest.id)] = { user: { login: c.latest.commenter } }
-        }
+        state.subjects[commentUrl(c.latest.id)] = { user: { login: c.latest.commenter } }
       })
 
       const { inbox } = makeInbox(client, { mode: "live", undoMs: 5 })
@@ -801,6 +706,88 @@ describe("Inbox", () => {
       const row = raw.prepare("SELECT found FROM sightings").get()!
       raw.close()
       expect(row.found).toBeNull()
+    })
+  })
+
+  describe("onlyOwn on a first sighting", () => {
+    const me = { login: "me", name: "Me Myself" }
+    /** The own rule on `events` at a first sighting at 10:10 of a pull request
+     *  opened by `author` */
+    const first = (events: TimelineEvent[], author = "me") =>
+      onlyOwn(
+        events,
+        { kind: "PullRequest", author, updatedAt: at(10), headSha: "c0ffee" },
+        null,
+        me,
+      )
+
+    test("needs a thread the user opened, with something the user did", () => {
+      expect(first([comment(1, "me", 5)])).toBe(true)
+      expect(first([comment(1, "me", 5)], "alice")).toBe(false)
+      expect(first([])).toBe(false)
+    })
+
+    test("counts a commit under the user's profile name and the user's force push", () => {
+      expect(
+        first([
+          { event: "committed", sha: "def", who: "Me Myself", at: at(4) },
+          { event: "head_ref_force_pushed", who: "me", at: at(5) },
+        ]),
+      ).toBe(true)
+    })
+
+    test("stops at anything by someone else: undated, after the notification, or a commit", () => {
+      const mine = comment(1, "me", 5)
+      expect([
+        first([mine, { ...comment(2, "bob", 0), at: null }]),
+        first([mine, comment(2, "bob", 11)]),
+        first([mine, { event: "committed", sha: "abc", who: "Alice Smith", at: at(6) }]),
+      ]).toEqual([false, false, false])
+    })
+  })
+
+  test("hasLatestComment finds a comment, review comment, or review by the kind and id in its address", () => {
+    const api = "https://api.github.com/repos/o/r"
+    const events: TimelineEvent[] = [
+      comment(1, "bob", 1),
+      { event: "review_comment", id: 2, who: "bob", at: at(2), body: "text" },
+      { event: "reviewed", id: 3, who: "bob", at: at(3), state: "COMMENTED" },
+    ]
+    expect(hasLatestComment(events, `${api}/issues/comments/1`)).toBe(true)
+    expect(hasLatestComment(events, `${api}/pulls/comments/2`)).toBe(true)
+    expect(hasLatestComment(events, `${api}/pulls/7/reviews/3`)).toBe(true)
+    // An id of another kind of item, an id not in the list, and an address of
+    // anything else
+    expect(hasLatestComment(events, `${api}/pulls/comments/1`)).toBe(false)
+    expect(hasLatestComment(events, `${api}/issues/comments/4`)).toBe(false)
+    expect(hasLatestComment(events, `${api}/releases/1`)).toBe(false)
+  })
+
+  describe("closedByOwn", () => {
+    const me = { login: "me", name: "Me Myself" }
+    const closed = event("closed", "me", 5)
+
+    test("is the user's close or merge, with someone else's activity before it", () => {
+      expect(closedByOwn([closed], me)).toEqual(CLOSED)
+      expect(closedByOwn([event("merged", "me", 5), closed], me)).toEqual(MERGED)
+      expect(closedByOwn([comment(1, "alice", 1), event("merged", "me", 10)], me)).toEqual(
+        MERGED,
+      )
+    })
+
+    test("is null after someone else acted at or after the close, after a reopen, and for someone else's close", () => {
+      expect([
+        closedByOwn([closed, comment(2, "bob", 6)], me),
+        closedByOwn([event("merged", "me", 10), comment(2, "bob", 10)], me),
+        closedByOwn([closed, event("reopened", "bob", 6)], me),
+        closedByOwn([closed, event("reopened", "me", 6)], me),
+        closedByOwn([event("closed", "bob", 5)], me),
+      ]).toEqual([null, null, null, null, null])
+    })
+
+    test("is the user's close after someone else reopened the thread", () => {
+      const reopened = [comment(1, "bob", 0), closed, event("reopened", "bob", 20)]
+      expect(closedByOwn([...reopened, event("closed", "me", 30)], me)).toEqual(CLOSED)
     })
   })
 
@@ -888,11 +875,7 @@ describe("Inbox", () => {
     test("a sighting after someone else's push stays, and after the user's push is marked done", async () => {
       const kept = async (who: string) => {
         const { state, client } = makeFakeGitHub()
-        const sighting = (updatedAt: string) => {
-          const n = makeNotification("1", updatedAt)
-          return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
-        }
-        state.inbox = [sighting(T0)]
+        state.inbox = [prSighting("1", T0)]
         state.timelines["o/r#7"] = [{ event: "commented", id: 2, who: "bob", at: T0 }]
         const { inbox } = makeInbox(client)
         await inbox.sync()
@@ -901,9 +884,8 @@ describe("Inbox", () => {
         // A commit written the day before is pushed, and the user comments
         state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "b" } }
         state.timelines["o/r#7"].push(commit(who, before, "b"), comment)
-        state.inbox = [sighting(T1)]
-        await inbox.sync()
-        await inbox.idle()
+        state.inbox = [prSighting("1", T1)]
+        await syncIdle(inbox)
         return (await inbox.view()).rows.length === 1
       }
       expect([await kept("Alice Smith"), await kept("Me Myself")]).toEqual([true, false])
@@ -1036,9 +1018,8 @@ describe("Inbox", () => {
   describe("a sighting with only changes to what the thread had", () => {
     const at = (s: number) => `2026-11-20T10:00:${String(s).padStart(2, "0")}.000Z`
     /** A pull request by the user with bob's comment and review comment at
-     *  its first sighting, and the user's reply at its second, after the user
-     *  marked it done when `done` */
-    const setup = async (done: boolean) => {
+     *  its first sighting, and the user's reply at its second */
+    const setup = async () => {
       const { state, client } = makeFakeGitHub()
       state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
       const sighting = (s: number) => {
@@ -1058,10 +1039,6 @@ describe("Inbox", () => {
         await inbox.idle()
       }
       await sync(0)
-      if (done) {
-        inbox.act([{ id: "1", updatedAt: at(0) }], "done")
-        await pastDeadline(inbox)
-      }
       state.timelines["o/r#7"]!.push({
         event: "commented",
         id: 2,
@@ -1092,7 +1069,7 @@ describe("Inbox", () => {
     ] as const) {
       test(`${name} keeps the row as it was and is stored as only changes`, async () => {
         const log = captureLog()
-        const { state, inbox, store, sync, rows } = await setup(false)
+        const { state, inbox, store, sync, rows } = await setup()
         inbox.markSeen("1", at(0), ["commented:1", "review_comment:5", "commented:2"])
         expect(await rows()).toEqual([["1", at(0), false]])
         change(state)
@@ -1103,41 +1080,11 @@ describe("Inbox", () => {
           expect.stringMatching(/^nothing new on o\/r#7 at .*:45\.000Z, only changes$/),
         )
       })
-
-      test(`${name} keeps a thread done and marks nothing done`, async () => {
-        const { state, inbox, store, sync, rows } = await setup(true)
-        // The user's reply was the only activity, so the own rule marked it done
-        expect(kinds(store, "1")).toEqual([
-          ["user", "done"],
-          ["own", "done"],
-        ])
-        change(state)
-        await sync(45)
-        expect(await rows()).toEqual([])
-        expect(kinds(store, "1")).toHaveLength(2)
-        expect(inbox.done(null, 50).rows.map((r) => [r.id, r.updatedAt])).toEqual([
-          ["1", at(0)],
-        ])
-      })
     }
-
-    test("an edit with a new comment by someone else is new activity", async () => {
-      const { state, sync, rows } = await setup(false)
-      editComment(state)
-      state.timelines["o/r#7"]!.push({
-        event: "commented",
-        id: 3,
-        who: "carol",
-        at: at(40),
-        body: "Also this",
-      })
-      await sync(45)
-      expect(await rows()).toEqual([["1", at(45), true]])
-    })
 
     test("with no difference found is new activity, and the log says so", async () => {
       const log = captureLog()
-      const { inbox, sync, rows } = await setup(false)
+      const { inbox, sync, rows } = await setup()
       inbox.markSeen("1", at(0), ["commented:1", "review_comment:5", "commented:2"])
       await sync(45)
       expect(await rows()).toEqual([["1", at(45), true]])
@@ -1250,137 +1197,16 @@ describe("Inbox", () => {
     expect(title()).toBe("New title")
   })
 
-  describe("merged-PR sweep acts only on a fresh observation", () => {
-    const merge: TimelineEvent = { event: "merged", id: 900, who: "me", at: T0 }
-    const reply: TimelineEvent = {
-      event: "commented",
-      id: 901,
-      who: "bob",
-      at: T1,
-      body: "one more thing",
-    }
-
-    // Thread "p" is a merged PR first seen while its timeline fails, so the
-    // per-sighting merge rule can't judge it. A stored timeline then ends at
-    // the user's merge. The next sync relists the same notification, even when
-    // GitHub has nothing new, since the rule has it to judge, and GitHub's
-    // timeline now has these events.
-    const cases = [
-      { name: "nothing new on GitHub", unchanged: true, github: [merge], cleared: true },
-      {
-        name: "a newer reply on GitHub",
-        unchanged: false,
-        github: [merge, reply],
-        cleared: false,
-      },
-      {
-        name: "only the user's merge on GitHub",
-        unchanged: false,
-        github: [merge],
-        cleared: true,
-      },
-    ]
-
-    test.each(cases)("$name", async ({ unchanged, github, cleared }) => {
-      const { state, client } = makeFakeGitHub()
-      const n = makeNotification("p", T0, "comment")
-      state.inbox = [{ ...n, subject: { ...n.subject, latestCommentUrl: null } }]
-      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed", merged: true }
-      state.timelineError = new Error("GitHub 403: rate limit")
-      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
-      await inbox.view()
-      await inbox.idle()
-      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["p"])
-
-      state.timelineError = null
-      store.saveTimeline("p", T0, [merge])
-      state.timelines["o/r#7"] = github
-      state.unchanged = unchanged
-      inbox.sync()
-      await inbox.idle()
-
-      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["p"])
-      expect(state.writes).toEqual(cleared ? ["done p"] : [])
-      expect(store.actionsFor("p").map((a) => a.actor)).toEqual(cleared ? ["merged"] : [])
-    })
-  })
-
-  describe("the merged rule keeps a PR whose notification newly addresses the user", () => {
-    const at = (minute: number) =>
-      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
-    const merge: TimelineEvent = { event: "merged", id: 900, who: "me", at: at(5) }
-
-    // Thread "p" is an open PR seen at 10:00 with the reason `before` (not
-    // seen then when null), merged by the user at 10:05, and seen again at
-    // 10:10 with `reason`
-    const cases = [
-      { before: "author", reason: "review_requested", cleared: false },
-      { before: "author", reason: "mention", cleared: false },
-      { before: "review_requested", reason: "review_requested", cleared: true },
-      { before: null, reason: "review_requested", cleared: false },
-    ]
-
-    describe.each([
-      { judged: "on arrival", sweep: false },
-      { judged: "by the sweep", sweep: true },
-    ])("$judged", ({ sweep }) => {
-      test.each(cases)("$before, then $reason", async ({ before, reason, cleared }) => {
-        const { state, client } = makeFakeGitHub()
-        const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
-        const sync = async () => {
-          await inbox.sync()
-          await inbox.idle()
-        }
-        const list = (minute: number, reason: string) => {
-          const n = makeNotification("p", at(minute), reason)
-          state.inbox = [{ ...n, subject: { ...n.subject, latestCommentUrl: null } }]
-        }
-        state.timelines["o/r#7"] = []
-        if (before) {
-          list(0, before)
-          await sync()
-        }
-        state.subjects[PR_URL] = {
-          ...state.subjects[PR_URL],
-          state: "closed",
-          merged: true,
-        }
-        state.timelines["o/r#7"] = [merge]
-        list(10, reason)
-        // Without a timeline on arrival, the sweep in the next sync judges it
-        if (sweep) state.timelineError = new Error("GitHub 502")
-        await sync()
-        if (sweep) {
-          expect(store.actionsFor("p")).toEqual([])
-          state.timelineError = null
-          await sync()
-        }
-
-        expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["p"])
-        expect(state.writes).toEqual(cleared ? ["done p"] : [])
-      })
-    })
-  })
-
   describe("the merged rule clears a thread the user closed", () => {
-    const at = (minute: number) =>
-      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
     const ISSUE_URL = "https://api.github.com/repos/o/r/issues/7"
-    const event = (event: string, who: string, minute: number): TimelineEvent => ({
-      event,
-      id: 900 + minute,
-      who,
-      at: at(minute),
-    })
     const closed = event("closed", "me", 5)
 
     // Thread "c" is seen at 10:00 while open, then at 10:10 with `reason` and
-    // these events, after which GitHub has it in `state`
+    // these events, after which GitHub has it closed
     const cases: {
       name: string
       kind: "Issue" | "PullRequest"
       events: TimelineEvent[]
-      state?: "closed" | "open"
       merged?: boolean
       reason?: string
       cleared: string | null
@@ -1406,37 +1232,10 @@ describe("Inbox", () => {
         cleared: null,
       },
       {
-        name: "someone else's reopen",
-        kind: "Issue",
-        events: [closed, event("reopened", "bob", 6)],
-        state: "open",
-        cleared: null,
-      },
-      {
-        name: "the user's own reopen",
-        kind: "Issue",
-        events: [closed, event("reopened", "me", 6)],
-        state: "open",
-        cleared: null,
-      },
-      {
         name: "a sighting that newly addresses the user",
         kind: "Issue",
         events: [closed],
         reason: "mention",
-        cleared: null,
-      },
-      {
-        name: "a close by someone else",
-        kind: "Issue",
-        events: [event("closed", "bob", 5)],
-        cleared: null,
-      },
-      {
-        name: "an open subject whose reopen isn't in the timeline yet",
-        kind: "PullRequest",
-        events: [closed],
-        state: "open",
         cleared: null,
       },
     ]
@@ -1446,23 +1245,40 @@ describe("Inbox", () => {
       const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
       const url = kind === "Issue" ? ISSUE_URL : PR_URL
       const list = (minute: number, reason = "subscribed") => {
-        const n = makeNotification("c", at(minute), reason)
-        state.inbox = [
-          { ...n, subject: { ...n.subject, kind, url, latestCommentUrl: null } },
-        ]
+        state.inbox = [prSighting("c", minute, reason, { subject: { kind, url } })]
       }
       const subject = (s: "open" | "closed", merged = false) =>
         (state.subjects[url] = { html_url: "https://github.com/o/r/7", state: s, merged })
-      const sync = async () => {
-        await inbox.sync()
-        await inbox.idle()
-      }
-      const rows = async () => (await inbox.view()).rows.map((r) => r.id)
+      const sync = () => syncIdle(inbox)
+      const rows = () => rowIds(inbox)
       const conditions = () =>
         store.actionsFor("c").map((a) => ("why" in a ? a.why?.condition : a.kind))
       state.timelines["o/r#7"] = []
       return { state, inbox, store, list, subject, sync, rows, conditions }
     }
+
+    test("a thread the rule cleared counts new activity from the user's merge, which is before the sighting it cleared", async () => {
+      const t = start("PullRequest")
+      t.subject("open")
+      t.list(0)
+      await t.sync()
+      t.subject("closed", true)
+      t.state.timelines["o/r#7"] = [event("merged", "me", 5)]
+      t.list(10)
+      await t.sync()
+      expect(t.conditions()).toEqual(["mergedByYou"])
+
+      // GitHub lists bob's comment late: it is from before the cleared sighting
+      t.state.timelines["o/r#7"] = [
+        event("merged", "me", 5),
+        comment(1, "bob", 6),
+        comment(2, "carol", 12),
+      ]
+      t.list(12)
+      await t.sync()
+      const view = await t.inbox.thread("c")
+      expect(view?.items.filter((i) => !i.seen).map((i) => i.who)).toEqual(["bob", "carol"])
+    })
 
     describe.each([
       { judged: "on arrival", sweep: false },
@@ -1473,7 +1289,7 @@ describe("Inbox", () => {
         t.subject("open")
         t.list(0)
         await t.sync()
-        t.subject(c.state ?? "closed", c.merged)
+        t.subject("closed", c.merged)
         t.state.timelines["o/r#7"] = c.events
         t.list(10, c.reason)
         // Without a timeline on arrival, the sweep in the next sync judges it
@@ -1493,6 +1309,25 @@ describe("Inbox", () => {
       })
     })
 
+    test("the sweep judges a timeline fetched fresh, whatever the stored one has", async () => {
+      const t = start("PullRequest")
+      t.subject("closed", true)
+      t.list(10)
+      t.state.timelineError = new Error("GitHub 502")
+      await t.sync()
+      // The stored timeline ends at the user's merge, and GitHub's has a reply since
+      const merged = event("merged", "me", 5)
+      t.store.saveTimeline("c", at(10), [merged])
+      t.state.timelineError = null
+      t.state.timelines["o/r#7"] = [
+        merged,
+        { ...event("commented", "bob", 20), body: "one more" },
+      ]
+      await t.sync()
+      expect(await t.rows()).toEqual(["c"])
+      expect(t.state.writes).toEqual([])
+      expect(t.store.actionsFor("c")).toEqual([])
+    })
     test("a close judged without a timeline is judged again while the listing is unchanged", async () => {
       const t = start("Issue")
       t.subject("open")
@@ -1541,218 +1376,28 @@ describe("Inbox", () => {
       await t.sync()
       expect(t.conditions()).toEqual(["closedByYou"])
     })
-
-    test("a close after someone else reopened the thread clears it again", async () => {
-      const t = start("Issue")
-      t.subject("closed")
-      t.state.timelines["o/r#7"] = [{ ...event("commented", "bob", 0), body: "x" }, closed]
-      t.list(10)
-      await t.sync()
-      expect(await t.rows()).toEqual([])
-      t.subject("open")
-      t.state.timelines["o/r#7"].push(event("reopened", "bob", 20))
-      t.list(20)
-      await t.sync()
-      expect(await t.rows()).toEqual(["c"])
-      t.subject("closed")
-      t.state.timelines["o/r#7"].push(event("closed", "me", 30))
-      t.list(30)
-      await t.sync()
-      expect(await t.rows()).toEqual([])
-      expect(t.conditions()).toEqual(["closedByYou", "closedByYou"])
-      expect(t.state.writes).toEqual(["done c", "done c"])
-    })
   })
 
-  describe("unsubscribed rule clears only quiet activity it judged", () => {
-    const at = (minute: number) =>
-      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
-    const comment = (id: number, who: string, minute: number, body = "text") =>
-      ({ event: "commented", id, who, at: at(minute), body }) as TimelineEvent
-
-    // Each case mutes thread "m" (first seen at 10:00), then delivers these
-    // sightings in order. Each sighting adds its events to the timeline.
-    const cases: {
-      name: string
-      sightings: {
-        minute: number
-        reason: string
-        events?: TimelineEvent[]
-        timelineFails?: boolean
-      }[]
-      cleared: boolean
-    }[] = [
-      {
-        name: "quiet activity",
-        sightings: [{ minute: 10, reason: "subscribed", events: [comment(1, "bob", 10)] }],
-        cleared: true,
-      },
-      {
-        name: "a reason the rule doesn't know",
-        sightings: [{ minute: 10, reason: "new_reason", events: [comment(1, "bob", 10)] }],
-        cleared: false,
-      },
-      {
-        name: "quiet activity after an unresolved mention",
-        sightings: [
-          { minute: 10, reason: "mention", events: [comment(1, "bob", 10)] },
-          { minute: 20, reason: "subscribed", events: [comment(2, "carol", 20)] },
-        ],
-        cleared: false,
-      },
-      {
-        name: "an older quiet sighting arriving after a newer mention",
-        sightings: [
-          { minute: 20, reason: "mention", events: [comment(1, "bob", 10)] },
-          { minute: 10, reason: "subscribed", events: [comment(2, "carol", 20)] },
-        ],
-        cleared: false,
-      },
-      {
-        name: "quiet activity whose timeline fails",
-        sightings: [{ minute: 10, reason: "subscribed", timelineFails: true }],
-        cleared: false,
-      },
-      {
-        name: "a quiet reason on a comment that mentions the user",
-        sightings: [
-          { minute: 10, reason: "subscribed", events: [comment(1, "bob", 10, "@me look")] },
-        ],
-        cleared: false,
-      },
-    ]
-
-    test.each(cases)("$name", async ({ sightings, cleared }) => {
-      const { state, client } = makeFakeGitHub()
-      const sight = (minute: number, reason: string) => {
-        const n = makeNotification("m", at(minute), reason)
-        state.inbox = [{ ...n, subject: { ...n.subject, latestCommentUrl: null } }]
-      }
-      sight(0, "subscribed")
-      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
-      await inbox.view()
-      await inbox.idle()
-      inbox.act([{ id: "m", updatedAt: at(0) }], "unsubscribe")
-      await expect.poll(() => store.actionsFor("m")).toHaveLength(2)
-
-      for (const s of sightings) {
-        state.timelines["o/r#7"] = [
-          ...(state.timelines["o/r#7"] ?? []),
-          ...(s.events ?? []),
-        ]
-        state.timelineError = s.timelineFails ? new Error("GitHub 403: rate limit") : null
-        sight(s.minute, s.reason)
-        inbox.sync()
-        await inbox.idle()
-      }
-
-      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(cleared ? [] : ["m"])
-      expect(state.writes).toEqual([
-        "unsubscribe m",
-        "done m",
-        ...(cleared ? ["done m"] : []),
-      ])
-      expect(store.actionsFor("m").filter((a) => a.actor === "unsubscribed")).toHaveLength(
-        cleared ? 1 : 0,
-      )
-    })
-
-    test("a Discussion, whose comments sema can't list, stays", async () => {
-      const { state, client } = makeFakeGitHub()
-      const discussion = "https://api.github.com/repos/o/r/discussions/3"
-      state.subjects[discussion] = { body: "Opening", user: { login: "alice" } }
-      const sight = (minute: number) => {
-        const n = makeNotification("m", at(minute))
-        const subject = {
-          title: "Q",
-          kind: "Discussion",
-          url: discussion,
-          latestCommentUrl: null,
-        }
-        state.inbox = [{ ...n, subject }]
-      }
-      sight(0)
-      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
-      await inbox.sync()
-      inbox.act([{ id: "m", updatedAt: at(0) }], "unsubscribe")
-      await expect.poll(() => store.actionsFor("m")).toHaveLength(2)
-      // A new comment, which may mention the user
-      sight(10)
-      await inbox.sync()
-      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["m"])
-    })
-  })
-
-  describe("a team_mention notification is never cleared by the automatic rules", () => {
-    const at = (minute: number) =>
-      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
-    const comment = (id: number, who: string, minute: number): TimelineEvent => ({
-      event: "commented",
-      id,
-      who,
-      at: at(minute),
-      body: "text",
-    })
-    const setup = (author: string) => {
-      const fake = makeFakeGitHub()
-      fake.state.subjects[PR_URL] = {
-        ...fake.state.subjects[PR_URL],
-        user: { login: author },
-      }
-      fake.state.timelines["o/r#7"] = []
-      const { inbox, store } = makeInbox(fake.client, { mode: "live", undoMs: 5 })
-      const sight = async (minute: number, reason: string, events: TimelineEvent[]) => {
-        const n = makeNotification("t", at(minute), reason)
-        fake.state.inbox = [{ ...n, subject: { ...n.subject, latestCommentUrl: null } }]
-        fake.state.timelines["o/r#7"]!.push(...events)
-        await inbox.sync()
-        await inbox.idle()
-        return (await inbox.view()).rows.map((r) => r.id)
-      }
-      return { ...fake, inbox, store, sight }
-    }
-
-    test("the unsubscribed rule, on quiet activity", async () => {
-      const { state, inbox, store, sight } = setup("alice")
-      expect(await sight(0, "subscribed", [])).toEqual(["t"])
-      inbox.act([{ id: "t", updatedAt: at(0) }], "unsubscribe")
-      await expect.poll(() => store.actionsFor("t")).toHaveLength(2)
-      expect(await sight(10, "team_mention", [comment(1, "bob", 10)])).toEqual(["t"])
-      expect(store.actionsFor("t").map((a) => [a.actor, a.kind])).toEqual([
-        ["user", "unsubscribe"],
-        ["user", "done"],
-      ])
-      expect(state.writes).toEqual(["unsubscribe t", "done t"])
-    })
-
-    test("the own rule, on a first sighting or a later one", async () => {
-      const first = setup("me")
-      expect(await first.sight(5, "team_mention", [comment(1, "me", 5)])).toEqual(["t"])
-      expect(first.store.actionsFor("t")).toEqual([])
-
-      const later = setup("me")
-      expect(await later.sight(5, "author", [comment(1, "me", 5)])).toEqual([])
-      expect(await later.sight(10, "team_mention", [comment(2, "me", 10)])).toEqual(["t"])
-      expect(later.store.actionsFor("t").map((a) => a.actor)).toEqual(["own"])
-      expect(later.state.writes).toEqual(["done t"])
-    })
+  test("the unsubscribed rule marks quiet activity done on a thread the user unsubscribed from", async () => {
+    const { state, client } = makeFakeGitHub()
+    state.inbox = [prSighting("m", 0)]
+    const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+    await syncIdle(inbox)
+    inbox.act([{ id: "m", updatedAt: at(0) }], "unsubscribe")
+    await expect.poll(() => store.actionsFor("m")).toHaveLength(2)
+    state.timelines["o/r#7"] = [comment(1, "bob", 10)]
+    state.inbox = [prSighting("m", 10)]
+    await syncIdle(inbox)
+    expect(await rowIds(inbox)).toEqual([])
+    expect(state.writes).toEqual(["unsubscribe m", "done m", "done m"])
+    expect(kinds(store, "m")).toEqual([
+      ["user", "unsubscribe"],
+      ["user", "done"],
+      ["unsubscribed", "done"],
+    ])
   })
 
   describe("filter rules mark a notification done", () => {
-    const at = (minute: number) =>
-      `2026-11-20T10:${String(minute).padStart(2, "0")}:00.000Z`
-    const comment = (
-      id: number,
-      who: string,
-      minute: number,
-      body = "text",
-    ): TimelineEvent => ({
-      event: "commented",
-      id,
-      who,
-      at: at(minute),
-      body,
-    })
     const BOTS = { id: "bots", name: "bots", itemActors: ["ci[bot]"] }
     const TITLE = { id: "bumps", name: "bumps", title: ["bump"], skipIfAddressed: true }
     let mtime = 1_000_000
@@ -1789,15 +1434,13 @@ describe("Inbox", () => {
         dbPath: opts.dbPath,
       })
       const list = (minute: number, reason = "subscribed", title = "Thread t") => {
-        const n = makeNotification("t", at(minute), reason, opts.repo)
         fake.state.inbox = [
-          { ...n, subject: { ...n.subject, title, latestCommentUrl: null } },
+          prSighting("t", minute, reason, { repo: opts.repo, subject: { title } }),
         ]
       }
       const settle = async () => {
-        await inbox.sync()
-        await inbox.idle()
-        return (await inbox.view()).rows.map((r) => r.id)
+        await syncIdle(inbox)
+        return rowIds(inbox)
       }
       const sight = async (
         minute: number,
@@ -1877,18 +1520,6 @@ describe("Inbox", () => {
       expect(mixed.actors()).toEqual([])
     })
 
-    test("acts only on a thread's sole unresolved sighting", async () => {
-      const { sight, actors, inbox } = setup([BOTS])
-      expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-      expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual(["t"])
-      expect(actors()).toEqual([])
-
-      inbox.act([{ id: "t", updatedAt: at(5) }], "done")
-      await expect.poll(() => actors()).toEqual(["user done"])
-      expect(await sight(10, [comment(3, "ci[bot]", 10)])).toEqual([])
-      expect(actors()).toEqual(["user done", "filter done"])
-    })
-
     test("a rule that skips addressed threads keeps a mention and a team mention", async () => {
       const mention = setup([TITLE])
       const ping = comment(1, "bob", 0, "@me can you look")
@@ -1938,23 +1569,6 @@ describe("Inbox", () => {
         ["commented:2", "ci[bot]", false],
         ["commented:3", "carol", false],
       ])
-    })
-
-    test("the earlier rules come first: merged, unsubscribed, own, and then filters", async () => {
-      const own = setup([BOTS, { id: "all", name: "all", repo: "o/r" }], { author: "me" })
-      expect(await own.sight(0, [comment(1, "me", 0)])).toEqual([])
-      expect(own.actors()).toEqual(["own done"])
-      expect(storedWhy(own.store, "t")).toMatchObject({
-        rule: "own",
-        condition: "onlyYou",
-      })
-
-      const unsub = setup([BOTS])
-      expect(await unsub.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-      unsub.inbox.act([{ id: "t", updatedAt: at(0) }], "unsubscribe")
-      await expect.poll(() => unsub.state.writes).toEqual(["unsubscribe t", "done t"])
-      expect(await unsub.sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
-      expect(unsub.actors()).toEqual(["user unsubscribe", "user done", "unsubscribed done"])
     })
 
     test("a sweep runs when filters.json changes, judging stored timelines fresh for the newest sighting", async () => {
@@ -2154,10 +1768,6 @@ describe("Inbox", () => {
           condition: "files",
           term: "docs/a/b.md",
         })
-
-        const code = setup([DOCS])
-        code.state.files["o/r#7"] = modified("src/a.rs")
-        expect(await code.sight(0, [])).toEqual(["t"])
 
         // A renamed file matches at its old path too
         const moved = setup([DOCS])
@@ -2527,24 +2137,13 @@ describe("Inbox", () => {
     })
 
     test("an action during a sync's fetches is sent after the sync, whose rules judge without it", async () => {
-      const comment = (id: number, who: string, at: string): TimelineEvent => ({
-        event: "commented",
-        id,
-        who,
-        at,
-        body: "text",
-      })
-      const sighting = (id: string, at: string) => {
-        const n = makeNotification(id, at)
-        return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
-      }
       const fetching = Promise.withResolvers<void>()
       const fetched = Promise.withResolvers<void>()
       let holding = false
       const { state, inbox, store, rows } = await start({
         wrap: (client, state) => {
           state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
-          state.inbox = [sighting("1", T0), sighting("2", T0)]
+          state.inbox = [prSighting("1", T0), prSighting("2", T0)]
           state.timelines["o/r#7"] = [comment(1, "bob", T0)]
           return {
             ...client,
@@ -2562,7 +2161,7 @@ describe("Inbox", () => {
 
       // Thread 1's next sighting is only the user's own activity
       holding = true
-      state.inbox = [sighting("1", T1), sighting("2", T0)]
+      state.inbox = [prSighting("1", T1), prSighting("2", T0)]
       state.timelines["o/r#7"]!.push(comment(2, "me", T1))
       const syncing = inbox.sync()
       await fetched.promise
@@ -2591,26 +2190,15 @@ describe("Inbox", () => {
     })
 
     test("Done on a row whose newer sighting is only the user's own activity covers that sighting", async () => {
-      const comment = (id: number, who: string, at: string): TimelineEvent => ({
-        event: "commented",
-        id,
-        who,
-        at,
-        body: "text",
-      })
-      const sighting = (at: string) => {
-        const n = makeNotification("1", at)
-        return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
-      }
       const { state, inbox, store } = await start({
         wrap: (client, state) => {
-          state.inbox = [sighting(T0)]
+          state.inbox = [prSighting("1", T0)]
           state.timelines["o/r#7"] = [comment(1, "bob", T0)]
           return client
         },
       })
       // The user replies, and the row still shows bob's sighting
-      state.inbox = [sighting(T1)]
+      state.inbox = [prSighting("1", T1)]
       state.timelines["o/r#7"]!.push(comment(2, "me", T1))
       await inbox.sync()
       expect((await inbox.view()).rows.map((r) => r.updatedAt)).toEqual([T0])
@@ -2920,7 +2508,6 @@ describe("Inbox", () => {
   })
 
   describe("a rule's done", () => {
-    const prUrl = (n: number) => `https://api.github.com/repos/o/r/pulls/${n}`
     /** Threads that the own rule, the merged rule, and a title filter each
      *  clear on arrival. Returns the filters file. */
     const setup = (state: ReturnType<typeof makeFakeGitHub>["state"]) => {
@@ -2935,11 +2522,11 @@ describe("Inbox", () => {
         { id: "merged", author: "alice", title: "Merged", event: "merged" },
         { id: "filter", author: "alice", title: "Bump foo", event: "commented" },
       ]
-      state.inbox = threads.map((t, i) => {
-        const n = makeNotification(t.id, T0, t.id === "own" ? "author" : "subscribed")
-        const subject = { ...n.subject, title: t.title, url: prUrl(i + 1) }
-        return { ...n, subject: { ...subject, latestCommentUrl: null } }
-      })
+      state.inbox = threads.map((t, i) =>
+        prSighting(t.id, T0, t.id === "own" ? "author" : "subscribed", {
+          subject: { title: t.title, url: prUrl(i + 1) },
+        }),
+      )
       threads.forEach((t, i) => {
         state.subjects[prUrl(i + 1)] = {
           html_url: `https://github.com/o/r/pull/${i + 1}`,

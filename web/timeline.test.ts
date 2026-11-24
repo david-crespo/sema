@@ -3,6 +3,7 @@ import {
   fileLabel,
   fileThreads,
   hunkLines,
+  oneLineDesc,
   seenOnOpen,
   timeline,
   type ReviewThread,
@@ -302,6 +303,11 @@ describe("timeline", () => {
       { cls: "add", text: "+ b" },
       { cls: "del", text: "-   c" },
     ])
+  })
+
+  test("a close and a reopen each say so after the actor's name", () => {
+    expect(oneLineDesc(item({ event: "closed", body: null }))).toBe("closed")
+    expect(oneLineDesc(item({ event: "reopened", body: null }))).toBe("reopened")
   })
 })
 

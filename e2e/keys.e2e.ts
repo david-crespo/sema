@@ -89,13 +89,14 @@ test.describe("keyboard", () => {
     await page.keyboard.press("u")
     await expect(toast(page)).toContainText(/unsubscribed: release checklist/i)
     await expect(page.getByText(/inbox is clear/i)).toBeVisible()
+    // z undoes the last action
+    await page.keyboard.press("z")
+    await expect(toast(page)).toContainText(/undone/i)
+    await expect(row(page, "Release checklist")).toBeVisible()
 
     expect(await actions(sema, "a")).toEqual([["done", "user"]])
     expect(await actions(sema, "b")).toEqual([["done", "user"]])
-    expect(await actions(sema, "c")).toEqual([
-      ["unsubscribe", "user"],
-      ["done", "user"],
-    ])
+    expect(await actions(sema, "c")).toEqual([])
     expect(await actions(sema, "d")).toEqual([["done", "user"]])
   })
 
@@ -109,21 +110,6 @@ test.describe("keyboard", () => {
     await expectHighlight(page, "v2.0.0")
     await expect(toast(page)).toBeHidden()
     expect(await actions(sema, "r")).toEqual([])
-  })
-
-  test("z undoes the last action", async ({ page, github, start }) => {
-    putThree(github)
-    const sema = await start()
-    await page.goto(sema.url)
-    await expect(row(page, "Crash on save")).toBeVisible()
-
-    await page.keyboard.press("j")
-    await page.keyboard.press("d")
-    await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
-    await page.keyboard.press("z")
-    await expect(toast(page)).toContainText(/undone/i)
-    await expect(row(page, "Crash on save")).toBeVisible()
-    expect(await actions(sema, "a")).toEqual([])
   })
 
   test("o opens the highlighted or open thread on GitHub in a new tab", async ({

@@ -40,7 +40,7 @@ test.describe("a pull request's tabs", () => {
     github,
     start,
   }) => {
-    putThread(github, {
+    const { repo, number } = putThread(github, {
       id: "pr",
       title: "Back off when rate limited",
       files: FILES,
@@ -64,6 +64,14 @@ test.describe("a pull request's tabs", () => {
     await expect(fileLink(page, "docs/sync.md")).toBeVisible()
     await expect(fileLink(page, "limits.ts → rate-limit.ts")).toBeVisible()
     await expect(page.getByText("Looks right to me")).toBeHidden()
+    // A file links to its place in GitHub's diff, in a new tab
+    const sha = createHash("sha256").update("src/github/rate-limit.ts").digest("hex")
+    const link = fileLink(page, "rate-limit.ts")
+    await expect(link).toHaveAttribute(
+      "href",
+      `https://github.com/${repo}/pull/${number}/files#diff-${sha}`,
+    )
+    await expect(link).toHaveAttribute("target", "_blank")
 
     await page.reload()
     await expect(fileLink(page, "docs/sync.md")).toBeVisible()
@@ -123,27 +131,6 @@ test.describe("a pull request's tabs", () => {
     await expect(keys).toBeVisible()
     await expect(keys).not.toContainText("Show files")
     await expect(page).toHaveURL(/\/thread\/i$/)
-  })
-
-  test("a file links to its place in GitHub's diff, in a new tab", async ({
-    page,
-    github,
-    start,
-  }) => {
-    const { repo, number } = putThread(github, {
-      id: "pr",
-      title: "Back off when rate limited",
-      files: FILES,
-    })
-    const sema = await start()
-    await page.goto(`${sema.url}thread/pr/files`)
-    const sha = createHash("sha256").update("src/github/rate-limit.ts").digest("hex")
-    const link = fileLink(page, "rate-limit.ts")
-    await expect(link).toHaveAttribute(
-      "href",
-      `https://github.com/${repo}/pull/${number}/files#diff-${sha}`,
-    )
-    await expect(link).toHaveAttribute("target", "_blank")
   })
 
   test("a file's badge counts its review threads, is blue while one has a comment not seen, and goes to the first", async ({

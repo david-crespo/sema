@@ -5,8 +5,6 @@ import {
   addEvents,
   comment,
   expect,
-  holdLiveUpdates,
-  pauseLiveUpdates,
   putThread,
   row,
   startSwipe,
@@ -84,33 +82,6 @@ test.describe("swiping @touch", () => {
     await expect(page.getByRole("link", { name: /thread/i })).toHaveCount(3)
   })
 
-  test("swiping a row that changed since the page showed it leaves it in the list", async ({
-    page,
-    github,
-    start,
-    allowErrors,
-  }) => {
-    allowErrors(/status of 409/)
-    putThread(github, {
-      id: "s",
-      title: "Crash on save",
-      events: [comment("bob", "Stack trace attached", 30)],
-    })
-    const sema = await start()
-    const hold = await holdLiveUpdates(page)
-    await page.goto(sema.url)
-    await expect(row(page, "Crash on save")).toBeVisible()
-
-    hold()
-    addEvents(github, "s", [comment("carol", "It also loses the file name", 1)])
-    await sema.sync()
-    await swipe(page, row(page, "Crash on save"), 250)
-
-    await expect(toast(page)).toContainText(/new activity/i)
-    await expect(row(page, "Crash on save")).toBeVisible()
-    expect(await actions(sema, "s")).toEqual([])
-  })
-
   test("new activity that the page hears of during a swipe keeps the swipe from acting on it", async ({
     page,
     github,
@@ -150,31 +121,5 @@ test.describe("swiping @touch", () => {
     await expect(toast(page)).toContainText(/new activity/i)
     await expect(row(page, "Crash on save")).toBeVisible()
     expect(await actions(sema, "s")).toEqual([])
-  })
-
-  test("a row swiped done just before new activity arrives comes back when the page hears of it", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, {
-      id: "x",
-      title: "Crash on save",
-      events: [comment("bob", "Stack trace attached", 30)],
-    })
-    const sema = await start()
-    const updates = await pauseLiveUpdates(page)
-    await page.goto(sema.url)
-    await expect(row(page, "Crash on save")).toBeVisible()
-
-    // The page hears of nothing until after the new activity is synced
-    updates.pause()
-    await swipe(page, row(page, "Crash on save"), 250)
-    await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
-    addEvents(github, "x", [comment("carol", "Still happens on 2.1", 1)])
-    await sema.sync()
-    updates.resume()
-
-    await expect(row(page, "Crash on save")).toBeVisible()
   })
 })

@@ -191,29 +191,6 @@ test.describe("the list", () => {
     expect(requests).toBe(1)
     expect(await page.evaluate(() => "saidLoading" in window)).toBe(false)
   })
-
-  test("a thread that arrives after a reload appears, and the count goes up", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, { id: "a", title: "Crash on save" })
-    const sema = await start()
-    await page.goto(sema.url)
-    await page.reload()
-    await expect(inboxCount(page)).toHaveText("1")
-
-    putThread(github, { id: "b", title: "Add caching" })
-    await sema.sync()
-    await expect(row(page, "Add caching")).toBeVisible()
-    await expect(inboxCount(page)).toHaveText("2")
-  })
-
-  test("an empty inbox says so", async ({ page, start }) => {
-    const sema = await start()
-    await page.goto(sema.url)
-    await expect(page.getByText(/inbox is clear/i)).toBeVisible()
-  })
 })
 
 test.describe("moving around", () => {
@@ -248,6 +225,11 @@ test.describe("moving around", () => {
     await expect(row(page, "Crash on save")).toBeVisible()
     await page.goForward()
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
+
+    // A link from before paths lands on the thread at its new address
+    await page.goto(`${sema.url}#thread/b`)
+    await expect(page.getByRole("heading", { name: "Add caching" })).toBeVisible()
+    await expect(page).toHaveURL(`${sema.url}thread/b`)
   })
 
   test("a thread's page shows its timeline as soon as it loads, with no wait for sema", async ({
@@ -288,19 +270,6 @@ test.describe("moving around", () => {
     await page.goto(`${sema.url}thread/nope`)
     await expect(page.getByText(/couldn't load thread/i)).toBeVisible()
     await expect(page.getByRole("button", { name: /retry/i })).toBeVisible()
-  })
-
-  test("a link to a thread from before paths lands on the thread at its new address", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, { id: "a", title: "Crash on save" })
-    const sema = await start()
-
-    await page.goto(`${sema.url}#thread/a`)
-    await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
-    await expect(page).toHaveURL(`${sema.url}thread/a`)
   })
 
   test("a row opened in a new tab shows its thread there and leaves the list as it was", async ({
@@ -373,40 +342,6 @@ test.describe("reading a thread", () => {
     await expect(thread(page, "Off by one here")).toContainText("let i = 0")
     await expect(item(page, /approved/i)).toContainText("carol")
     await expect(item(page, /merged/i)).toContainText("carol")
-  })
-
-  test("an issue closed and reopened shows the comments and both changes", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, {
-      id: "iss",
-      title: "Crash on save",
-      kind: "Issue",
-      reason: "author",
-      events: [
-        comment("bob", "Fixed in main", 30),
-        event("closed", "bob", 29),
-        comment("carol", "Still happens on 2.1", 10),
-        event("reopened", "carol", 9),
-      ],
-    })
-    const sema = await start()
-    await page.goto(sema.url)
-    await openThread(page, "Crash on save")
-
-    await expect(item(page, "Fixed in main")).toContainText("bob")
-    await expect(item(page, /closed/i)).toContainText("bob")
-    await expect(item(page, "Still happens on 2.1")).toContainText("carol")
-    await expect(item(page, /reopened/i)).toContainText("carol")
-    // Comments can be folded with the caret and opened again
-    const toggle = page.getByRole("button", { name: /carol/ })
-    await toggle.click()
-    await expect(page.getByText("Still happens on 2.1")).toBeHidden()
-    await expect(toggle).toHaveAttribute("aria-expanded", "false")
-    await toggle.click()
-    await expect(page.getByText("Still happens on 2.1")).toBeVisible()
   })
 
   test("a long opening post is cut off until Show more; one that nearly fits, or one with no activity, is shown whole", async ({
@@ -486,64 +421,6 @@ test.describe("review threads", () => {
     code: "let c = {}",
     body: "Rename to cache",
   }
-  const tests = { path: "src/cache.test.ts", line: 3, code: "test()", body: "Needs a test" }
-
-  test("a review with two threads shows each thread's location once, with its comments beneath", async ({
-    page,
-    github,
-    start,
-  }) => {
-    const [first, second, verdict] = review("bob", 30, {
-      state: "CHANGES_REQUESTED",
-      body: "Two things",
-      comments: [rename, tests],
-    })
-    putThread(github, {
-      id: "pr",
-      title: "Add caching",
-      events: [first!, second!, verdict!, ...reply(first!, "alice", "Renamed it", 10)],
-    })
-    const sema = await start()
-    await page.goto(sema.url)
-    await openThread(page, "Add caching")
-
-    await expect(item(page, /requested changes/i)).toContainText("Two things")
-    await expect(thread(page, "Rename to cache")).toContainText("src/cache.ts:12")
-    await expect(thread(page, "Rename to cache")).toContainText("let c = {}")
-    await expect(thread(page, "Rename to cache")).toContainText("Renamed it")
-    await expect(thread(page, "Needs a test")).toContainText("src/cache.test.ts:3")
-    await expect(page.getByText("src/cache.ts:12")).toHaveCount(1)
-    await expect(page.getByText("let c = {}")).toHaveCount(1)
-  })
-
-  test("a review with nothing but its thread's comments adds no line of its own, while an approval does", async ({
-    page,
-    github,
-    start,
-  }) => {
-    const [root, verdict] = review("bob", 30, { comments: [rename] })
-    const [approvalReply, approval] = reply(root!, "carol", "Looks right now", 5)
-    putThread(github, {
-      id: "pr",
-      title: "Add caching",
-      events: [
-        root!,
-        verdict!,
-        ...reply(root!, "alice", "Renamed it", 10),
-        approvalReply!,
-        { ...approval!, state: "APPROVED" },
-      ],
-    })
-    const sema = await start()
-    await page.goto(sema.url)
-    await openThread(page, "Add caching")
-
-    await expect(thread(page, "Rename to cache")).toContainText("Renamed it")
-    await expect(thread(page, "Rename to cache")).toContainText("Looks right now")
-    // The thread shows bob's and alice's comments, so their reviews add nothing
-    await expect(item(page, /reviewed/)).toHaveCount(0)
-    await expect(item(page, /approved/)).toContainText("carol")
-  })
 
   test("a new reply to a thread read before shows under it with the new activity, earlier comments folded", async ({
     page,
@@ -575,63 +452,9 @@ test.describe("review threads", () => {
     await expectOrder(page, ["src/cache.ts:12", "Renamed it", "One more thing"])
     await page.getByRole("button", { name: /1 earlier comment/i }).click()
     await expect(thread(page, "Renamed it")).toContainText("Rename to cache")
-  })
-
-  test("a new reply in a thread from before 20 other comments shows the thread's start, folded", async ({
-    page,
-    github,
-    start,
-  }) => {
-    const [root, verdict] = review("bob", 120, { comments: [rename] })
-    const chatter = Array.from({ length: 22 }, (_, i) =>
-      comment("carol", `Status update ${i + 1}`, 100 - i),
-    )
-    putThread(github, {
-      id: "pr",
-      title: "Add caching",
-      events: [root!, verdict!, ...chatter, ...reply(root!, "alice", "Renamed it", 2)],
-    })
-    const sema = await start()
-    await page.goto(sema.url)
-    await openThread(page, "Add caching")
-
-    await expect(thread(page, "Renamed it")).toContainText("src/cache.ts:12")
-    await expect(page.getByText("Rename to cache")).toBeHidden()
-    await expectOrder(page, ["src/cache.ts:12", "Renamed it", "Status update 22"])
-    await page.getByRole("button", { name: /1 earlier comment/i }).click()
-    await expect(thread(page, "Renamed it")).toContainText("Rename to cache")
-  })
-
-  test("a thread with nothing new is one folded line that opens", async ({
-    page,
-    github,
-    start,
-  }) => {
-    const [root, verdict] = review("bob", 60, { comments: [rename] })
-    putThread(github, {
-      id: "pr",
-      title: "Add caching",
-      events: [root!, verdict!, ...reply(root!, "alice", "Renamed it", 50)],
-    })
-    const sema = await start()
-    await page.goto(sema.url)
-    await openThread(page, "Add caching")
-    // The two comments, and the two reviews, which have no line of their own
-    // and count as seen once the thread opens
-    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(4)
-    await page.getByRole("button", { name: /inbox/i }).click()
-
-    addEvents(github, "pr", [comment("dave", "One more thing", 3)])
-    await sema.sync()
-    await openThread(page, "Add caching")
-
-    const line = page.getByRole("button", { name: /src\/cache\.ts:12/ })
-    await expect(line).toHaveAttribute("aria-expanded", "false")
-    await expect(line).toContainText(/2 comments, last alice/)
-    await expect(page.getByText("Rename to cache")).toBeHidden()
-    await line.click()
-    await expect(page.getByText("Rename to cache")).toBeVisible()
-    await expect(page.getByText("Renamed it")).toBeVisible()
+    // The thread's location and diff show once, above both its comments
+    await expect(page.getByText("src/cache.ts:12")).toHaveCount(1)
+    await expect(page.getByText("let c = {}")).toHaveCount(1)
   })
 
   test("a resolved thread says so, and starts open while it has new comments and folded after", async ({
@@ -664,105 +487,13 @@ test.describe("review threads", () => {
     await expect(line).toContainText("Resolved · 2 comments, last alice")
     await expect(line).not.toContainText("new")
     await expect(page.getByText("Renamed it")).toBeHidden()
-  })
-
-  test("ordinary comments stay in time order around the threads", async ({
-    page,
-    github,
-    start,
-  }) => {
-    const [root, verdict] = review("bob", 40, { body: "Some notes", comments: [rename] })
-    putThread(github, {
-      id: "pr",
-      title: "Add caching",
-      events: [
-        comment("carol", "First comment", 50),
-        root!,
-        verdict!,
-        comment("carol", "Second comment", 30),
-        ...reply(root!, "alice", "Renamed it", 20),
-        comment("carol", "Third comment", 10),
-      ],
-    })
-    const sema = await start()
-    await page.goto(sema.url)
-    await openThread(page, "Add caching")
-
-    // The thread sits at the time of its newest reply, its comments oldest first
-    await expectOrder(page, [
-      "Third comment",
-      "Rename to cache",
-      "Renamed it",
-      "Second comment",
-      "Some notes",
-      "First comment",
-    ])
+    await line.click()
+    await expect(page.getByText("Rename to cache")).toBeVisible()
+    await expect(page.getByText("Renamed it")).toBeVisible()
   })
 })
 
 test.describe("seen and new activity", () => {
-  test("items read on a first visit are folded when new activity arrives, and the new comment is open", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, {
-      id: "s",
-      title: "Flaky test in CI",
-      kind: "Issue",
-      events: [comment("bob", "I can reproduce this on main", 20)],
-    })
-    const sema = await start()
-    await page.goto(sema.url)
-    await openThread(page, "Flaky test in CI")
-    await expect.poll(() => sema.store.seenKeys("s").size).toBe(1)
-    await page.getByRole("button", { name: /inbox/i }).click()
-
-    addEvents(github, "s", [comment("carol", "Fixed by pinning the runner", 1)])
-    await sema.sync()
-    await openThread(page, "Flaky test in CI")
-
-    await expect(page.getByText(/new activity/i)).toBeVisible()
-    await expect(page.getByText("Fixed by pinning the runner")).toBeVisible()
-    await expect(page.getByText("I can reproduce this on main")).toBeHidden()
-    const seen = page.getByRole("button", { name: /bob/ })
-    await expect(seen).toHaveAttribute("aria-expanded", "false")
-    await seen.click()
-    await expect(page.getByText("I can reproduce this on main")).toBeVisible()
-  })
-
-  test("a row has a dot until its thread is opened with everything in it seen", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, {
-      id: "s",
-      title: "Flaky test in CI",
-      kind: "Issue",
-      events: [comment("bob", "I can reproduce this on main", 20)],
-    })
-    putThread(github, { id: "rel", title: "v2.0.0", kind: "Release" })
-    const sema = await start()
-    await page.goto(sema.url)
-    const dot = (title: string) =>
-      row(page, title).getByRole("img", { name: "Unseen activity" })
-    await expect(dot("Flaky test in CI")).toBeVisible()
-    await expect(dot("v2.0.0")).toBeVisible()
-
-    // A release has nothing to read, so the dot goes as soon as the list
-    // shows again
-    await openThread(page, "v2.0.0")
-    await page.getByRole("button", { name: /inbox/i }).click()
-    await expect(dot("v2.0.0")).toHaveCount(0)
-    await expect(dot("Flaky test in CI")).toBeVisible()
-
-    await openThread(page, "Flaky test in CI")
-    await expect.poll(() => sema.store.seenKeys("s").size).toBe(1)
-    await page.getByRole("button", { name: /inbox/i }).click()
-    await expect(dot("Flaky test in CI")).toHaveCount(0)
-  })
-
   test("rows with nothing to read count as seen on open, and a comment only once it is on screen", async ({
     page,
     github,
@@ -807,33 +538,6 @@ test.describe("seen and new activity", () => {
     await expect(dot("Merge the caches")).toHaveCount(0)
   })
 
-  test("seen items are sent again after the server fails to record them", async ({
-    page,
-    github,
-    start,
-    allowErrors,
-  }) => {
-    allowErrors(/status of 500/)
-    putThread(github, {
-      id: "s",
-      title: "Flaky test in CI",
-      events: [comment("bob", "I can reproduce this on main", 20)],
-    })
-    const sema = await start()
-    let failures = 0
-    await page.route("**/api/seen", (route) =>
-      failures++ ? route.continue() : route.fulfill({ status: 500, body: "disk full" }),
-    )
-    await page.clock.install()
-    await page.goto(sema.url)
-    await openThread(page, "Flaky test in CI")
-
-    await expect.poll(() => failures).toBe(1)
-    expect(sema.store.seenKeys("s").size).toBe(0)
-    await page.clock.fastForward("00:30")
-    await expect.poll(() => sema.store.seenKeys("s").size).toBe(1)
-  })
-
   test("after Done, new activity brings the thread back with what's new above the earlier activity, collapsed", async ({
     page,
     github,
@@ -864,6 +568,16 @@ test.describe("seen and new activity", () => {
     await expect(cards.nth(0)).not.toHaveClass(/is-collapsed/)
     await expect(cards.nth(1)).toContainText("bob")
     await expect(cards.nth(1)).toHaveClass(/is-collapsed/)
+    await expect(page.getByText(/new activity/i)).toBeVisible()
+
+    // A collapsed comment opens from its header, and folds again
+    const earlier = page.getByRole("button", { name: /bob/ })
+    await expect(earlier).toHaveAttribute("aria-expanded", "false")
+    await expect(page.getByText("Stack trace attached")).toBeHidden()
+    await earlier.click()
+    await expect(page.getByText("Stack trace attached")).toBeVisible()
+    await earlier.click()
+    await expect(page.getByText("Stack trace attached")).toBeHidden()
   })
 
   test("a thread marked done just before new activity arrives comes back when the page hears of it", async ({
@@ -1064,27 +778,6 @@ test.describe("acting on threads", () => {
     await expect(page.getByText("Still happens on 2.1")).toBeVisible()
   })
 
-  test("an action sema fails to record leaves the thread in the list and says so", async ({
-    page,
-    github,
-    start,
-    allowErrors,
-  }) => {
-    allowErrors(/status of 500/)
-    putThread(github, { id: "a", title: "Crash on save", kind: "Issue" })
-    const sema = await start()
-    await page.route("**/api/act", (route) =>
-      route.fulfill({ status: 500, body: "disk full" }),
-    )
-    await page.goto(sema.url)
-    await openThread(page, "Crash on save")
-
-    await page.getByRole("button", { name: "Done", exact: true }).click()
-    await expect(toast(page)).toContainText(/couldn't mark done/i)
-    await expect(row(page, "Crash on save")).toBeVisible()
-    expect(await actions(sema, "a")).toEqual([])
-  })
-
   test("an action sema refuses leaves the thread in the list and says so plainly", async ({
     page,
     github,
@@ -1178,77 +871,9 @@ test.describe("acting on threads", () => {
     await expect(row(page, "Crash on save")).toHaveCount(0)
     expect(await actions(sema, "s")).toEqual([["done", "user"]])
   })
-
-  test("an unsubscribed thread stays out on quiet activity and comes back when I'm mentioned", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, {
-      id: "u",
-      title: "Plugin API proposal",
-      events: [comment("bob", "Here is a proposal", 30)],
-    })
-    const sema = await start()
-    await page.goto(sema.url)
-    await openThread(page, "Plugin API proposal")
-    const gone = heardGone(page, "u")
-    await page.getByRole("button", { name: "Unsubscribe", exact: true }).click()
-    await gone
-    await sema.settle()
-
-    addEvents(github, "u", [comment("dave", "Small typo fix", 3)], "subscribed")
-    await sema.sync()
-    expect(await actions(sema, "u")).toContainEqual(["done", "unsubscribed"])
-    await expect(row(page, "Plugin API proposal")).toHaveCount(0)
-
-    addEvents(
-      github,
-      "u",
-      [comment("erin", "@me does this break your plugin?", 1)],
-      "mention",
-    )
-    await sema.sync()
-    await expect(row(page, "Plugin API proposal")).toBeVisible()
-  })
 })
 
 test.describe("sema's own rules and state", () => {
-  test("threads with only my own activity, or merged by me, never appear, until someone else replies", async ({
-    page,
-    github,
-    start,
-  }) => {
-    putThread(github, {
-      id: "own",
-      title: "My refactor",
-      author: "me",
-      reason: "author",
-      events: [comment("me", "Note to self", 5)],
-    })
-    putThread(github, {
-      id: "merged",
-      title: "Fix the build",
-      state: "merged",
-      reason: "comment",
-      events: [comment("alice", "Ready", 20), event("merged", "me", 5)],
-    })
-    putThread(github, { id: "work", title: "Add caching" })
-    const sema = await start()
-    await page.goto(sema.url)
-
-    await expect(row(page, "Add caching")).toBeVisible()
-    await expect(inboxCount(page)).toHaveText("1")
-    await expect(row(page, "My refactor")).toHaveCount(0)
-    await expect(row(page, "Fix the build")).toHaveCount(0)
-    expect(await actions(sema, "own")).toEqual([["done", "own"]])
-    expect(await actions(sema, "merged")).toEqual([["done", "merged"]])
-
-    addEvents(github, "own", [comment("bob", "Why this change?", 1)], "comment")
-    await sema.sync()
-    await expect(row(page, "My refactor")).toBeVisible()
-  })
-
   test("new threads appear while the page is open, from a sync or the Refresh button", async ({
     page,
     github,
