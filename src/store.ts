@@ -46,7 +46,7 @@ import {
   type ThreadRow,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -83,11 +83,16 @@ const AVATARS = `
   ) STRICT;
 `
 
+/** The threads column for whether the repo is private, null for a thread
+ *  not listed since schema 12 added it */
+const PRIVATE_REPO = "private_repo INTEGER CHECK (private_repo IN (0, 1))"
+
 const TABLES = `
   -- What GitHub says about each thread's subject
   CREATE TABLE threads (
     id TEXT PRIMARY KEY,
     repo TEXT NOT NULL,
+    ${PRIVATE_REPO},
     kind TEXT NOT NULL,
     number INTEGER,
     url TEXT NOT NULL,
@@ -177,6 +182,7 @@ const MIGRATIONS: Record<number, string> = {
   8: PULL_FILES,
   9: AVATARS,
   10: "DROP TABLE avatars;",
+  11: `ALTER TABLE threads ADD COLUMN ${PRIVATE_REPO};`,
 }
 
 /** Whether the merged rule has marked the thread `thread` (an SQL expression)
@@ -227,6 +233,8 @@ export type ThreadDetail = Omit<ThreadContent, "cleared" | "items" | "files">
 
 export interface StoredThread {
   detail: ThreadDetail
+  /** Whether the repo is private, or null when unknown (see PRIVATE_REPO) */
+  privateRepo: boolean | null
   /** The newest sighting, which may be newer than the one the row shows */
   newestUpdatedAt: string
   /** The newest sighting's head commit, for a pull request */
@@ -554,12 +562,13 @@ export class Store {
       this.#db
         .prepare(
           `INSERT INTO threads (
-             id, repo, kind, number, url, title, state, author,
+             id, repo, private_repo, kind, number, url, title, state, author,
              labels_json, size_json, body, body_html, comment_json
            )
-           VALUES (?1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           VALUES (?1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (id) DO UPDATE SET
              repo = excluded.repo,
+             private_repo = excluded.private_repo,
              number = coalesce(threads.number, excluded.number),
              url = excluded.url,
              title = excluded.title,
@@ -570,11 +579,12 @@ export class Store {
              body = excluded.body,
              body_html = excluded.body_html,
              comment_json = excluded.comment_json
-           WHERE NOT EXISTS (SELECT 1 FROM sightings WHERE thread_id = ?1 AND updated_at > ?14)`,
+           WHERE NOT EXISTS (SELECT 1 FROM sightings WHERE thread_id = ?1 AND updated_at > ?15)`,
         )
         .run(
           n.id,
           fetched.repo,
+          Number(n.privateRepo),
           fetched.kind,
           fetched.number,
           fetched.url,
@@ -764,7 +774,7 @@ export class Store {
     const r = this.#db
       .prepare(
         `SELECT ${ROW_COLUMNS}, ts.inbox, t.body, t.body_html, t.comment_json,
-           ts.newest_at, ns.head_sha, ts.cleared_through, ts.cleared_by, ${DONE_COLUMNS}
+           t.private_repo, ts.newest_at, ns.head_sha, ts.cleared_through, ts.cleared_by, ${DONE_COLUMNS}
          FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
            JOIN sightings ns ON ns.thread_id = t.id AND ns.updated_at = ts.newest_at
            LEFT JOIN ${LATEST_DONE}
@@ -781,6 +791,7 @@ export class Store {
         bodyHtml: str(r.body_html),
         comment: r.comment_json ? json(ThreadComment, r.comment_json) : null,
       },
+      privateRepo: r.private_repo === null ? null : r.private_repo === 1,
       newestUpdatedAt: text(r.newest_at),
       headSha: str(r.head_sha),
       clearedSince: str(r.cleared_through),

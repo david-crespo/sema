@@ -40,7 +40,6 @@ import {
   itemLook,
   leftOut,
   oneLineDesc,
-  permanentImages,
   timeline,
   type ReviewThread,
   type TimelineEntry,
@@ -545,7 +544,7 @@ const markdown = (html: string | null | undefined, text: string | null | undefin
   html?.trim()
     ? {
         class: "event-body markdown-body",
-        dangerouslySetInnerHTML: { __html: permanentImages(html) },
+        dangerouslySetInnerHTML: { __html: html },
       }
     : { class: "event-body markdown-body", children: <p>{text ?? ""}</p> }
 

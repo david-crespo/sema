@@ -62,6 +62,7 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     reason: "mention",
     updatedAt: T0,
     repo: "acme/core",
+    privateRepo: false,
     subject: {
       title,
       kind: "PullRequest",
@@ -97,6 +98,9 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     },
     async getTimeline() {
       return events
+    },
+    async getBodyHtml() {
+      return null
     },
     async getReviewComments() {
       return []

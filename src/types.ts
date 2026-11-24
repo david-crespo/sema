@@ -139,6 +139,7 @@ export interface ThreadNotification {
   /** Canonical UTC ISO-8601 timestamp (YYYY-MM-DDTHH:mm:ss.sssZ) */
   updatedAt: string
   repo: string
+  privateRepo: boolean
   subject: {
     title: string
     kind: ThreadKind

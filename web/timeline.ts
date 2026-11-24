@@ -11,15 +11,6 @@ const MESSAGE_EVENTS = new Set(["commented", "review_comment", "reviewed"])
 export const hasText = (html: string | null | undefined, text: string | null | undefined) =>
   Boolean(html?.trim() || text?.trim())
 
-const SIGNED_IMAGE =
-  /https:\/\/private-user-images\.githubusercontent\.com\/\d+\/\d+-([0-9a-f-]{36})\.\w+\?jwt=[\w.-]+/g
-
-/** GitHub's HTML with each uploaded image at its permanent address, which
- *  loads without signing in when the repo is public. The address GitHub
- *  renders is signed and stops working within minutes. */
-export const permanentImages = (html: string) =>
-  html.replace(SIGNED_IMAGE, "https://github.com/user-attachments/assets/$1")
-
 export function reviewStateText(state: string | undefined): string {
   const s = (state ?? "").toLowerCase()
   if (s === "approved") return "approved"

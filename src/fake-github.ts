@@ -1,6 +1,7 @@
 // In-memory GitHub client for tests: a mutable `state` holds the notification
 // listing, subjects, timelines, PR review comments, resolved review threads,
-// and PR files that the client serves, and records listing requests and writes.
+// PR files, and bodies' fresh HTML that the client serves, and records listing
+// requests and writes.
 
 import type { GitHubClient, Listing, Subject } from "./github.ts"
 import type { ChangedFile, ThreadNotification, TimelineEvent } from "./types.ts"
@@ -20,6 +21,7 @@ export const makeNotification = (
   reason,
   updatedAt,
   repo,
+  privateRepo: false,
   subject: {
     title: `Thread ${id}`,
     kind: "PullRequest",
@@ -73,6 +75,13 @@ export function makeFakeGitHub() {
     files: {} as Record<string, ChangedFile[] | null>,
     fileFetches: 0,
     filesError: null as Error | null,
+    /** The HTML GitHub renders now for an opening post, by "repo#number", and
+     *  for a comment, review comment, or review, by "repo#number event:id".
+     *  A post or item with no entry is gone. */
+    bodyHtml: {} as Record<string, string>,
+    /** Each fetch of a body's HTML, keyed like `bodyHtml` */
+    bodyHtmlFetches: [] as string[],
+    bodyHtmlError: null as Error | null,
     writes: [] as string[],
   }
 
@@ -90,6 +99,12 @@ export function makeFakeGitHub() {
     },
     async getSubject(url: string) {
       return state.subjects[url] ?? null
+    },
+    async getBodyHtml(repo, number, item) {
+      const key = `${repo}#${number}${item ? ` ${item.event}:${item.id}` : ""}`
+      state.bodyHtmlFetches.push(key)
+      if (state.bodyHtmlError) throw state.bodyHtmlError
+      return state.bodyHtml[key] ?? null
     },
     async getTimeline(repo: string, number: number) {
       state.timelineFetches++

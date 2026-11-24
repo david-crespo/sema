@@ -75,6 +75,15 @@ export interface Tokens {
 export interface GitHubClient {
   listInbox(since: string | null): Promise<Listing | null>
   getSubject(url: string): Promise<Subject | null>
+  /** The HTML GitHub renders now for the opening post of an issue or pull
+   *  request, or with `item`, for one of its comments, review comments, or
+   *  reviews. Null when it is gone (404 or 410), or when `item` is a kind of
+   *  event with no body of its own. */
+  getBodyHtml(
+    repo: string,
+    number: number,
+    item?: { event: string; id: number },
+  ): Promise<string | null>
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
   /** The files a pull request changes, in GitHub's order, or null when GitHub
@@ -199,7 +208,7 @@ const Notification = z
     id: z.string(),
     reason: z.string(),
     updated_at: CanonicalIso,
-    repository: z.object({ full_name: z.string() }),
+    repository: z.object({ full_name: z.string(), private: z.boolean() }),
     subject: z.object({
       title: z.string(),
       type: z.string(),
@@ -212,6 +221,7 @@ const Notification = z
     reason: n.reason,
     updatedAt: n.updated_at,
     repo: n.repository.full_name,
+    privateRepo: n.repository.private,
     subject: {
       title: n.subject.title,
       kind: n.subject.type,
@@ -558,6 +568,20 @@ export function createGitHubClient(
       }
       if (!res.ok) throw await readFailure(res, url)
       return Subject.parse(await res.json())
+    },
+
+    async getBodyHtml(repo, number, item) {
+      // The issue of a pull request has its opening post too
+      const path = !item
+        ? `issues/${number}`
+        : match(item.event)
+            .with("commented", () => `issues/comments/${item.id}`)
+            .with("review_comment", () => `pulls/comments/${item.id}`)
+            .with("reviewed", () => `pulls/${number}/reviews/${item.id}`)
+            .otherwise(() => null)
+      if (!path) return null
+      const s = await this.getSubject(`${API}/repos/${repo}/${path}`)
+      return s?.body_html ?? null
     },
 
     async getTimeline(repo: string, number: number): Promise<TimelineEvent[]> {

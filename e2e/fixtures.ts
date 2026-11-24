@@ -125,6 +125,7 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
     unread: true,
     updatedAt: spec.updatedAt ?? events.at(-1)?.at ?? minutesAgo(30),
     repo,
+    privateRepo: false,
     subject: { title, kind, url, latestCommentUrl: commentUrl },
   }
   github.state.inbox = [...github.state.inbox.filter((n) => n.id !== id), notification]

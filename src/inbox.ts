@@ -93,6 +93,25 @@ const diffUrl = (pullUrl: string, path: string) =>
 const newsWithoutTimeline = (kind: string): NewsItem[] | null =>
   kind === "Release" ? [] : null
 
+/** The address GitHub renders for an uploaded image or video, with the
+ *  upload's id. It is signed and stops working within minutes. */
+const SIGNED_UPLOAD =
+  /https:\/\/private-user-images\.githubusercontent\.com\/\d+\/\d+-([0-9a-f-]{36})\.\w+\?jwt=[\w.-]+/g
+
+const hasSignedUpload = (html: string | null) => !!html && html.search(SIGNED_UPLOAD) >= 0
+
+/** HTML with each upload at its permanent address, which loads without
+ *  signing in when the repo is public */
+const permanentUploads = (html: string | null) =>
+  html && html.replace(SIGNED_UPLOAD, "https://github.com/user-attachments/assets/$1")
+
+const withPermanentUploads = (c: ThreadContent): ThreadContent => ({
+  ...c,
+  bodyHtml: permanentUploads(c.bodyHtml),
+  comment: c.comment && { ...c.comment, bodyHtml: permanentUploads(c.comment.bodyHtml) },
+  items: c.items.map((e) => ({ ...e, bodyHtml: permanentUploads(e.bodyHtml) })),
+})
+
 const subjectLogin = (s: Subject | null): string | null =>
   s?.user?.login ?? s?.author?.login ?? null
 
@@ -399,6 +418,7 @@ export class Inbox {
     this.#github = {
       listInbox: (since) => read(github.listInbox(since)),
       getSubject: (url) => read(github.getSubject(url)),
+      getBodyHtml: (repo, number, item) => read(github.getBodyHtml(repo, number, item)),
       getTimeline: (repo, number) => read(github.getTimeline(repo, number)),
       getReviewComments: (repo, number) => read(github.getReviewComments(repo, number)),
       getFiles: (repo, number) => read(github.getFiles(repo, number)),
@@ -527,17 +547,48 @@ export class Inbox {
 
   /** Full thread content for the thread detail view in one call, or null for
    *  an unknown thread. With `storedOnly`, the content comes from what is
-   *  already known, without asking GitHub, and is null when that isn't enough. */
+   *  already known, without asking GitHub, and is null when that isn't enough.
+   *  Uploads in a public repo are at their permanent addresses. In any other
+   *  repo, an upload loads only from the signed address GitHub renders, so
+   *  the opening post and each listed item of an issue or pull request whose
+   *  stored HTML has a signed address gets fresh HTML (see #freshHtml). With
+   *  `storedOnly`, stored HTML with a signed address isn't enough. */
   async thread(id: string, { storedOnly = false } = {}): Promise<ThreadContent | null> {
     if (this.#closed) throw new Error("Inbox is closed")
     const t = this.#store.threadData(id)
     if (!t) return null
-    const [activity, files] = await Promise.all([
-      this.#activity(t, storedOnly),
+    const d = t.detail
+    const refreshable = t.privateRepo !== false && isIssueOrPr(d)
+    const refresh = refreshable && !storedOnly
+    const [activity, files, bodyHtml] = await Promise.all([
+      this.#activity(t, storedOnly, refresh),
       this.#pageFiles(t, storedOnly),
+      refresh ? this.#freshHtml(d, d.bodyHtml) : d.bodyHtml,
     ])
     if (!activity || files === undefined) return null
-    return { ...t.detail, ...activity, files }
+    const content = { ...d, bodyHtml, ...activity, files }
+    if (t.privateRepo === false) return withPermanentUploads(content)
+    const stale = [bodyHtml, ...activity.items.map((e) => e.bodyHtml)].some(hasSignedUpload)
+    return storedOnly && refreshable && stale ? null : content
+  }
+
+  /** `html` as it is, or when it has a signed upload address, as GitHub
+   *  renders it now for the opening post of the issue or pull request `t`, or
+   *  for its `item`. It stays as it is during a throttle or when the fetch
+   *  fails. A failed fetch is logged. */
+  async #freshHtml(
+    t: ThreadRef,
+    html: string | null,
+    item?: { event: string; id: number },
+  ): Promise<string | null> {
+    if (!hasSignedUpload(html) || Date.now() < this.#notBefore) return html
+    try {
+      return (await this.#github.getBodyHtml(t.repo, t.number!, item)) ?? html
+    } catch (e) {
+      const what = item ? `${item.event} ${item.id} of ${nameOf(t)}` : nameOf(t)
+      logError(`couldn't refresh the uploads in ${what}: ${errorMessage(e)}`)
+      return html
+    }
   }
 
   /** A pull request's changed files for its page (see #pageFiles), or null
@@ -550,10 +601,12 @@ export class Inbox {
 
   /** Whether the user has cleared a thread, and the items its page lists.
    *  With `storedOnly`, they come from what is already known, and are null
-   *  when that isn't enough. */
+   *  when that isn't enough. With `refresh`, the items have fresh HTML (see
+   *  #freshHtml). */
   async #activity(
     t: StoredThread,
     storedOnly: boolean,
+    refresh = false,
   ): Promise<{ cleared: boolean; items: ThreadItem[] } | null> {
     const d = t.detail
     if (!isIssueOrPr(d)) return { cleared: t.clearedSince !== null, items: [] }
@@ -576,7 +629,18 @@ export class Inbox {
     const items = all.map((e) =>
       toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e))),
     )
-    return { cleared, items: threadViewItems(items, cleared, all) }
+    const listed = threadViewItems(items, cleared, all)
+    if (!refresh) return { cleared, items: listed }
+    const ids = new Map(all.map((e) => [itemKey(e), e.id]))
+    const refreshed = listed.map(async (e) => {
+      const id = ids.get(e.key)
+      if (id === undefined) return e
+      return {
+        ...e,
+        bodyHtml: await this.#freshHtml(d, e.bodyHtml, { event: e.event, id }),
+      }
+    })
+    return { cleared, items: await Promise.all(refreshed) }
   }
 
   /** A pull request's changed files for its page, each with its place in the

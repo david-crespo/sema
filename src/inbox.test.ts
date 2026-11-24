@@ -329,6 +329,159 @@ describe("Inbox", () => {
     })
   })
 
+  describe("uploads", () => {
+    const uuid = (n: number) => `5502e7b8-98d8-4dcf-9218-83b0e3ed8f8${n}`
+    /** HTML with an image upload `n` at `address`, linked to it, as GitHub renders it */
+    const shot = (
+      n: number,
+      address = `https://private-user-images.githubusercontent.com/1/2-${uuid(n)}.png?jwt=aB1.c-D_2.e${n}`,
+    ) => `<p><a href="${address}"><img alt="Shot" src="${address}"></a></p>`
+    const permanentShot = (n: number) =>
+      shot(n, `https://github.com/user-attachments/assets/${uuid(n)}`)
+    const fresh = (n: number) => `<p>Fresh ${n}</p>`
+    const at = (m: number) => `2026-11-20T10:0${m}:00.000Z`
+
+    /** A pull request whose opening post, comment 5, review comment 7, and
+     *  review 50 have an upload and comment 6 has none, with fresh HTML for
+     *  each upload's body */
+    const setup = (privateRepo: boolean) => {
+      const fake = makeFakeGitHub()
+      const n = makeNotification("1", T1)
+      fake.state.inbox = [
+        { ...n, privateRepo, subject: { ...n.subject, latestCommentUrl: null } },
+      ]
+      fake.state.subjects[PR_URL] = { ...fake.state.subjects[PR_URL], body_html: shot(0) }
+      fake.state.timelines["o/r#7"] = [
+        { event: "commented", id: 5, who: "bob", at: at(1), bodyHtml: shot(1) },
+        { event: "commented", id: 6, who: "bob", at: at(2), bodyHtml: "<p>None</p>" },
+        { event: "reviewed", id: 50, who: "carol", at: at(4), bodyHtml: shot(3) },
+      ]
+      fake.state.reviewComments["o/r#7"] = [
+        {
+          event: "review_comment",
+          id: 7,
+          who: "carol",
+          at: at(3),
+          reviewId: 50,
+          bodyHtml: shot(2),
+        },
+      ]
+      fake.state.bodyHtml = {
+        "o/r#7": fresh(0),
+        "o/r#7 commented:5": fresh(1),
+        "o/r#7 review_comment:7": fresh(2),
+        "o/r#7 reviewed:50": fresh(3),
+      }
+      return fake
+    }
+    const REFRESHED = [
+      "o/r#7",
+      "o/r#7 commented:5",
+      "o/r#7 review_comment:7",
+      "o/r#7 reviewed:50",
+    ]
+    const htmlOf = (c: ThreadContent | null) => [
+      c?.bodyHtml,
+      ...(c?.items.map((e) => e.bodyHtml) ?? []),
+    ]
+
+    test("in a private repo have fresh HTML for the opening post and each listed item with one, which isn't stored", async () => {
+      const { state, client } = setup(true)
+      const { inbox, store } = makeInbox(client)
+      await inbox.sync()
+      expect(htmlOf(await inbox.thread("1"))).toEqual([
+        fresh(0),
+        fresh(1),
+        "<p>None</p>",
+        fresh(2),
+        fresh(3),
+      ])
+      expect(state.bodyHtmlFetches.toSorted()).toEqual(REFRESHED)
+      expect(store.threadData("1")!.detail.bodyHtml).toBe(shot(0))
+      expect(store.timeline("1", T1)!.map((e) => e.bodyHtml)).toContain(shot(1))
+      // What is stored isn't enough for the page, which asks GitHub nothing
+      expect(await inbox.thread("1", { storedOnly: true })).toBeNull()
+      expect(state.bodyHtmlFetches).toHaveLength(4)
+    })
+
+    test("in a public repo are at their permanent addresses, with no request", async () => {
+      const { state, client } = setup(false)
+      const { inbox } = makeInbox(client)
+      await inbox.sync()
+      for (const storedOnly of [false, true]) {
+        expect(htmlOf(await inbox.thread("1", { storedOnly }))).toEqual([
+          permanentShot(0),
+          permanentShot(1),
+          "<p>None</p>",
+          permanentShot(2),
+          permanentShot(3),
+        ])
+      }
+      expect(state.bodyHtmlFetches).toEqual([])
+    })
+
+    test("in a private repo cause no request for HTML without one, or for an item the page doesn't list", async () => {
+      const { state, client } = makeFakeGitHub()
+      const n = makeNotification("1", T1)
+      state.inbox = [{ ...n, privateRepo: true }]
+      // The page lists the newest 20 of the 21 comments
+      state.timelines["o/r#7"] = Array.from({ length: 21 }, (_, i) => ({
+        event: "commented",
+        id: i,
+        who: "bob",
+        at: `2026-11-20T10:${String(i).padStart(2, "0")}:00.000Z`,
+        bodyHtml: i === 0 ? shot(0) : '<img src="https://example.com/a.png?jwt=x">',
+      }))
+      state.timelines["o/r#7"].push({ event: "commented", id: 99, who: "bob", at: T1 })
+      const { inbox } = makeInbox(client)
+      await inbox.sync()
+      const content = await inbox.thread("1")
+      expect(content!.items.map((e) => e.key)).not.toContain("commented:0")
+      expect(await inbox.thread("1", { storedOnly: true })).not.toBeNull()
+      expect(state.bodyHtmlFetches).toEqual([])
+    })
+
+    test("keep their stored HTML when the fetch of fresh HTML fails, which is logged, and the content loads", async () => {
+      const log = captureLog()
+      const { state, client } = setup(true)
+      state.bodyHtmlError = new Error("GitHub 502")
+      const { inbox } = makeInbox(client)
+      await inbox.sync()
+      const content = await inbox.thread("1")
+      expect(htmlOf(content)).toEqual([shot(0), shot(1), "<p>None</p>", shot(2), shot(3)])
+      expect(content!.files).toEqual({ list: [] })
+      expect(
+        log.filter((l) => l.includes("couldn't refresh the uploads")).toSorted(),
+      ).toEqual([
+        "stderr: couldn't refresh the uploads in commented 5 of o/r#7: GitHub 502",
+        "stderr: couldn't refresh the uploads in o/r#7: GitHub 502",
+        "stderr: couldn't refresh the uploads in review_comment 7 of o/r#7: GitHub 502",
+        "stderr: couldn't refresh the uploads in reviewed 50 of o/r#7: GitHub 502",
+      ])
+    })
+
+    test("keep their stored HTML during a throttle, which a throttled fetch of fresh HTML starts", async () => {
+      const { state, client } = setup(true)
+      state.bodyHtmlError = Object.assign(new Error("GitHub 429"), {
+        rateLimit: { retryAfterMs: 60_000 },
+      })
+      const { inbox } = makeInbox(client)
+      await inbox.sync()
+      expect(htmlOf(await inbox.thread("1"))[0]).toBe(shot(0))
+      const fetched = state.bodyHtmlFetches.length
+      expect(fetched).toBeGreaterThan(0)
+      state.bodyHtmlError = null
+      expect(htmlOf(await inbox.thread("1"))).toEqual([
+        shot(0),
+        shot(1),
+        "<p>None</p>",
+        shot(2),
+        shot(3),
+      ])
+      expect(state.bodyHtmlFetches).toHaveLength(fetched)
+    })
+  })
+
   test("a thread view on the user's PR shows someone else's commit as new and the user's as seen", async () => {
     const { state, client } = makeFakeGitHub()
     state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }

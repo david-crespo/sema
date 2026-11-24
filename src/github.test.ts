@@ -123,7 +123,7 @@ describe("github client", () => {
     ])
   })
 
-  test("handles 304 Not Modified and pagination on listInbox", async () => {
+  test("handles 304 Not Modified and pagination on listInbox, with whether each repo is private", async () => {
     let calls = 0
     const client = createGitHubClient(ONE_TOKEN, async (input, init) => {
       calls++
@@ -140,7 +140,7 @@ describe("github client", () => {
               reason: "subscribed",
               unread: true,
               updated_at: "2026-11-20T10:00:00Z",
-              repository: { full_name: "o/r" },
+              repository: { full_name: "o/r", private: false },
               subject: {
                 title: "Two",
                 type: "Issue",
@@ -159,7 +159,7 @@ describe("github client", () => {
             reason: "mention",
             unread: true,
             updated_at: "2026-11-20T11:00:00+01:00",
-            repository: { full_name: "o/r" },
+            repository: { full_name: "o/r", private: true },
             subject: {
               title: "One",
               type: "PullRequest",
@@ -180,9 +180,9 @@ describe("github client", () => {
     })
 
     const listing = await client.listInbox(null)
-    expect(listing?.threads.map((t) => [t.id, t.updatedAt])).toEqual([
-      ["1", "2026-11-20T10:00:00.000Z"],
-      ["2", "2026-11-20T10:00:00.000Z"],
+    expect(listing?.threads.map((t) => [t.id, t.updatedAt, t.privateRepo])).toEqual([
+      ["1", "2026-11-20T10:00:00.000Z", true],
+      ["2", "2026-11-20T10:00:00.000Z", false],
     ])
     expect(listing?.pollSeconds).toBe(30)
     expect(listing?.lastModified).toBe("same")
@@ -231,7 +231,7 @@ describe("github client", () => {
             id: "1",
             reason: "mention",
             updated_at: "2026-11-20T10:00:00.000Z",
-            repository: { full_name: "oxidecomputer/omicron" },
+            repository: { full_name: "oxidecomputer/omicron", private: false },
             subject: {
               title: "Fix",
               type: "PullRequest",
@@ -401,7 +401,7 @@ describe("github client", () => {
         id: "1",
         reason: "mention",
         updated_at: "soon",
-        repository: { full_name: "o/r" },
+        repository: { full_name: "o/r", private: false },
         subject: { title: "One", type: "Issue", url: null, latest_comment_url: null },
       },
     ])
@@ -828,6 +828,39 @@ test("a pull request that GitHub can't return, for too many changed files, comes
   const subject = await client.getSubject("https://api.github.com/repos/o/r/pulls/7")
   expect(subject).toMatchObject({ state: "closed", merged: true, draft: false })
   expect(paths).toEqual(["/repos/o/r/pulls/7", "/repos/o/r/issues/7"])
+})
+
+test("getBodyHtml gets the HTML of an opening post or of one comment, review comment, or review, with the owner's read token", async () => {
+  const sent: string[] = []
+  const client = createGitHubClient(TOKENS, async (input, init) => {
+    const { pathname } = new URL(String(input))
+    const headers = new Headers(init?.headers)
+    sent.push(`${pathname} ${headers.get("accept")} ${headers.get("authorization")}`)
+    return pathname.endsWith("/9")
+      ? Response.json({ message: "Not Found" }, { status: 404 })
+      : Response.json({ body: "Shot", body_html: `<p>${pathname}</p>` })
+  })
+  const repo = "oxidecomputer/omicron"
+  const paths = [
+    "/repos/oxidecomputer/omicron/issues/7",
+    "/repos/oxidecomputer/omicron/issues/comments/1",
+    "/repos/oxidecomputer/omicron/pulls/comments/2",
+    "/repos/oxidecomputer/omicron/pulls/7/reviews/3",
+  ]
+  expect([
+    await client.getBodyHtml(repo, 7),
+    await client.getBodyHtml(repo, 7, { event: "commented", id: 1 }),
+    await client.getBodyHtml(repo, 7, { event: "review_comment", id: 2 }),
+    await client.getBodyHtml(repo, 7, { event: "reviewed", id: 3 }),
+  ]).toEqual(paths.map((p) => `<p>${p}</p>`))
+  // A comment that is gone, and an event with no body of its own
+  expect(await client.getBodyHtml(repo, 7, { event: "commented", id: 9 })).toBeNull()
+  expect(await client.getBodyHtml(repo, 7, { event: "committed", id: 4 })).toBeNull()
+  expect(sent).toEqual(
+    [...paths, "/repos/oxidecomputer/omicron/issues/comments/9"].map(
+      (p) => `${p} application/vnd.github.full+json Bearer ${OXIDE}`,
+    ),
+  )
 })
 
 describe("tokens", () => {

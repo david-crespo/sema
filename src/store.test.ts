@@ -19,6 +19,7 @@ const makeNotification = (
   reason: "subscribed",
   updatedAt: "2026-11-20T10:00:00.000Z",
   repo: "acme/core",
+  privateRepo: false,
   subject: {
     title: "Fix widget",
     kind: "PullRequest",
@@ -250,17 +251,20 @@ describe("Store", () => {
     expect(cleared()).toEqual([at(12), "merged"])
   })
 
-  test("a new sighting under another repo name updates the thread's repo", () => {
+  test("a new sighting under another repo name, or after the repo turned private, updates the thread", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "1" })
     record(store, n1, makeSighting(n1))
+    expect(store.threadData("1")?.privateRepo).toBe(false)
     const n2 = makeNotification({
       id: "1",
       repo: "acme/renamed",
+      privateRepo: true,
       updatedAt: "2026-11-20T11:00:00.000Z",
     })
     record(store, n2, makeSighting(n2))
     expect(store.threadData("1")?.detail.repo).toBe("acme/renamed")
+    expect(store.threadData("1")?.privateRepo).toBe(true)
   })
 
   test("thread data comes from the newest sighting, and a number once it is known", () => {
@@ -475,7 +479,9 @@ describe("Store", () => {
     write(created, "1", ["unsubscribe"])
     created.close()
     const old = new DatabaseSync(dbPath)
-    old.exec("DROP TABLE thread_opens; DROP TABLE pull_files; PRAGMA user_version = 7")
+    old.exec(
+      "DROP TABLE thread_opens; DROP TABLE pull_files; ALTER TABLE threads DROP COLUMN private_repo; PRAGMA user_version = 7",
+    )
     old.close()
 
     const store = makeStore(dbPath)
@@ -487,6 +493,8 @@ describe("Store", () => {
     expect(store.files("1", null)).toBeUndefined()
     store.saveFiles("1", null, [])
     expect(store.files("1", null)).toEqual([])
+    // Whether the repo is private is unknown until the thread's next sighting
+    expect(store.threadData("1")?.privateRepo).toBeNull()
     const raw = new DatabaseSync(dbPath, { readOnly: true })
     // Schema 10's avatars table is gone again
     expect(
