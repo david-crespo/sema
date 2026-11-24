@@ -25,11 +25,25 @@ import {
   type Mode,
 } from "./types.ts"
 
+/** The store the last test inbox was made with */
+let lastStore: Store | null = null
+
+/** Sema's id for the thread of the notification with GitHub's id
+ *  `notification`, in the store the last test inbox was made with, or 0 when
+ *  there is none */
+const id = (notification: string) => lastStore?.threadOf(notification) ?? 0
+
+/** The id of a thread's sighting at `updatedAt`, which the page has when it
+ *  shows the thread at that sighting, in the store the last test inbox was
+ *  made with, or 0 when there is none */
+const arrivedAt = (id: number, updatedAt: string) =>
+  lastStore?.sightingAt(id, updatedAt) ?? 0
+
 /** Threads as the page shows them at their first sighting */
-const shown = (...ids: string[]) => ids.map((id) => ({ id, updatedAt: T0 }))
+const shown = (...ids: number[]) => ids.map((id) => ({ id, arrived: arrivedAt(id, T0) }))
 
 /** Why the rule that took a thread's `i`th action acted */
-const storedWhy = (store: Store, id: string, i = 0) => {
+const storedWhy = (store: Store, id: number, i = 0) => {
   const a = store.actionsFor(id).at(i)
   return a && "why" in a ? a.why : null
 }
@@ -39,7 +53,7 @@ const modified = (...paths: string[]): ChangedFile[] =>
   paths.map((path) => ({ path, status: "modified", additions: 1, deletions: 1 }))
 
 /** Each of a thread's actions, as its actor and kind */
-const kinds = (store: Store, id: string) =>
+const kinds = (store: Store, id: number) =>
   store.actionsFor(id).map((a) => [a.actor, a.kind])
 
 const batchOf = (acted: ReturnType<Inbox["act"]>) => {
@@ -131,6 +145,7 @@ describe("Inbox", () => {
     } = {},
   ) => {
     const store = new Store(opts.dbPath ?? ":memory:", opts.mode ?? "simulate")
+    lastStore = store
     const inbox = new Inbox({
       store,
       github,
@@ -171,7 +186,7 @@ describe("Inbox", () => {
     await inbox.view()
     await inbox.idle()
     const v = await inbox.view()
-    expect(v.rows.map((r) => r.id)).toEqual(["1"])
+    expect(v.rows.map((r) => r.id)).toEqual([id("1")])
     expect(v.mode).toBe("simulate")
     expect(v.rows[0]).toMatchObject({
       repo: "o/r",
@@ -194,7 +209,7 @@ describe("Inbox", () => {
     expect((await inbox.view()).rows[0]?.updatedAt).toBe(T1)
 
     // Single thread route returns markdown + HTML and does not leak raw id/sha/name
-    const content = await inbox.thread("1")
+    const content = await inbox.thread(id("1"))
     expect(content).not.toBeNull()
     expect(content!.body).toBe("Opening **markdown**")
     expect(content!.bodyHtml).toBe("<p>Opening <strong>markdown</strong></p>")
@@ -239,7 +254,7 @@ describe("Inbox", () => {
     const { inbox } = makeInbox(client)
     await inbox.view()
     await inbox.idle()
-    const content = await inbox.thread("1")
+    const content = await inbox.thread(id("1"))
     expect(content!.items.map((e) => [e.key, e.review, e.replyTo])).toEqual([
       ["review_comment:5", "reviewed:50", undefined],
       ["reviewed:50", undefined, undefined],
@@ -265,12 +280,12 @@ describe("Inbox", () => {
       state.files["o/r#7"] = files
       const { inbox, store } = makeInbox(client)
       await inbox.sync()
-      expect(store.files("1", "c0ffee")).toEqual(files)
+      expect(store.files(id("1"), "c0ffee")).toEqual(files)
       // GitHub's anchor for a file is the SHA-256 of its path
       const shared =
         "https://github.com/o/r/pull/7/files#diff-6c2f483a634def971f9c98b9b002dfdb5d43ee98f63ccc4f42f7849825130d94"
       for (const storedOnly of [false, true]) {
-        const content = await inbox.thread("1", { storedOnly })
+        const content = await inbox.thread(id("1"), { storedOnly })
         const list = content!.files && "list" in content!.files ? content!.files.list : null
         expect(list?.map((f) => [f.path, f.url])).toEqual([
           ["pkg/cmd/run/shared/shared.go", shared],
@@ -289,18 +304,20 @@ describe("Inbox", () => {
       ]
       const { inbox, store } = makeInbox(client)
       await inbox.sync()
-      expect(await inbox.thread("1", { storedOnly: true })).toBeNull()
-      const failed = await inbox.thread("1")
+      expect(await inbox.thread(id("1"), { storedOnly: true })).toBeNull()
+      const failed = await inbox.thread(id("1"))
       expect(failed!.files).toEqual({ error: "GitHub 502" })
       expect(failed!.items.map((e) => e.key)).toEqual(["commented:5"])
-      expect(await inbox.files("1")).toEqual({ error: "GitHub 502" })
-      expect(store.files("1", "c0ffee")).toBeUndefined()
+      expect(await inbox.files(id("1"))).toEqual({ error: "GitHub 502" })
+      expect(store.files(id("1"), "c0ffee")).toBeUndefined()
 
       // When GitHub gives no list, that is stored
       state.filesError = null
       state.files["o/r#7"] = null
-      expect(await inbox.files("1")).toEqual({ list: null })
-      expect((await inbox.thread("1", { storedOnly: true }))!.files).toEqual({ list: null })
+      expect(await inbox.files(id("1"))).toEqual({ list: null })
+      expect((await inbox.thread(id("1"), { storedOnly: true }))!.files).toEqual({
+        list: null,
+      })
       expect(state.fileFetches).toBe(4)
     })
 
@@ -310,8 +327,8 @@ describe("Inbox", () => {
       state.inbox = [{ ...n, subject: { ...n.subject, kind: "Release", url: null } }]
       const { inbox } = makeInbox(client)
       await inbox.sync()
-      expect((await inbox.thread("r"))!.files).toBeNull()
-      expect(await inbox.files("r")).toBeNull()
+      expect((await inbox.thread(id("r")))!.files).toBeNull()
+      expect(await inbox.files(id("r"))).toBeNull()
       expect(state.fileFetches).toBe(0)
     })
   })
@@ -332,7 +349,7 @@ describe("Inbox", () => {
       return fake
     }
     const resolvedOf = async (inbox: Inbox, storedOnly = false) =>
-      (await inbox.thread("1", { storedOnly }))!.items.map((e) => [e.key, e.resolved])
+      (await inbox.thread(id("1"), { storedOnly }))!.items.map((e) => [e.key, e.resolved])
 
     test("mark the first comment of each thread with whether it is resolved, stored with the timeline", async () => {
       const { state, client } = setup()
@@ -349,7 +366,7 @@ describe("Inbox", () => {
       expect(await resolvedOf(inbox, true)).toEqual(expected)
       // Stored with false on an unresolved thread's first comment, which the
       // page doesn't show
-      expect(store.timeline("1", T1)?.map((e) => [e.id, e.resolved])).toEqual([
+      expect(store.timeline(id("1"), T1)?.map((e) => [e.id, e.resolved])).toEqual([
         [1, true],
         [2, undefined],
         [3, false],
@@ -361,7 +378,7 @@ describe("Inbox", () => {
       const { state, client } = makeFakeGitHub()
       const { inbox } = makeInbox(client)
       await inbox.sync()
-      await inbox.thread("1")
+      await inbox.thread(id("1"))
       expect(state.timelineFetches).toBeGreaterThan(0)
       expect(state.resolvedFetches).toBe(0)
     })
@@ -378,7 +395,7 @@ describe("Inbox", () => {
         ["review_comment:2", undefined],
         ["review_comment:3", undefined],
       ])
-      expect(store.timeline("1", T1)?.map((e) => e.resolved)).toEqual([
+      expect(store.timeline(id("1"), T1)?.map((e) => e.resolved)).toEqual([
         undefined,
         undefined,
         undefined,
@@ -445,7 +462,7 @@ describe("Inbox", () => {
       const { state, client } = setup(true)
       const { inbox, store } = makeInbox(client)
       await inbox.sync()
-      expect(htmlOf(await inbox.thread("1"))).toEqual([
+      expect(htmlOf(await inbox.thread(id("1")))).toEqual([
         fresh(0),
         fresh(1),
         "<p>None</p>",
@@ -453,10 +470,10 @@ describe("Inbox", () => {
         fresh(3),
       ])
       expect(state.bodyHtmlFetches.toSorted()).toEqual(REFRESHED)
-      expect(store.threadData("1")!.detail.bodyHtml).toBe(shot(0))
-      expect(store.timeline("1", T1)!.map((e) => e.bodyHtml)).toContain(shot(1))
+      expect(store.threadData(id("1"))!.detail.bodyHtml).toBe(shot(0))
+      expect(store.timeline(id("1"), T1)!.map((e) => e.bodyHtml)).toContain(shot(1))
       // What is stored isn't enough for the page, which asks GitHub nothing
-      expect(await inbox.thread("1", { storedOnly: true })).toBeNull()
+      expect(await inbox.thread(id("1"), { storedOnly: true })).toBeNull()
       expect(state.bodyHtmlFetches).toHaveLength(4)
     })
 
@@ -465,7 +482,7 @@ describe("Inbox", () => {
       const { inbox } = makeInbox(client)
       await inbox.sync()
       for (const storedOnly of [false, true]) {
-        expect(htmlOf(await inbox.thread("1", { storedOnly }))).toEqual([
+        expect(htmlOf(await inbox.thread(id("1"), { storedOnly }))).toEqual([
           permanentShot(0),
           permanentShot(1),
           "<p>None</p>",
@@ -491,9 +508,9 @@ describe("Inbox", () => {
       state.timelines["o/r#7"].push({ event: "commented", id: 99, who: "bob", at: T1 })
       const { inbox } = makeInbox(client)
       await inbox.sync()
-      const content = await inbox.thread("1")
+      const content = await inbox.thread(id("1"))
       expect(content!.items.map((e) => e.key)).not.toContain("commented:0")
-      expect(await inbox.thread("1", { storedOnly: true })).not.toBeNull()
+      expect(await inbox.thread(id("1"), { storedOnly: true })).not.toBeNull()
       expect(state.bodyHtmlFetches).toEqual([])
     })
 
@@ -503,7 +520,7 @@ describe("Inbox", () => {
       state.bodyHtmlError = new Error("GitHub 502")
       const { inbox } = makeInbox(client)
       await inbox.sync()
-      const content = await inbox.thread("1")
+      const content = await inbox.thread(id("1"))
       expect(htmlOf(content)).toEqual([shot(0), shot(1), "<p>None</p>", shot(2), shot(3)])
       expect(content!.files).toEqual({ list: [] })
       expect(
@@ -523,11 +540,11 @@ describe("Inbox", () => {
       })
       const { inbox } = makeInbox(client)
       await inbox.sync()
-      expect(htmlOf(await inbox.thread("1"))[0]).toBe(shot(0))
+      expect(htmlOf(await inbox.thread(id("1")))[0]).toBe(shot(0))
       const fetched = state.bodyHtmlFetches.length
       expect(fetched).toBeGreaterThan(0)
       state.bodyHtmlError = null
-      expect(htmlOf(await inbox.thread("1"))).toEqual([
+      expect(htmlOf(await inbox.thread(id("1")))).toEqual([
         shot(0),
         shot(1),
         "<p>None</p>",
@@ -554,7 +571,7 @@ describe("Inbox", () => {
     ]
     const { inbox } = makeInbox(client)
     await inbox.sync()
-    const content = await inbox.thread("1")
+    const content = await inbox.thread(id("1"))
     expect(content!.items.map((e) => [e.key, e.seen])).toEqual([
       ["committed:abc", false],
       ["committed:def", true],
@@ -572,7 +589,7 @@ describe("Inbox", () => {
     const { inbox } = makeInbox(client)
     await inbox.view()
     await inbox.idle()
-    inbox.act(shown("1"), "done")
+    inbox.act(shown(id("1")), "done")
     await pastDeadline(inbox)
 
     // carol replies in bob's thread after the user cleared it
@@ -590,7 +607,7 @@ describe("Inbox", () => {
     await inbox.idle()
 
     // The news is carol's items; bob's, from before the clear, come as seen
-    const content = await inbox.thread("1")
+    const content = await inbox.thread(id("1"))
     expect(content!.items.map((e) => [e.key, e.seen])).toEqual([
       ["reviewed:50", true],
       ["review_comment:5", true],
@@ -674,7 +691,7 @@ describe("Inbox", () => {
       await inbox.idle()
 
       const rows = new Set((await inbox.view()).rows.map((r) => r.id))
-      const result = cases.map((c, i) => [c.name, !rows.has(`c${i}`)])
+      const result = cases.map((c, i) => [c.name, !rows.has(id(`c${i}`))])
       expect(result).toEqual(cases.map((c) => [c.name, c.cleared]))
       expect(state.writes.toSorted()).toEqual(
         cases.flatMap((c, i) => (c.cleared ? [`done c${i}`] : [])).toSorted(),
@@ -699,9 +716,9 @@ describe("Inbox", () => {
       await inbox.idle()
       await new Promise((r) => setTimeout(r, 30))
 
-      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["e"])
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual([id("e")])
       expect(state.writes).toEqual([])
-      expect(store.actionsFor("e")).toEqual([])
+      expect(store.actionsFor(id("e"))).toEqual([])
       const raw = new DatabaseSync(dbPath, { readOnly: true })
       const row = raw.prepare("SELECT found FROM sightings").get()!
       raw.close()
@@ -879,7 +896,7 @@ describe("Inbox", () => {
         state.timelines["o/r#7"] = [{ event: "commented", id: 2, who: "bob", at: T0 }]
         const { inbox } = makeInbox(client)
         await inbox.sync()
-        inbox.act(shown("1"), "done")
+        inbox.act(shown(id("1")), "done")
         await pastDeadline(inbox)
         // A commit written the day before is pushed, and the user comments
         state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "b" } }
@@ -1070,12 +1087,16 @@ describe("Inbox", () => {
       test(`${name} keeps the row as it was and is stored as only changes`, async () => {
         const log = captureLog()
         const { state, inbox, store, sync, rows } = await setup()
-        inbox.markSeen("1", at(0), ["commented:1", "review_comment:5", "commented:2"])
-        expect(await rows()).toEqual([["1", at(0), false]])
+        inbox.markSeen(id("1"), arrivedAt(id("1"), at(0)), [
+          "commented:1",
+          "review_comment:5",
+          "commented:2",
+        ])
+        expect(await rows()).toEqual([[id("1"), at(0), false]])
         change(state)
         await sync(45)
-        expect(await rows()).toEqual([["1", at(0), false]])
-        expect(store.threadData("1")?.newestUpdatedAt).toBe(at(45))
+        expect(await rows()).toEqual([[id("1"), at(0), false]])
+        expect(store.threadData(id("1"))?.newestUpdatedAt).toBe(at(45))
         expect(log).toContainEqual(
           expect.stringMatching(/^nothing new on o\/r#7 at .*:45\.000Z, only changes$/),
         )
@@ -1085,9 +1106,13 @@ describe("Inbox", () => {
     test("with no difference found is new activity, and the log says so", async () => {
       const log = captureLog()
       const { inbox, sync, rows } = await setup()
-      inbox.markSeen("1", at(0), ["commented:1", "review_comment:5", "commented:2"])
+      inbox.markSeen(id("1"), arrivedAt(id("1"), at(0)), [
+        "commented:1",
+        "review_comment:5",
+        "commented:2",
+      ])
       await sync(45)
-      expect(await rows()).toEqual([["1", at(45), true]])
+      expect(await rows()).toEqual([[id("1"), at(45), true]])
       expect(log).toContainEqual(
         expect.stringMatching(
           /^nothing new on o\/r#7 at .*:45\.000Z, and no change found$/,
@@ -1106,7 +1131,7 @@ describe("Inbox", () => {
     const { inbox } = makeInbox(client)
     await inbox.sync()
     await inbox.idle()
-    expect((await inbox.thread("1"))!.items.map((e) => e.key)).toEqual(["commented:1"])
+    expect((await inbox.thread(id("1")))!.items.map((e) => e.key)).toEqual(["commented:1"])
     state.timelines["o/r#7"].push({
       event: "commented",
       id: 99,
@@ -1115,10 +1140,10 @@ describe("Inbox", () => {
       body: "b",
     })
     const keys = ["commented:1", "commented:99"]
-    expect((await inbox.thread("1"))!.items.map((e) => e.key)).toEqual(keys)
+    expect((await inbox.thread(id("1")))!.items.map((e) => e.key)).toEqual(keys)
     // Kept as fresh now
     const fetches = state.timelineFetches
-    expect((await inbox.thread("1"))!.items.map((e) => e.key)).toEqual(keys)
+    expect((await inbox.thread(id("1")))!.items.map((e) => e.key)).toEqual(keys)
     expect(state.timelineFetches).toBe(fetches)
   })
 
@@ -1136,11 +1161,11 @@ describe("Inbox", () => {
     state.timelineError = null
     // A display read with no stored timeline, twice at once
     const fetches = state.timelineFetches
-    const bodies = async () => (await inbox.thread("1"))!.items.map((e) => e.body)
+    const bodies = async () => (await inbox.thread(id("1")))!.items.map((e) => e.body)
     expect(await Promise.all([bodies(), bodies()])).toEqual([["first"], ["first"]])
     expect(state.timelineFetches).toBe(fetches + 1)
 
-    store.saveTimeline("1", T0, [
+    store.saveTimeline(id("1"), T0, [
       { event: "commented", id: 99, who: "bob", at: T0, body: "first" },
       { event: "commented", id: 100, who: "carol", at: T0, body: "second" },
     ])
@@ -1154,7 +1179,7 @@ describe("Inbox", () => {
     const { inbox } = makeInbox(client)
     await inbox.view()
     await inbox.idle()
-    const before = await inbox.thread("g")
+    const before = await inbox.thread(id("g"))
     expect(before).toMatchObject({
       state: "open",
       labels: ["api"],
@@ -1168,7 +1193,7 @@ describe("Inbox", () => {
     inbox.sync()
     await inbox.idle()
 
-    const after = await inbox.thread("g")
+    const after = await inbox.thread(id("g"))
     expect(after!.updatedAt).toBe(T1)
     const detail = ({
       url,
@@ -1190,7 +1215,7 @@ describe("Inbox", () => {
     state.inbox = [titled, makeNotification("1", T0)]
     const { inbox, store } = makeInbox(client)
     await inbox.sync()
-    const title = () => store.threadData("1")?.detail.title
+    const title = () => store.threadData(id("1"))?.detail.title
     expect(title()).toBe("New title")
     state.inbox = [makeNotification("1", T0)]
     await inbox.sync(true)
@@ -1252,7 +1277,7 @@ describe("Inbox", () => {
       const sync = () => syncIdle(inbox)
       const rows = () => rowIds(inbox)
       const conditions = () =>
-        store.actionsFor("c").map((a) => ("why" in a ? a.why?.condition : a.kind))
+        store.actionsFor(id("c")).map((a) => ("why" in a ? a.why?.condition : a.kind))
       state.timelines["o/r#7"] = []
       return { state, inbox, store, list, subject, sync, rows, conditions }
     }
@@ -1276,7 +1301,7 @@ describe("Inbox", () => {
       ]
       t.list(12)
       await t.sync()
-      const view = await t.inbox.thread("c")
+      const view = await t.inbox.thread(id("c"))
       expect(view?.items.filter((i) => !i.seen).map((i) => i.who)).toEqual(["bob", "carol"])
     })
 
@@ -1296,14 +1321,14 @@ describe("Inbox", () => {
         if (sweep) t.state.timelineError = new Error("GitHub 502")
         await t.sync()
         if (sweep) {
-          expect(t.store.actionsFor("c")).toEqual([])
+          expect(t.store.actionsFor(id("c"))).toEqual([])
           t.state.timelineError = null
           await t.sync()
         }
-        expect(await t.rows()).toEqual(c.cleared ? [] : ["c"])
+        expect(await t.rows()).toEqual(c.cleared ? [] : [id("c")])
         expect(t.state.writes).toEqual(c.cleared ? ["done c"] : [])
         expect(t.conditions()).toEqual(c.cleared ? [c.cleared] : [])
-        expect(t.store.actionsFor("c").map((a) => a.actor)).toEqual(
+        expect(t.store.actionsFor(id("c")).map((a) => a.actor)).toEqual(
           c.cleared ? ["merged"] : [],
         )
       })
@@ -1317,16 +1342,16 @@ describe("Inbox", () => {
       await t.sync()
       // The stored timeline ends at the user's merge, and GitHub's has a reply since
       const merged = event("merged", "me", 5)
-      t.store.saveTimeline("c", at(10), [merged])
+      t.store.saveTimeline(id("c"), at(10), [merged])
       t.state.timelineError = null
       t.state.timelines["o/r#7"] = [
         merged,
         { ...event("commented", "bob", 20), body: "one more" },
       ]
       await t.sync()
-      expect(await t.rows()).toEqual(["c"])
+      expect(await t.rows()).toEqual([id("c")])
       expect(t.state.writes).toEqual([])
-      expect(t.store.actionsFor("c")).toEqual([])
+      expect(t.store.actionsFor(id("c"))).toEqual([])
     })
     test("a close judged without a timeline is judged again while the listing is unchanged", async () => {
       const t = start("Issue")
@@ -1340,7 +1365,7 @@ describe("Inbox", () => {
       t.state.timelineError = new Error("GitHub 502")
       await t.sync()
       await t.sync()
-      expect(t.store.actionsFor("c")).toEqual([])
+      expect(t.store.actionsFor(id("c"))).toEqual([])
       t.state.timelineError = null
       t.state.unchanged = true
       await t.sync()
@@ -1369,7 +1394,7 @@ describe("Inbox", () => {
       await t.sync()
       expect(t.state.listedSince.at(-1)).toBe("etag-1")
       expect(t.state.timelineFetches).toBe(fetches)
-      expect(await t.rows()).toEqual(["c"])
+      expect(await t.rows()).toEqual([id("c")])
 
       t.state.timelineError = null
       t.list(20)
@@ -1383,14 +1408,14 @@ describe("Inbox", () => {
     state.inbox = [prSighting("m", 0)]
     const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
     await syncIdle(inbox)
-    inbox.act([{ id: "m", updatedAt: at(0) }], "unsubscribe")
-    await expect.poll(() => store.actionsFor("m")).toHaveLength(2)
+    inbox.act([{ id: id("m"), arrived: arrivedAt(id("m"), at(0)) }], "unsubscribe")
+    await expect.poll(() => store.actionsFor(id("m"))).toHaveLength(2)
     state.timelines["o/r#7"] = [comment(1, "bob", 10)]
     state.inbox = [prSighting("m", 10)]
     await syncIdle(inbox)
     expect(await rowIds(inbox)).toEqual([])
     expect(state.writes).toEqual(["unsubscribe m", "done m", "done m"])
-    expect(kinds(store, "m")).toEqual([
+    expect(kinds(store, id("m"))).toEqual([
       ["user", "unsubscribe"],
       ["user", "done"],
       ["unsubscribed", "done"],
@@ -1453,7 +1478,7 @@ describe("Inbox", () => {
         return settle()
       }
       /** Each action's actor and kind */
-      const actors = () => store.actionsFor("t").map((a) => `${a.actor} ${a.kind}`)
+      const actors = () => store.actionsFor(id("t")).map((a) => `${a.actor} ${a.kind}`)
       return { ...fake, timeline, inbox, store, filtersPath, list, settle, sight, actors }
     }
 
@@ -1462,7 +1487,7 @@ describe("Inbox", () => {
       title.state.timelineError = new Error("GitHub 502")
       expect(await title.sight(0, [], "subscribed", "Bump foo")).toEqual([])
       expect(title.actors()).toEqual(["filter done"])
-      expect(storedWhy(title.store, "t")).toEqual({
+      expect(storedWhy(title.store, id("t"))).toEqual({
         rule: "bumps",
         name: "bumps",
         condition: "title",
@@ -1474,21 +1499,21 @@ describe("Inbox", () => {
 
       const items = setup([BOTS])
       items.state.timelineError = new Error("GitHub 502")
-      expect(await items.sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
+      expect(await items.sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
       items.state.timelineError = null
-      expect(await items.sight(5, [comment(2, "ci[bot]", 5)])).toEqual(["t"])
+      expect(await items.sight(5, [comment(2, "ci[bot]", 5)])).toEqual([id("t")])
       expect(items.actors()).toEqual([])
     })
 
     test("an item rule judges the news since the previous sighting, and its done records it", async () => {
       const { sight, actors, store, inbox, state } = setup([BOTS])
-      expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
+      expect(await sight(0, [comment(1, "bob", 0)])).toEqual([id("t")])
       expect(actors()).toEqual([])
-      inbox.act([{ id: "t", updatedAt: at(0) }], "done")
+      inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
       await expect.poll(() => state.writes).toEqual(["done t"])
       expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
       expect(state.writes).toEqual(["done t", "done t"])
-      expect(storedWhy(store, "t", -1)).toEqual({
+      expect(storedWhy(store, id("t"), -1)).toEqual({
         rule: "bots",
         name: "bots",
         condition: "itemActors",
@@ -1503,7 +1528,7 @@ describe("Inbox", () => {
       const bots = Array.from({ length: 30 }, (_, i) => comment(i + 1, "ci[bot]", i))
       const all = setup([BOTS])
       expect(await all.sight(29, bots)).toEqual([])
-      expect(storedWhy(all.store, "t")).toEqual({
+      expect(storedWhy(all.store, id("t"))).toEqual({
         rule: "bots",
         name: "bots",
         condition: "itemActors",
@@ -1516,20 +1541,22 @@ describe("Inbox", () => {
 
       // Someone else's oldest item, which the why leaves out, still keeps the thread
       const mixed = setup([BOTS])
-      expect(await mixed.sight(29, [comment(1, "bob", 0), ...bots.slice(1)])).toEqual(["t"])
+      expect(await mixed.sight(29, [comment(1, "bob", 0), ...bots.slice(1)])).toEqual([
+        id("t"),
+      ])
       expect(mixed.actors()).toEqual([])
     })
 
     test("a rule that skips addressed threads keeps a mention and a team mention", async () => {
       const mention = setup([TITLE])
       const ping = comment(1, "bob", 0, "@me can you look")
-      expect(await mention.sight(0, [ping], "subscribed", "Bump foo")).toEqual(["t"])
+      expect(await mention.sight(0, [ping], "subscribed", "Bump foo")).toEqual([id("t")])
       expect(mention.actors()).toEqual([])
 
       const team = setup([TITLE])
       expect(
         await team.sight(0, [comment(1, "bob", 0)], "team_mention", "Bump foo"),
-      ).toEqual(["t"])
+      ).toEqual([id("t")])
       expect(team.actors()).toEqual([])
       expect(team.state.writes).toEqual([])
     })
@@ -1538,13 +1565,15 @@ describe("Inbox", () => {
       const { sight, settle, actors, filtersPath, inbox, state } = setup(null, {
         undoMs: 500,
       })
-      expect(await sight(0, [], "subscribed", "Bump foo")).toEqual(["t"])
-      const batch = batchOf(inbox.act([{ id: "t", updatedAt: at(0) }], "done"))
+      expect(await sight(0, [], "subscribed", "Bump foo")).toEqual([id("t")])
+      const batch = batchOf(
+        inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done"),
+      )
       writeRules(filtersPath, [{ id: "bumps", name: "bumps", title: ["bump"] }])
       expect(await settle()).toEqual([])
       expect(state.writes).toEqual([])
-      expect(inbox.undo(batch)).toEqual(["t"])
-      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["t"])
+      expect(inbox.undo(batch)).toEqual([id("t")])
+      expect((await inbox.view()).rows.map((r) => r.id)).toEqual([id("t")])
       expect(actors()).toEqual([])
     })
 
@@ -1557,13 +1586,13 @@ describe("Inbox", () => {
 
     test("a thread a filter cleared comes back with activity that doesn't match, with everything since the user's clear", async () => {
       const { sight, actors, inbox, state } = setup([BOTS])
-      expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-      inbox.act([{ id: "t", updatedAt: at(0) }], "done")
+      expect(await sight(0, [comment(1, "bob", 0)])).toEqual([id("t")])
+      inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
       await expect.poll(() => state.writes).toEqual(["done t"])
       expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
-      expect(await sight(10, [comment(3, "carol", 10)])).toEqual(["t"])
+      expect(await sight(10, [comment(3, "carol", 10)])).toEqual([id("t")])
       expect(actors()).toEqual(["user done", "filter done"])
-      const content = await inbox.thread("t")
+      const content = await inbox.thread(id("t"))
       expect(content!.items.map((e) => [e.key, e.who, e.seen])).toEqual([
         ["commented:1", "bob", true],
         ["commented:2", "ci[bot]", false],
@@ -1574,10 +1603,10 @@ describe("Inbox", () => {
     test("a sweep runs when filters.json changes, judging stored timelines fresh for the newest sighting", async () => {
       const log = captureLog()
       const { sight, settle, actors, filtersPath, inbox, state } = setup(null)
-      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
+      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
 
       writeRules(filtersPath, "{ not json")
-      expect(await settle()).toEqual(["t"])
+      expect(await settle()).toEqual([id("t")])
       expect((await inbox.view()).filterError).toMatch(/^filters.json: /)
       expect(actors()).toEqual([])
 
@@ -1600,15 +1629,15 @@ describe("Inbox", () => {
 
     test("a sweep leaves a thread whose stored timeline is behind its newest sighting", async () => {
       const { sight, settle, actors, filtersPath, inbox, state } = setup(null)
-      expect(await sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
-      inbox.act([{ id: "t", updatedAt: at(0) }], "done")
+      expect(await sight(0, [comment(1, "bob", 0)])).toEqual([id("t")])
+      inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
       await expect.poll(() => state.writes).toEqual(["done t"])
       state.timelineError = new Error("GitHub 502")
-      expect(await sight(5, [comment(2, "bob", 5)])).toEqual(["t"])
+      expect(await sight(5, [comment(2, "bob", 5)])).toEqual([id("t")])
       // The title matches, which needs no news, but the sweep judges only
       // with a fresh timeline
       writeRules(filtersPath, [{ id: "all", name: "all", title: ["thread"] }])
-      expect(await settle()).toEqual(["t"])
+      expect(await settle()).toEqual([id("t")])
       expect(actors()).toEqual(["user done"])
     })
 
@@ -1641,18 +1670,20 @@ describe("Inbox", () => {
         // A release has no items, and its notes are known
         notify("release", "Release", release, null),
       ]
-      expect((await settle()).toSorted()).toEqual(["discussion", "gone", "issue"])
+      expect((await settle()).toSorted()).toEqual(
+        [id("discussion"), id("gone"), id("issue")].toSorted(),
+      )
     })
 
     test("a sweep sends no done for a thread whose newer sighting couldn't be fetched", async () => {
       const { sight, filtersPath, client, state } = setup(null)
-      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
+      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
       writeRules(filtersPath, [BOTS])
       // GitHub lists the thread again for bob's comment, and its subject fetch fails
       client.getSubject = async () => {
         throw new Error("GitHub 502")
       }
-      expect(await sight(5, [comment(2, "bob", 5)])).toEqual(["t"])
+      expect(await sight(5, [comment(2, "bob", 5)])).toEqual([id("t")])
       expect(state.writes).toEqual([])
     })
 
@@ -1660,7 +1691,7 @@ describe("Inbox", () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const first = setup(null, { repo: "o/secret", dbPath })
-      expect(await first.sight(0, [comment(1, "ci[bot]", 0)])).toEqual(["t"])
+      expect(await first.sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
       await first.inbox.close()
 
       const second = setup([BOTS], { repo: "o/secret", dbPath, skipRepos: ["o/secret"] })
@@ -1688,22 +1719,22 @@ describe("Inbox", () => {
         const log = captureLog()
         const { sight, settle, actors, inbox, state } = setup([BUNDLES, NEXUS])
         state.files["o/r#7"] = modified("src/lib.rs", "openapi/nexus/nexus-1.json")
-        expect(await sight(0, [], "subscribed", FIX)).toEqual(["t"])
-        expect(await settle()).toEqual(["t"])
+        expect(await sight(0, [], "subscribed", FIX)).toEqual([id("t")])
+        expect(await settle()).toEqual([id("t")])
         expect(state.fileFetches).toBe(1)
         expect(actors()).toEqual([])
         expect(kept(log)).toEqual(["kept o/r#7: rule nexus"])
 
         // At the same head, the stored files still decide
-        inbox.act([{ id: "t", updatedAt: at(0) }], "done")
+        inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
         await expect.poll(() => actors()).toEqual(["user done"])
         state.files["o/r#7"] = modified("src/lib.rs")
-        expect(await sight(5, [], "subscribed", FIX)).toEqual(["t"])
+        expect(await sight(5, [], "subscribed", FIX)).toEqual([id("t")])
         expect(state.fileFetches).toBe(1)
         expect(kept(log)).toEqual(["kept o/r#7: rule nexus", "kept o/r#7: rule nexus"])
 
         // A push brings a new head, whose files are fetched
-        inbox.act([{ id: "t", updatedAt: at(5) }], "done")
+        inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(5)) }], "done")
         await expect.poll(() => actors()).toEqual(["user done", "user done"])
         state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "beef" } }
         expect(await sight(10, [], "subscribed", FIX)).toEqual([])
@@ -1713,8 +1744,8 @@ describe("Inbox", () => {
 
       test("a pull request's files are fetched at each new head whatever the rules, and an issue's never", async () => {
         const none = setup(null)
-        expect(await none.sight(0, [])).toEqual(["t"])
-        expect(await none.sight(5, [])).toEqual(["t"])
+        expect(await none.sight(0, [])).toEqual([id("t")])
+        expect(await none.sight(5, [])).toEqual([id("t")])
         expect(none.state.fileFetches).toBe(1)
 
         const issue = setup([BUNDLES, NEXUS])
@@ -1734,13 +1765,13 @@ describe("Inbox", () => {
         const log = captureLog()
         const { sight, settle, actors, state, store, inbox } = setup([BUNDLES, NEXUS])
         state.filesError = new Error("GitHub 502")
-        expect(await sight(0, [], "subscribed", FIX)).toEqual(["t"])
+        expect(await sight(0, [], "subscribed", FIX)).toEqual([id("t")])
         expect(state.fileFetches).toBe(1)
-        expect(await settle()).toEqual(["t"])
-        expect(await settle()).toEqual(["t"])
+        expect(await settle()).toEqual([id("t")])
+        expect(await settle()).toEqual([id("t")])
         expect(state.fileFetches).toBe(3)
         state.filesError = null
-        expect(await settle()).toEqual(["t"])
+        expect(await settle()).toEqual([id("t")])
         expect(state.fileFetches).toBe(3)
         expect(actors()).toEqual([])
         expect(kept(log)).toEqual([
@@ -1749,12 +1780,12 @@ describe("Inbox", () => {
         ])
         // A failed fetch isn't GitHub giving no list, so the page fetches the
         // files and stores them
-        expect(store.files("t", "c0ffee")).toBeUndefined()
+        expect(store.files(id("t"), "c0ffee")).toBeUndefined()
         state.files["o/r#7"] = modified("openapi/nexus/nexus.json")
-        expect((await inbox.thread("t"))!.files).toMatchObject({
+        expect((await inbox.thread(id("t")))!.files).toMatchObject({
           list: [{ path: "openapi/nexus/nexus.json" }],
         })
-        expect(store.files("t", "c0ffee")).toEqual(modified("openapi/nexus/nexus.json"))
+        expect(store.files(id("t"), "c0ffee")).toEqual(modified("openapi/nexus/nexus.json"))
         expect(state.fileFetches).toBe(4)
       })
 
@@ -1763,7 +1794,7 @@ describe("Inbox", () => {
         const docs = setup([DOCS])
         docs.state.files["o/r#7"] = modified("docs/a/b.md")
         expect(await docs.sight(0, [])).toEqual([])
-        expect(storedWhy(docs.store, "t")).toMatchObject({
+        expect(storedWhy(docs.store, id("t"))).toMatchObject({
           rule: "docs",
           condition: "files",
           term: "docs/a/b.md",
@@ -1775,11 +1806,11 @@ describe("Inbox", () => {
           { ...modified("src/a.md")[0]!, status: "renamed", previousPath: "docs/a.md" },
         ]
         expect(await moved.sight(0, [])).toEqual([])
-        expect(storedWhy(moved.store, "t")).toMatchObject({ term: "docs/a.md" })
+        expect(storedWhy(moved.store, id("t"))).toMatchObject({ term: "docs/a.md" })
 
         const unknown = setup([DOCS])
         unknown.state.files["o/r#7"] = null
-        expect(await unknown.sight(0, [])).toEqual(["t"])
+        expect(await unknown.sight(0, [])).toEqual([id("t")])
         expect(unknown.actors()).toEqual([])
       })
     })
@@ -1806,8 +1837,12 @@ describe("Inbox", () => {
       await inbox.view()
       await inbox.idle()
       /** Each row's unseen, by thread */
-      const unseen = async () =>
-        Object.fromEntries((await inbox.view()).rows.map((r) => [r.id, r.unseen]))
+      const unseen = async () => {
+        const { rows } = await inbox.view()
+        return Object.fromEntries(
+          ["p", "r"].map((n) => [n, rows.find((r) => r.id === id(n))?.unseen]),
+        )
+      }
       return { state, inbox, unseen }
     }
 
@@ -1815,12 +1850,12 @@ describe("Inbox", () => {
       const { inbox, unseen } = await setup()
       expect(await unseen()).toEqual({ p: true, r: true })
       // Opened with its comment still unseen, and then with it seen
-      expect(inbox.markSeen("p", T0, [])).toBe(true)
+      expect(inbox.markSeen(id("p"), arrivedAt(id("p"), T0), [])).toBe(true)
       expect(await unseen()).toEqual({ p: true, r: true })
-      expect(inbox.markSeen("p", T0, ["commented:1"])).toBe(true)
+      expect(inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])).toBe(true)
       expect(await unseen()).toEqual({ p: false, r: true })
       // A release has no items, so opening it is enough
-      expect(inbox.markSeen("r", T0, [])).toBe(true)
+      expect(inbox.markSeen(id("r"), arrivedAt(id("r"), T0), [])).toBe(true)
       expect(await unseen()).toEqual({ p: false, r: false })
     })
 
@@ -1828,22 +1863,22 @@ describe("Inbox", () => {
       const { inbox, unseen } = await setup(25)
       // Before the first clear, the page shows the newest 20
       const shown = Array.from({ length: 20 }, (_, i) => `commented:${i + 6}`)
-      expect(inbox.markSeen("p", T0, shown)).toBe(true)
+      expect(inbox.markSeen(id("p"), arrivedAt(id("p"), T0), shown)).toBe(true)
       expect((await unseen()).p).toBe(false)
     })
 
     test("is set again by a newer sighting, which an open at an older one doesn't clear", async () => {
       const { state, inbox, unseen } = await setup()
-      inbox.markSeen("p", T0, ["commented:1"])
-      inbox.markSeen("r", T0, [])
+      inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])
+      inbox.markSeen(id("r"), arrivedAt(id("r"), T0), [])
       state.inbox = state.inbox.map((n) => ({ ...n, updatedAt: T1 }))
       await inbox.sync()
       expect(await unseen()).toEqual({ p: true, r: true })
-      expect(inbox.markSeen("r", T0, [])).toBe(true)
+      expect(inbox.markSeen(id("r"), arrivedAt(id("r"), T0), [])).toBe(true)
       expect((await unseen()).r).toBe(true)
-      expect(inbox.markSeen("r", T1, [])).toBe(true)
+      expect(inbox.markSeen(id("r"), arrivedAt(id("r"), T1), [])).toBe(true)
       expect((await unseen()).r).toBe(false)
-      expect(inbox.markSeen("r", T0, [])).toBe(true)
+      expect(inbox.markSeen(id("r"), arrivedAt(id("r"), T0), [])).toBe(true)
       expect((await unseen()).r).toBe(false)
     })
 
@@ -1851,17 +1886,17 @@ describe("Inbox", () => {
       const { inbox } = await setup()
       const version = async () => (await inbox.view()).version
       const before = await version()
-      inbox.markSeen("p", T0, [])
+      inbox.markSeen(id("p"), arrivedAt(id("p"), T0), [])
       const opened = await version()
       expect(opened).toBeGreaterThan(before)
-      inbox.markSeen("p", T0, [])
+      inbox.markSeen(id("p"), arrivedAt(id("p"), T0), [])
       expect(await version()).toBe(opened)
-      inbox.markSeen("p", T0, ["commented:1"])
+      inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])
       const seen = await version()
       expect(seen).toBeGreaterThan(opened)
-      inbox.markSeen("p", T0, ["commented:1"])
+      inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])
       expect(await version()).toBe(seen)
-      expect(inbox.markSeen("nope", T0, [])).toBe(false)
+      expect(inbox.markSeen(id("nope"), arrivedAt(id("nope"), T0), [])).toBe(false)
       expect(await version()).toBe(seen)
     })
   })
@@ -1883,15 +1918,15 @@ describe("Inbox", () => {
     await first.view()
     await first.idle()
 
-    const t1 = await first.thread("1")
+    const t1 = await first.thread(id("1"))
     expect(t1?.items.map((e) => [e.key, e.seen])).toEqual([["commented:10", false]])
-    expect(first.markSeen("1", T0, ["commented:10"])).toBe(true)
+    expect(first.markSeen(id("1"), arrivedAt(id("1"), T0), ["commented:10"])).toBe(true)
     const fetchesBeforeRestart = state.timelineFetches
     await first.close()
 
     // Reopen on the same DB: seen state and timelines survive without refetching
     const { inbox: second } = makeInbox(client, { dbPath })
-    const t2 = await second.thread("1")
+    const t2 = await second.thread(id("1"))
     expect(t2?.items[0]?.seen).toBe(true)
     expect(state.timelineFetches).toBe(fetchesBeforeRestart)
     await second.close()
@@ -1947,53 +1982,56 @@ describe("Inbox", () => {
 
     test("Done sends nothing and writes nothing before its deadline, and then one done and its action", async () => {
       const { state, inbox, store, rows } = await start()
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       expect(state.writes).toEqual([])
-      expect(store.actionsFor("1")).toEqual([])
-      expect(await rows()).toEqual(["2"])
+      expect(store.actionsFor(id("1"))).toEqual([])
+      expect(await rows()).toEqual([id("2")])
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1"])
-      expect(kinds(store, "1")).toEqual([["user", "done"]])
-      expect(await rows()).toEqual(["2"])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
+      expect(await rows()).toEqual([id("2")])
     })
 
     test("Unsubscribe sends the subscription request and then the done, each an action", async () => {
       const { state, inbox, store } = await start()
-      inbox.act(shown("1"), "unsubscribe")
+      inbox.act(shown(id("1")), "unsubscribe")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["unsubscribe 1", "done 1"])
-      expect(kinds(store, "1")).toEqual([
+      expect(kinds(store, id("1"))).toEqual([
         ["user", "unsubscribe"],
         ["user", "done"],
       ])
-      expect(await inbox.thread("1")).toMatchObject({ unsubscribed: true, inbox: false })
+      expect(await inbox.thread(id("1"))).toMatchObject({
+        unsubscribed: true,
+        inbox: false,
+      })
     })
 
     test("Undo in the window sends and writes nothing, and after the deadline is refused", async () => {
       const { state, inbox, store, rows } = await start()
-      const batch = batchOf(inbox.act(shown("1"), "done"))
-      expect(inbox.undo(batch)).toEqual(["1"])
-      expect(await rows()).toEqual(["1", "2"])
+      const batch = batchOf(inbox.act(shown(id("1")), "done"))
+      expect(inbox.undo(batch)).toEqual([id("1")])
+      expect(await rows()).toEqual([id("1"), id("2")])
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
-      expect(store.actionsFor("1")).toEqual([])
+      expect(store.actionsFor(id("1"))).toEqual([])
 
-      const late = batchOf(inbox.act(shown("1"), "done"))
+      const late = batchOf(inbox.act(shown(id("1")), "done"))
       await pastDeadline(inbox)
       expect(inbox.undo(late)).toBeNull()
       expect(state.writes).toEqual(["done 1"])
-      expect(kinds(store, "1")).toEqual([["user", "done"]])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
     test("an undo drops only its own batch", async () => {
       const { state, inbox, rows } = await start()
       // Two devices act on different threads; the first one's undo comes last
-      const first = batchOf(inbox.act(shown("1"), "done"))
-      const second = batchOf(inbox.act(shown("2"), "unsubscribe"))
-      expect(inbox.undo(first)).toEqual(["1"])
-      expect(await rows()).toEqual(["1"])
+      const first = batchOf(inbox.act(shown(id("1")), "done"))
+      const second = batchOf(inbox.act(shown(id("2")), "unsubscribe"))
+      expect(inbox.undo(first)).toEqual([id("1")])
+      expect(await rows()).toEqual([id("1")])
       expect(inbox.undo(first)).toBeNull()
-      expect(inbox.undo(second)).toEqual(["2"])
+      expect(inbox.undo(second)).toEqual([id("2")])
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
     })
@@ -2002,18 +2040,18 @@ describe("Inbox", () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const first = await start({ dbPath })
-      const stale = batchOf(first.inbox.act(shown("1"), "done"))
+      const stale = batchOf(first.inbox.act(shown(id("1")), "done"))
       await first.inbox.close()
 
       const { inbox } = await start({ dbPath, undoMs: 500 })
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       expect(inbox.undo(stale)).toBeNull()
     })
 
     test("the page is told to stop offering Undo a second before the deadline", async () => {
       const { inbox } = makeInbox(makeFakeGitHub().client, { undoMs: 5000 })
       await inbox.sync()
-      expect(inbox.act(shown("1"), "done")).toEqual({
+      expect(inbox.act(shown(id("1")), "done")).toEqual({
         batch: expect.any(String),
         undoMs: 4000,
       })
@@ -2022,41 +2060,43 @@ describe("Inbox", () => {
     test("a failed done writes nothing and brings the thread back with the error, until it is acted on again", async () => {
       const { state, errors, inbox, store, rows, failures } = await start()
       errors.set("done 1", new Error("GitHub 422: nope"))
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
-      expect(store.actionsFor("1")).toEqual([])
-      expect(await rows()).toEqual(["1", "2"])
+      expect(store.actionsFor(id("1"))).toEqual([])
+      expect(await rows()).toEqual([id("1"), id("2")])
       expect(await failures()).toEqual([
-        { threadId: "1", title: "Thread 1", kind: "done", error: "GitHub 422: nope" },
+        { threadId: id("1"), title: "Thread 1", kind: "done", error: "GitHub 422: nope" },
       ])
 
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       expect(await failures()).toEqual([])
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1", "done 1"])
-      expect(kinds(store, "1")).toEqual([["user", "done"]])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
     test("an Unsubscribe whose subscription request fails sends no done and writes nothing", async () => {
       const { state, errors, inbox, store, rows, failures } = await start()
       errors.set("unsubscribe 1", new Error("GitHub 422: nope"))
-      inbox.act(shown("1"), "unsubscribe")
+      inbox.act(shown(id("1")), "unsubscribe")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["unsubscribe 1"])
-      expect(store.actionsFor("1")).toEqual([])
-      expect(await rows()).toEqual(["1", "2"])
-      expect(await failures()).toMatchObject([{ threadId: "1", kind: "unsubscribe" }])
+      expect(store.actionsFor(id("1"))).toEqual([])
+      expect(await rows()).toEqual([id("1"), id("2")])
+      expect(await failures()).toMatchObject([{ threadId: id("1"), kind: "unsubscribe" }])
     })
 
     test("an Unsubscribe whose done fails leaves the thread back and unsubscribed, with the error", async () => {
       const { state, errors, inbox, store, failures } = await start()
       errors.set("done 1", new Error("GitHub 422: nope"))
-      inbox.act(shown("1"), "unsubscribe")
+      inbox.act(shown(id("1")), "unsubscribe")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["unsubscribe 1", "done 1"])
-      expect(kinds(store, "1")).toEqual([["user", "unsubscribe"]])
-      expect((await inbox.view()).rows.find((r) => r.id === "1")?.unsubscribed).toBe(true)
-      expect(await failures()).toMatchObject([{ threadId: "1", kind: "done" }])
+      expect(kinds(store, id("1"))).toEqual([["user", "unsubscribe"]])
+      expect((await inbox.view()).rows.find((r) => r.id === id("1"))?.unsubscribed).toBe(
+        true,
+      )
+      expect(await failures()).toMatchObject([{ threadId: id("1"), kind: "done" }])
     })
 
     test.each([
@@ -2076,32 +2116,35 @@ describe("Inbox", () => {
             attempts++ ? new Response(null, { status: 205 }) : respond(),
           ),
         })
-        inbox.act(shown("1"), "done")
+        inbox.act(shown(id("1")), "done")
         await pastDeadline(inbox)
         expect(attempts).toBe(1)
-        expect(store.actionsFor("1")).toEqual([])
-        expect(await rows()).toEqual(["1", "2"])
-        expect(await failures()).toMatchObject([{ threadId: "1", kind: "done" }])
+        expect(store.actionsFor(id("1"))).toEqual([])
+        expect(await rows()).toEqual([id("1"), id("2")])
+        expect(await failures()).toMatchObject([{ threadId: id("1"), kind: "done" }])
 
-        inbox.act(shown("1"), "done")
+        inbox.act(shown(id("1")), "done")
         await pastDeadline(inbox)
         expect(attempts).toBe(2)
-        expect(kinds(store, "1")).toEqual([["user", "done"]])
+        expect(kinds(store, id("1"))).toEqual([["user", "done"]])
       },
     )
 
     test("newer activity before the deadline drops it, with no error, and the thread is back with the activity", async () => {
       const log = captureLog()
       const { state, inbox, store, failures } = await start()
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       // GitHub has a newer sighting that sema has not synced yet
-      state.inbox = [makeNotification("1", T1), makeNotification("2")]
+      state.inbox = [
+        makeNotification("1", T1),
+        makeNotification("2", T0, "subscribed", "o/r", 8),
+      ]
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
-      expect(store.actionsFor("1")).toEqual([])
+      expect(store.actionsFor(id("1"))).toEqual([])
       expect(await failures()).toEqual([])
       expect((await inbox.view()).rows.map((r) => [r.id, r.updatedAt])).toContainEqual([
-        "1",
+        id("1"),
         T1,
       ])
       expect(log).toContain("dropped user done o/r#7: newer activity")
@@ -2122,9 +2165,12 @@ describe("Inbox", () => {
           },
         }),
       })
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       const syncing = inbox.sync()
-      state.inbox = [makeNotification("1", T1), makeNotification("2")]
+      state.inbox = [
+        makeNotification("1", T1),
+        makeNotification("2", T0, "subscribed", "o/r", 8),
+      ]
       await new Promise((r) => setTimeout(r, UNDO_MS + 10))
       expect(listings).toBe(2)
       gate.resolve()
@@ -2132,8 +2178,8 @@ describe("Inbox", () => {
       await inbox.idle()
       expect(listings).toBe(3)
       expect(state.writes).toEqual([])
-      expect(store.actionsFor("1")).toEqual([])
-      expect(await rows()).toEqual(["1", "2"])
+      expect(store.actionsFor(id("1"))).toEqual([])
+      expect(await rows()).toEqual([id("1"), id("2")])
     })
 
     test("an action during a sync's fetches is sent after the sync, whose rules judge without it", async () => {
@@ -2143,7 +2189,10 @@ describe("Inbox", () => {
       const { state, inbox, store, rows } = await start({
         wrap: (client, state) => {
           state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
-          state.inbox = [prSighting("1", T0), prSighting("2", T0)]
+          state.inbox = [
+            prSighting("1", T0),
+            prSighting("2", T0, "subscribed", { subject: { url: prUrl(8) } }),
+          ]
           state.timelines["o/r#7"] = [comment(1, "bob", T0)]
           return {
             ...client,
@@ -2157,15 +2206,18 @@ describe("Inbox", () => {
           }
         },
       })
-      expect(await rows()).toEqual(["1", "2"])
+      expect(await rows()).toEqual([id("1"), id("2")])
 
       // Thread 1's next sighting is only the user's own activity
       holding = true
-      state.inbox = [prSighting("1", T1), prSighting("2", T0)]
+      state.inbox = [
+        prSighting("1", T1),
+        prSighting("2", T0, "subscribed", { subject: { url: prUrl(8) } }),
+      ]
       state.timelines["o/r#7"]!.push(comment(2, "me", T1))
       const syncing = inbox.sync()
       await fetched.promise
-      inbox.act(shown("1", "2"), "done")
+      inbox.act(shown(id("1"), id("2")), "done")
       await new Promise((r) => setTimeout(r, UNDO_MS + 10))
       expect(state.writes).toEqual([])
       fetching.resolve()
@@ -2174,19 +2226,22 @@ describe("Inbox", () => {
 
       // With thread 1's first sighting not done, the own rule leaves the
       // second, and the user's done of the first is dropped for it
-      expect(store.actionsFor("1")).toEqual([])
+      expect(store.actionsFor(id("1"))).toEqual([])
       expect(state.writes).toEqual(["done 2"])
-      expect(kinds(store, "2")).toEqual([["user", "done"]])
-      expect(await rows()).toEqual(["1"])
+      expect(kinds(store, id("2"))).toEqual([["user", "done"]])
+      expect(await rows()).toEqual([id("1")])
     })
 
     test("a thread with a held action is shown again once it has newer activity", async () => {
       const { state, inbox, rows } = await start({ undoMs: 500 })
-      inbox.act(shown("1"), "done")
-      expect(await rows()).toEqual(["2"])
-      state.inbox = [makeNotification("1", T1), makeNotification("2")]
+      inbox.act(shown(id("1")), "done")
+      expect(await rows()).toEqual([id("2")])
+      state.inbox = [
+        makeNotification("1", T1),
+        makeNotification("2", T0, "subscribed", "o/r", 8),
+      ]
       await inbox.sync()
-      expect(await rows()).toEqual(["1", "2"])
+      expect(await rows()).toEqual([id("1"), id("2")])
     })
 
     test("Done on a row whose newer sighting is only the user's own activity covers that sighting", async () => {
@@ -2201,26 +2256,56 @@ describe("Inbox", () => {
       state.inbox = [prSighting("1", T1)]
       state.timelines["o/r#7"]!.push(comment(2, "me", T1))
       await inbox.sync()
-      expect((await inbox.view()).rows.map((r) => r.updatedAt)).toEqual([T0])
-      inbox.act(shown("1"), "done")
+      const [row] = (await inbox.view()).rows
+      expect(row?.updatedAt).toBe(T0)
+      inbox.act([{ id: id("1"), arrived: row!.arrived }], "done")
       await pastDeadline(inbox)
-      expect(kinds(store, "1")).toEqual([["user", "done"]])
-      expect(store.threadData("1")?.clearedSince).toBe(T1)
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
+      expect(store.threadData(id("1"))?.clearedSince).toBe(T1)
+    })
+
+    test("Done on a thread with two notifications sends a done for each, and Done after GitHub refuses one sends only that one", async () => {
+      const { state, errors, inbox, store, rows, failures } = await start()
+      // A second notification about pull request 7
+      state.inbox = [makeNotification("1"), makeNotification("3", T1)]
+      await inbox.sync()
+      expect(id("3")).toBe(id("1"))
+      errors.set("done 3", new Error("GitHub 502"))
+      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), T1) }], "done")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["done 1", "done 3"])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
+      expect(await failures()).toMatchObject([
+        { threadId: id("1"), kind: "done", error: "GitHub 502" },
+      ])
+      expect(await rows()).toEqual([id("1"), id("2")])
+
+      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), T1) }], "done")
+      await pastDeadline(inbox)
+      expect(state.writes).toEqual(["done 1", "done 3", "done 3"])
+      expect(kinds(store, id("1"))).toEqual([
+        ["user", "done"],
+        ["user", "done"],
+      ])
+      expect(await failures()).toEqual([])
+      expect(await rows()).toEqual([id("2")])
     })
 
     test("an Unsubscribe from a page that missed another device's Done is sent", async () => {
       const { state, inbox } = await start()
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
-      inbox.act(shown("1"), "unsubscribe")
+      inbox.act(shown(id("1")), "unsubscribe")
       await pastDeadline(inbox)
-      expect(state.writes).toEqual(["done 1", "unsubscribe 1", "done 1"])
+      expect(state.writes).toEqual(["done 1", "unsubscribe 1"])
     })
 
     test("a second action on a thread with a held action is refused as stale", async () => {
       const { state, inbox } = await start()
-      inbox.act(shown("1"), "done")
-      expect(inbox.act(shown("1", "2"), "unsubscribe")).toEqual({ stale: ["1"] })
+      inbox.act(shown(id("1")), "done")
+      expect(inbox.act(shown(id("1"), id("2")), "unsubscribe")).toEqual({
+        stale: [id("1")],
+      })
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1"])
     })
@@ -2228,12 +2313,15 @@ describe("Inbox", () => {
     test("an action on a sighting older than the stored one does nothing", async () => {
       const { state, inbox } = await start()
       // The page shows thread 1 at T0, then a sync stores T1
-      state.inbox = [makeNotification("1", T1), makeNotification("2")]
+      state.inbox = [
+        makeNotification("1", T1),
+        makeNotification("2", T0, "subscribed", "o/r", 8),
+      ]
       await inbox.sync()
-      expect(inbox.act(shown("1", "2"), "done")).toEqual({ stale: ["1"] })
+      expect(inbox.act(shown(id("1"), id("2")), "done")).toEqual({ stale: [id("1")] })
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
-      inbox.act([{ id: "1", updatedAt: T1 }], "done")
+      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), T1) }], "done")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1"])
     })
@@ -2241,19 +2329,19 @@ describe("Inbox", () => {
     test("a request is not sent once the listing shows its thread in a skipped repo, and the thread says so", async () => {
       const log = captureLog()
       const { state, inbox, store, failures } = await start({ skipRepos: ["o/secret"] })
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       // The same thread, at the same sighting, now listed under a skipped repo
       state.inbox = [
         makeNotification("1", T0, "subscribed", "o/secret"),
-        makeNotification("2"),
+        makeNotification("2", T0, "subscribed", "o/r", 8),
       ]
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
-      expect(store.actionsFor("1")).toEqual([])
+      expect(store.actionsFor(id("1"))).toEqual([])
       expect(log).toContain("dropped user done o/secret#7: o/secret is in skipRepos")
       expect(await failures()).toEqual([
         {
-          threadId: "1",
+          threadId: id("1"),
           title: "Thread 1",
           kind: "done",
           error: "o/secret is in skipRepos, nothing was sent",
@@ -2276,13 +2364,13 @@ describe("Inbox", () => {
         skipRepos: ["o/secret"],
         wrap: secret,
       })
-      expect(await rows()).toEqual(["1"])
-      inbox.act(shown("1"), "unsubscribe")
+      expect(await rows()).toEqual([id("1")])
+      inbox.act(shown(id("1")), "unsubscribe")
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
       expect(await failures()).toMatchObject([
         {
-          threadId: "1",
+          threadId: id("1"),
           kind: "unsubscribe",
           error: "o/secret is in skipRepos, nothing was sent",
         },
@@ -2301,13 +2389,13 @@ describe("Inbox", () => {
         }
         return write(a)
       }
-      inbox.act(shown("1", "2"), "done")
+      inbox.act(shown(id("1"), id("2")), "done")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1", "done 2"])
-      expect(kinds(store, "2")).toEqual([["user", "done"]])
+      expect(kinds(store, id("2"))).toEqual([["user", "done"]])
       expect(await failures()).toEqual([
         {
-          threadId: "1",
+          threadId: id("1"),
           title: "Thread 1",
           kind: "done",
           error: "GitHub accepted the request, but sema couldn't record it: disk I/O error",
@@ -2318,41 +2406,45 @@ describe("Inbox", () => {
     test("a request that fails with an empty message writes nothing", async () => {
       const { errors, inbox, store, failures } = await start()
       errors.set("done 1", new Error(""))
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
-      expect(store.actionsFor("1")).toEqual([])
-      expect(await failures()).toMatchObject([{ threadId: "1", error: "" }])
+      expect(store.actionsFor(id("1"))).toEqual([])
+      expect(await failures()).toMatchObject([{ threadId: id("1"), error: "" }])
     })
 
     test("a bad thread ID fails without reaching GitHub", async () => {
-      const id = "1/../../../user"
+      const bad = "1/../../../user"
       const sent: string[] = []
       const { inbox, store, failures } = await start({
         wrap: (client, state) => {
-          state.inbox = [makeNotification(id)]
+          state.inbox = [makeNotification(bad)]
           return transported((url) => {
             sent.push(url)
             return new Response(null, { status: 205 })
           })(client)
         },
       })
-      inbox.act(shown(id), "done")
+      inbox.act(shown(id(bad)), "done")
       await pastDeadline(inbox)
       expect(await failures()).toMatchObject([{ error: "Refusing write: bad thread ID" }])
-      expect(store.actionsFor(id)).toEqual([])
+      expect(store.actionsFor(id(bad))).toEqual([])
       expect(sent).toEqual([])
     })
 
     test("a sync that fails before the send drops it with the sync's error", async () => {
       const { state, inbox, store, rows, failures } = await start()
-      inbox.act(shown("1"), "unsubscribe")
+      inbox.act(shown(id("1")), "unsubscribe")
       state.listingError = new Error("GitHub 502 listing notifications")
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
-      expect(store.actionsFor("1")).toEqual([])
-      expect(await rows()).toEqual(["1", "2"])
+      expect(store.actionsFor(id("1"))).toEqual([])
+      expect(await rows()).toEqual([id("1"), id("2")])
       expect(await failures()).toMatchObject([
-        { threadId: "1", kind: "unsubscribe", error: "GitHub 502 listing notifications" },
+        {
+          threadId: id("1"),
+          kind: "unsubscribe",
+          error: "GitHub 502 listing notifications",
+        },
       ])
     })
 
@@ -2370,7 +2462,7 @@ describe("Inbox", () => {
       })
       gated = true
       const syncing = inbox.sync()
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       // The deadline passes, and the send waits for the sync
       await new Promise((r) => setTimeout(r, UNDO_MS + 10))
       gated = false
@@ -2440,7 +2532,7 @@ describe("Inbox", () => {
       await inbox.idle()
       state.timelineError = null
       gated = true
-      const viewing = inbox.thread("1")
+      const viewing = inbox.thread(id("1"))
       await inbox.close()
       gate.resolve()
       await expect(viewing).rejects.toThrow("Inbox is closed")
@@ -2450,7 +2542,7 @@ describe("Inbox", () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const held = await start({ dbPath })
-      held.inbox.act(shown("1"), "done")
+      held.inbox.act(shown(id("1")), "done")
       await held.inbox.close()
       await new Promise((r) => setTimeout(r, UNDO_MS + 10))
       expect(held.state.writes).toEqual([])
@@ -2466,7 +2558,7 @@ describe("Inbox", () => {
           },
         }),
       })
-      inbox.act(shown("1"), "unsubscribe")
+      inbox.act(shown(id("1")), "unsubscribe")
       await expect.poll(() => state.writes).toEqual(["unsubscribe 1"])
       let closed = false
       const closing = inbox.close().then(() => (closed = true))
@@ -2477,15 +2569,15 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["unsubscribe 1"])
 
       const { store } = makeInbox(makeFakeGitHub().client, { dbPath, mode: "live" })
-      expect(kinds(store, "1")).toEqual([["user", "unsubscribe"]])
+      expect(kinds(store, id("1"))).toEqual([["user", "unsubscribe"]])
     })
 
     test("in simulate, nothing is sent, and the action is written at its deadline", async () => {
       const { state, inbox, store } = await start({ mode: "simulate" })
-      inbox.act(shown("1"), "unsubscribe")
-      expect(store.actionsFor("1")).toEqual([])
+      inbox.act(shown(id("1")), "unsubscribe")
+      expect(store.actionsFor(id("1"))).toEqual([])
       await pastDeadline(inbox)
-      expect(kinds(store, "1")).toEqual([
+      expect(kinds(store, id("1"))).toEqual([
         ["user", "unsubscribe"],
         ["user", "done"],
       ])
@@ -2496,13 +2588,13 @@ describe("Inbox", () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const first = await start({ dbPath })
-      first.inbox.act(shown("1", "2"), "done")
+      first.inbox.act(shown(id("1"), id("2")), "done")
       await first.inbox.close()
 
       const { state, inbox, store, failures } = await start({ dbPath })
       await pastDeadline(inbox)
       expect([...first.state.writes, ...state.writes]).toEqual([])
-      expect([...store.actionsFor("1"), ...store.actionsFor("2")]).toEqual([])
+      expect([...store.actionsFor(id("1")), ...store.actionsFor(id("2"))]).toEqual([])
       expect(await failures()).toEqual([])
     })
   })
@@ -2546,7 +2638,7 @@ describe("Inbox", () => {
       const { inbox, store } = makeInbox(client, { mode: "live", filtersPath })
       await inbox.sync()
       expect(state.writes.toSorted()).toEqual(["done filter", "done merged", "done own"])
-      expect(["own", "merged", "filter"].map((id) => kinds(store, id))).toEqual([
+      expect(["own", "merged", "filter"].map((n) => kinds(store, id(n)))).toEqual([
         [["own", "done"]],
         [["merged", "done"]],
         [["filter", "done"]],
@@ -2554,7 +2646,7 @@ describe("Inbox", () => {
       expect((await inbox.view()).rows).toEqual([])
     })
 
-    test("that fails writes nothing, and the next sync tries again for the merged rule and a filter", async () => {
+    test("that fails writes nothing, and the next sync sends it again", async () => {
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
       let failing = true
@@ -2569,7 +2661,9 @@ describe("Inbox", () => {
       await inbox.sync()
       expect(state.writes).toHaveLength(3)
       const view = await inbox.view()
-      expect(view.rows.map((r) => r.id).toSorted()).toEqual(["filter", "merged", "own"])
+      expect(view.rows.map((r) => r.id).toSorted()).toEqual(
+        ["filter", "merged", "own"].map(id).toSorted(),
+      )
       expect(view.failures).toEqual([])
 
       failing = false
@@ -2577,9 +2671,9 @@ describe("Inbox", () => {
       // GitHub has nothing new
       state.unchanged = true
       await inbox.sync()
-      expect(state.writes.toSorted()).toEqual(["done filter", "done merged"])
-      expect((await inbox.view()).rows.map((r) => r.id)).toEqual(["own"])
-      expect(store.actionsFor("own")).toEqual([])
+      expect(state.writes.toSorted()).toEqual(["done filter", "done merged", "done own"])
+      expect((await inbox.view()).rows).toEqual([])
+      expect(kinds(store, id("own"))).toEqual([["own", "done"]])
     })
 
     describe("throttled", () => {
@@ -2611,14 +2705,14 @@ describe("Inbox", () => {
         expect(store.inboxRows()).toHaveLength(4)
 
         // A user action whose deadline falls inside the hold
-        inbox.act(shown("1"), "done")
+        inbox.act(shown(id("1")), "done")
         await vi.advanceTimersByTimeAsync(60_000 - 1)
         await inbox.idle()
         expect(state.writes).toHaveLength(1)
         await vi.advanceTimersByTimeAsync(1)
         await inbox.idle()
         expect(state.writes).toContain("done 1")
-        expect(kinds(store, "1")).toEqual([["user", "done"]])
+        expect(kinds(store, id("1"))).toEqual([["user", "done"]])
       })
     })
 
@@ -2677,7 +2771,7 @@ describe("Inbox", () => {
       const filtersPath = setup(state)
       const { inbox, store } = makeInbox(client, { filtersPath })
       await inbox.sync()
-      expect(kinds(store, "own")).toEqual([["own", "done"]])
+      expect(kinds(store, id("own"))).toEqual([["own", "done"]])
       expect((await inbox.view()).rows).toEqual([])
       expect(state.writes).toEqual([])
     })
@@ -2865,11 +2959,11 @@ describe("Inbox", () => {
       })
       await inbox.sync()
       state.listingError = null
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       await after(10_000)
       expect(listed()).toEqual([0, MIN])
       expect(state.writes).toEqual([])
-      expect(store.actionsFor("1")).toEqual([])
+      expect(store.actionsFor(id("1"))).toEqual([])
       await after(40 * MIN - 10_001)
       expect(listed()).toEqual([0, MIN])
       expect(state.writes).toEqual([])
@@ -2877,7 +2971,7 @@ describe("Inbox", () => {
       expect(listed().slice(0, 3)).toEqual([0, MIN, 41 * MIN])
       await after(1000)
       expect(state.writes).toEqual(["done 1"])
-      expect(kinds(store, "1")).toEqual([["user", "done"]])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
     test("a rate-limited sync before a live send holds the send until GitHub's retry time", async () => {
@@ -2887,7 +2981,7 @@ describe("Inbox", () => {
       state.listingError = Object.assign(new Error("GitHub 429 listing notifications"), {
         rateLimit: { retryAfterMs: 40 * MIN },
       })
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       await after(10_000)
       const sent = MIN + 10_000
       expect(listed()).toEqual([0, sent])
@@ -2895,7 +2989,7 @@ describe("Inbox", () => {
       await after(40 * MIN - 1)
       expect(listed()).toEqual([0, sent])
       expect(state.writes).toEqual([])
-      expect(store.actionsFor("1")).toEqual([])
+      expect(store.actionsFor(id("1"))).toEqual([])
       await after(1)
       expect(listed().slice(0, 3)).toEqual([0, sent, sent + 40 * MIN])
       await after(1000)
@@ -2906,7 +3000,7 @@ describe("Inbox", () => {
       const { state, inbox, after, listed } = start({ mode: "live", undoMs: 10_000 })
       await inbox.idle()
       await after(MIN)
-      inbox.act(shown("1"), "done")
+      inbox.act(shown(id("1")), "done")
       await after(10_000)
       const sent = MIN + 10_000
       expect(state.writes).toEqual(["done 1"])

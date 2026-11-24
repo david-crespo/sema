@@ -1,5 +1,5 @@
 // Seen tracking: a thread's page reports that it is open with the content for
-// a sighting on screen, and an item counts as seen once its end has been on
+// its sightings up to one that arrived on screen, and an item counts as seen once its end has been on
 // screen for SEEN_DWELL_MS while the page is visible. Reports are sent in
 // batches and kept until the server acknowledges them.
 
@@ -9,8 +9,8 @@ const SEEN_DWELL_MS = 500
 export const SEEN_BATCH_MS = 1500
 export const SEEN_RETRY_MS = 10_000
 
-/** Sends one thread's report, the sighting its page shows and the keys seen
- *  on it, and resolves to the response status */
+/** Sends one thread's report, the last sighting to arrive that its page
+ *  shows and the keys seen on it, and resolves to the response status */
 export type SendSeen = (
   thread: ShownThread,
   items: string[],
@@ -18,9 +18,9 @@ export type SendSeen = (
 ) => Promise<number>
 
 export class SeenQueue {
-  /** Each thread's report: the newest sighting its page has shown, and the
-   *  keys seen */
-  readonly pending = new Map<string, { updatedAt: string; keys: Set<string> }>()
+  /** Each thread's report: the last sighting to arrive that its page has
+   *  shown, and the keys seen */
+  readonly pending = new Map<number, { arrived: number; keys: Set<string> }>()
   #timer: ReturnType<typeof setTimeout> | null = null
   #send: SendSeen
 
@@ -28,11 +28,11 @@ export class SeenQueue {
     this.#send = send
   }
 
-  /** Queue a report that the thread's page shows its content for the
-   *  sighting at `updatedAt`, with `keys` seen */
-  add({ id, updatedAt }: ShownThread, keys: string[] = []) {
-    const report = this.pending.get(id) ?? { updatedAt, keys: new Set() }
-    if (updatedAt > report.updatedAt) report.updatedAt = updatedAt
+  /** Queue a report that the thread's page shows its content for when its
+   *  sighting `arrived` had arrived last, with `keys` seen */
+  add({ id, arrived }: ShownThread, keys: string[] = []) {
+    const report = this.pending.get(id) ?? { arrived, keys: new Set() }
+    if (arrived > report.arrived) report.arrived = arrived
     for (const key of keys) report.keys.add(key)
     this.pending.set(id, report)
     this.#timer ??= setTimeout(() => this.flush(false), SEEN_BATCH_MS)
@@ -40,19 +40,23 @@ export class SeenQueue {
 
   /** Send pending reports, keeping each until the server acknowledges it. An
    *  acknowledgement removes only the keys it was for, and the report once
-   *  nothing newer was added to it. A 4xx can never succeed, so only a server
-   *  error or no response is retried. */
+   *  nothing newer was added to it. A 4xx can never succeed, so it is logged
+   *  and dropped, and only a server error or no response is retried. */
   flush(keepalive: boolean) {
     if (this.#timer) clearTimeout(this.#timer)
     this.#timer = null
     for (const [id, report] of this.pending) {
-      const { updatedAt } = report
+      const { arrived } = report
       const items = [...report.keys]
-      this.#send({ id, updatedAt }, items, keepalive)
+      this.#send({ id, arrived }, items, keepalive)
         .then((status) => {
           if (status >= 500) throw new Error(`HTTP ${status}`)
+          if (status >= 400)
+            console.error(
+              `The server refused what was seen on thread ${id}: HTTP ${status}`,
+            )
           for (const key of items) report.keys.delete(key)
-          const done = !report.keys.size && report.updatedAt === updatedAt
+          const done = !report.keys.size && report.arrived === arrived
           if (done && this.pending.get(id) === report) this.pending.delete(id)
         })
         .catch(() => {

@@ -69,10 +69,11 @@ export type ClearActor = z.infer<typeof ClearActor>
 export const USER_ACTS = ["done", "unsubscribe"] as const
 export type UserAct = (typeof USER_ACTS)[number]
 
-/** A thread the user acted on, with the sighting the page showed for it */
+/** A thread the user acted on, with the sighting that had arrived last when
+ *  the page showed it (see ThreadRow) */
 export interface ShownThread {
-  id: string
-  updatedAt: string
+  id: number
+  arrived: number
 }
 
 /** Responses to POST /api/act and POST /api/undo. `batch` is the held
@@ -83,10 +84,10 @@ export const Acted = z.object({
   batch: z.string(),
   undoMs: z.number(),
 })
-export const Undone = z.object({ ok: z.literal(true), threads: z.array(z.string()) })
+export const Undone = z.object({ ok: z.literal(true), threads: z.array(z.number()) })
 
 /** What an action is: one GitHub request that GitHub accepted, to mark a
- *  thread done or to set its subscription to ignored */
+ *  notification done or to set its subscription to ignored */
 export const ActionKind = z.enum(USER_ACTS)
 export type ActionKind = z.infer<typeof ActionKind>
 
@@ -131,8 +132,9 @@ export type NewsEventKind = z.infer<typeof NewsEventKind>
 const NEWS_EVENTS: ReadonlySet<string> = new Set(NewsEventKind.options)
 
 /** A notification as GitHub's listing has it, normalized at the GitHub
- *  boundary. GitHub lists notifications as threads, so its `id` is the thread
- *  id, and each listing of a thread at a new `updatedAt` is a sighting. */
+ *  boundary. GitHub lists notifications as threads of its own, so `id` is
+ *  GitHub's id for one, and each listing of one at a new `updatedAt` is a
+ *  sighting. Each belongs to one of sema's threads. */
 export interface ThreadNotification {
   id: string
   reason: NotificationReason
@@ -252,8 +254,9 @@ export const WhyJson = z
 
 const ActionBase = {
   id: z.number(),
-  threadId: z.string(),
-  /** The sighting it was made for, the thread's newest when it was written */
+  threadId: z.number(),
+  /** The sighting it was made for, its notification's newest when it was
+   *  written */
   sightingId: z.number(),
   at: z.string(),
 }
@@ -287,7 +290,8 @@ export const whyOf = (
 
 /** A thread row, as the inbox and Done lists have it */
 export const ThreadRow = z.object({
-  id: z.string(),
+  /** Sema's id for the thread */
+  id: z.number(),
   repo: z.string(),
   kind: z.string(),
   number: z.number().nullable(),
@@ -295,6 +299,9 @@ export const ThreadRow = z.object({
   url: z.string(),
   reason: z.string(),
   updatedAt: z.string(),
+  /** Sema's id for the thread's sighting that arrived last, which is higher
+   *  whenever something new arrives */
+  arrived: z.number(),
   state: ThreadState.nullable(),
   author: z.string().nullable(),
   labels: z.array(z.string()),
@@ -385,7 +392,7 @@ export type ThreadContent = z.infer<typeof ThreadContent>
  *  the sync before it failed, kept for the thread until the user acts on it
  *  again or sema restarts. `kind` is the request it tried. */
 export const SendError = z.object({
-  threadId: z.string(),
+  threadId: z.number(),
   title: z.string(),
   kind: ActionKind,
   error: z.string(),
@@ -395,6 +402,10 @@ export type SendError = z.infer<typeof SendError>
 /** Response payload for GET /api/inbox */
 export const InboxView = z.object({
   boot: z.string(),
+  /** The build of the page the server serves: the path of its entry script,
+   *  whose name has a hash of the page's code. A page from another build
+   *  reloads. Null when the built page has no entry script, as in tests. */
+  build: z.string().nullable(),
   version: z.number(),
   mode: Mode,
   rows: z.array(InboxRow),

@@ -73,7 +73,9 @@ function setup(rules: unknown[] = []) {
     const n = makeNotification("t", at(minute), reason)
     state.inbox = [{ ...n, subject: { ...n.subject, title, latestCommentUrl: null } }]
   }
-  const visible = async () => (await inbox.view()).rows.map((r) => r.id)
+  /** The rows, with thread t's as "t" */
+  const visible = async () =>
+    (await inbox.view()).rows.map((r) => (r.id === store.threadOf("t") ? "t" : r.id))
   const settle = async () => {
     await inbox.sync()
     await inbox.idle()
@@ -86,7 +88,15 @@ function setup(rules: unknown[] = []) {
   }
   /** Done on the sighting at `minute`, and wait until past its deadline and send */
   const done = async (minute: number) => {
-    inbox.act([{ id: "t", updatedAt: at(minute) }], "done")
+    inbox.act(
+      [
+        {
+          id: store.threadOf("t")!,
+          arrived: store.sightingAt(store.threadOf("t")!, at(minute))!,
+        },
+      ],
+      "done",
+    )
     await new Promise((r) => setTimeout(r, UNDO_MS + 10))
     await inbox.idle()
   }

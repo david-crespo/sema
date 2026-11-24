@@ -59,7 +59,7 @@ test.describe("a pull request's tabs", () => {
     await expect(page.locator(".timeline-label")).toHaveCount(0)
 
     await tab(page, "Files").click()
-    await expect(page).toHaveURL(/\/thread\/pr\/files$/)
+    await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}/files$`))
     await expect(tab(page, "Files")).toHaveAttribute("aria-current", "page")
     await expect(fileLink(page, "docs/sync.md")).toBeVisible()
     await expect(fileLink(page, "limits.ts → rate-limit.ts")).toBeVisible()
@@ -76,7 +76,7 @@ test.describe("a pull request's tabs", () => {
     await page.reload()
     await expect(fileLink(page, "docs/sync.md")).toBeVisible()
     await page.goBack()
-    await expect(page).toHaveURL(/\/thread\/pr$/)
+    await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}$`))
     await expect(page.getByText("Looks right to me")).toBeVisible()
     await page.goBack()
     await expect(row(page, "Crash on save")).toBeVisible()
@@ -90,9 +90,9 @@ test.describe("a pull request's tabs", () => {
     await expect(page).not.toHaveURL(/\/thread/)
 
     // Back to Activity from a link to Files takes the place of Files
-    await page.goto(`${sema.url}thread/pr/files`)
+    await page.goto(`${sema.url}thread/${sema.id("pr")}/files`)
     await tab(page, "Activity").click()
-    await expect(page).toHaveURL(/\/thread\/pr$/)
+    await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}$`))
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(row(page, "Crash on save")).toBeVisible()
 
@@ -109,28 +109,28 @@ test.describe("a pull request's tabs", () => {
     putThread(github, { id: "pr", title: "Back off when rate limited", files: FILES })
     putThread(github, { id: "i", title: "Crash on save", kind: "Issue" })
     const sema = await start()
-    await page.goto(`${sema.url}thread/pr`)
+    await page.goto(`${sema.url}thread/${sema.id("pr")}`)
     await expect(tab(page, "Activity")).toHaveAttribute("aria-current", "page")
 
     await page.keyboard.press("f")
-    await expect(page).toHaveURL(/\/thread\/pr\/files$/)
+    await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}/files$`))
     await page.keyboard.press("f")
     await expect(tab(page, "Files")).toHaveAttribute("aria-current", "page")
     await page.keyboard.press("a")
-    await expect(page).toHaveURL(/\/thread\/pr$/)
+    await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}$`))
     await page.keyboard.press("?")
     const keys = page.getByRole("dialog", { name: "Keyboard" })
     await expect(keys).toContainText("Show files")
     await expect(keys).toContainText("Show activity")
     await page.keyboard.press("?")
 
-    await page.goto(`${sema.url}thread/i`)
+    await page.goto(`${sema.url}thread/${sema.id("i")}`)
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
     await page.keyboard.press("f")
     await page.keyboard.press("?")
     await expect(keys).toBeVisible()
     await expect(keys).not.toContainText("Show files")
-    await expect(page).toHaveURL(/\/thread\/i$/)
+    await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("i")}$`))
   })
 
   test("a file's badge counts its review threads, is blue while one has a comment not seen, and goes to the first", async ({
@@ -157,7 +157,7 @@ test.describe("a pull request's tabs", () => {
       ],
     })
     const sema = await start()
-    await page.goto(`${sema.url}thread/pr/files`)
+    await page.goto(`${sema.url}thread/${sema.id("pr")}/files`)
 
     const badge = (path: string) =>
       page.locator(".file-row", { hasText: path }).getByRole("button")
@@ -168,7 +168,7 @@ test.describe("a pull request's tabs", () => {
 
     const seen = page.waitForResponse((r) => r.url().endsWith("/api/seen"))
     await badge("src/sync/backoff.ts").click()
-    await expect(page).toHaveURL(/\/thread\/pr$/)
+    await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}$`))
     // The first thread on the page is the newest
     await expect(page.getByText("And here?")).toBeInViewport()
     await expect(page.locator(".review-thread.is-target")).toContainText("backoff.ts:9")
@@ -195,14 +195,14 @@ test.describe("a pull request's tabs", () => {
       files: null,
     })
     const sema = await start()
-    await page.goto(`${sema.url}thread/big/files`)
+    await page.goto(`${sema.url}thread/${sema.id("big")}/files`)
     const rows = page.locator(".file-list").getByRole("link")
     await expect(rows).toHaveCount(30)
     await page.getByRole("button", { name: "Show all 35 files" }).click()
     await expect(rows).toHaveCount(35)
     await expect(page.getByRole("button", { name: /show all/i })).toHaveCount(0)
 
-    await page.goto(`${sema.url}thread/huge/files`)
+    await page.goto(`${sema.url}thread/${sema.id("huge")}/files`)
     await expect(page.getByText(/GitHub gives no list/)).toBeVisible()
     await expect(page.getByRole("link", { name: /see them on github/i })).toHaveAttribute(
       "href",
@@ -224,17 +224,17 @@ test.describe("a pull request's tabs", () => {
       events: [comment("bob", "Looks right to me", 20)],
     })
     const sema = await start()
-    await page.goto(`${sema.url}thread/pr/files`)
+    await page.goto(`${sema.url}thread/${sema.id("pr")}/files`)
     await expect(fileLink(page, "docs/sync.md")).toBeVisible()
     await expect.poll(() => sema.store.inboxRows()[0]?.opened).toBe(true)
     // An item is seen after half a second on screen
     await page.waitForTimeout(1500)
-    expect(sema.store.seenKeys("pr").size).toBe(0)
+    expect(sema.store.seenKeys(sema.id("pr")).size).toBe(0)
 
     const dot = page.getByTitle("New activity")
     await expect(dot).toBeVisible()
     await tab(page, "Activity").click()
-    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(1)
+    await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(1)
     await expect(dot).toHaveCount(0)
   })
 
@@ -251,7 +251,7 @@ test.describe("a pull request's tabs", () => {
     })
     github.state.filesError = new Error("GitHub 502")
     const sema = await start()
-    await page.goto(`${sema.url}thread/pr/files`)
+    await page.goto(`${sema.url}thread/${sema.id("pr")}/files`)
     await expect(page.getByText("Couldn't load the files: GitHub 502")).toBeVisible()
     await expect(tab(page, "Files")).toHaveText("Files3")
 
@@ -292,7 +292,7 @@ test.describe("a pull request's tabs @touch", () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
 
     await page.locator(".file-threads").tap()
-    await expect(page).toHaveURL(/\/thread\/pr$/)
+    await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}$`))
     await expect(page.getByText("And here?")).toBeInViewport()
   })
 })

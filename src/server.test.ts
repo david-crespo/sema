@@ -259,12 +259,12 @@ describe("HTTP server", () => {
     expect(viewRes.status).toBe(200)
     const view = (await viewRes.json()) as InboxView
     expect(view.mode).toBe("simulate")
-    expect(view.rows.map((r) => [r.id, r.unseen])).toEqual([["t1", true]])
+    expect(view.rows.map((r) => [r.id, r.unseen])).toEqual([[1, true]])
     const unseen = async () =>
       ((await (await fetch(`${base}/api/inbox`)).json()) as InboxView).rows[0]?.unseen
 
     // Single thread route returns body + bodyHtml + items
-    const threadRes = await fetch(`${base}/api/thread?id=t1`)
+    const threadRes = await fetch(`${base}/api/thread?id=1`)
     expect(threadRes.status).toBe(200)
     const thread = (await threadRes.json()) as {
       id: string
@@ -283,34 +283,34 @@ describe("HTTP server", () => {
       fetch(`${base}/api/seen`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ thread: "t1", ...body }),
+        body: JSON.stringify({ thread: 1, ...body }),
       })
-    expect((await seen({ updatedAt: T0, items: ["commented:77"] })).status).toBe(200)
-    expect(store.seenKeys("t1")).toEqual(new Set(["commented:77"]))
+    expect((await seen({ arrived: 1, items: ["commented:77"] })).status).toBe(200)
+    expect(store.seenKeys(1)).toEqual(new Set(["commented:77"]))
     expect(await unseen()).toBe(false)
-    const other = await seen({ updatedAt: "2026-11-19T10:00:00.000Z", items: [] })
+    const other = await seen({ arrived: 99, items: [] })
     expect([other.status, await other.text()]).toEqual([404, "Thread not found"])
 
-    // An act on a sighting other than the current one is refused
-    const act = (updatedAt: string) =>
+    // An act on a sighting other than the one that arrived last is refused
+    const act = (arrived: unknown) =>
       fetch(`${base}/api/act`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ threads: [{ id: "t1", updatedAt }], act: "done" }),
+        body: JSON.stringify({ threads: [{ id: 1, arrived }], act: "done" }),
       })
-    const staleRes = await act("2026-11-19T10:00:00.000Z")
+    const staleRes = await act(99)
     expect(staleRes.status).toBe(409)
-    expect(await staleRes.json()).toEqual({ ok: false, stale: ["t1"] })
-    expect(store.actionsFor("t1")).toEqual([])
+    expect(await staleRes.json()).toEqual({ ok: false, stale: [1] })
+    expect(store.actionsFor(1)).toEqual([])
 
-    // An act on a sighting that isn't a date is refused
+    // An act on a sighting that isn't an id is refused
     const badRes = await act("yesterday-ish")
     expect(badRes.status).toBe(400)
-    expect(await badRes.text()).toBe("Expected an ISO-8601 timestamp")
-    expect(store.actionsFor("t1")).toEqual([])
+    expect(await badRes.text()).toBe("threads must be an array of { id, arrived }")
+    expect(store.actionsFor(1)).toEqual([])
 
-    // Act (done) on the current sighting, written another way, and undo
-    const actRes = await act("2026-11-20T10:00:00Z")
+    // Act (done) on the current sighting, and undo
+    const actRes = await act(1)
     expect(actRes.status).toBe(200)
     const { batch, undoMs } = (await actRes.json()) as { batch: string; undoMs: number }
     expect(undoMs).toBe(UNDO_MS - 1000)
@@ -326,7 +326,7 @@ describe("HTTP server", () => {
       })
     const undoRes = await undo()
     expect(undoRes.status).toBe(200)
-    expect(await undoRes.json()).toEqual({ ok: true, threads: ["t1"] })
+    expect(await undoRes.json()).toEqual({ ok: true, threads: [1] })
     // A second undo of the batch finds nothing held, as after its deadline
     const again = await undo()
     expect([again.status, await again.text()]).toEqual([
@@ -337,7 +337,7 @@ describe("HTTP server", () => {
       (
         (await (await fetch(`${base}/api/inbox`)).json()) as { rows: { id: string }[] }
       ).rows.map((r) => r.id),
-    ).toEqual(["t1"])
+    ).toEqual([1])
   })
 
   test("serves the page with the current inbox view in it, escaped and uncached", async () => {
@@ -366,6 +366,30 @@ describe("HTTP server", () => {
     expect(await head.text()).toBe("")
   })
 
+  test("puts the build of the page it serves in the inbox view, and a new build's once it is built", async () => {
+    await start()
+    const dir = mkdtempSync(join(tmpdir(), "sema-build-"))
+    const build = (entry: string) =>
+      writeFileSync(
+        join(dir, "index.html"),
+        `<!doctype html><html><head><script type="module" crossorigin src="${entry}"></script></head><body></body></html>`,
+      )
+    const app = createApp({ inbox: inbox!, staticDir: dir })
+    const get = (path: string) => app.request(path, { headers: { host: "localhost" } })
+    const builds = async () => [
+      ((await (await get("/api/inbox")).json()) as InboxView).build,
+      pageView(await (await get("/")).text()).view.build,
+    ]
+    try {
+      build("/assets/index-A1b2.js")
+      expect(await builds()).toEqual(["/assets/index-A1b2.js", "/assets/index-A1b2.js"])
+      build("/assets/index-C3d4.js")
+      expect(await builds()).toEqual(["/assets/index-C3d4.js", "/assets/index-C3d4.js"])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("serves the page at the inbox and thread paths, and nothing else", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`
@@ -375,9 +399,9 @@ describe("HTTP server", () => {
     for (const path of [
       "/",
       "/done",
-      "/thread/t1",
-      "/thread/t1/files",
-      "/thread/nope",
+      "/thread/1",
+      "/thread/1/files",
+      "/thread/99",
       "/?x=1",
     ]) {
       const res = await fetch(`${base}${path}`)
@@ -386,7 +410,7 @@ describe("HTTP server", () => {
       expect(res.headers.get("x-content-type-options")).toBe("nosniff")
       expect(res.headers.get("referrer-policy")).toBe("no-referrer")
       expect(res.headers.get("content-security-policy")).toContain("script-src 'self'")
-      expect(pageView(await res.text()).view.rows.map((r) => r.id)).toEqual(["t1"])
+      expect(pageView(await res.text()).view.rows.map((r) => r.id)).toEqual([1])
     }
     for (const path of [
       "/index.html",
@@ -396,12 +420,13 @@ describe("HTTP server", () => {
       "/done/",
       "/thread",
       "/thread/",
-      "/thread/t1/",
-      "/thread/t1/x",
-      "/thread/t1/files/",
+      "/thread/1/",
+      "/thread/1/x",
+      "/thread/1/files/",
+      "/thread/nope",
       "/thread/t.1",
       "/thread/t%201",
-      "/threads/t1",
+      "/threads/1",
     ]) {
       const res = await fetch(`${base}${path}`)
       expect(res.status, path).toBe(404)
@@ -422,8 +447,8 @@ describe("HTTP server", () => {
       ),
     ]
 
-    const html = await (await fetch(`${base}/thread/t1`)).text()
-    expect(pageView(html).view.rows.map((r) => r.id)).toEqual(["t1"])
+    const html = await (await fetch(`${base}/thread/1`)).text()
+    expect(pageView(html).view.rows.map((r) => r.id)).toEqual([1])
     const thread = pageThread(html)
     expect(thread?.raw).not.toMatch(/[<>&\u2028\u2029]/)
     expect(thread?.content).toMatchObject({
@@ -431,9 +456,7 @@ describe("HTTP server", () => {
       body: hostile,
       bodyHtml: hostile,
     })
-    expect(pageThread(await (await fetch(`${base}/thread/t1/files`)).text())).toEqual(
-      thread,
-    )
+    expect(pageThread(await (await fetch(`${base}/thread/1/files`)).text())).toEqual(thread)
     for (const path of ["/", "/thread/nope"]) {
       expect(pageThread(await (await fetch(`${base}${path}`)).text()), path).toBeNull()
     }
@@ -443,12 +466,12 @@ describe("HTTP server", () => {
       const stored = vi
         .spyOn(store, method)
         .mockReturnValue(method === "files" ? undefined : null)
-      expect(pageThread(await (await fetch(`${base}/thread/t1`)).text()), method).toBeNull()
+      expect(pageThread(await (await fetch(`${base}/thread/1`)).text()), method).toBeNull()
       stored.mockRestore()
     }
     for (const spy of effects) expect(spy).not.toHaveBeenCalled()
 
-    expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=t1`)).json())
+    expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=1`)).json())
   })
 
   test("sends a thread's activity when its files fail to load, and the files on their own when asked again", async () => {
@@ -460,12 +483,12 @@ describe("HTTP server", () => {
       return [{ path: "a.ts", status: "added", additions: 1, deletions: 0 }]
     }
     await inbox!.sync()
-    const thread = (await (await fetch(`${base}/api/thread?id=t1`)).json()) as ThreadContent
+    const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
     expect(thread.files).toEqual({ error: "GitHub 502" })
     expect(thread.items.map((e) => e.key)).toEqual(["commented:77"])
 
     error = null
-    const files = await fetch(`${base}/api/files?id=t1`)
+    const files = await fetch(`${base}/api/files?id=1`)
     expect(files.status).toBe(200)
     expect(await files.json()).toEqual({
       list: [
@@ -489,13 +512,13 @@ describe("HTTP server", () => {
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
 
-    const html = await (await fetch(`${base}/thread/t1`)).text()
+    const html = await (await fetch(`${base}/thread/1`)).text()
     const view = pageView(html).view
     expect(view.rows.map((r) => r.title)).toEqual([text])
     expect(view).toEqual(await (await fetch(`${base}/api/inbox`)).json())
     const thread = pageThread(html)
     expect(thread?.content).toMatchObject({ title: text, body: text, bodyHtml: text })
-    expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=t1`)).json())
+    expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=1`)).json())
   })
 
   test("refuses an action naming an unknown thread and records nothing, and acts once on a repeated one", async () => {
@@ -503,12 +526,12 @@ describe("HTTP server", () => {
     const base = `http://127.0.0.1:${port}`
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
-    const act = (ids: string[]) =>
+    const act = (ids: number[]) =>
       fetch(`${base}/api/act`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          threads: ids.map((id) => ({ id, updatedAt: T0 })),
+          threads: ids.map((id) => ({ id, arrived: 1 })),
           act: "unsubscribe",
         }),
       })
@@ -517,18 +540,15 @@ describe("HTTP server", () => {
       return [r.status, await r.json()]
     }
 
-    expect(await refused(act(["nope"]))).toEqual([400, { ok: false, unknown: ["nope"] }])
-    expect(await refused(act(["t1", "nope", "gone"]))).toEqual([
-      400,
-      { ok: false, unknown: ["nope", "gone"] },
-    ])
-    expect(store.actionsFor("t1")).toEqual([])
-    expect(store.actionsFor("nope")).toEqual([])
+    expect(await refused(act([98]))).toEqual([400, { ok: false, unknown: [98] }])
+    expect(await refused(act([1, 98, 99]))).toEqual([400, { ok: false, unknown: [98, 99] }])
+    expect(store.actionsFor(1)).toEqual([])
+    expect(store.actionsFor(98)).toEqual([])
 
-    const res = await act(["t1", "t1"])
+    const res = await act([1, 1])
     expect(res.status).toBe(200)
     await expect
-      .poll(() => store.actionsFor("t1").map((a) => a.kind), { timeout: 3000 })
+      .poll(() => store.actionsFor(1).map((a) => a.kind), { timeout: 3000 })
       .toEqual(["unsubscribe", "done"])
   })
 
@@ -546,13 +566,13 @@ describe("HTTP server", () => {
     await fetch(`${base}/api/act`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ threads: [{ id: "t1", updatedAt: T0 }], act: "unsubscribe" }),
+      body: JSON.stringify({ threads: [{ id: 1, arrived: 1 }], act: "unsubscribe" }),
     })
     await expect.poll(async () => (await done()).rows.length, { timeout: 3000 }).toBe(1)
     const { rows, more } = await done("?limit=1")
     expect(more).toBe(false)
     expect(rows[0]).toMatchObject({
-      id: "t1",
+      id: 1,
       title: "Fix server",
       done: { actor: "user", unsubscribed: true, why: null },
     })
@@ -560,7 +580,7 @@ describe("HTTP server", () => {
       rows: [],
       more: false,
     })
-    const thread = (await (await fetch(`${base}/api/thread?id=t1`)).json()) as ThreadContent
+    const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
     expect(thread.done).toEqual(rows[0]!.done)
 
     for (const query of ["?before=x", "?before=0", "?limit=0", "?limit=1.5"]) {
@@ -581,7 +601,7 @@ describe("HTTP server", () => {
     const body = (padding: number) =>
       JSON.stringify({
         act: "done",
-        threads: [{ id: "t1", updatedAt: T0 }],
+        threads: [{ id: 1, arrived: 1 }],
         padding: "x".repeat(padding),
       })
     const post = (payload: string | ReadableStream<Uint8Array>, length?: number) =>
@@ -609,7 +629,7 @@ describe("HTTP server", () => {
     for (const res of [await post(big, big.length), await post(stream(big))]) {
       expect([res.status, await res.text()]).toEqual([413, "Request body too large"])
     }
-    expect(store.actionsFor("t1")).toEqual([])
+    expect(store.actionsFor(1)).toEqual([])
 
     // A body just under the limit is read
     const fits = body(1024 * 1024 - body(0).length)
@@ -638,14 +658,18 @@ describe("HTTP server", () => {
     ])
     expect(await refused(fetch(`${base}/api/thread`))).toEqual([
       400,
-      "Missing id parameter",
+      "Invalid id parameter",
     ])
     expect(await refused(fetch(`${base}/api/thread?id=nope`))).toEqual([
+      400,
+      "Invalid id parameter",
+    ])
+    expect(await refused(fetch(`${base}/api/thread?id=99`))).toEqual([
       404,
       "Thread not found",
     ])
-    expect(await refused(fetch(`${base}/api/files`))).toEqual([400, "Missing id parameter"])
-    expect(await refused(fetch(`${base}/api/files?id=nope`))).toEqual([
+    expect(await refused(fetch(`${base}/api/files`))).toEqual([400, "Invalid id parameter"])
+    expect(await refused(fetch(`${base}/api/files?id=99`))).toEqual([
       404,
       "Pull request not found",
     ])
@@ -663,21 +687,21 @@ describe("HTTP server", () => {
       "batch must be a non-empty string",
     ])
     const seen = (body: object) => post("seen", JSON.stringify(body))
-    expect(await refused(seen({ thread: "t1", updatedAt: T0, items: [""] }))).toEqual([
+    expect(await refused(seen({ thread: 1, arrived: 1, items: [""] }))).toEqual([
       400,
       "items must be an array of non-empty strings",
     ])
-    expect(await refused(seen({ thread: " ", updatedAt: T0, items: [] }))).toEqual([
+    expect(await refused(seen({ thread: "1", arrived: 1, items: [] }))).toEqual([
       400,
-      "Missing thread",
+      "thread must be a thread's id",
     ])
-    expect(await refused(seen({ thread: "t1", items: [] }))).toEqual([
+    expect(await refused(seen({ thread: 1, items: [] }))).toEqual([
       400,
-      "updatedAt must be the time of the sighting the page shows",
+      "arrived must be the id of the sighting the page has last",
     ])
-    expect(await refused(seen({ thread: "t1", updatedAt: "soon", items: [] }))).toEqual([
+    expect(await refused(seen({ thread: 1, arrived: "soon", items: [] }))).toEqual([
       400,
-      "Expected an ISO-8601 timestamp",
+      "arrived must be the id of the sighting the page has last",
     ])
 
     const api = await fetch(`${base}/api/inbox`)
@@ -750,18 +774,18 @@ describe("HTTP server", () => {
     log.length = 0
 
     await request(`/api/inbox?since=${version}`)
-    await request("/api/thread?id=t1")
+    await request("/api/thread?id=1")
     await request("/", { host: "evil.example" })
     await request("/api/inbox?since=-1")
-    await request("/api/thread?id=nope")
+    await request("/api/thread?id=99")
     await request("/api/act", { method: "POST", body: "x".repeat(2 * 1024 * 1024) })
     expect(log).toEqual(
       [
         `GET /api/inbox\\?since=${version} 200`,
-        "GET /api/thread\\?id=t1 200",
+        "GET /api/thread\\?id=1 200",
         "GET / 403",
         "GET /api/inbox\\?since=-1 400",
-        "GET /api/thread\\?id=nope 404",
+        "GET /api/thread\\?id=99 404",
         "POST /api/act 413",
       ].map((line) => expect.stringMatching(new RegExp(`^${line} \\d+ms$`))),
     )

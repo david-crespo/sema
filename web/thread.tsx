@@ -56,17 +56,17 @@ import type {
   ThreadSize,
 } from "../src/types.ts"
 
-export function ThreadView({ id }: { id: string }) {
+export function ThreadView({ id }: { id: number }) {
   const row = view.value?.rows.find((r) => r.id === id) ?? null
   // Load the activity again whenever the thread changes
-  const key = !view.value ? "waiting" : row ? `${row.id}@${row.updatedAt}` : `direct:${id}`
+  const key = !view.value ? "waiting" : row ? `${row.id}@${row.arrived}` : `direct:${id}`
   return <Thread key={key} id={id} row={row} />
 }
 
-function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
+function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   // Nothing is fetched before the inbox view arrives, since ThreadView then
   // mounts Thread again under a new key
-  const [content, reload] = useThreadContent(id, row?.updatedAt ?? null, !view.value)
+  const [content, reload] = useThreadContent(id, row?.arrived ?? null, !view.value)
   const timelineRef = useRef<HTMLElement>(null)
   const tabsRef = useRef<HTMLElement>(null)
   /** A file whose first review thread to show once Activity is on screen */
@@ -230,7 +230,7 @@ function Thread({ id, row }: { id: string; row: ThreadRow | null }) {
  *  own address, and the size of the pull request at their right */
 function Tabs(props: {
   navRef: Ref<HTMLElement>
-  id: string
+  id: number
   tab: Tab
   items: ThreadItem[]
   seenNow: Signal<ReadonlySet<string>>
@@ -295,7 +295,7 @@ const FILES_FIRST = 30
  *  with a badge for its review threads that goes to the first one. Files
  *  that failed to load have a retry, which fetches them again. */
 function Files(props: {
-  id: string
+  id: number
   url: string
   files: PullFiles | null
   items: ThreadItem[]

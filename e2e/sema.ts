@@ -52,6 +52,9 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
   return {
     url: `http://127.0.0.1:${port}/`,
     store,
+    /** Sema's id for the thread of the notification with GitHub's id
+     *  `notification` */
+    id: (notification: string) => store.threadOf(notification)!,
     /** Wait until every action taken so far is past its deadline and sent */
     async settle() {
       const wait = actedAt + undoMs + 100 - Date.now()
@@ -64,10 +67,16 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
       await inbox.sync()
       await inbox.idle()
     },
+    /** Stop the server and the inbox. Throws when the store breaks an
+     *  invariant (see Store.check), which fails the test. */
     async close() {
       if ("closeAllConnections" in server) server.closeAllConnections()
+      await inbox.idle()
+      const problems = store.check()
       await Promise.all([new Promise((r) => server.close(r)), inbox.close()])
       rmSync(dir, { recursive: true, force: true })
+      if (problems.length)
+        throw new Error(`The store audit failed:\n${problems.join("\n")}`)
     },
   }
 }

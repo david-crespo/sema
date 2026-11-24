@@ -105,27 +105,79 @@ test("a scripted history sends exactly these requests and writes exactly these a
   await inbox.sync()
   await settle()
 
-  inbox.act([{ id: "done", updatedAt: T0 }], "done")
+  inbox.act(
+    [
+      {
+        id: store.threadOf("done")!,
+        arrived: store.sightingAt(store.threadOf("done")!, T0)!,
+      },
+    ],
+    "done",
+  )
   await settle()
 
-  inbox.undo(batch(inbox.act([{ id: "undone", updatedAt: T0 }], "done")))
+  inbox.undo(
+    batch(
+      inbox.act(
+        [
+          {
+            id: store.threadOf("undone")!,
+            arrived: store.sightingAt(store.threadOf("undone")!, T0)!,
+          },
+        ],
+        "done",
+      ),
+    ),
+  )
   await settle()
 
-  inbox.act([{ id: "unsub", updatedAt: T0 }], "unsubscribe")
+  inbox.act(
+    [
+      {
+        id: store.threadOf("unsub")!,
+        arrived: store.sightingAt(store.threadOf("unsub")!, T0)!,
+      },
+    ],
+    "unsubscribe",
+  )
   await settle()
 
   failures.set("unsubscribe fail", new Error("GitHub 422"))
-  inbox.act([{ id: "fail", updatedAt: T0 }], "unsubscribe")
+  inbox.act(
+    [
+      {
+        id: store.threadOf("fail")!,
+        arrived: store.sightingAt(store.threadOf("fail")!, T0)!,
+      },
+    ],
+    "unsubscribe",
+  )
   await settle()
 
   // Newer activity on GitHub before the done goes out
-  inbox.act([{ id: "stale", updatedAt: T0 }], "done")
+  inbox.act(
+    [
+      {
+        id: store.threadOf("stale")!,
+        arrived: store.sightingAt(store.threadOf("stale")!, T0)!,
+      },
+    ],
+    "done",
+  )
   listing.set("stale", sighting("stale", T1))
   list()
   await settle()
 
   // The unsubscribed rule clears quiet activity on a muted thread
-  inbox.act([{ id: "muted", updatedAt: T0 }], "unsubscribe")
+  inbox.act(
+    [
+      {
+        id: store.threadOf("muted")!,
+        arrived: store.sightingAt(store.threadOf("muted")!, T0)!,
+      },
+    ],
+    "unsubscribe",
+  )
   await settle()
   timeline("muted").push({ event: "commented", id: 3, who: "bob", at: T1, body: "hi" })
   listing.set("muted", sighting("muted", T1))
@@ -134,11 +186,23 @@ test("a scripted history sends exactly these requests and writes exactly these a
   await settle()
 
   // Unsubscribe and undo before anything is sent
-  inbox.undo(batch(inbox.act([{ id: "unsubUndone", updatedAt: T0 }], "unsubscribe")))
+  inbox.undo(
+    batch(
+      inbox.act(
+        [
+          {
+            id: store.threadOf("unsubUndone")!,
+            arrived: store.sightingAt(store.threadOf("unsubUndone")!, T0)!,
+          },
+        ],
+        "unsubscribe",
+      ),
+    ),
+  )
   await settle()
 
   const actions = IDS.flatMap((id) =>
-    store.actionsFor(id).map((a) => `${id}: ${a.actor} ${a.kind}`),
+    store.actionsFor(store.threadOf(id)!).map((a) => `${id}: ${a.actor} ${a.kind}`),
   )
   expect({ attempts, actions }).toMatchInlineSnapshot(`
     {

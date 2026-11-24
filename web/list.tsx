@@ -212,7 +212,7 @@ function swipe(e: PointerEvent, row: HTMLElement, thread: ThreadRow) {
 /** Slide a thread's row out, right for Done and left for Unsubscribe, and
  *  collapse it, then send the act for `thread` as the row showed it */
 export async function leave(thread: ThreadRow, act: UserAct) {
-  const wrap = document.querySelector(`.row-wrap[data-thread="${CSS.escape(thread.id)}"]`)
+  const wrap = document.querySelector(`.row-wrap[data-thread="${thread.id}"]`)
   const row = wrap?.querySelector(".thread-row")
   busy.value++
   if (

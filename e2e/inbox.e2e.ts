@@ -208,14 +208,14 @@ test.describe("moving around", () => {
     putThread(github, { id: "b", title: "Add caching" })
     const sema = await start()
 
-    await page.goto(`${sema.url}thread/a`)
+    await page.goto(`${sema.url}thread/${sema.id("a")}`)
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
     await expect(page.getByText("Stack trace attached")).toBeVisible()
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(row(page, "Add caching")).toBeVisible()
 
     await openThread(page, "Crash on save")
-    await expect(page).toHaveURL(/\/thread\/a$/)
+    await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("a")}$`))
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(row(page, "Crash on save")).toBeVisible()
     await expect(page).not.toHaveURL(/\/thread/)
@@ -227,9 +227,9 @@ test.describe("moving around", () => {
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
 
     // A link from before paths lands on the thread at its new address
-    await page.goto(`${sema.url}#thread/b`)
+    await page.goto(`${sema.url}#thread/${sema.id("b")}`)
     await expect(page.getByRole("heading", { name: "Add caching" })).toBeVisible()
-    await expect(page).toHaveURL(`${sema.url}thread/b`)
+    await expect(page).toHaveURL(`${sema.url}thread/${sema.id("b")}`)
   })
 
   test("a thread's page shows its timeline as soon as it loads, with no wait for sema", async ({
@@ -254,7 +254,7 @@ test.describe("moving around", () => {
       },
     )
 
-    await page.goto(`${sema.url}thread/a`)
+    await page.goto(`${sema.url}thread/${sema.id("a")}`)
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
     await expect(page.getByText("Stack trace attached")).toBeVisible()
     end.resolve()
@@ -267,7 +267,7 @@ test.describe("moving around", () => {
   }) => {
     allowErrors(/status of 404/)
     const sema = await start()
-    await page.goto(`${sema.url}thread/nope`)
+    await page.goto(`${sema.url}thread/999`)
     await expect(page.getByText(/couldn't load thread/i)).toBeVisible()
     await expect(page.getByRole("button", { name: /retry/i })).toBeVisible()
   })
@@ -286,7 +286,7 @@ test.describe("moving around", () => {
     await row(page, "Crash on save").click({ modifiers: ["ControlOrMeta"] })
     const tab = await opened
     await expect(tab.getByRole("heading", { name: "Crash on save" })).toBeVisible()
-    await expect(tab).toHaveURL(`${sema.url}thread/a`)
+    await expect(tab).toHaveURL(`${sema.url}thread/${sema.id("a")}`)
     await tab.close()
     await expect(row(page, "Add caching")).toBeVisible()
     await expect(page).toHaveURL(sema.url)
@@ -444,7 +444,7 @@ test.describe("review threads", () => {
     const sema = await start()
     await page.goto(sema.url)
     await openThread(page, "Add caching")
-    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(3)
+    await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(3)
     await page.getByRole("button", { name: /inbox/i }).click()
 
     addEvents(github, "pr", [
@@ -487,7 +487,7 @@ test.describe("review threads", () => {
     await expect(page.getByText("Renamed it")).toBeVisible()
     // Its two comments are seen, and the two reviews, which have no line of
     // their own
-    await expect.poll(() => sema.store.seenKeys("pr").size).toBe(4)
+    await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(4)
 
     await page.getByRole("button", { name: "← Inbox" }).click()
     await openThread(page, "Add caching")
@@ -527,7 +527,7 @@ test.describe("seen and new activity", () => {
     // The oldest commits are below the fold, and seen all the same
     await openThread(page, "Split the parser")
     await expect(item(page, "Step 1.")).not.toBeInViewport()
-    await expect.poll(() => sema.store.seenKeys("c").size).toBe(20)
+    await expect.poll(() => sema.store.seenKeys(sema.id("c")).size).toBe(20)
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(dot("Split the parser")).toHaveCount(0)
 
@@ -535,13 +535,13 @@ test.describe("seen and new activity", () => {
     await openThread(page, "Merge the caches")
     const below = item(page, "Should this wait")
     await expect(below).not.toBeInViewport()
-    await expect.poll(() => sema.store.seenKeys("m").size).toBe(19)
+    await expect.poll(() => sema.store.seenKeys(sema.id("m")).size).toBe(19)
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(dot("Merge the caches")).toBeVisible()
 
     await openThread(page, "Merge the caches")
     await below.scrollIntoViewIfNeeded()
-    await expect.poll(() => sema.store.seenKeys("m").size).toBe(20)
+    await expect.poll(() => sema.store.seenKeys(sema.id("m")).size).toBe(20)
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(dot("Merge the caches")).toHaveCount(0)
   })
@@ -610,7 +610,7 @@ test.describe("seen and new activity", () => {
     await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
     addEvents(github, "x", [comment("carol", "Still happens on 2.1", 1)])
     await sema.sync()
-    expect(sema.store.inboxRows().map((r) => r.id)).toContain("x")
+    expect(sema.store.inboxRows().map((r) => r.id)).toContain(sema.id("x"))
     updates.resume()
 
     await expect(row(page, "Crash on save")).toBeVisible()
@@ -907,6 +907,38 @@ test.describe("sema's own rules and state", () => {
     const asked = page.waitForRequest("**/api/sync")
     await page.evaluate(() => window.dispatchEvent(new Event("focus")))
     await asked
+  })
+
+  test("a page from an older build reloads once its undo toast is gone", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save" })
+    putThread(github, { id: "b", title: "Add caching" })
+    const sema = await start()
+    await page.goto(sema.url)
+    await page.evaluate(() => Object.assign(window, { before: true }))
+    await openThread(page, "Crash on save")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(toast(page)).toBeVisible()
+    // A new build is served from now on. A reload cuts a long-poll off.
+    await page.route("**/api/inbox*", async (route) => {
+      const res = await route.fetch().catch(() => null)
+      if (!res) return
+      const json = { ...(await res.json()), build: "/assets/new.js" }
+      await route.fulfill({ response: res, json }).catch(() => {})
+    })
+    putThread(github, { id: "c", title: "Release checklist", reason: "mention" })
+    await sema.sync()
+    await expect(row(page, "Release checklist")).toBeVisible()
+    expect(await page.evaluate(() => "before" in window)).toBe(true)
+    // The reloaded page gets the build it is
+    await page.unroute("**/api/inbox*")
+    const reloaded = page.waitForEvent("load")
+    await sema.settle()
+    await reloaded
+    expect(await page.evaluate(() => "before" in window)).toBe(false)
   })
 
   test("a failed Done brings the thread back with its error, and a failed sync is listed too", async ({

@@ -8,15 +8,21 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import { api, checked, errorText, httpError, pageData } from "./api.ts"
 import type { PullFiles, ThreadContent } from "../src/types.ts"
 
-async function fetchThread(id: string) {
-  const res = await api.thread.$get({ query: { id } }, { init: { cache: "no-store" } })
+async function fetchThread(id: number) {
+  const res = await api.thread.$get(
+    { query: { id: `${id}` } },
+    { init: { cache: "no-store" } },
+  )
   if (!res.ok) throw await httpError(res)
   return checked((s) => s.ThreadContent, await res.json())
 }
 
 /** A pull request's changed files, fetched on their own */
-export async function fetchFiles(id: string) {
-  const res = await api.files.$get({ query: { id } }, { init: { cache: "no-store" } })
+export async function fetchFiles(id: number) {
+  const res = await api.files.$get(
+    { query: { id: `${id}` } },
+    { init: { cache: "no-store" } },
+  )
   if (!res.ok) throw await httpError(res)
   const files: PullFiles = checked((s) => s.PullFiles, await res.json())
   return files
@@ -27,28 +33,28 @@ export async function fetchFiles(id: string) {
 const AHEAD_MS = 30_000
 
 interface Ahead {
-  /** The `updatedAt` of the row the content was fetched for */
-  updatedAt: string
+  /** The `arrived` of the row the content was fetched for */
+  arrived: number
   at: number
   content: Promise<ThreadContent>
   /** The content once it has loaded */
   loaded: ThreadContent | null
 }
 
-const ahead = new Map<string, Ahead>()
+const ahead = new Map<number, Ahead>()
 
-const current = (a: Ahead | undefined, updatedAt: string): a is Ahead =>
-  a !== undefined && a.updatedAt === updatedAt && Date.now() - a.at < AHEAD_MS
+const current = (a: Ahead | undefined, arrived: number): a is Ahead =>
+  a !== undefined && a.arrived === arrived && Date.now() - a.at < AHEAD_MS
 
 /** Fetch a row's thread ahead of opening it, unless a fetch for the row at its
- *  `updatedAt`, made in the last AHEAD_MS, is in flight or has loaded.
+ *  `arrived`, made in the last AHEAD_MS, is in flight or has loaded.
  *  Resolves when the fetch settles. */
-export function fetchAhead(row: { id: string; updatedAt: string }): Promise<void> {
-  for (const [id, a] of ahead) if (!current(a, a.updatedAt)) ahead.delete(id)
+export function fetchAhead(row: { id: number; arrived: number }): Promise<void> {
+  for (const [id, a] of ahead) if (!current(a, a.arrived)) ahead.delete(id)
   let a = ahead.get(row.id)
-  if (!current(a, row.updatedAt)) {
+  if (!current(a, row.arrived)) {
     const entry: Ahead = {
-      updatedAt: row.updatedAt,
+      arrived: row.arrived,
       at: Date.now(),
       content: fetchThread(row.id),
       loaded: null,
@@ -68,10 +74,10 @@ export function fetchAhead(row: { id: string; updatedAt: string }): Promise<void
 
 /** The content of the thread `id` for its view, as `[content, reload]`.
  *  `content` is the thread's content, an error message, or null while it
- *  loads. `updatedAt` is where the inbox lists the thread, or null when it
+ *  loads. `arrived` is where the inbox lists the thread, or null when it
  *  doesn't. With `wait` set when the view mounts, nothing is fetched, and the
  *  view has to mount again to load. */
-export function useThreadContent(id: string, updatedAt: string | null, wait: boolean) {
+export function useThreadContent(id: number, arrived: number | null, wait: boolean) {
   // A fetch made ahead that is still loading
   const pending = useRef<Promise<ThreadContent> | null>(null)
   const [content, setContent] = useState<ThreadContent | string | null>(() => {
@@ -79,10 +85,10 @@ export function useThreadContent(id: string, updatedAt: string | null, wait: boo
     if (page?.id === id) return page
     // Content fetched ahead is taken out, so the thread's next opening fetches
     // it again. For a thread the inbox doesn't list, content fetched for any
-    // `updatedAt` will do.
+    // `arrived` will do.
     const a = ahead.get(id)
     ahead.delete(id)
-    if (!current(a, updatedAt ?? a?.updatedAt ?? "")) return null
+    if (!current(a, arrived ?? a?.arrived ?? 0)) return null
     pending.current = a.loaded ? null : a.content
     return a.loaded
   })

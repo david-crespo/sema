@@ -31,7 +31,7 @@ function move(by: 1 | -1) {
   if (!id) return
   current.value = id
   document
-    .querySelector(`.row-wrap[data-thread="${CSS.escape(id)}"]`)
+    .querySelector(`.row-wrap[data-thread="${id}"]`)
     ?.scrollIntoView({ block: "nearest" })
 }
 

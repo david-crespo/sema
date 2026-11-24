@@ -18,13 +18,12 @@ import { join } from "node:path"
 import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
 import { log } from "./log.ts"
-import { CanonicalIso, USER_ACTS, type Health } from "./types.ts"
+import { USER_ACTS, type Health } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SHUTDOWN_GRACE_MS = 1000
-/** A thread id in a page path: GitHub's are digits, and the fake client's are words */
-const THREAD_ID = "[\\w-]+"
-const THREAD_PAGE = `/thread/:id{${THREAD_ID}}`
+/** A thread's page, by sema's id for the thread */
+const THREAD_PAGE = "/thread/:id{[0-9]+}"
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
 const PAGE_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; media-src *; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
@@ -91,21 +90,25 @@ const positive = (name: string) => {
   const error = `Invalid ${name} parameter`
   return z.coerce.number(error).int(error).min(1, error)
 }
+
+/** A query with a thread's id */
+const ThreadQuery = z.object({ id: positive("id") })
 const DoneQuery = z.object({
   before: positive("before").optional(),
   limit: positive("limit").default(50),
 })
 
-const THREADS_ERROR = "threads must be an array of { id, updatedAt }"
+const THREADS_ERROR = "threads must be an array of { id, arrived }"
 const ActBody = z.object({
   act: z.enum(USER_ACTS, `act must be one of ${USER_ACTS.join(", ")}`),
-  // Each thread comes with the sighting (updatedAt) the page showed for it
+  // Each thread comes with its sighting that had arrived last when the page
+  // showed it
   threads: z
     .array(
       z.object(
         {
-          id: z.string(THREADS_ERROR).trim().min(1, THREADS_ERROR),
-          updatedAt: z.string(THREADS_ERROR).pipe(CanonicalIso),
+          id: z.number(THREADS_ERROR).int(THREADS_ERROR).min(1, THREADS_ERROR),
+          arrived: z.number(THREADS_ERROR).int(THREADS_ERROR).min(1, THREADS_ERROR),
         },
         THREADS_ERROR,
       ),
@@ -114,18 +117,26 @@ const ActBody = z.object({
     .min(1, "Missing threads"),
 })
 
+const THREAD_ERROR = "thread must be a thread's id"
 const ITEMS_ERROR = "items must be an array of non-empty strings"
-const UPDATED_AT_ERROR = "updatedAt must be the time of the sighting the page shows"
-/** The thread whose page is open with its content for the sighting at
- *  `updatedAt`, and the items the user has seen on it */
+const ARRIVED_ERROR = "arrived must be the id of the sighting the page has last"
+/** The thread whose page is open with its content for when its sighting
+ *  `arrived` had arrived last, and the items the user has seen on it */
 const SeenBody = z.object({
-  thread: nonEmpty("Missing thread"),
-  updatedAt: z.string(UPDATED_AT_ERROR).pipe(CanonicalIso),
+  thread: z.number(THREAD_ERROR).int(THREAD_ERROR).min(1, THREAD_ERROR),
+  arrived: z.number(ARRIVED_ERROR).int(ARRIVED_ERROR).min(1, ARRIVED_ERROR),
   items: z.array(z.string().min(1, ITEMS_ERROR), ITEMS_ERROR),
 })
 
+/** The build of a built page (see InboxView): the path of its entry script */
+const buildOf = (page: string) =>
+  /<script type="module"[^>]*\ssrc="([^"]+)"/.exec(page)?.[1] ?? null
+
 export function createApp(options: ServerOptions) {
   const { inbox } = options
+  // Read on each request, so the page from the latest build is served, and
+  // the inbox view has that build
+  const readPage = () => readFile(join(options.staticDir, "index.html"), "utf8")
   const hosts = new Set(LOCAL_HOSTS)
   for (const raw of options.allowedHosts ?? []) {
     const host = normalizeHost(raw)
@@ -173,24 +184,19 @@ export function createApp(options: ServerOptions) {
     })
     .get("/api/inbox", valid("query", InboxQuery), async (c) => {
       const { since, hidden } = c.req.valid("query")
-      return c.json(await inbox.view(since ?? null, hidden !== undefined), 200)
+      const view = await inbox.view(since ?? null, hidden !== undefined)
+      // A server with no built page, as in tests, has no build
+      const build = buildOf(await readPage().catch(() => ""))
+      return c.json({ ...view, build }, 200)
     })
-    .get(
-      "/api/thread",
-      valid("query", z.object({ id: nonEmpty("Missing id parameter") })),
-      async (c) => {
-        const content = await inbox.thread(c.req.valid("query").id)
-        return content ? c.json(content, 200) : c.text("Thread not found", 404)
-      },
-    )
-    .get(
-      "/api/files",
-      valid("query", z.object({ id: nonEmpty("Missing id parameter") })),
-      async (c) => {
-        const files = await inbox.files(c.req.valid("query").id)
-        return files ? c.json(files, 200) : c.text("Pull request not found", 404)
-      },
-    )
+    .get("/api/thread", valid("query", ThreadQuery), async (c) => {
+      const content = await inbox.thread(c.req.valid("query").id)
+      return content ? c.json(content, 200) : c.text("Thread not found", 404)
+    })
+    .get("/api/files", valid("query", ThreadQuery), async (c) => {
+      const files = await inbox.files(c.req.valid("query").id)
+      return files ? c.json(files, 200) : c.text("Pull request not found", 404)
+    })
     .get("/api/done", valid("query", DoneQuery), (c) => {
       const { before, limit } = c.req.valid("query")
       return c.json(inbox.done(before ?? null, limit), 200)
@@ -221,18 +227,20 @@ export function createApp(options: ServerOptions) {
       return c.json({ ok: true }, 200)
     })
     .post("/api/seen", valid("json", SeenBody), (c) => {
-      const { thread, updatedAt, items } = c.req.valid("json")
-      return inbox.markSeen(thread, updatedAt, items)
+      const { thread, arrived, items } = c.req.valid("json")
+      return inbox.markSeen(thread, arrived, items)
         ? c.json({ ok: true }, 200)
         : c.text("Thread not found", 404)
     })
     .on("GET", ["/", "/done", THREAD_PAGE, `${THREAD_PAGE}/files`], async (c) => {
-      // Read on each request, so the page from the latest build is served
-      const page = await readFile(join(options.staticDir, "index.html"), "utf8")
-      const view = dataBlock("inbox-view", await inbox.view())
+      const page = await readPage()
+      const view = dataBlock("inbox-view", {
+        ...(await inbox.view()),
+        build: buildOf(page),
+      })
       // A thread's page has its content too, when it can be had without GitHub
       const id = c.req.param("id")
-      const thread = id ? await inbox.thread(id, { storedOnly: true }) : null
+      const thread = id ? await inbox.thread(Number(id), { storedOnly: true }) : null
       const blocks = thread ? view + dataBlock("thread-content", thread) : view
       c.header("content-security-policy", PAGE_CSP)
       c.header("referrer-policy", "no-referrer")

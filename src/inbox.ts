@@ -22,6 +22,7 @@ import { log, logError } from "./log.ts"
 import {
   SCHEMA_VERSION,
   Store,
+  subjectKey,
   type FetchedSighting,
   type Found,
   type PreviousSighting,
@@ -117,8 +118,10 @@ const withPermanentUploads = (c: ThreadContent): ThreadContent => ({
 const subjectLogin = (s: Subject | null): string | null =>
   s?.user?.login ?? s?.author?.login ?? null
 
-/** A thread as the log names it: owner/repo#number, or its id when it has no number */
-const nameOf = (t: ThreadRef) => (t.number === null ? t.id : `${t.repo}#${t.number}`)
+/** A thread as the log names it: owner/repo#number, or sema's id for it when
+ *  it has no number */
+const nameOf = (t: ThreadRef) =>
+  t.number !== null ? `${t.repo}#${t.number}` : t.id !== null ? `thread ${t.id}` : t.repo
 
 async function pool<T>(
   items: T[],
@@ -385,7 +388,7 @@ export interface InboxOptions {
  *  acted), and its timer */
 interface Held {
   act: UserAct
-  threads: { id: string; updatedAt: string }[]
+  threads: ShownThread[]
   /** Whether Undo can still drop it, which ends at its deadline */
   undoable: boolean
   timer: ReturnType<typeof setTimeout> | undefined
@@ -428,7 +431,7 @@ export class Inbox {
   /** Held actions, by a random id that the page has for Undo */
   #held = new Map<string, Held>()
   /** Each thread's last failed user request, until the user acts on it again */
-  #errors = new Map<string, SendError>()
+  #errors = new Map<number, SendError>()
   #closed = false
   #boot = `${Date.now()}`
   #me: Promise<Me> | null = null
@@ -436,19 +439,23 @@ export class Inbox {
   #viewer: Me | null = null
   /** Timeline fetches for display in flight, by `id@updatedAt` */
   #fetching = new Map<string, Promise<TimelineEvent[]>>()
-  /** Sightings, by `id@updatedAt`, that the merged rule has judged or gave up on */
-  #checkedClosed = new Set<string>()
-  /** Failed timeline fetches for the merged rule, by `id@updatedAt` */
-  #closedFailures = new Map<string, number>()
-  /** Failed fetches of pull requests' changed files, by `id@headSha` */
+  /** Sightings, by id, that the merged rule has judged or gave up on */
+  #checkedClosed = new Set<number>()
+  /** Failed timeline fetches for the merged rule, by sighting */
+  #closedFailures = new Map<number, number>()
+  /** Failed fetches of pull requests' changed files, by `owner/repo#number@headSha` */
   #fileFailures = new Map<string, number>()
-  /** The sighting at which each thread was last logged as kept */
+  /** The sighting at which each notification was last logged as kept */
   #keptAt = new Map<string, string>()
+  /** Rules' dones that GitHub accepted only some requests of, or that a held
+   *  action or a throttle kept from being sent, by thread, to send at the
+   *  next sync */
+  #unfinished = new Map<number, RuleDone>()
   #backfilling: Promise<void> | null = null
   #backfillTried = new Set<string>()
   /** Whether each opened inbox thread's page shows an item the user hasn't
    *  seen, for the inbox at #unseenVersion */
-  #unseenItems = new Map<string, boolean>()
+  #unseenItems = new Map<number, boolean>()
   #unseenVersion = -1
 
   constructor(options: InboxOptions) {
@@ -470,7 +477,7 @@ export class Inbox {
       getFiles: (repo, number) => read(github.getFiles(repo, number)),
       getResolvedThreads: (repo, number) => read(github.getResolvedThreads(repo, number)),
       viewer: () => read(github.viewer()),
-      write: (op, threadId) => github.write(op, threadId),
+      write: (op, notificationId) => github.write(op, notificationId),
     }
     this.#skipRepos = new Set((options.skipRepos ?? []).map((r) => r.toLowerCase()))
     this.#filtersPath = options.filtersPath ?? null
@@ -501,7 +508,10 @@ export class Inbox {
    *  waits up to `waitMs` for the next state change before responding. A
    *  request from a page `inBackground`, such as one in a background tab,
    *  doesn't count as a page asking, so it leaves syncs at the idle interval. */
-  async view(since: number | null = null, inBackground = false): Promise<InboxView> {
+  async view(
+    since: number | null = null,
+    inBackground = false,
+  ): Promise<Omit<InboxView, "build">> {
     if (this.#closed) throw new Error("Inbox is closed")
     if (!inBackground) {
       this.#lastAsked = Date.now()
@@ -553,7 +563,7 @@ export class Inbox {
    *  an item the user hasn't seen. When what is stored isn't enough for the
    *  page, or the thread isn't an issue or pull request, opening it is
    *  enough. */
-  async #unseen(id: string, opened: boolean): Promise<boolean> {
+  async #unseen(id: number, opened: boolean): Promise<boolean> {
     if (!opened) return true
     const version = this.#version
     if (this.#unseenVersion !== version) {
@@ -582,16 +592,17 @@ export class Inbox {
   }
 
   /** The threads of held actions, each with the sighting it was made for */
-  #heldThreads(): { id: string; updatedAt: string }[] {
+  #heldThreads(): ShownThread[] {
     return [...this.#held.values()].flatMap((h) => h.threads)
   }
 
-  /** The threads of held actions whose newest sighting is still the one
-   *  acted on, which the view leaves out */
-  #hidden(): Set<string> {
-    const newest = this.#store.updatedAts()
+  /** The threads of held actions on which nothing has arrived since the
+   *  page showed them (see Store.unchanged), which the view leaves out */
+  #hidden(): Set<number> {
     return new Set(
-      this.#heldThreads().flatMap((t) => (newest.get(t.id) === t.updatedAt ? [t.id] : [])),
+      this.#heldThreads().flatMap((t) =>
+        this.#store.unchanged(t.id, t.arrived) ? [t.id] : [],
+      ),
     )
   }
 
@@ -603,7 +614,7 @@ export class Inbox {
    *  the opening post and each listed item of an issue or pull request whose
    *  stored HTML has a signed address gets fresh HTML (see #freshHtml). With
    *  `storedOnly`, stored HTML with a signed address isn't enough. */
-  async thread(id: string, { storedOnly = false } = {}): Promise<ThreadContent | null> {
+  async thread(id: number, { storedOnly = false } = {}): Promise<ThreadContent | null> {
     if (this.#closed) throw new Error("Inbox is closed")
     const t = this.#store.threadData(id)
     if (!t) return null
@@ -643,7 +654,7 @@ export class Inbox {
 
   /** A pull request's changed files for its page (see #pageFiles), or null
    *  for an unknown thread or anything but a pull request */
-  async files(id: string): Promise<PullFiles | null> {
+  async files(id: number): Promise<PullFiles | null> {
     if (this.#closed) throw new Error("Inbox is closed")
     const t = this.#store.threadData(id)
     return t && ((await this.#pageFiles(t, false)) ?? null)
@@ -805,26 +816,26 @@ export class Inbox {
     await this.#loadFilters()
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: string[] = []
-    const fetchedIds = new Set<string>()
+    const fetchedIds = new Set<number>()
     let newSightings = 0
     const decided: RuleDone[] = []
     const threads = (listing?.threads ?? []).filter(
       (n) => !this.#skipRepos.has(n.repo.toLowerCase()),
     )
     const listed = new Map(threads.map((n) => [n.id, n]))
-    // Whether a thread's newest stored sighting is the one GitHub lists, so
-    // that a rule's done for it covers everything on the thread. A thread
-    // whose newer sighting couldn't be fetched is listed at that one. With
-    // nothing new from GitHub (304), the stored sightings are current.
-    const listedAt = (t: { id: string; updatedAt: string }) =>
-      !listing || listed.get(t.id)?.updatedAt === t.updatedAt
-    // Closed inbox issues and PRs that the merged rule hasn't judged at their
-    // newest sighting, while this listing still has that notification: one
-    // whose timeline couldn't be fetched, or whose done wasn't sent
+    // Whether the sighting a rule judges is the one GitHub lists for its
+    // notification, so that a rule's done for it covers everything on the
+    // thread. A notification whose newer sighting couldn't be fetched is
+    // listed at that one. With nothing new from GitHub (304), the stored
+    // sightings are current.
+    const listedAt = (t: { notification: string; updatedAt: string }) =>
+      !listing || listed.get(t.notification)?.updatedAt === t.updatedAt
+    // Closed inbox issues and PRs that the merged rule hasn't judged at the
+    // sighting it judges (see Store.inboxClosed), while this listing still has
+    // that notification: one whose timeline couldn't be fetched, or one whose
+    // decision a later arrival voided
     const unjudged = () =>
-      db
-        .inboxClosed()
-        .filter((c) => listedAt(c) && !this.#checkedClosed.has(`${c.id}@${c.updatedAt}`))
+      db.inboxClosed().filter((c) => listedAt(c) && !this.#checkedClosed.has(c.sighting))
 
     if (listing) {
       this.#pollMs = listing.pollSeconds * 1000
@@ -832,20 +843,21 @@ export class Inbox {
       // Every listed thread, including those in skipped repos, so that a
       // request for a thread now listed in a skipped repo is not sent
       db.setListedRepos(listing.threads)
-      const known = db.updatedAts()
+      const known = db.notificationsAt()
       const changed = threads.filter((n) => known.get(n.id) !== n.updatedAt)
 
       await pool(changed, 8, async (n) => {
         if (this.#closed) return
-        fetchedIds.add(n.id)
+        const storedId = db.threadOf(n.id, subjectKey(n))
+        if (storedId !== null) fetchedIds.add(storedId)
         if (Date.now() < this.#notBefore) {
           failed.push("held until GitHub's retry time")
           return
         }
         try {
-          const stored = db.threadData(n.id)
+          const stored = storedId === null ? null : db.threadData(storedId)
           const subject = await fetchThreadSubject(this.#github, n, stored?.detail)
-          const t = { ...subject, id: n.id, updatedAt: n.updatedAt }
+          const t = { ...subject, id: storedId, updatedAt: n.updatedAt }
           const [judged, files] = await Promise.all([
             this.#judge({
               ...t,
@@ -857,18 +869,26 @@ export class Inbox {
           const filter = await this.#filter(
             {
               ...t,
+              notification: n.id,
               reason: n.reason,
               cleared: !!stored?.clearedSince,
               items: judged.news,
             },
             async () => files,
           )
-          if (!this.#closed) {
-            const fetched = { ...subject, ...judged, filter, files }
-            const { sighted, rule } = db.record(n, fetched)
-            if (sighted) newSightings++
-            if (rule) decided.push(rule)
+          if (this.#closed) return
+          const fetched = { ...subject, ...judged, filter, files }
+          const { id, sighting, rule } = db.record(n, fetched)
+          fetchedIds.add(id)
+          if (sighting !== null) {
+            newSightings++
+            // The closed-thread sweep retries only a sighting that couldn't
+            // be judged here
+            if (judged.events) this.#checkedClosed.add(sighting)
+            else if (judged.failure)
+              this.#closedFailed({ ...t, id }, sighting, judged.failure)
           }
+          if (rule) decided.push(rule)
         } catch (e) {
           failed.push(errorMessage(e))
         }
@@ -883,17 +903,18 @@ export class Inbox {
       if (me && !this.#closed) {
         await pool(candidates, 4, async (c) => {
           if (Date.now() < this.#notBefore) return
-          const n = listed.get(c.id)!
+          const n = listed.get(c.notification)!
           const events = await this.#fetchEvents(c, latestCommentOf(n)).catch(
-            (e: unknown) => this.#closedFailed(c, e),
+            (e: unknown) => this.#closedFailed(c, c.sighting, e),
           )
           if (!events) return
-          this.#checkedClosed.add(`${c.id}@${c.updatedAt}`)
+          this.#checkedClosed.add(c.sighting)
           const closed = closedByOwn(events, me)
           if (!closed) return
           const news = newsOf(events, db.previousSeen(c.id, c.updatedAt), me.login)
           const why = whyOf(closed, { reason: n.reason, title: n.subject.title }, news)
-          decided.push({ actor: "merged", id: c.id, updatedAt: c.updatedAt, why })
+          const done = db.ruleDone({ actor: "merged", id: c.id, sighting: c.sighting, why })
+          if (done) decided.push(done)
         })
       }
     }
@@ -927,26 +948,42 @@ export class Inbox {
     return !failed.length
   }
 
-  /** Mark done what the rules decided, one thread at a time: send each done
-   *  that may still stand (see Store.mayMark), and write it once GitHub
-   *  accepts it, or at once in simulate. A thread with a held action, a
-   *  failed done, and a throttle each leave a thread in the inbox, and a
-   *  throttle stops the rest. A merged rule's done that wasn't sent is judged
-   *  again by a later sync. Returns the dones written. */
+  /** Mark done what the rules decided, and the unfinished dones of earlier
+   *  syncs, one thread at a time: send each done on whose thread nothing has
+   *  arrived since it was decided (see Store.unchanged), and write it once
+   *  GitHub accepts it, or at once in simulate. Nothing arrives while it is
+   *  sent, since syncs and sends take turns, so each accepted request is
+   *  written. A done that a held action, a failed request, or a throttle
+   *  keeps from being sent in full is sent at the next sync, while nothing
+   *  arrives on its thread. A throttle stops the rest. A merged rule's done
+   *  that something arrived after is judged again by a later sync. Returns
+   *  the dones sent in full. */
   async #markDone(decided: RuleDone[]): Promise<RuleDone[]> {
     const marked: RuleDone[] = []
-    const tried = new Set<string>()
-    for (const d of decided) {
-      if (this.#closed || tried.has(d.id) || !this.#store.mayMark(d)) continue
+    const tried = new Set<number>()
+    const dones = [...decided, ...this.#unfinished.values()]
+    this.#unfinished.clear()
+    for (const d of dones) {
+      if (this.#closed) break
+      if (tried.has(d.id)) continue
       tried.add(d.id)
+      if (!this.#store.unchanged(d.id, d.arrived)) {
+        if (d.actor === "merged") this.#checkedClosed.delete(d.sighting)
+        continue
+      }
       const t = this.#store.threadData(d.id)!.detail
-      const unsent =
-        this.#heldThreads().some((h) => h.id === d.id) ||
-        Date.now() < this.#notBefore ||
-        (this.mode === "live" && (await this.#request("done", t)) !== null)
-      if (unsent && d.actor === "merged")
-        this.#checkedClosed.delete(`${d.id}@${d.updatedAt}`)
-      if (!unsent && this.#store.write(d)) {
+      const held = this.#heldThreads().some((h) => h.id === d.id)
+      const pending = held ? [] : this.#store.pending(d.id, ["done"])
+      const accepted: string[] = []
+      for (const { notification } of pending) {
+        if (this.#closed || Date.now() < this.#notBefore) break
+        if (this.mode === "live" && (await this.#request("done", notification, t)) !== null)
+          break
+        accepted.push(notification)
+      }
+      if (accepted.length) this.#store.write(d, accepted)
+      if (held || accepted.length < pending.length) this.#unfinished.set(d.id, d)
+      else {
         log(`action ${d.actor} done ${nameOf(t)}`)
         marked.push(d)
       }
@@ -954,15 +991,16 @@ export class Inbox {
     return marked
   }
 
-  /** Judge each inbox thread's newest sighting against the filter rules, as on
-   *  arrival, when `listedAt` says it is the one GitHub lists, except the
-   *  threads in `judged`, which this sync judged on arrival. The items an
-   *  issue or pull request is judged on come from a timeline stored fresh for
-   *  that sighting, with its latest comment; a thread without one is left as
-   *  it is. Returns the dones the rules decide. */
+  /** Judge the sighting that the rules judge on each inbox thread (see
+   *  Store.ruleDone) against the filter rules, as on arrival, when `listedAt`
+   *  says it is the one GitHub lists, except the threads in `judged`, which
+   *  this sync judged on arrival. The items an issue or pull request is
+   *  judged on come from a timeline stored fresh for that sighting, with its
+   *  latest comment; a thread without one is left as it is. Returns the
+   *  dones the rules decide. */
   async #sweepFilters(
-    listedAt: (t: { id: string; updatedAt: string }) => boolean,
-    judged: ReadonlySet<string>,
+    listedAt: (t: { notification: string; updatedAt: string }) => boolean,
+    judged: ReadonlySet<number>,
   ): Promise<RuleDone[]> {
     if (!this.#filters.rules.length) return []
     const me = await this.#who().catch(() => null)
@@ -982,10 +1020,11 @@ export class Inbox {
       const match = await this.#filter({ ...t, items: news }, async () =>
         isPull(t) ? this.#changedFiles(t) : null,
       )
-      if (match) {
-        const why = whyOf(match, t, news)
-        decided.push({ actor: "filter", id: t.id, updatedAt: t.updatedAt, why })
-      }
+      const why = match && whyOf(match, t, news)
+      const done =
+        why &&
+        this.#store.ruleDone({ actor: "filter", id: t.id, sighting: t.sighting, why })
+      if (done) decided.push(done)
     })
     return decided
   }
@@ -995,7 +1034,7 @@ export class Inbox {
    *  where a renamed file has its old path too. A keep is logged once per
    *  sighting, once no later fetch can change it. */
   async #filter(
-    t: Omit<FilterInput, "files"> & ThreadRef & { updatedAt: string },
+    t: Omit<FilterInput, "files"> & ThreadRef & { notification: string; updatedAt: string },
     files: () => Promise<ChangedFile[] | null | undefined>,
   ): Promise<RuleMatch | null> {
     const { rules } = this.#filters
@@ -1009,8 +1048,12 @@ export class Inbox {
       ])
       if (paths) result = evaluateFilters(rules, { ...t, files: paths })
     }
-    if (result.kept && known !== undefined && this.#keptAt.get(t.id) !== t.updatedAt) {
-      this.#keptAt.set(t.id, t.updatedAt)
+    if (
+      result.kept &&
+      known !== undefined &&
+      this.#keptAt.get(t.notification) !== t.updatedAt
+    ) {
+      this.#keptAt.set(t.notification, t.updatedAt)
       log(`kept ${nameOf(t)}: rule ${result.kept}`)
     }
     return result.done
@@ -1023,9 +1066,9 @@ export class Inbox {
    *  they are null, as when GitHub gives no list, and no sync fetches them
    *  again. Nothing is stored, so the page still fetches them. */
   async #changedFiles(t: FilesTarget): Promise<ChangedFile[] | null | undefined> {
-    const stored = this.#store.files(t.id, t.headSha)
+    const stored = t.id === null ? undefined : this.#store.files(t.id, t.headSha)
     if (stored !== undefined) return stored
-    const key = `${t.id}@${t.headSha}`
+    const key = `${nameOf(t)}@${t.headSha}`
     const failures = this.#fileFailures.get(key) ?? 0
     if (failures >= 3) return null
     if (Date.now() < this.#notBefore) return undefined
@@ -1041,8 +1084,7 @@ export class Inbox {
       return null
     }
     this.#fileFailures.delete(key)
-    if (!this.#closed && this.#store.hasThread(t.id))
-      this.#store.saveFiles(t.id, t.headSha, files)
+    if (!this.#closed && t.id !== null) this.#store.saveFiles(t.id, t.headSha, files)
     return files
   }
 
@@ -1084,7 +1126,7 @@ export class Inbox {
    *  `latestCommentUrl`, rejects a timeline that doesn't include that comment
    *  yet, since it is behind the notification. */
   async #fetchEvents(
-    t: TimelineTarget,
+    t: ThreadRef & { kind: string; number: number },
     latestCommentUrl: string | null = null,
   ): Promise<TimelineEvent[]> {
     const [timeline, reviewComments] = await Promise.all([
@@ -1102,7 +1144,7 @@ export class Inbox {
    *  each review thread: true when GitHub has the thread resolved, and false
    *  otherwise. The resolved threads are asked for only when there are
    *  comments. When they can't be read, no comment has `resolved`. */
-  async #reviewComments(t: TimelineTarget): Promise<TimelineEvent[]> {
+  async #reviewComments(t: ThreadRef & { number: number }): Promise<TimelineEvent[]> {
     const comments = await this.#github.getReviewComments(t.repo, t.number)
     if (!comments.length) return comments
     const resolved = await this.#github
@@ -1153,10 +1195,11 @@ export class Inbox {
    *  sinceStored, which compares with the stored timeline and `previousBody`,
    *  the opening post at the previous sighting). When the timeline can't be
    *  fetched or is behind the notification, `news`, `found`, and `closedOwn`
-   *  are null. A thread with no timeline has the news of newsWithoutTimeline,
-   *  and `found` and `closedOwn` are null. */
+   *  are null, and `failure` has why. A thread with no timeline has the news
+   *  of newsWithoutTimeline, and `found` and `closedOwn` are null. A thread
+   *  not stored yet (`id` null) has no previous sighting. */
   async #judge(t: {
-    id: string
+    id: number | null
     repo: string
     kind: string
     number: number | null
@@ -1171,18 +1214,17 @@ export class Inbox {
     found: Found | null
     closedOwn: RuleMatch | null
     events?: TimelineEvent[] | null
+    failure?: unknown
   }> {
     if (!isIssueOrPr(t))
       return { news: newsWithoutTimeline(t.kind), found: null, closedOwn: null }
     const previous = this.#store.previousSighting(t.id, t.updatedAt)
-    const before = previous && this.#store.timeline(t.id, previous.updatedAt)
+    const before = previous && this.#store.timeline(t.id!, previous.updatedAt)
     try {
       const [me, events] = await Promise.all([
         this.#who(),
         this.#fetchEvents({ ...t, number: t.number! }, t.latestCommentUrl),
       ])
-      // The closed-thread sweep retries only a sighting that couldn't be judged here.
-      this.#checkedClosed.add(`${t.id}@${t.updatedAt}`)
       const since = sinceStored(events, t, previous, {
         events: before,
         body: t.previousBody,
@@ -1201,19 +1243,18 @@ export class Inbox {
         events,
       }
     } catch (e) {
-      this.#closedFailed(t, e)
-      return { news: null, found: null, closedOwn: null }
+      return { news: null, found: null, closedOwn: null, failure: e }
     }
   }
 
-  /** Count a sighting's failed timeline fetch for the merged rule, and give
-   *  up on it after the third, leaving the thread in the inbox. Returns null. */
-  #closedFailed(t: ThreadRef & { updatedAt: string }, error: unknown): null {
-    const key = `${t.id}@${t.updatedAt}`
-    const failures = (this.#closedFailures.get(key) ?? 0) + 1
-    this.#closedFailures.set(key, failures)
+  /** Count a failed timeline fetch for the merged rule at the `sighting` of
+   *  `t`, and give up on it after the third, leaving the thread in the
+   *  inbox. Returns null. */
+  #closedFailed(t: ThreadRef, sighting: number, error: unknown): null {
+    const failures = (this.#closedFailures.get(sighting) ?? 0) + 1
+    this.#closedFailures.set(sighting, failures)
     if (failures === 3) {
-      this.#checkedClosed.add(key)
+      this.#checkedClosed.add(sighting)
       logError(
         `merged rule gave up on ${nameOf(t)} after 3 failed timeline fetches: ${errorMessage(error)}`,
       )
@@ -1223,8 +1264,8 @@ export class Inbox {
 
   /** Hold a user action on threads as the page showed them, to be sent at
    *  its deadline unless it is undone first. Refuses it when a thread is
-   *  unknown, or stale: its current sighting isn't the one shown, or a held
-   *  action has its newest sighting already. */
+   *  unknown, or stale: something arrived on it since the page showed it, or
+   *  a held action on it has nothing newer. */
   act(shown: ShownThread[], act: UserAct) {
     if (this.#closed) throw new Error("Inbox is closed")
     const { threads, stale, unknown } = this.#store.current(shown)
@@ -1243,7 +1284,7 @@ export class Inbox {
 
   /** Drop a held action before its deadline. Returns its threads, or null
    *  when it is past its deadline or unknown. */
-  undo(batch: string): string[] | null {
+  undo(batch: string): number[] | null {
     if (this.#closed) throw new Error("Inbox is closed")
     const held = this.#held.get(batch)
     if (!held?.undoable) return null
@@ -1254,10 +1295,10 @@ export class Inbox {
   }
 
   /** Record that the user has the thread's page open with its content for
-   *  the sighting at `updatedAt`, and has seen the items `keys`. Returns
-   *  false for an unknown thread or sighting. */
-  markSeen(threadId: string, updatedAt: string, keys: string[]): boolean {
-    const changed = this.#store.markSeen(threadId, updatedAt, keys)
+   *  when its sighting `arrived` had arrived last, and has seen the items
+   *  `keys`. Returns false for an unknown thread or sighting. */
+  markSeen(threadId: number, arrived: number, keys: string[]): boolean {
+    const changed = this.#store.markSeen(threadId, arrived, keys)
     if (changed) this.#changed()
     return changed !== null
   }
@@ -1289,12 +1330,15 @@ export class Inbox {
     })
   }
 
-  /** Send a held action's requests after a sync, thread by thread: each
-   *  thread's only while the sighting it was made for is still its newest,
-   *  and for Unsubscribe, the subscription before the done. Each request
-   *  GitHub accepts is written as an action at once. A failed request, or
-   *  one that can't be written, stops the rest of its thread's, and the
-   *  thread has the error, as does a thread dropped for a failed sync or a
+  /** Send a held action's requests after a sync, thread by thread. A
+   *  thread's requests are sent only while nothing has arrived on it since
+   *  the page showed it (see Store.unchanged), one for each request
+   *  Store.pending returns (for Unsubscribe, a notification's `unsubscribe`
+   *  before its `done`). Each request GitHub accepts is written as an action
+   *  at once. A thread whose requests GitHub only partly accepted stays in
+   *  the inbox, so the user's next action on it sends only the rest. A failed
+   *  request or write stops the thread's remaining requests and gives the
+   *  thread the error. So does dropping a thread for a failed sync or a
    *  skipped repo. A throttle holds the threads not yet sent until GitHub's
    *  time. In simulate, nothing is synced or sent, and the actions are
    *  written. */
@@ -1305,14 +1349,14 @@ export class Inbox {
     const synced = !live || (await this.#sync())
     for (let next = held.threads[0]; next && !this.#closed; next = held.threads[0]) {
       if (Date.now() < this.#notBefore) return this.#due(batch, held)
-      const { detail, newestUpdatedAt } = this.#store.threadData(next.id)!
+      const { detail } = this.#store.threadData(next.id)!
       const name = `user ${held.act} ${nameOf(detail)}`
       const kinds: ActionKind[] =
         held.act === "unsubscribe" && detail.kind !== "Release"
           ? ["unsubscribe", "done"]
           : ["done"]
       const repo = detail.repo.toLowerCase()
-      const newer = newestUpdatedAt !== next.updatedAt
+      const newer = !this.#store.unchanged(next.id, next.arrived)
       const skipped = this.#skipRepos.has(repo)
       const drop = !synced
         ? `the sync failed: ${this.#error}`
@@ -1327,9 +1371,11 @@ export class Inbox {
       if (!synced) fail(kinds[0]!, this.#error ?? "the sync failed")
       else if (!newer && skipped)
         fail(kinds[0]!, `${detail.repo} is in skipRepos, nothing was sent`)
-      for (const kind of drop ? [] : kinds) {
+      for (const { notification, kind } of drop
+        ? []
+        : this.#store.pending(next.id, kinds)) {
         if (this.#closed) break
-        const error = live ? await this.#request(kind, detail) : null
+        const error = live ? await this.#request(kind, notification, detail) : null
         if (error !== null) {
           fail(kind, error)
           break
@@ -1338,10 +1384,11 @@ export class Inbox {
           const action = {
             actor: "user" as const,
             id: next.id,
-            updatedAt: next.updatedAt,
+            arrived: next.arrived,
             kind,
           }
-          if (this.#store.write(action)) log(`action user ${kind} ${nameOf(detail)}`)
+          if (this.#store.write(action, [notification]))
+            log(`action user ${kind} ${nameOf(detail)}`)
         } catch (e) {
           const accepted = live ? "GitHub accepted the request, but " : ""
           fail(kind, `${accepted}sema couldn't record it: ${errorMessage(e)}`)
@@ -1356,12 +1403,17 @@ export class Inbox {
     this.#changed()
   }
 
-  /** Send one request, log how it ended, and hold back every later sync and
-   *  send for a throttle. Returns its error, or null when GitHub accepted it. */
-  async #request(kind: ActionKind, thread: ThreadRef): Promise<string | null> {
+  /** Send one request for a notification of `thread`, log how it ended, and
+   *  hold back every later sync and send for a throttle. Returns its error,
+   *  or null when GitHub accepted it. */
+  async #request(
+    kind: ActionKind,
+    notification: string,
+    thread: ThreadRef,
+  ): Promise<string | null> {
     const line = `request ${kind} ${nameOf(thread)}`
     try {
-      await this.#github.write(kind, thread.id)
+      await this.#github.write(kind, notification)
       log(`${line} accepted`)
       return null
     } catch (e) {

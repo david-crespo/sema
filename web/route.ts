@@ -14,13 +14,13 @@ const listAt = (path: string): List => (path === LIST_PATHS.done ? "done" : "inb
 /** The tabs of a pull request's thread page */
 export type Tab = "activity" | "files"
 
-export const threadPath = (id: string, tab: Tab = "activity") =>
-  `/thread/${encodeURIComponent(id)}${tab === "files" ? "/files" : ""}`
+export const threadPath = (id: number, tab: Tab = "activity") =>
+  `/thread/${id}${tab === "files" ? "/files" : ""}`
 /** The thread and tab at a path, `/thread/<id>` or `/thread/<id>/files`, or
  *  null for a list at any other */
-function threadAt(path: string): { id: string; tab: Tab } | null {
-  const [, id, files] = /^\/thread\/([^/]+)(\/files)?$/.exec(path) ?? []
-  return id ? { id: decodeURIComponent(id), tab: files ? "files" : "activity" } : null
+function threadAt(path: string): { id: number; tab: Tab } | null {
+  const [, id, files] = /^\/thread\/(\d+)(\/files)?$/.exec(path) ?? []
+  return id ? { id: Number(id), tab: files ? "files" : "activity" } : null
 }
 
 /** What the page keeps in a history entry it adds: how many entries back is
@@ -109,7 +109,7 @@ export function toList(name: List, ready?: Promise<unknown>) {
 
 /** Open a thread from a list, waiting up to READY_WAIT_MS for `ready`. Its
  *  back button then returns to the list. */
-export function toThread(id: string, ready?: Promise<unknown>) {
+export function toThread(id: number, ready?: Promise<unknown>) {
   void go(threadPath(id), false, { ready, state: { list: 1 } })
 }
 
@@ -122,7 +122,7 @@ export function goToList(useHistoryBack: boolean) {
 }
 
 /** Show a thread in place of the view on screen */
-export function replaceWithThread(id: string) {
+export function replaceWithThread(id: number) {
   void go(threadPath(id), true)
 }
 

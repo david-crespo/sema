@@ -20,8 +20,8 @@ import type { DoneView, InboxView, ThreadRow, UserAct } from "../src/types.ts"
 export const view = signal<InboxView | null>(null)
 export const loadError = signal("")
 /** Threads acted on that the server may still list, each with the
- *  `updatedAt` of the sighting acted on */
-export const gone = signal<ReadonlyMap<string, string>>(new Map())
+ *  `arrived` the page acted on */
+export const gone = signal<ReadonlyMap<number, number>>(new Map())
 /** The threads the list shows: the view's, less those acted on */
 export const listed = computed(() =>
   (view.value?.rows ?? []).filter((r) => !gone.value.has(r.id)),
@@ -30,12 +30,12 @@ export const listed = computed(() =>
 export const doneList = signal<DoneView | null>(null)
 export const doneError = signal("")
 /** The thread whose row is highlighted from the keyboard, or null */
-export const current = signal<string | null>(null)
+export const current = signal<number | null>(null)
 
 /** The thread to highlight when `id` leaves the list, going from the ids
  *  listed `before` to those listed `after`: the next one still listed, or
  *  else the previous one */
-export function successor(before: readonly string[], after: readonly string[], id: string) {
+export function successor(before: readonly number[], after: readonly number[], id: number) {
   const i = before.indexOf(id)
   if (i < 0) return null
   const still = new Set(after)
@@ -52,7 +52,7 @@ export const listRows = computed(() =>
 )
 
 // When the highlighted thread leaves the list, the highlight moves to its successor
-let order: string[] = []
+let order: number[] = []
 effect(() => {
   const ids = listRows.value.map((r) => r.id)
   const id = current.value
@@ -66,17 +66,17 @@ effect(() => {
   if (row && threadId.value === null) void fetchAhead(row)
 })
 
-/** Hide a thread until the server drops the sighting at `updatedAt`, or
- *  show it again when `updatedAt` is null */
-function setGone(id: string, updatedAt: string | null) {
+/** Hide a thread until the server drops it at `arrived` or something new
+ *  arrives on it, or show it again when `arrived` is null */
+function setGone(id: number, arrived: number | null) {
   const next = new Map(gone.value)
-  if (updatedAt === null) next.delete(id)
-  else next.set(id, updatedAt)
+  if (arrived === null) next.delete(id)
+  else next.set(id, arrived)
   gone.value = next
 }
 
-export const seenQueue = new SeenQueue(async ({ id, updatedAt }, items, keepalive) => {
-  const json = { thread: id, updatedAt, items }
+export const seenQueue = new SeenQueue(async ({ id, arrived }, items, keepalive) => {
+  const json = { thread: id, arrived, items }
   const res = await api.seen.$post({ json }, { init: { keepalive } })
   return res.status
 })
@@ -94,14 +94,30 @@ export const showList = (name: List) => toList(name, fetchListAhead(name))
  *  content loads. */
 export const openThread = (row: ThreadRow) => toThread(row.id, fetchAhead(row))
 
+/** Reload onto a build of the page other than this one once no toast is up,
+ *  such as one for an action that can still be undone. In development the
+ *  page has no build, and never reloads. */
+let reloading = false
+function reloadOnNewBuild(build: string | null) {
+  const own = document
+    .querySelector('script[type="module"][src^="/assets/"]')
+    ?.getAttribute("src")
+  if (reloading || !build || !own || build === own) return
+  reloading = true
+  effect(() => {
+    if (!toast.value) location.reload()
+  })
+}
+
 function apply(next: InboxView) {
   const v = view.value
   if (v && next.boot === v.boot && next.version < v.version) return
+  reloadOnNewBuild(next.build)
   view.value = next
   loadError.value = ""
-  // A thread stays hidden while the view still has the sighting acted on, or
-  // an older one. A view without it, or with newer activity, ends the hiding.
-  const listed = new Map(next.rows.map((r) => [r.id, r.updatedAt]))
+  // A thread stays hidden while nothing has arrived on it since the page acted
+  // on it. A view without it, or with something new, ends the hiding.
+  const listed = new Map(next.rows.map((r) => [r.id, r.arrived]))
   const kept = [...gone.value].filter(([id, at]) => {
     const now = listed.get(id)
     return now !== undefined && now <= at
@@ -210,9 +226,9 @@ export const ACT_LABELS: Record<UserAct, { past: string; verb: string }> = {
 /** Act on a thread as the page showed it. The server refuses the act when the
  *  thread has changed since `shown`. */
 export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: boolean) {
-  const { id, updatedAt, title } = shown
+  const { id, arrived, title } = shown
   const { past, verb } = ACT_LABELS[act]
-  setGone(id, updatedAt)
+  setGone(id, arrived)
   if (fromThread) goToList(false)
   const text = `${past}: ${title}`
   showToast(text, { ms: 0 })
@@ -220,7 +236,7 @@ export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: b
   const started = Date.now()
   try {
     const res = await serial(() =>
-      api.act.$post({ json: { threads: [{ id, updatedAt }], act } }),
+      api.act.$post({ json: { threads: [{ id, arrived }], act } }),
     )
     if (!res.ok) throw await httpError(res)
     const { batch, undoMs } = checked((s) => s.Acted, await res.json())

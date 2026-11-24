@@ -24,6 +24,8 @@ Then from the laptop:
 1. From the repo on the laptop: `deploy/deploy.sh` (or `deploy/deploy.sh <user>@<host>`). In check mode, open the link it prints.
 2. It prints sema's `/api/health` when the new release is up, or the last 30 lines of its log when it isn't.
 
+An open page reloads by itself when the server's build differs from its own. If a toast, such as the undo toast, is up, the page reloads after it closes. A page from a release before this check doesn't reload, so reload it by hand.
+
 ## Roll back
 
 1. On the VM, see which release is live: `readlink /opt/sema/current`

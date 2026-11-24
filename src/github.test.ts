@@ -257,7 +257,7 @@ describe("github client", () => {
       await request("/api/inbox")
       await inbox.idle()
       await request("/api/thread?id=1")
-      const threads = [{ id: "1", updatedAt: "2026-11-20T10:00:00.000Z" }]
+      const threads = [{ id: 1, arrived: 1 }]
       await request("/api/act", { act: "done", threads })
       await expect.poll(async () => (await inbox.view()).failures).toHaveLength(1)
     } finally {

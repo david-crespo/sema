@@ -7,15 +7,19 @@ import type { GitHubClient, Listing, Subject } from "./github.ts"
 import type { ChangedFile, ThreadNotification, TimelineEvent } from "./types.ts"
 
 export const PR_URL = "https://api.github.com/repos/o/r/pulls/7"
+const PR_8_URL = "https://api.github.com/repos/o/r/pulls/8"
 export const COMMENT_URL = "https://api.github.com/repos/o/r/issues/comments/99"
 export const T0 = "2026-11-20T10:00:00.000Z"
 export const T1 = "2026-11-20T11:00:00.000Z"
 
+/** A notification for pull request `number` of o/r, PR_URL unless another
+ *  number is given */
 export const makeNotification = (
   id: string,
   updatedAt = T0,
   reason = "subscribed",
   repo = "o/r",
+  number = 7,
 ): ThreadNotification => ({
   id,
   reason,
@@ -25,14 +29,17 @@ export const makeNotification = (
   subject: {
     title: `Thread ${id}`,
     kind: "PullRequest",
-    url: PR_URL,
+    url: `https://api.github.com/repos/o/r/pulls/${number}`,
     latestCommentUrl: COMMENT_URL,
   },
 })
 
 export function makeFakeGitHub() {
   const state = {
-    inbox: [makeNotification("1"), makeNotification("2")] as ThreadNotification[],
+    inbox: [
+      makeNotification("1"),
+      makeNotification("2", T0, "subscribed", "o/r", 8),
+    ] as ThreadNotification[],
     unchanged: false,
     /** GitHub's X-Poll-Interval */
     pollSeconds: 60,
@@ -53,6 +60,15 @@ export function makeFakeGitHub() {
         deletions: 30,
         changed_files: 4,
         head: { sha: "c0ffee" },
+      },
+      [PR_8_URL]: {
+        html_url: "https://github.com/o/r/pull/8",
+        body: "Another opening",
+        body_html: "<p>Another opening</p>",
+        user: { login: "alice" },
+        labels: [],
+        state: "open",
+        head: { sha: "decaf" },
       },
       [COMMENT_URL]: {
         html_url: "https://github.com/o/r/pull/7#c99",

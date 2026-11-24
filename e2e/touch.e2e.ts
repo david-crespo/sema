@@ -97,14 +97,15 @@ test.describe("swiping @touch", () => {
     const sema = await start()
     await page.goto(sema.url)
     await expect(row(page, "Crash on save")).toBeVisible()
-    const shown = sema.store.inboxRows().find((r) => r.id === "s")!.updatedAt
+    const shown = sema.store.inboxRows().find((r) => r.id === sema.id("s"))!.arrived
 
     const lift = await startSwipe(page, row(page, "Crash on save"), 250)
     const heard = page.waitForResponse(
       async (r) =>
         new URL(r.url()).pathname === "/api/inbox" &&
         (await r.json()).rows.some(
-          (t: { id: string; updatedAt: string }) => t.id === "s" && t.updatedAt > shown,
+          (t: { id: number; arrived: number }) =>
+            t.id === sema.id("s") && t.arrived > shown,
         ),
     )
     addEvents(github, "s", [comment("carol", "It also loses the file name", 1)])
@@ -115,7 +116,7 @@ test.describe("swiping @touch", () => {
 
     const response = await acted
     expect(response.request().postDataJSON().threads).toEqual([
-      { id: "s", updatedAt: shown },
+      { id: sema.id("s"), arrived: shown },
     ])
     expect(response.status()).toBe(409)
     await expect(toast(page)).toContainText(/new activity/i)

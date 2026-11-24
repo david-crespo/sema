@@ -93,6 +93,8 @@ export interface GitHubClient {
    *  threads, or null without a read token for the repository's owner */
   getResolvedThreads(repo: string, number: number): Promise<number[] | null>
   viewer(): Promise<{ login: string; name: string | null }>
+  /** Mark done or unsubscribe from the notification thread with GitHub's id
+   *  `threadId` */
   write(op: ActionKind, threadId: string): Promise<void>
 }
 

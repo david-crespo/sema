@@ -6,14 +6,14 @@ const { successor } = await import("./state.ts")
 
 describe("successor", () => {
   test("is the next row still listed, or else the previous one", () => {
-    expect(successor(["a", "b", "c"], ["a", "c"], "b")).toBe("c")
-    expect(successor(["a", "b", "c"], ["a", "b"], "c")).toBe("b")
-    expect(successor(["a", "b", "c", "d"], ["a", "d"], "b")).toBe("d")
-    expect(successor(["a", "b", "c"], ["a"], "c")).toBe("a")
+    expect(successor([1, 2, 3], [1, 3], 2)).toBe(3)
+    expect(successor([1, 2, 3], [1, 2], 3)).toBe(2)
+    expect(successor([1, 2, 3, 4], [1, 4], 2)).toBe(4)
+    expect(successor([1, 2, 3], [1], 3)).toBe(1)
   })
 
   test("is null when nothing is left or the row was never listed", () => {
-    expect(successor(["a"], [], "a")).toBe(null)
-    expect(successor(["a", "b"], ["a", "b"], "x")).toBe(null)
+    expect(successor([1], [], 1)).toBe(null)
+    expect(successor([1, 2], [1, 2], 9)).toBe(null)
   })
 })
