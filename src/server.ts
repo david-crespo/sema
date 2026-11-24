@@ -82,6 +82,8 @@ const InboxQuery = z.object({
       z.coerce.number(SINCE_ERROR).int(SINCE_ERROR).min(0, SINCE_ERROR),
     ])
     .optional(),
+  /** Present when the page isn't in view */
+  hidden: z.string().optional(),
 })
 
 /** A positive whole number in the query parameter `name` */
@@ -170,8 +172,8 @@ export function createApp(options: ServerOptions) {
       return c.json(health, 200)
     })
     .get("/api/inbox", valid("query", InboxQuery), async (c) => {
-      const { since } = c.req.valid("query")
-      return c.json(await inbox.view(since ?? null), 200)
+      const { since, hidden } = c.req.valid("query")
+      return c.json(await inbox.view(since ?? null, hidden !== undefined), 200)
     })
     .get(
       "/api/thread",
@@ -212,6 +214,10 @@ export function createApp(options: ServerOptions) {
     )
     .post("/api/refresh", (c) => {
       void inbox.sync(true)
+      return c.json({ ok: true }, 200)
+    })
+    .post("/api/sync", (c) => {
+      inbox.wake()
       return c.json({ ok: true }, 200)
     })
     .post("/api/seen", valid("json", SeenBody), (c) => {

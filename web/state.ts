@@ -116,7 +116,11 @@ export function applyPageView() {
 }
 
 export async function load(since: number | null = null) {
-  const query = since === null ? {} : { since: String(since) }
+  const query = {
+    ...(since !== null && { since: String(since) }),
+    // The server syncs less often while no page is in view
+    ...(document.visibilityState !== "visible" && { hidden: "1" }),
+  }
   const res = await api.inbox.$get({ query }, { init: { cache: "no-store" } })
   if (!res.ok) throw await httpError(res)
   apply(checked((s) => s.InboxView, await res.json()))
@@ -129,6 +133,14 @@ export async function watch() {
   addEventListener("beforeunload", () => (leaving = true))
   addEventListener("pagehide", () => (leaving = true))
   addEventListener("pageshow", () => (leaving = false))
+  // A page that comes back into view asks for a sync, which the server runs
+  // at once unless one ran within GitHub's poll interval. A failure can wait
+  // for the next sync.
+  const sync = () => {
+    if (document.visibilityState === "visible") api.sync.$post().catch(() => {})
+  }
+  document.addEventListener("visibilitychange", sync)
+  addEventListener("focus", sync)
   let failures = 0
   for (;;) {
     try {

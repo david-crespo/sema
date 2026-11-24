@@ -882,7 +882,7 @@ test.describe("acting on threads", () => {
 })
 
 test.describe("sema's own rules and state", () => {
-  test("new threads appear while the page is open, from a sync or the Refresh button", async ({
+  test("new threads appear while the page is open, from a sync, the Refresh button, or coming back to the page", async ({
     page,
     github,
     start,
@@ -901,6 +901,12 @@ test.describe("sema's own rules and state", () => {
     await page.getByRole("button", { name: /refresh/i }).click()
     await expect(row(page, "Release checklist")).toBeVisible()
     await expect(inboxCount(page)).toHaveText("3")
+
+    // Coming back to the page asks for a sync, which runs once GitHub's poll
+    // interval has passed (see Inbox.wake)
+    const asked = page.waitForRequest("**/api/sync")
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")))
+    await asked
   })
 
   test("a failed Done brings the thread back with its error, and a failed sync is listed too", async ({

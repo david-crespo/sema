@@ -62,7 +62,7 @@ async function main() {
     ? `, every ${config.idleSyncSeconds}s otherwise`
     : ", none otherwise"
   log(
-    `  sync: every ${POLL_MS / 1000}s while a page is open${idle} (at least GitHub's X-Poll-Interval apart)`,
+    `  sync: every ${POLL_MS / 1000}s while a page is in view${idle} (at least GitHub's X-Poll-Interval apart)`,
   )
   if (config.skipRepos.length) log(`  skipRepos: ${config.skipRepos.join(", ")}`)
   if (config.allowedHosts.length) log(`  allowedHosts: ${config.allowedHosts.join(", ")}`)

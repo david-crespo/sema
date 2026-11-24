@@ -2719,6 +2719,25 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0, IDLE, 2 * IDLE])
     })
 
+    test("a page coming back into view syncs at once when the poll interval has passed, once for two wakes together, and otherwise when it has", async () => {
+      const { inbox, after, listed } = start()
+      await inbox.idle()
+      await after(MIN / 2)
+      inbox.wake()
+      inbox.wake()
+      await inbox.idle()
+      expect(listed()).toEqual([0])
+      // The page counts as in view, so the next sync is at the poll interval
+      await after(MIN / 2)
+      expect(listed()).toEqual([0, MIN])
+      await after(10 * MIN)
+      expect(listed()).toEqual([0, MIN])
+      inbox.wake()
+      inbox.wake()
+      await inbox.idle()
+      expect(listed()).toEqual([0, MIN, 11 * MIN])
+    })
+
     test("a page asking soon after a sync moves the next one to the poll interval", async () => {
       const { inbox, after, listed } = start()
       await inbox.idle()
@@ -2805,6 +2824,17 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0])
       await after(1)
       expect(listed()).toEqual([0, 40 * MIN])
+    })
+
+    test("a hidden page asking leaves the next sync at the idle interval", async () => {
+      const { inbox, after, listed } = start()
+      await inbox.idle()
+      await after(MIN / 2)
+      await inbox.view(null, true)
+      await after(IDLE - MIN / 2 - 1)
+      expect(listed()).toEqual([0])
+      await after(1)
+      expect(listed()).toEqual([0, IDLE])
     })
 
     test("with background sync off, nothing syncs until a page asks", async () => {

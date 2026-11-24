@@ -68,7 +68,7 @@ export const UNDO_MS = 5000
 /** How long before the send the page stops offering Undo, so that a tap on a
  *  visible Undo arrives in time */
 const UNDO_GRACE_MS = 1000
-/** How often to sync while a page is open, unless GitHub's X-Poll-Interval is longer */
+/** How often to sync while a page is in view, unless GitHub's X-Poll-Interval is longer */
 export const POLL_MS = 60_000
 const RATE_LIMIT_MS = 60_000
 const OPEN_MS = 90_000
@@ -376,7 +376,7 @@ export interface InboxOptions {
   undoMs?: number
   waitMs?: number
   /** How often to sync while no page has requested the inbox recently. With 0,
-   *  the default, the inbox syncs only while a page is open. */
+   *  the default, the inbox syncs only while a page is in view. */
   idleSyncMs?: number
 }
 
@@ -498,11 +498,15 @@ export class Inbox {
   }
 
   /** Return the current inbox view. When `since` matches the current version,
-   *  waits up to `waitMs` for the next state change before responding. */
-  async view(since: number | null = null): Promise<InboxView> {
+   *  waits up to `waitMs` for the next state change before responding. A
+   *  request from a page `inBackground`, such as one in a background tab,
+   *  doesn't count as a page asking, so it leaves syncs at the idle interval. */
+  async view(since: number | null = null, inBackground = false): Promise<InboxView> {
     if (this.#closed) throw new Error("Inbox is closed")
-    this.#lastAsked = Date.now()
-    this.#scheduleSync()
+    if (!inBackground) {
+      this.#lastAsked = Date.now()
+      this.#scheduleSync()
+    }
     if (since === this.#version) {
       await new Promise<void>((resolve) => {
         const wake = () => {
@@ -514,7 +518,7 @@ export class Inbox {
         this.#waiters.add(wake)
       })
     }
-    this.#lastAsked = Date.now()
+    if (!inBackground) this.#lastAsked = Date.now()
 
     const hidden = this.#hidden()
     const rows = await Promise.all(
@@ -719,6 +723,14 @@ export class Inbox {
     return this.#store.doneRows(before, limit)
   }
 
+  /** Note that a page came back into view, so that syncs are at the poll
+   *  interval again, and sync now if one is due (see #scheduleSync) */
+  wake() {
+    if (this.#closed) return
+    this.#lastAsked = Date.now()
+    this.#scheduleSync()
+  }
+
   /** Queue a GitHub inbox sync, unless one is queued and hasn't started.
    *  `force` bypasses If-Modified-Since, also for a queued sync it joins.
    *  Resolves to whether the sync fetched everything. */
@@ -770,7 +782,7 @@ export class Inbox {
   }
 
   /** Sync now if a sync is due, or set the timer for when it will be. A sync
-   *  is due a poll interval after the last one ended while a page has
+   *  is due a poll interval after the last one ended while a page in view has
    *  requested the inbox recently, or an idle interval after it otherwise. It
    *  is never due before GitHub's poll interval or a rate limit's retry time. */
   #scheduleSync() {

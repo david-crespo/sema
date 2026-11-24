@@ -28,18 +28,18 @@ By default, `sema` listens on `127.0.0.1:7440`, keeps its state in `~/.local/sta
 
 In `simulate` mode, the default, `sema` reads from GitHub and records what you and the automatic rules do in its own database, without sending anything to GitHub. In `live` mode, it sends those actions to GitHub too. Each mode has its own database: `sema-simulate.db` or `sema-live.db` in the state directory, unless `dbPath` is set. `sema` exits at startup if the database was created in the other mode. If the database has an older schema version that `sema` can migrate, `sema` copies it to `<database path>.v<old schema version>` at startup and migrates it. If the database's schema version is too old to migrate or newer than `sema`'s, `sema` exits at startup. To start over, move the file aside. `sema` then creates a new one and fills it from GitHub at the next sync.
 
-`sema` reads `$SEMA_CONFIG` (default: `<stateDir>/config.json`) if it exists. Environment variables override its fields. It syncs every minute while a page is open and every `idleSyncSeconds` while none is, or less often when GitHub's poll interval or rate limit requires it.
+`sema` reads `$SEMA_CONFIG` (default: `<stateDir>/config.json`) if it exists. Environment variables override its fields. It syncs every minute while a page is in view and every `idleSyncSeconds` while none is, or less often when GitHub's poll interval or rate limit requires it. A page in a background tab or a minimized window isn't in view. When a page comes back into view, such as when you switch to its tab or window, `sema` syncs at once if GitHub's poll interval has passed since the last sync, or else when it has.
 
-| Field (`config.json`) | Env var                                | Default                                                         |
-| --------------------- | -------------------------------------- | --------------------------------------------------------------- |
-| `port`                | `SEMA_PORT`                            | `7440`                                                          |
-| `stateDir`            | `SEMA_STATE_DIR`                       | `~/.local/state/sema`                                           |
-| `mode`                | `SEMA_MODE`                            | `"simulate"` (`"simulate"` or `"live"`)                         |
-| `skipRepos`           | `SEMA_SKIP_REPOS` (comma-separated)    | `[]`                                                            |
-| `allowedHosts`        | `SEMA_ALLOWED_HOSTS` (comma-separated) | `[]` (`localhost`, `127.0.0.1`, and `[::1]` always allowed)     |
-| `filtersPath`         | `SEMA_FILTERS_PATH`                    | `<stateDir>/filters.json`                                       |
-| `dbPath`              | `SEMA_DB_PATH`                         | `<stateDir>/sema-<mode>.db`                                     |
-| `idleSyncSeconds`     | `SEMA_IDLE_SYNC_SECONDS`               | `900` (`0` to sync only while a page is open, or at least `60`) |
+| Field (`config.json`) | Env var                                | Default                                                            |
+| --------------------- | -------------------------------------- | ------------------------------------------------------------------ |
+| `port`                | `SEMA_PORT`                            | `7440`                                                             |
+| `stateDir`            | `SEMA_STATE_DIR`                       | `~/.local/state/sema`                                              |
+| `mode`                | `SEMA_MODE`                            | `"simulate"` (`"simulate"` or `"live"`)                            |
+| `skipRepos`           | `SEMA_SKIP_REPOS` (comma-separated)    | `[]`                                                               |
+| `allowedHosts`        | `SEMA_ALLOWED_HOSTS` (comma-separated) | `[]` (`localhost`, `127.0.0.1`, and `[::1]` always allowed)        |
+| `filtersPath`         | `SEMA_FILTERS_PATH`                    | `<stateDir>/filters.json`                                          |
+| `dbPath`              | `SEMA_DB_PATH`                         | `<stateDir>/sema-<mode>.db`                                        |
+| `idleSyncSeconds`     | `SEMA_IDLE_SYNC_SECONDS`               | `900` (`0` to sync only while a page is in view, or at least `60`) |
 
 `sema` doesn't fetch notifications from the repositories in `skipRepos` and never sends anything for their threads. To reach `sema` through a proxy under another host name, add that name to `allowedHosts`.
 
