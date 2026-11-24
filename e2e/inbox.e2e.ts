@@ -310,6 +310,7 @@ test.describe("reading a thread", () => {
         event("committed", "alice", 50, {
           sha: "abc1234",
           body: "Handle empty files\n\nAlso tests",
+          url: "https://github.com/acme/widgets/commit/abc1234",
         }),
         event("head_ref_force_pushed", "alice", 40),
         event("reviewed", "bob", 30, {
@@ -335,6 +336,13 @@ test.describe("reading a thread", () => {
     await expect(page.getByTitle("New activity")).toBeVisible()
     await expect(item(page, /requested review from you/i)).toContainText("alice")
     await expect(item(page, /handle empty files/i)).toContainText("alice")
+    // Only the verb links to the commit, not the message after it
+    await expect(
+      item(page, /handle empty files/i).getByRole("link", {
+        name: "committed",
+        exact: true,
+      }),
+    ).toHaveAttribute("href", "https://github.com/acme/widgets/commit/abc1234")
     await expect(item(page, /force-pushed/i)).toContainText("alice")
     await expect(item(page, /requested changes/i)).toContainText("A few things to fix")
     // The location and diff belong to the comment's thread, not its own card

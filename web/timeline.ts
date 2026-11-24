@@ -33,13 +33,15 @@ export function oneLineDesc(e: ThreadItem): string {
       () => `requested review from ${e.mentionsYou ? "you" : e.requested || "someone"}`,
     )
     .with("reviewed", () => reviewStateText(e.state))
-    .with("committed", () => {
-      // The message's first line, cut at 100 characters
-      const line = (e.body ?? "").trim().split(/\r?\n/, 1)[0] ?? ""
-      if (!line) return "pushed a commit"
-      return `committed: ${line.length > 100 ? `${line.slice(0, 99)}…` : line}`
-    })
+    .with("committed", () => (commitSubject(e) ? "committed" : "pushed a commit"))
     .otherwise((event) => event.replaceAll("_", " "))
+}
+
+/** The first line of a commit's message, cut at 100 characters */
+export function commitSubject(e: ThreadItem): string {
+  if (e.event !== "committed") return ""
+  const line = (e.body ?? "").trim().split(/\r?\n/, 1)[0] ?? ""
+  return line.length > 100 ? `${line.slice(0, 99)}…` : line
 }
 
 type Look = {

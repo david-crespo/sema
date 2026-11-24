@@ -1199,6 +1199,11 @@ a.btn {
   text-underline-offset: 3px;
 }
 
+/* A one-line item's verb is the link itself, in the line's own color */
+.event-line a.event-action:not([class*="state-"]) {
+  color: inherit;
+}
+
 .event-over {
   grid-column: 2;
   grid-row: 1;

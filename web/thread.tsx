@@ -38,6 +38,7 @@ import {
   hasText,
   hunkLines,
   itemLook,
+  commitSubject,
   oneLineDesc,
   seenOnOpen,
   timeline,
@@ -711,13 +712,9 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
   // A comment in a review thread links from its date, and anything else from
   // its verb
   const verbLink = !props.reply && !!e.url
-  const action = !props.reply && (
-    <span
-      class={`event-action${look.tone ? ` state-${look.tone}` : ""}${verbLink ? " is-link" : ""}`}
-    >
-      {oneLineDesc(e)}
-    </span>
-  )
+  const actionClass = `event-action${look.tone ? ` state-${look.tone}` : ""}${verbLink ? " is-link" : ""}`
+  const action = !props.reply && <span class={actionClass}>{oneLineDesc(e)}</span>
+  const subject = commitSubject(e)
   const key = e.key || undefined
   const mark = (
     <span class="event-mark row" aria-hidden="true">
@@ -735,7 +732,20 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
         {mark}
         <span class="event-desc">
           {who}
-          {action}
+          {verbLink ? (
+            <a
+              class={actionClass}
+              href={e.url!}
+              target="_blank"
+              rel="noreferrer"
+              title="Open on GitHub"
+            >
+              {oneLineDesc(e)}
+            </a>
+          ) : (
+            action
+          )}
+          {subject && `: ${subject}`}
         </span>
         {when}
         {end}
