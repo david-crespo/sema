@@ -54,6 +54,8 @@ During a sync, `sema` checks each new notification against four rules, in this o
 
 The merged, unsubscribed, and own rules never mark a thread done when the notification newly mentions you, mentions your team, requests your review, or assigns you. A filter rule has this exception only when its `skipIfAddressed` is `true`. The unsubscribed, own, and filter rules act only when the thread has no earlier notification since it was last marked done. A thread that a rule marked done comes back with its next notification that no rule marks done. It then shows everything since you last marked it done yourself.
 
+Some notifications have nothing new, only a change to what the thread already had: someone resolved a review thread, or edited a comment, review, review comment, or the opening post. Such a notification leaves the thread as it was. The thread stays in or out of the inbox, its row's blue dot stays on or off, and no rule judges the notification. A notification still counts as new activity when it newly mentions or otherwise addresses you, when `sema` doesn't have the thread as it was at the previous notification, or when `sema` finds no change at all, since that can't be told apart from a timeline that hasn't caught up yet.
+
 ## Filters
 
 `filters.json` has an object with a `rules` list. Each rule has an `id`, a `name`, and at least one of `repo`, `authors`, `itemActors`, `title`, `body`, or `files`. A rule matches when all of its fields match. For `repo`, `authors`, `title`, `body`, and `files`, a list matches when any of its entries does. Terms match whole words, regardless of case.

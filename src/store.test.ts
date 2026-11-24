@@ -47,11 +47,35 @@ const makeSighting = (
   comment: null,
   headSha: null,
   news: [],
-  own: false,
+  found: "activity",
   ...overrides,
 })
 
 const T0 = "2026-11-20T10:00:00.000Z"
+
+/** SQL that gives a new database's sightings table schema 12's shape, with
+ *  `own` 1 for a sighting that found only the user's activity, 0 for one that
+ *  found someone else's, and null for one sema couldn't judge */
+const SIGHTINGS_12 = `
+  PRAGMA foreign_keys = OFF;
+  CREATE TABLE sightings_12 (
+    id INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads (id),
+    updated_at TEXT NOT NULL,
+    polled_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    latest_comment_url TEXT,
+    own INTEGER CHECK (own IN (0, 1)),
+    head_sha TEXT,
+    UNIQUE (thread_id, updated_at),
+    UNIQUE (id, thread_id)
+  ) STRICT;
+  INSERT INTO sightings_12 SELECT id, thread_id, updated_at, polled_at, reason,
+    latest_comment_url, CASE found WHEN 'own' THEN 1 WHEN 'activity' THEN 0 END, head_sha
+    FROM sightings;
+  DROP TABLE sightings;
+  ALTER TABLE sightings_12 RENAME TO sightings;
+`
 
 /** Record a sighting, and write the done a rule decides on it, as a
  *  simulate inbox does */
@@ -104,7 +128,7 @@ describe("Store", () => {
     const store = makeStore()
     for (const id of ["own", "done", "unsub", "back"]) {
       const n = makeNotification({ id })
-      record(store, n, makeSighting(n, { own: id === "own" }))
+      record(store, n, makeSighting(n, { found: id === "own" ? "own" : "activity" }))
     }
     write(store, "done", ["done"])
     write(store, "unsub", ["unsubscribe", "done"])
@@ -153,7 +177,7 @@ describe("Store", () => {
   test("a rule's done is written only while what the rule needed still holds", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "own" })
-    const { rule } = store.record(n1, makeSighting(n1, { own: true }))
+    const { rule } = store.record(n1, makeSighting(n1, { found: "own" }))
     expect(rule).toMatchObject({ actor: "own", id: "own", updatedAt: T0 })
     // The rule decides without writing
     expect(store.inboxRows().map((r) => r.id)).toEqual(["own"])
@@ -168,8 +192,70 @@ describe("Store", () => {
 
     // The own rule acts only on a sole unresolved sighting
     const n3 = makeNotification({ id: "own", updatedAt: "2026-11-20T12:00:00.000Z" })
-    const later = store.record(n3, makeSighting(n3, { own: true })).rule
+    const later = store.record(n3, makeSighting(n3, { found: "own" })).rule
     expect(later).toBeNull()
+  })
+
+  test("a sighting with only changes adds nothing, unless it newly addresses the user", () => {
+    const store = makeStore()
+    const T1 = "2026-11-20T11:00:00.000Z"
+    const T2 = "2026-11-20T12:00:00.000Z"
+    const filter = { rule: "filter", name: "everything", condition: "repo" }
+    const shown = () => [store.inboxRows().map((r) => [r.id, r.updatedAt]), kinds()]
+    const kinds = () => store.actionsFor("1").map((a) => [a.actor, a.kind])
+    const n0 = makeNotification({ id: "1" })
+    record(store, n0, makeSighting(n0))
+    const n1 = makeNotification({ id: "1", updatedAt: T1 })
+    record(store, n1, makeSighting(n1, { found: "changed", filter }))
+    expect(shown()).toEqual([[["1", T0]], []])
+    expect(store.threadData("1")?.newestUpdatedAt).toBe(T1)
+
+    // Done, it stays done, and no rule judges it
+    write(store, "1", ["done"], T1)
+    const n2 = makeNotification({ id: "1", updatedAt: T2 })
+    record(store, n2, makeSighting(n2, { found: "changed", filter }))
+    expect(shown()).toEqual([[], [["user", "done"]]])
+
+    // An edit that mentions the user
+    const n3 = makeNotification({
+      id: "1",
+      updatedAt: "2026-11-20T13:00:00.000Z",
+      reason: "mention",
+    })
+    record(store, n3, makeSighting(n3, { found: "changed" }))
+    expect(shown()).toEqual([[["1", n3.updatedAt]], [["user", "done"]]])
+
+    // A later edit with the same reason doesn't address the user again, so the
+    // row keeps the mention's sighting
+    const n4 = makeNotification({
+      id: "1",
+      updatedAt: "2026-11-20T14:00:00.000Z",
+      reason: "mention",
+    })
+    record(store, n4, makeSighting(n4, { found: "changed" }))
+    expect(shown()).toEqual([[["1", n3.updatedAt]], [["user", "done"]]])
+  })
+
+  test("the merged rule's close stays handled through changes that add nothing, and not through changes that newly address the user", () => {
+    const store = makeStore()
+    const at = (h: number) => `2026-11-20T${h}:00:00.000Z`
+    const sight = (h: number, reason: string, overrides: Partial<FetchedSighting>) => {
+      const n = makeNotification({ id: "m", updatedAt: at(h), reason })
+      record(store, n, makeSighting(n, { state: "merged", ...overrides }))
+    }
+    const unhandled = () => store.inboxClosed().map((t) => t.id)
+    sight(10, "author", { closedOwn: MERGED })
+    expect(store.actionsFor("m").map((a) => a.actor)).toEqual(["merged"])
+    // Only the user's activity, at a new mention, brings the thread back, and
+    // the close is still handled
+    sight(11, "mention", { found: "own" })
+    expect(store.inboxRows().map((r) => r.id)).toEqual(["m"])
+    expect(unhandled()).toEqual([])
+    // An edit at the same reason, and then one that requests the user's review
+    sight(12, "mention", { found: "changed" })
+    expect(unhandled()).toEqual([])
+    sight(13, "review_requested", { found: "changed" })
+    expect(unhandled()).toEqual(["m"])
   })
 
   test("current tells a thread's shown sighting from a stale or unknown one", () => {
@@ -193,7 +279,7 @@ describe("Store", () => {
 
     // 1. Own-only activity stays out of inbox and records own:done
     const ownN = makeNotification({ id: "own-1" })
-    record(store, ownN, makeSighting(ownN, { own: true }))
+    record(store, ownN, makeSighting(ownN, { found: "own" }))
     expect(store.inboxRows()).toEqual([])
     expect(store.actionsFor("own-1").map((a) => [a.actor, a.kind])).toEqual([
       ["own", "done"],
@@ -245,7 +331,7 @@ describe("Store", () => {
     expect(cleared()).toEqual([null, null])
     write(store, "c", ["done"], at(10))
     expect(cleared()).toEqual([at(10), "user"])
-    sight(11, { own: true })
+    sight(11, { found: "own" })
     expect(cleared()).toEqual([at(11), "own"])
     sight(12, { state: "merged", closedOwn: MERGED })
     expect(cleared()).toEqual([at(12), "merged"])
@@ -480,7 +566,7 @@ describe("Store", () => {
     created.close()
     const old = new DatabaseSync(dbPath)
     old.exec(
-      "DROP TABLE thread_opens; DROP TABLE pull_files; ALTER TABLE threads DROP COLUMN private_repo; PRAGMA user_version = 7",
+      `${SIGHTINGS_12} DROP TABLE thread_opens; DROP TABLE pull_files; ALTER TABLE threads DROP COLUMN private_repo; PRAGMA user_version = 7`,
     )
     old.close()
 
@@ -510,6 +596,54 @@ describe("Store", () => {
       copy.prepare("SELECT name FROM sqlite_master WHERE name = 'thread_opens'").all(),
     ).toEqual([])
     copy.close()
+  })
+
+  test("migrates a version-12 database's own column to what each sighting found", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    const created = new Store(dbPath, "live")
+    const found = { own: "own", activity: "activity", unjudged: null } as const
+    for (const [id, f] of Object.entries(found)) {
+      const n = makeNotification({ id })
+      record(created, n, makeSighting(n, { found: f }))
+    }
+    created.close()
+    const old = new DatabaseSync(dbPath)
+    old.exec(`${SIGHTINGS_12} PRAGMA user_version = 12`)
+    expect(
+      old.prepare("SELECT thread_id, own FROM sightings ORDER BY thread_id").all(),
+    ).toEqual([
+      { thread_id: "activity", own: 0 },
+      { thread_id: "own", own: 1 },
+      { thread_id: "unjudged", own: null },
+    ])
+    old.close()
+
+    const store = makeStore(dbPath)
+    expect(
+      store
+        .inboxRows()
+        .map((r) => r.id)
+        .toSorted(),
+    ).toEqual(["activity", "unjudged"])
+    expect(store.doneRows(null, 50).rows.map((r) => [r.id, r.done.actor])).toEqual([
+      ["own", "own"],
+    ])
+    const raw = new DatabaseSync(dbPath)
+    expect(
+      raw.prepare("SELECT thread_id, found FROM sightings ORDER BY thread_id").all(),
+    ).toEqual([
+      { thread_id: "activity", found: "activity" },
+      { thread_id: "own", found: "own" },
+      { thread_id: "unjudged", found: null },
+    ])
+    expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([])
+    // The unique constraints that actions and opens refer to are kept
+    expect(raw.prepare("PRAGMA index_list(sightings)").all()).toHaveLength(2)
+    expect(() => raw.exec("UPDATE sightings SET found = 'moved'")).toThrow(
+      /CHECK constraint failed/,
+    )
+    raw.close()
   })
 
   test("refuses a database with a schema version it can't migrate and leaves it as it is", () => {

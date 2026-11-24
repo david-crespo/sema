@@ -173,7 +173,8 @@ export const TimelineEvent = z.object({
   /** For a review comment, the review it belongs to and the comment it replies to */
   reviewId: z.number().optional(),
   inReplyTo: z.number().optional(),
-  /** On the first comment of a review thread, true when GitHub has it resolved */
+  /** On the first comment of a review thread, true when GitHub has it
+   *  resolved and false when it doesn't. Absent when that is unknown. */
   resolved: z.boolean().optional(),
 })
 export type TimelineEvent = z.infer<typeof TimelineEvent>

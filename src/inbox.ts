@@ -9,6 +9,7 @@
 
 import { createHash } from "node:crypto"
 import { stat } from "node:fs/promises"
+import { isDeepStrictEqual } from "node:util"
 import { match } from "ts-pattern"
 import {
   evaluateFilters,
@@ -22,6 +23,7 @@ import {
   SCHEMA_VERSION,
   Store,
   type FetchedSighting,
+  type Found,
   type PreviousSighting,
   type RuleDone,
   type StoredThread,
@@ -232,6 +234,50 @@ export function onlyOwn(
   )
 }
 
+/** An event without the parts that change in place: its text and whether
+ *  its review thread is resolved */
+const fixedPart = (e: TimelineEvent) => ({
+  ...e,
+  body: null,
+  bodyHtml: null,
+  resolved: null,
+})
+
+/** How a sighting's timeline `events` and opening post differ from `before`,
+ *  the timeline stored for the `previous` sighting and the opening post then.
+ *  `"changed"` when they have the same items in the same order and only these
+ *  changes: a review thread became resolved, by anyone, or the text of an item
+ *  or of the opening post was edited. `"same"` when nothing differs. `null`
+ *  when anything else differs, the head moved, an item is dated after
+ *  `previous`, or the earlier state is unknown, including whether a review
+ *  thread was resolved. */
+export function sinceStored(
+  events: readonly TimelineEvent[],
+  t: { headSha: string | null; body: string | null },
+  previous: PreviousSighting | null,
+  before: { events: readonly TimelineEvent[] | null; body: string | null },
+): "changed" | "same" | null {
+  const was = before.events
+  if (!previous || !was || t.headSha !== previous.headSha || events.length !== was.length)
+    return null
+  let changed = before.body !== null && t.body !== null && t.body !== before.body
+  for (const [i, e] of events.entries()) {
+    const w = was[i]!
+    if ((e.at ?? "") > previous.updatedAt || !isDeepStrictEqual(fixedPart(e), fixedPart(w)))
+      return null
+    // A timeline stored before unresolved review threads were marked has
+    // no `resolved` for them: one still unresolved is unchanged, and one
+    // resolved now may have been resolved before
+    const unmarked = w.resolved === undefined && e.resolved === false
+    if (e.resolved !== w.resolved && !unmarked) {
+      if (!(w.resolved === false && e.resolved)) return null
+      changed = true
+    }
+    if (e.body !== w.body) changed = true
+  }
+  return changed ? "changed" : "same"
+}
+
 /** The news since the user last cleared the thread, without the user's own items */
 function newItems(
   events: TimelineEvent[],
@@ -266,7 +312,7 @@ export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
   stored: ThreadDetail | null = null,
-): Promise<Omit<FetchedSighting, "news" | "own" | "closedOwn" | "filter" | "events">> {
+): Promise<Omit<FetchedSighting, "news" | "found" | "closedOwn" | "filter" | "events">> {
   const { subject, repo } = n
   const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
   const s = subject.url ? await github.getSubject(subject.url) : null
@@ -789,7 +835,11 @@ export class Inbox {
           const subject = await fetchThreadSubject(this.#github, n, stored?.detail)
           const t = { ...subject, id: n.id, updatedAt: n.updatedAt }
           const [judged, files] = await Promise.all([
-            this.#judge({ ...t, latestCommentUrl: latestCommentOf(n) }),
+            this.#judge({
+              ...t,
+              latestCommentUrl: latestCommentOf(n),
+              previousBody: stored?.detail.body ?? null,
+            }),
             isPull(t) ? this.#changedFiles(t) : undefined,
           ])
           const filter = await this.#filter(
@@ -1037,9 +1087,9 @@ export class Inbox {
   }
 
   /** A pull request's review comments, with `resolved` on the first comment of
-   *  each review thread GitHub has resolved. The resolved threads are asked for
-   *  only when there are comments. When they can't be read, no comment has
-   *  `resolved`. */
+   *  each review thread: true when GitHub has the thread resolved, and false
+   *  otherwise. The resolved threads are asked for only when there are
+   *  comments. When they can't be read, no comment has `resolved`. */
   async #reviewComments(t: TimelineTarget): Promise<TimelineEvent[]> {
     const comments = await this.#github.getReviewComments(t.repo, t.number)
     if (!comments.length) return comments
@@ -1049,9 +1099,12 @@ export class Inbox {
         logError(`couldn't read the review threads of ${nameOf(t)}: ${errorMessage(e)}`)
         return null
       })
+    if (!resolved) return comments
     const ids = new Set(resolved)
     return comments.map((c) =>
-      c.id !== undefined && ids.has(c.id) ? { ...c, resolved: true } : c,
+      c.id !== undefined && c.inReplyTo === undefined
+        ? { ...c, resolved: ids.has(c.id) }
+        : c,
     )
   }
 
@@ -1083,9 +1136,13 @@ export class Inbox {
   }
 
   /** Judge a new sighting for the automatic rules from a freshly fetched
-   *  timeline. When the timeline can't be fetched or is behind the
-   *  notification, `news`, `own`, and `closedOwn` are null. A thread with no
-   *  timeline has the news of newsWithoutTimeline. */
+   *  timeline, and find what happened since the previous sighting: someone
+   *  else's activity, only the user's (see onlyOwn), or nothing new (see
+   *  sinceStored, which compares with the stored timeline and `previousBody`,
+   *  the opening post at the previous sighting). When the timeline can't be
+   *  fetched or is behind the notification, `news`, `found`, and `closedOwn`
+   *  are null. A thread with no timeline has the news of newsWithoutTimeline,
+   *  and `found` and `closedOwn` are null. */
   async #judge(t: {
     id: string
     repo: string
@@ -1095,15 +1152,18 @@ export class Inbox {
     updatedAt: string
     latestCommentUrl: string | null
     headSha: string | null
+    body: string | null
+    previousBody: string | null
   }): Promise<{
     news: NewsItem[] | null
-    own: boolean | null
+    found: Found | null
     closedOwn: RuleMatch | null
     events?: TimelineEvent[] | null
   }> {
     if (!isIssueOrPr(t))
-      return { news: newsWithoutTimeline(t.kind), own: null, closedOwn: null }
+      return { news: newsWithoutTimeline(t.kind), found: null, closedOwn: null }
     const previous = this.#store.previousSighting(t.id, t.updatedAt)
+    const before = previous && this.#store.timeline(t.id, previous.updatedAt)
     try {
       const [me, events] = await Promise.all([
         this.#who(),
@@ -1111,15 +1171,26 @@ export class Inbox {
       ])
       // The closed-thread sweep retries only a sighting that couldn't be judged here.
       this.#checkedClosed.add(`${t.id}@${t.updatedAt}`)
+      const since = sinceStored(events, t, previous, {
+        events: before,
+        body: t.previousBody,
+      })
+      if (since)
+        log(
+          `nothing new on ${nameOf(t)} at ${t.updatedAt}, ${since === "changed" ? "only changes" : "and no change found"}`,
+        )
       return {
         news: newsOf(events, previous?.updatedAt ?? null, me.login),
-        own: onlyOwn(events, t, previous, me),
+        // sinceStored finds something only when no event is dated after the
+        // previous sighting. onlyOwn needs such an event by the user, so both
+        // can't hold.
+        found: since ?? (onlyOwn(events, t, previous, me) ? "own" : "activity"),
         closedOwn: closedByOwn(events, me),
         events,
       }
     } catch (e) {
       this.#closedFailed(t, e)
-      return { news: null, own: null, closedOwn: null }
+      return { news: null, found: null, closedOwn: null }
     }
   }
 

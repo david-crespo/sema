@@ -46,7 +46,7 @@ import {
   type ThreadRow,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 12
+export const SCHEMA_VERSION = 13
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -87,6 +87,14 @@ const AVATARS = `
  *  not listed since schema 12 added it */
 const PRIVATE_REPO = "private_repo INTEGER CHECK (private_repo IN (0, 1))"
 
+/** What sema found since a thread's previous sighting (see TABLES) */
+const FOUND = ["activity", "own", "changed", "same"] as const
+export type Found = (typeof FOUND)[number]
+
+/** The sightings column for what sema found. Schema 13 added it in place of
+ *  the column `own`, which had only whether the user alone acted. */
+const FOUND_COLUMN = `found TEXT CHECK (found IN (${list(FOUND)}))`
+
 const TABLES = `
   -- What GitHub says about each thread's subject
   CREATE TABLE threads (
@@ -113,9 +121,12 @@ const TABLES = `
     polled_at TEXT NOT NULL,
     reason TEXT NOT NULL,
     latest_comment_url TEXT,
-    -- 1 when everything since the thread's previous notification was only the
-    -- user's own activity; 0 when someone else acted; null when not judged
-    own INTEGER CHECK (own IN (0, 1)),
+    -- What sema found since the thread's previous sighting: 'activity' when
+    -- someone other than the user acted, 'own' when only the user did,
+    -- 'changed' when nothing is new but a review thread was resolved or the
+    -- text of an item or the opening post was edited, 'same' when nothing
+    -- differs, or null when sema couldn't judge the sighting
+    ${FOUND_COLUMN},
     -- A pull request's head commit when its subject was fetched; null for
     -- anything else and when the subject couldn't be fetched
     head_sha TEXT,
@@ -126,9 +137,10 @@ const TABLES = `
   CREATE TABLE thread_state (
     thread_id TEXT PRIMARY KEY REFERENCES threads (id),
     -- The sighting a row shows and its time, and the newest sighting's time.
-    -- A row shows the newest sighting caused by someone else, so the shown
-    -- sighting is older than the newest when the newest is only the user's
-    -- own activity.
+    -- A row shows the newest sighting caused by someone else among those that
+    -- add something (see addsNothing), so the shown sighting is older than
+    -- the newest when the newest found only the user's own activity or adds
+    -- nothing.
     shown_sighting_id INTEGER NOT NULL REFERENCES sightings (id),
     shown_at TEXT NOT NULL,
     newest_at TEXT NOT NULL,
@@ -183,18 +195,45 @@ const MIGRATIONS: Record<number, string> = {
   9: AVATARS,
   10: "DROP TABLE avatars;",
   11: `ALTER TABLE threads ADD COLUMN ${PRIVATE_REPO};`,
+  12: `ALTER TABLE sightings ADD COLUMN ${FOUND_COLUMN};
+    UPDATE sightings SET found = CASE own WHEN 1 THEN 'own' WHEN 0 THEN 'activity' END;
+    ALTER TABLE sightings DROP COLUMN own;`,
 }
+
+/** Whether the sighting `s` (an SQL alias) newly addresses the user: its
+ *  reason is a direct one, and the thread has no earlier sighting or one with
+ *  another reason. GitHub repeats a direct reason on later
+ *  notifications, so only a first one or a change to one means a new address,
+ *  which may have no timeline event. */
+const addressed = (s: string) =>
+  `(${s}.reason IN (${list([...DIRECT_REASONS])}) AND ${s}.reason IS NOT (
+     SELECT p.reason FROM sightings p
+     WHERE p.thread_id = ${s}.thread_id AND p.updated_at < ${s}.updated_at
+     ORDER BY p.updated_at DESC LIMIT 1))`
+
+/** Whether the sighting `s` (an SQL alias) adds nothing to its thread's
+ *  state: it found only changes to what the thread had ('changed') and
+ *  doesn't newly address the user, such as by an edit that mentions them.
+ *  Such a sighting doesn't put the thread in the inbox or change the sighting
+ *  its row shows. No rule judges it. A thread's first sighting always adds
+ *  something. */
+const addsNothing = (s: string) =>
+  // Provisional: a sighting that found 'same' adds something, since it looks
+  // like a timeline that hasn't caught up. If rows get a dot with nothing new
+  // on the page, fetch again a little later before counting 'same' as adding
+  // nothing.
+  `(${s}.found IS 'changed' AND NOT ${addressed(s)})`
 
 /** Whether the merged rule has marked the thread `thread` (an SQL expression)
  *  done since someone else last acted on it: at or after its newest sighting
- *  that isn't only the user's own activity. The rule acts once per close, and
- *  a later close by the user follows someone else's activity, such as a
- *  reopen. */
+ *  that found more than the user's own activity and adds something (see
+ *  addsNothing). The rule acts once per close, and a later close by the user
+ *  follows someone else's activity, such as a reopen. */
 const closeHandled = (thread: string) =>
   `EXISTS (SELECT 1 FROM actions a JOIN sightings s ON s.id = a.sighting_id
      WHERE a.thread_id = ${thread} AND a.actor = 'merged'
-       AND s.updated_at >= coalesce((SELECT max(updated_at) FROM sightings
-         WHERE thread_id = ${thread} AND own IS NOT 1), ''))`
+       AND s.updated_at >= coalesce((SELECT max(n.updated_at) FROM sightings n
+         WHERE n.thread_id = ${thread} AND n.found IS NOT 'own' AND NOT ${addsNothing("n")}), ''))`
 
 export interface FetchedSighting {
   repo: string
@@ -215,7 +254,9 @@ export interface FetchedSighting {
   /** New items since the previous sighting, or null when the timeline was
    *  unavailable or behind the notification */
   news: NewsItem[] | null
-  own: boolean | null
+  /** What sema found since the previous sighting (see TABLES), or null when it
+   *  couldn't judge the sighting */
+  found: Found | null
   /** What the merged rule records, when the user closed the thread and nobody
    *  else acted since */
   closedOwn?: RuleMatch | null
@@ -431,7 +472,8 @@ export class Store {
   #derive(threadId: string) {
     const sightings = this.#db
       .prepare(
-        "SELECT id, updated_at, own FROM sightings WHERE thread_id = ? ORDER BY updated_at",
+        `SELECT id, updated_at, found, ${addsNothing("s")} AS adds_nothing FROM sightings s
+         WHERE thread_id = ? ORDER BY updated_at`,
       )
       .all(threadId)
     const actions = this.#db
@@ -442,15 +484,16 @@ export class Store {
       .all(threadId)
     const dones = actions.filter((a) => a.kind === "done")
     const clearedThrough = str(dones.at(-1)?.updated_at) ?? ""
+    const added = sightings.filter((n) => !n.adds_nothing)
     // Every sighting after the last done is in the inbox, own activity
     // included: the own rule's done is what clears it.
-    const unresolved = sightings.filter((n) => text(n.updated_at) > clearedThrough)
+    const unresolved = added.filter((n) => text(n.updated_at) > clearedThrough)
     // The row shows the newest sighting caused by someone else, among the
     // unresolved ones when the thread is in the inbox.
-    const candidates = unresolved.length ? unresolved : sightings
+    const candidates = unresolved.length ? unresolved : added
     const userClear = dones.findLast((a) => ClearActor.safeParse(a.actor).success)
     return {
-      shown: candidates.findLast((n) => n.own !== 1) ?? candidates.at(-1)!,
+      shown: candidates.findLast((n) => n.found !== "own") ?? candidates.at(-1)!,
       newest: text(sightings.at(-1)!.updated_at),
       unresolved: unresolved.map((n) => text(n.updated_at)),
       unsubscribed: actions.some((a) => a.kind === "unsubscribe"),
@@ -604,7 +647,7 @@ export class Store {
 
       const { changes } = this.#db
         .prepare(
-          `INSERT INTO sightings (thread_id, updated_at, polled_at, reason, latest_comment_url, own, head_sha)
+          `INSERT INTO sightings (thread_id, updated_at, polled_at, reason, latest_comment_url, found, head_sha)
            VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
         )
         .run(
@@ -613,7 +656,7 @@ export class Store {
           now,
           n.reason,
           latestCommentOf(n),
-          fetched.own === null ? null : Number(fetched.own),
+          fetched.found,
           fetched.headSha,
         )
 
@@ -638,7 +681,7 @@ export class Store {
           ? ["merged", fetched.closedOwn]
           : sole && unsubscribed && quiet
             ? ["unsubscribed", UNSUBSCRIBED]
-            : sole && fetched.own && !addressed
+            : sole && fetched.found === "own" && !addressed
               ? ["own", OWN]
               : sole && filter
                 ? ["filter", filter]
@@ -649,23 +692,15 @@ export class Store {
     })
   }
 
-  /** Whether a sighting newly addresses the user: its reason is a direct one,
-   *  and the thread's previous sighting has another reason or there is none.
-   *  GitHub repeats a direct reason on later notifications, so only a first
-   *  one or a change to one means a new address, which may have no timeline
-   *  event. */
+  /** Whether a thread's sighting at `updatedAt` newly addresses the user (see
+   *  addressed) */
   #addressed(threadId: string, updatedAt: string): boolean {
     const row = this.#db
       .prepare(
-        `SELECT reason, (
-           SELECT p.reason FROM sightings p
-           WHERE p.thread_id = s.thread_id AND p.updated_at < s.updated_at
-           ORDER BY p.updated_at DESC LIMIT 1
-         ) AS previous
-         FROM sightings s WHERE thread_id = ? AND updated_at = ?`,
+        `SELECT ${addressed("s")} AS a FROM sightings s WHERE thread_id = ? AND updated_at = ?`,
       )
       .get(threadId, updatedAt)
-    return !!row && DIRECT_REASONS.has(text(row.reason)) && row.previous !== row.reason
+    return !!row?.a
   }
 
   #closeHandled(threadId: string): boolean {
@@ -908,8 +943,8 @@ export class Store {
 
   /** Check threads as the page showed them. Returns each thread whose current
    *  sighting is the one shown, once, with its newest sighting's time (which
-   *  is later than the shown one when the newest is only the user's own
-   *  activity), and the threads that are unknown or stale. */
+   *  is later than the shown one when the newest found only the user's own
+   *  activity or adds nothing), and the threads that are unknown or stale. */
   current(shown: ShownThread[]): {
     threads: ShownThread[]
     stale: string[]
