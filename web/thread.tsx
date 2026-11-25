@@ -125,7 +125,8 @@ function ToNeighbor(props: {
 }
 
 /** At phone width, the threads before and after the open one in its list,
- *  each a line that goes to it */
+ *  each a line that goes to it. They are at the end of the page, or at the
+ *  bottom of the window when the page is shorter. */
 function Strip() {
   if (!neighbors.value) return null
   return (

@@ -37,11 +37,12 @@
 @media (max-width: 699px) {
   :root {
     --gutter: 16px;
-    /* Room at the bottom of a thread page for what is fixed there: the
-       action bar, and the neighbors' lines above it */
+    /* Room under a thread page's content for the action bar fixed at the
+       bottom, or a gap when the neighbors' lines come after the content and
+       leave the room themselves */
     --bar-room: 76px;
     &:has(.strip) {
-      --bar-room: 158px;
+      --bar-room: 28px;
     }
   }
 }
@@ -1710,13 +1711,23 @@ kbd {
 }
 
 /* At phone width, in place of the card, the threads before and after the
-   open one as two lines above the action bar */
+   open one as two lines at the end of the page, against the action bar. On
+   a page shorter than the window they are at the bottom of the window. */
+@media (max-width: 699px) {
+  #view-root:has(.strip) {
+    display: flex;
+    flex-direction: column;
+    min-height: 100dvh;
+  }
+  /* The lines leave the room under them */
+  #inbox-app:has(.strip) {
+    padding-bottom: 0;
+  }
+}
+
 .strip {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: calc(65px + env(safe-area-inset-bottom));
-  z-index: 11;
+  margin-top: auto;
+  margin-bottom: calc(65px + env(safe-area-inset-bottom));
   background: var(--surface);
   border-top: 1px solid var(--border);
   @media (min-width: 700px) {

@@ -139,7 +139,7 @@ effect(() => {
 /** j or k on a thread page: show the neighbor in that direction, or once it
  *  shows, go to it, leaving its own neighbor in that direction shown. The
  *  neighbor goes away by itself a while after the last of these. At
- *  phone width, where the page always shows both neighbors, go at once. */
+ *  phone width, where the page has both neighbors at its end, go at once. */
 export function peekOrStep(by: Direction) {
   // A thread opened from its address may not be in the list
   if (!neighbors.value) return

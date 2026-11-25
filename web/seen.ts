@@ -67,11 +67,8 @@ export class SeenQueue {
 }
 
 /** How much of the bottom of the window is covered: at phone width, the
- *  action bar, and the lines for the threads before and after above it */
-function covered() {
-  if (window.innerWidth >= 700) return 0
-  return 66 + (document.querySelector<HTMLElement>(".strip")?.offsetHeight ?? 0)
-}
+ *  action bar */
+const covered = () => (window.innerWidth >= 700 ? 0 : 66)
 
 /** Watch the `.item-end[data-seen-key]` markers under `root` and queue each
  *  key as seen on the `thread` page after its dwell time, and tell `onSeen`.
