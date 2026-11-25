@@ -70,6 +70,7 @@ import type {
   InboxRow,
   PullFiles,
   ThreadComment,
+  Preview,
   ThreadContent,
   ThreadItem,
   ThreadRow,
@@ -352,6 +353,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
         canAct={canAct}
         done={data?.done}
         failedRuns={(row ?? thread).failedRuns}
+        preview={data?.preview ?? null}
       />
       {pull && (
         <Tabs
@@ -582,6 +584,7 @@ function Head(props: {
   canAct: boolean
   done?: Done | null
   failedRuns: FailedRun[]
+  preview: Preview | null
 }) {
   const { thread, post, solo } = props
   const k = kindInfo(thread)
@@ -615,7 +618,7 @@ function Head(props: {
             <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
           </div>
         </div>
-        <Actions thread={thread} canAct={props.canAct} />
+        <Actions thread={thread} canAct={props.canAct} preview={props.preview} />
       </div>
       {props.failedRuns.length > 0 && (
         <p class="ci-failed">
@@ -652,9 +655,21 @@ function Head(props: {
   )
 }
 
-/** The thread's actions, as icons on a wide screen and words on a phone, apart
- *  from Copy, which is always an icon. Each has its shortcut key in `data-key`. */
-function Actions({ thread, canAct }: { thread: ThreadRow; canAct: boolean }) {
+/** What the link to a Vercel preview says in each state */
+const PREVIEW_LABELS = {
+  ready: "Open Vercel preview",
+  pending: "Vercel preview is deploying",
+  failed: "Vercel deploy failed",
+}
+
+/** The thread's actions, with a link to its Vercel preview when it has one.
+ *  The link is dim while the preview is deploying and red when the deploy
+ *  failed. The actions are icon buttons on a wide screen and word buttons on
+ *  a phone, except Copy and the preview link, which are icons at both widths
+ *  so that the phone's bar doesn't overflow. Each has its shortcut key in
+ *  `data-key`. */
+function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview | null }) {
+  const { thread, canAct, preview } = props
   const act = (act: "done" | "unsubscribe") => () => void commitAction(thread, act, true)
   // True for 1.5 s after a copy, while the button shows a check
   const [copied, setCopied] = useState(false)
@@ -694,6 +709,19 @@ function Actions({ thread, canAct }: { thread: ThreadRow; canAct: boolean }) {
           <Icon key={String(copied)} name={copied ? "check" : "copy"} />
         </button>
       </span>
+      {preview && (
+        <a
+          class={`btn btn-preview is-${preview.state}`}
+          data-key="p"
+          href={preview.url}
+          target="_blank"
+          rel="noreferrer"
+          title={PREVIEW_LABELS[preview.state]}
+          aria-label={PREVIEW_LABELS[preview.state]}
+        >
+          <Icon name="triangle" />
+        </a>
+      )}
       {canAct && (
         <>
           {thread.unsubscribable && (
@@ -706,7 +734,7 @@ function Actions({ thread, canAct }: { thread: ThreadRow; canAct: boolean }) {
               onClick={act("unsubscribe")}
             >
               <Icon name="bell-slash" />
-              <span class="btn-label">Unsubscribe</span>
+              <span class="btn-label">Unsub</span>
             </button>
           )}
           <button

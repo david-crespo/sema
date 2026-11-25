@@ -755,9 +755,24 @@ a.btn {
     .btn:has(.btn-label) .icon {
       display: none;
     }
-    .btn-group {
+    /* GitHub, Copy, and the preview link are on the left. Unsubscribe and
+       Done are on the right. */
+    .btn-group:not(:has(+ .btn-preview)),
+    .btn-preview {
       margin-right: auto;
     }
+  }
+}
+
+/* The link to a Vercel preview, dim while the preview is deploying and red
+   when the deploy failed */
+.thread-actions .btn-preview {
+  &.is-pending .icon {
+    opacity: 0.4;
+  }
+  &.is-failed .icon {
+    color: var(--state-closed);
+    opacity: 0.8;
   }
 }
 

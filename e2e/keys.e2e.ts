@@ -15,6 +15,7 @@ import {
   toast,
   type FakeGitHub,
 } from "./fixtures.ts"
+import { vercelBody } from "../src/fake-github.ts"
 import type { Page } from "@playwright/test"
 
 /** Three threads, listed newest first: a, then b, then c */
@@ -141,6 +142,58 @@ test.describe("keyboard", () => {
     expect(await page.evaluate(() => Reflect.get(window, "opened"))).toEqual([
       "https://github.com/acme/widgets/pull/101",
       "https://github.com/acme/widgets/pull/102",
+    ])
+  })
+
+  test("a pull request with a Vercel preview has a link to it, or to its failed deployment, which p opens in a new tab", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "a",
+      title: "Crash on save",
+      events: [
+        comment("vercel[bot]", vercelBody(["DEPLOYED", "widgets-git-fix.vercel.app"])),
+      ],
+    })
+    putThread(github, { id: "b", title: "Add caching", updatedAt: minutesAgo(20) })
+    putThread(github, {
+      id: "c",
+      title: "Release checklist",
+      updatedAt: minutesAgo(30),
+      events: [comment("vercel[bot]", vercelBody(["FAILED"]))],
+    })
+    const sema = await start()
+    await page.addInitScript(() => {
+      const opened: string[] = []
+      Object.assign(window, { opened })
+      window.open = (url) => {
+        opened.push(String(url))
+        return null
+      }
+    })
+    await page.goto(sema.url)
+    const preview = page.getByRole("link", { name: "Open Vercel preview" })
+
+    await openThread(page, "Add caching")
+    await expect(page.getByRole("link", { name: "Open on GitHub" })).toBeVisible()
+    await expect(preview).toBeHidden()
+    await page.keyboard.press("p")
+    await page.goBack()
+
+    await openThread(page, "Crash on save")
+    await expect(preview).toHaveAttribute("href", "https://widgets-git-fix.vercel.app/")
+    await page.keyboard.press("p")
+    await page.goBack()
+
+    // A failed deploy's link goes to the deployment's page on Vercel
+    await openThread(page, "Release checklist")
+    await expect(page.getByRole("link", { name: "Vercel deploy failed" })).toBeVisible()
+    await page.keyboard.press("p")
+    expect(await page.evaluate(() => Reflect.get(window, "opened"))).toEqual([
+      "https://widgets-git-fix.vercel.app/",
+      "https://vercel.com/acme/FAILED",
     ])
   })
 

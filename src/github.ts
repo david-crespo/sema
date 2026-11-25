@@ -86,6 +86,9 @@ export interface GitHubClient {
     number: number,
     item?: { event: string; id: number },
   ): Promise<string | null>
+  /** The Markdown an issue's or pull request's comment has now, or null when
+   *  it is gone (404 or 410) */
+  getComment(repo: string, id: number): Promise<string | null>
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
   /** The files a pull request changes, in GitHub's order, or null when GitHub
@@ -640,6 +643,11 @@ export function createGitHubClient(
       if (!path) return null
       const s = await this.getSubject(`${API}/repos/${repo}/${path}`)
       return s?.body_html ?? null
+    },
+
+    async getComment(repo, id) {
+      const s = await this.getSubject(`${API}/repos/${repo}/issues/comments/${id}`)
+      return s?.body ?? null
     },
 
     async getTimeline(repo: string, number: number): Promise<TimelineEvent[]> {

@@ -144,6 +144,7 @@ In a thread, `j` brings up a card at the bottom of the window with the next thre
 | `u`               | Unsubscribes from the thread                                    |
 | `o`               | Opens the thread on GitHub in a new tab                         |
 | `y`               | Copies the open thread's GitHub link                            |
+| `p`               | Opens the thread's Vercel preview in a new tab                  |
 | `a`, `f`          | Shows a pull request's Activity or Files                        |
 | `z`               | Undoes the last action while Undo is showing                    |
 | `?`               | Shows these shortcuts                                           |

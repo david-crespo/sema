@@ -102,6 +102,9 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     async getBodyHtml() {
       return null
     },
+    async getComment() {
+      return null
+    },
     async getReviewComments() {
       return []
     },

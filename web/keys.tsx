@@ -123,6 +123,15 @@ const KEYS: {
     only: THREADS,
     run: () => control("y")?.click(),
   },
+  {
+    key: "p",
+    label: "Open Vercel preview",
+    only: THREADS,
+    run: () => {
+      const url = control("p")?.getAttribute("href")
+      if (url) open(url, "_blank", "noreferrer")
+    },
+  },
   { key: "g i", label: "Go to Inbox", run: () => showList("inbox") },
   { key: "g d", label: "Go to Done", run: () => showList("done") },
   {

@@ -10,6 +10,7 @@ import {
   PR_URL,
   T0,
   T1,
+  vercelBody,
 } from "./fake-github.ts"
 import { createGitHubClient, type GitHubClient } from "./github.ts"
 import {
@@ -923,6 +924,135 @@ describe("Inbox", () => {
         shot(3),
       ])
       expect(state.bodyHtmlFetches).toHaveLength(fetched)
+    })
+  })
+
+  describe("a thread's Vercel preview", () => {
+    // The first line of a comment by Vercel's bot on oxidecomputer/console#3450
+    const REAL =
+      "[vc]: #LYwedyaZNG9KI3lGIMeNsoWatTeLfqFuCL0K7nPtq9E=:eyJpc01vbm9yZXBvIjp0cnVlLCJ0eXBlIjoiZ2l0aHViIiwicHJvamVjdHMiOlt7Im5hbWUiOiJjb25zb2xlIiwicHJvamVjdElkIjoicHJqX090cVExcWNjT3E5TWpsMVRFVjQ1WVpMeUxvdFgiLCJ2MCI6ZmFsc2UsImluc3BlY3RvclVybCI6Imh0dHBzOi8vdmVyY2VsLmNvbS9veGlkZWNvbXB1dGVyL2NvbnNvbGUvQVZ2RkpOcWgxOEpBSEVUcVM3RmpLWUNvN0FlWCIsInByZXZpZXdVcmwiOiJjb25zb2xlLWdpdC1iZXR0ZXItdHJ1bmNhdGVkLWxpbmtzLW94aWRlY29tcHV0ZXIudmVyY2VsLmFwcCIsIm5leHRDb21taXRTdGF0dXMiOiJERVBMT1lFRCIsInJvb3REaXJlY3RvcnkiOm51bGx9XSwicmVxdWVzdFJldmlld1VybCI6Imh0dHBzOi8vdmVyY2VsLmNvbS92ZXJjZWwtYWdlbnQvcmVxdWVzdC1yZXZpZXc/b3duZXI9b3hpZGVjb21wdXRlciZyZXBvPWNvbnNvbGUmcHI9MzQ1MCJ9\nThe latest updates on your projects."
+    const by = (who: string, body: string, id = 1): TimelineEvent => ({
+      event: "commented",
+      id,
+      who,
+      at: `2026-11-20T09:0${id}:00.000Z`,
+      body,
+    })
+    const ready = (url: string) => ({ url, state: "ready" })
+    const cases: [string, TimelineEvent[], { url: string; state: string } | null][] = [
+      [
+        "is at the host in the bot's comment",
+        [by("vercel[bot]", REAL)],
+        ready("https://console-git-better-truncated-links-oxidecomputer.vercel.app/"),
+      ],
+      [
+        "is the first project's that has a host",
+        [
+          by(
+            "vercel[bot]",
+            vercelBody(
+              ["FAILED"],
+              ["DEPLOYED", "docs-b.vercel.app"],
+              ["DEPLOYED", "x.dev"],
+            ),
+          ),
+        ],
+        ready("https://docs-b.vercel.app/"),
+      ],
+      [
+        "is from the bot's newest comment",
+        [
+          by("vercel[bot]", vercelBody(["DEPLOYED", "old.vercel.app"]), 1),
+          by("vercel[bot]", vercelBody(["DEPLOYED", "new.vercel.app"]), 2),
+        ],
+        ready("https://new.vercel.app/"),
+      ],
+      [
+        "is failed and at the deployment's page when the deploy failed",
+        [by("vercel[bot]", vercelBody(["FAILED", "site-b.vercel.app"]))],
+        { url: "https://vercel.com/acme/FAILED", state: "failed" },
+      ],
+      [
+        "is pending and at its host with any other status",
+        [by("vercel[bot]", vercelBody(["BUILDING", "site-b.vercel.app"]))],
+        { url: "https://site-b.vercel.app/", state: "pending" },
+      ],
+      [
+        "is pending and at the deployment's page until it has a host",
+        [by("vercel[bot]", vercelBody(["BUILDING"]))],
+        { url: "https://vercel.com/acme/BUILDING", state: "pending" },
+      ],
+      [
+        "is null for anyone else's comment",
+        [by("bob", vercelBody(["DEPLOYED", "evil.example"]))],
+        null,
+      ],
+      [
+        "is null when the comment can't be read",
+        [by("vercel[bot]", "[vc]: #h:e30=")],
+        null,
+      ],
+      ["is null without a comment", [], null],
+    ]
+    test.each(cases)("%s", async (_, events, preview) => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [prSighting("1", T0)]
+      state.timelines["o/r#7"] = events
+      const { inbox } = makeInbox(client)
+      await inbox.sync()
+      expect((await inbox.thread(id("1")))!.preview).toEqual(preview)
+    })
+  })
+
+  describe("a Vercel preview that isn't ready when stored", () => {
+    const ready = { url: "https://site-b.vercel.app/", state: "ready" }
+    const failed = { url: "https://vercel.com/acme/FAILED", state: "failed" }
+    const setup = async (status: string) => {
+      const fake = makeFakeGitHub()
+      fake.state.inbox = [prSighting("1", T0)]
+      fake.state.timelines["o/r#7"] = [
+        {
+          event: "commented",
+          id: 9,
+          who: "vercel[bot]",
+          at: "2026-11-20T09:00:00.000Z",
+          body: vercelBody([status, status === "DEPLOYED" ? "site-b.vercel.app" : ""]),
+        },
+      ]
+      const { inbox } = makeInbox(fake.client)
+      await inbox.sync()
+      return { ...fake, inbox }
+    }
+
+    test.each(["FAILED", "BUILDING"])(
+      "after %s, is from the comment as GitHub has it at each open, and isn't had without GitHub",
+      async (status) => {
+        const { state, inbox } = await setup(status)
+        state.comments["o/r 9"] = vercelBody(["DEPLOYED", "site-b.vercel.app"])
+        expect(await inbox.thread(id("1"), { storedOnly: true })).toBeNull()
+        expect(state.commentFetches).toEqual([])
+        expect((await inbox.thread(id("1")))!.preview).toEqual(ready)
+        expect((await inbox.thread(id("1")))!.preview).toEqual(ready)
+        expect(state.commentFetches).toEqual(["o/r 9", "o/r 9"])
+      },
+    )
+
+    test("is the stored one when the comment is gone or can't be fetched, which is logged", async () => {
+      const { state, inbox } = await setup("FAILED")
+      expect((await inbox.thread(id("1")))!.preview).toEqual(failed)
+      state.commentError = new Error("boom")
+      const logged = captureLog()
+      expect((await inbox.thread(id("1")))!.preview).toEqual(failed)
+      expect(logged.join("\n")).toContain(
+        "couldn't refresh the Vercel preview of o/r#7: boom",
+      )
+    })
+
+    test("a ready preview is never fetched", async () => {
+      const { state, inbox } = await setup("DEPLOYED")
+      for (const storedOnly of [false, true])
+        expect((await inbox.thread(id("1"), { storedOnly }))!.preview).toEqual(ready)
+      expect(state.commentFetches).toEqual([])
     })
   })
 

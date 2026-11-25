@@ -868,6 +868,23 @@ test("a pull request that GitHub can't return, for too many changed files, comes
   expect(paths).toEqual(["/repos/o/r/pulls/7", "/repos/o/r/issues/7"])
 })
 
+test("getComment gets the Markdown a comment has now, or null when it is gone", async () => {
+  const sent: string[] = []
+  const client = createGitHubClient(TOKENS, async (input) => {
+    const { pathname } = new URL(String(input))
+    sent.push(pathname)
+    return pathname.endsWith("/9")
+      ? Response.json({ message: "Not Found" }, { status: 404 })
+      : Response.json({ body: "Now" })
+  })
+  expect(await client.getComment("oxidecomputer/omicron", 1)).toBe("Now")
+  expect(await client.getComment("oxidecomputer/omicron", 9)).toBeNull()
+  expect(sent).toEqual([
+    "/repos/oxidecomputer/omicron/issues/comments/1",
+    "/repos/oxidecomputer/omicron/issues/comments/9",
+  ])
+})
+
 test("getBodyHtml gets the HTML of an opening post or of one comment, review comment, or review, with the owner's read token", async () => {
   const sent: string[] = []
   const client = createGitHubClient(TOKENS, async (input, init) => {

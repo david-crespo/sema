@@ -107,6 +107,12 @@ export function makeFakeGitHub() {
     /** Each fetch of a body's HTML, keyed like `bodyHtml` */
     bodyHtmlFetches: [] as string[],
     bodyHtmlError: null as Error | null,
+    /** The Markdown each comment has now, keyed by `owner/repo <id>`, when it
+     *  isn't what the timeline has */
+    comments: {} as Record<string, string>,
+    /** Each fetch of a comment, keyed like `comments` */
+    commentFetches: [] as string[],
+    commentError: null as Error | null,
     /** Each repo's completed workflow runs, newest first */
     runs: {} as Record<string, WorkflowRun[]>,
     /** The repo of each listing of runs */
@@ -144,6 +150,12 @@ export function makeFakeGitHub() {
       if (state.bodyHtmlError) throw state.bodyHtmlError
       return state.bodyHtml[key] ?? null
     },
+    async getComment(repo, id) {
+      const key = `${repo} ${id}`
+      state.commentFetches.push(key)
+      if (state.commentError) throw state.commentError
+      return state.comments[key] ?? null
+    },
     async getTimeline(repo: string, number: number) {
       state.timelineFetches++
       if (state.timelineError) throw state.timelineError
@@ -178,3 +190,19 @@ export function makeFakeGitHub() {
 
   return { state, client }
 }
+
+/** The Markdown of a comment by Vercel's bot with a project for each of
+ *  `deployments`. Each has the project's status as Vercel has it, such as
+ *  `DEPLOYED`, and its preview host, left out when the project has no
+ *  deployment. The deployment's page on Vercel is
+ *  `https://vercel.com/acme/<status>`. */
+export const vercelBody = (...deployments: [status: string, previewUrl?: string][]) =>
+  `[vc]: #hash+/=:${Buffer.from(
+    JSON.stringify({
+      projects: deployments.map(([nextCommitStatus, previewUrl = ""]) => ({
+        previewUrl,
+        inspectorUrl: `https://vercel.com/acme/${nextCommitStatus}`,
+        nextCommitStatus,
+      })),
+    }),
+  ).toString("base64")}\nThe latest updates on your projects.`

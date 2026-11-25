@@ -14,6 +14,7 @@ import { createHash } from "node:crypto"
 import { stat } from "node:fs/promises"
 import { isDeepStrictEqual } from "node:util"
 import { match } from "ts-pattern"
+import { z } from "zod"
 import {
   evaluateFilters,
   readFiltersFile,
@@ -53,6 +54,7 @@ import {
   type InboxView,
   type Mode,
   type NewsItem,
+  type Preview,
   type RuleMatch,
   type SendError,
   type ShownThread,
@@ -150,6 +152,54 @@ const withPermanentUploads = (c: ThreadContent): ThreadContent => ({
   comment: c.comment && { ...c.comment, bodyHtml: permanentUploads(c.comment.bodyHtml) },
   items: c.items.map((e) => ({ ...e, bodyHtml: permanentUploads(e.bodyHtml) })),
 })
+
+/** The fields sema needs from the JSON in the first line of a comment by
+ *  Vercel's bot. A project's `previewUrl` is a host, empty when the project
+ *  has no deployment. Its `inspectorUrl` is the deployment's page on Vercel. */
+const VercelDeployments = z.object({
+  projects: z.array(
+    z.object({
+      previewUrl: z.string(),
+      inspectorUrl: z.string(),
+      nextCommitStatus: z.string(),
+    }),
+  ),
+})
+
+/** The newest comment by Vercel's bot. Its first line is
+ *  `[vc]: #<hash>:<base64 JSON>`, where the JSON has each project's
+ *  deployment. */
+const vercelComment = (events: TimelineEvent[]) =>
+  events.findLast(
+    (e) =>
+      e.event === "commented" && e.who === "vercel[bot]" && e.body?.startsWith("[vc]:"),
+  )
+
+/** A pull request's Vercel preview, from the Markdown of a comment by
+ *  Vercel's bot (see vercelComment), or null when its JSON isn't as expected
+ *  or has no project. The preview is of the first project with a preview
+ *  host, or else of the first project. */
+function previewOf(body: string | null | undefined): Preview | null {
+  const encoded = body?.match(/^\[vc\]: #[^:\s]*:(\S+)/)?.[1]
+  if (!encoded) return null
+  try {
+    const json: unknown = JSON.parse(Buffer.from(encoded, "base64").toString())
+    const { projects } = VercelDeployments.parse(json)
+    const p = projects.find((p) => p.previewUrl) ?? projects[0]
+    if (!p) return null
+    const state =
+      p.nextCommitStatus === "DEPLOYED"
+        ? "ready"
+        : p.nextCommitStatus === "FAILED"
+          ? "failed"
+          : "pending"
+    const url =
+      state !== "failed" && p.previewUrl ? `https://${p.previewUrl}` : p.inspectorUrl
+    return new URL(url).protocol === "https:" ? { url: new URL(url).href, state } : null
+  } catch {
+    return null
+  }
+}
 
 const subjectLogin = (s: Subject | null): string | null =>
   s?.user?.login ?? s?.author?.login ?? null
@@ -519,6 +569,7 @@ export class Inbox {
       listInbox: (since) => read(github.listInbox(since)),
       getSubject: (url) => read(github.getSubject(url)),
       getBodyHtml: (repo, number, item) => read(github.getBodyHtml(repo, number, item)),
+      getComment: (repo, id) => read(github.getComment(repo, id)),
       getTimeline: (repo, number) => read(github.getTimeline(repo, number)),
       getReviewComments: (repo, number) => read(github.getReviewComments(repo, number)),
       getFiles: (repo, number) => read(github.getFiles(repo, number)),
@@ -661,7 +712,8 @@ export class Inbox {
    *  repo, an upload loads only from the signed address GitHub renders, so
    *  the opening post and each listed item of an issue or pull request whose
    *  stored HTML has a signed address gets fresh HTML (see #freshHtml). With
-   *  `storedOnly`, stored HTML with a signed address isn't enough. */
+   *  `storedOnly`, stored HTML with a signed address isn't enough. Neither is
+   *  a stored Vercel preview that isn't ready (see #preview). */
   async thread(id: number, { storedOnly = false } = {}): Promise<ThreadContent | null> {
     if (this.#closed) throw new Error("Inbox is closed")
     const t = this.#store.threadData(id)
@@ -675,6 +727,7 @@ export class Inbox {
       refresh ? this.#freshHtml(d, d.bodyHtml) : d.bodyHtml,
     ])
     if (!activity || files === undefined) return null
+    if (storedOnly && activity.preview && activity.preview.state !== "ready") return null
     const content = { ...d, bodyHtml, ...activity, files }
     if (t.privateRepo === false) return withPermanentUploads(content)
     const stale = [bodyHtml, ...activity.items.map((e) => e.bodyHtml)].some(hasSignedUpload)
@@ -700,6 +753,31 @@ export class Inbox {
     }
   }
 
+  /** The Vercel preview of the pull request `t`, whose timeline is `events`,
+   *  or null when it has none. The preview's address is for the branch, so it
+   *  has the newest deploy even when the stored comment is out of date.
+   *  GitHub sends no notification when Vercel's bot edits its comment, so
+   *  with `fetch`, a stored preview that isn't ready is replaced by the one
+   *  from the comment as GitHub has it now. The stored one stays during a
+   *  throttle or when the fetch fails. A failed fetch is logged. */
+  async #preview(
+    t: ThreadRef,
+    events: TimelineEvent[],
+    fetch: boolean,
+  ): Promise<Preview | null> {
+    const comment = vercelComment(events)
+    const stored = previewOf(comment?.body)
+    const id = comment?.id
+    if (!fetch || !stored || stored.state === "ready" || id === undefined) return stored
+    if (Date.now() < this.#notBefore) return stored
+    try {
+      return previewOf(await this.#github.getComment(t.repo, id)) ?? stored
+    } catch (e) {
+      logError(`couldn't refresh the Vercel preview of ${nameOf(t)}: ${errorMessage(e)}`)
+      return stored
+    }
+  }
+
   /** A pull request's changed files for its page (see #pageFiles), or null
    *  for an unknown thread or anything but a pull request */
   async files(id: number): Promise<PullFiles | null> {
@@ -708,7 +786,8 @@ export class Inbox {
     return t && ((await this.#pageFiles(t, false)) ?? null)
   }
 
-  /** Whether the user has cleared a thread, and the items its page lists.
+  /** Whether the user has cleared a thread, the items its page lists, and
+   *  its Vercel preview (see #preview).
    *  With `storedOnly`, they come from what is already known, and are null
    *  when that isn't enough. With `refresh`, the items have fresh HTML (see
    *  #freshHtml). */
@@ -716,9 +795,10 @@ export class Inbox {
     t: StoredThread,
     storedOnly: boolean,
     refresh = false,
-  ): Promise<{ cleared: boolean; items: ThreadItem[] } | null> {
+  ): Promise<{ cleared: boolean; items: ThreadItem[]; preview: Preview | null } | null> {
     const d = t.detail
-    if (!isIssueOrPr(d)) return { cleared: t.clearedSince !== null, items: [] }
+    if (!isIssueOrPr(d))
+      return { cleared: t.clearedSince !== null, items: [], preview: null }
     const [me, events] = await Promise.all(
       storedOnly
         ? [this.#viewer, this.#store.timeline(d.id, t.newestUpdatedAt)]
@@ -739,7 +819,8 @@ export class Inbox {
       toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e))),
     )
     const listed = threadViewItems(items, cleared, all)
-    if (!refresh) return { cleared, items: listed }
+    const preview = await this.#preview(d, events, !storedOnly)
+    if (!refresh) return { cleared, items: listed, preview }
     const ids = new Map(all.map((e) => [itemKey(e), e.id]))
     const refreshed = listed.map(async (e) => {
       const id = ids.get(e.key)
@@ -749,7 +830,7 @@ export class Inbox {
         bodyHtml: await this.#freshHtml(d, e.bodyHtml, { event: e.event, id }),
       }
     })
-    return { cleared, items: await Promise.all(refreshed) }
+    return { cleared, items: await Promise.all(refreshed), preview }
   }
 
   /** A pull request's changed files for its page, each with its place in the

@@ -411,6 +411,17 @@ export const PullFiles = z.union([
 ])
 export type PullFiles = z.infer<typeof PullFiles>
 
+/** A pull request's Vercel preview, from the comment by Vercel's bot. `state`
+ *  is `ready` once the preview is deployed, `failed` when the deploy failed,
+ *  and `pending` until either. `url` is the preview's address, or the
+ *  deployment's page on Vercel when the deploy failed or there is no preview
+ *  yet. */
+export const Preview = z.object({
+  url: z.string(),
+  state: z.enum(["ready", "pending", "failed"]),
+})
+export type Preview = z.infer<typeof Preview>
+
 /** Full thread payload returned by GET /api/thread */
 export const ThreadContent = ThreadRow.extend({
   inbox: z.boolean(),
@@ -421,6 +432,8 @@ export const ThreadContent = ThreadRow.extend({
   bodyHtml: z.string().nullable(),
   comment: ThreadComment.nullable(),
   items: z.array(ThreadItem),
+  /** A pull request's Vercel preview, or null when it has none */
+  preview: Preview.nullable(),
   /** A pull request's changed files, or null for anything else */
   files: PullFiles.nullable(),
 })
