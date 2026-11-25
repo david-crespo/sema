@@ -58,7 +58,7 @@ import {
   type WorkflowRun,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 15
+export const SCHEMA_VERSION = 16
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -108,6 +108,11 @@ const FOUND_COLUMN = `found TEXT CHECK (found IN (${list(FOUND)}))`
  *  request has it */
 const RUN_DAYS = 28
 
+/** The threads column for when the subject was opened, or published for a
+ *  release, added in schema 16. It is null for a subject with no such time,
+ *  such as a failed run, and for one not fetched since schema 16. */
+const CREATED_AT = "created_at TEXT"
+
 /** The tables keyed by thread. Schema 14 rebuilt them when threads got ids of
  *  their own (see MIGRATIONS). */
 const THREAD_TABLES = `
@@ -128,7 +133,8 @@ const THREAD_TABLES = `
     size_json TEXT,
     body TEXT,
     body_html TEXT,
-    comment_json TEXT
+    comment_json TEXT,
+    ${CREATED_AT}
   ) STRICT;
   -- Each listing of a notification at a new updated_at. A thread's sightings
   -- are those of its notifications. Their ids are in the order they arrived.
@@ -296,7 +302,7 @@ const OWN_IDS = `
   DROP TRIGGER actions_unchanged;
   DROP TRIGGER actions_kept;
   ${REBUILT.map((t) => `ALTER TABLE ${t} RENAME TO ${t}_13;`).join("\n")}
-  ${THREAD_TABLES}
+  ${THREAD_TABLES.replace(`,\n    ${CREATED_AT}`, "")}
   INSERT INTO threads SELECT t.rowid,
     iif(t.kind IN ('Issue', 'PullRequest') AND t.number IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM threads_13 o WHERE o.repo = t.repo AND o.number = t.number
@@ -336,6 +342,7 @@ const MIGRATIONS: Record<number, string> = {
     ALTER TABLE sightings DROP COLUMN own;`,
   13: OWN_IDS,
   14: WORKFLOW_RUNS,
+  15: `ALTER TABLE threads ADD COLUMN ${CREATED_AT};`,
 }
 
 /** Whether the sighting `s` (an SQL alias) newly addresses the user: its
@@ -406,6 +413,8 @@ export interface FetchedSighting {
   title: string
   state: ThreadState | null
   author: string | null
+  /** When the subject was opened, or published for a release, when known */
+  createdAt: string | null
   labels: string[]
   size: ThreadSize | null
   body: string | null
@@ -512,6 +521,7 @@ export type ThreadSubject = Pick<
   | "title"
   | "state"
   | "author"
+  | "createdAt"
   | "labels"
   | "size"
   | "body"
@@ -572,7 +582,7 @@ const unsubscribable = (n: string) =>
 /** A thread row's columns: the thread, the reason of the sighting it shows,
  *  and its failed runs */
 const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, s.reason, ts.shown_at,
-  ts.arrived_sighting_id, t.state, t.author, t.labels_json, t.size_json, ts.unsubscribed,
+  ts.arrived_sighting_id, t.state, t.author, t.created_at, t.labels_json, t.size_json, ts.unsubscribed,
   ${FAILED_RUNS_JSON}, EXISTS (SELECT 1 FROM sightings n WHERE n.thread_id = t.id
     AND ${newestOf("n")} AND ${unsubscribable("n")}) AS unsubscribable`
 
@@ -613,6 +623,7 @@ function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
     arrived: Number(r.arrived_sighting_id),
     state: ThreadState.nullable().parse(r.state),
     author: str(r.author),
+    createdAt: str(r.created_at),
     labels: json(Labels, r.labels_json),
     size: r.size_json ? json(ThreadSize, r.size_json) : null,
     unsubscribed: r.unsubscribed === 1,
@@ -965,7 +976,8 @@ export class Store {
              size_json = ?11,
              body = ?12,
              body_html = ?13,
-             comment_json = ?14
+             comment_json = ?14,
+             created_at = coalesce(?16, created_at)
            WHERE id = ?1
              AND NOT EXISTS (SELECT 1 FROM sightings WHERE thread_id = ?1 AND updated_at > ?15)`,
         )
@@ -985,6 +997,7 @@ export class Store {
           fetched.bodyHtml,
           fetched.comment ? JSON.stringify(fetched.comment) : null,
           updatedAt,
+          fetched.createdAt,
         )
       if (fetched.events) this.saveTimeline(id, updatedAt, fetched.events)
       if (fetched.files !== undefined) this.saveFiles(id, fetched.headSha, fetched.files)

@@ -52,6 +52,7 @@ const makeSighting = (
   title: n.subject.title,
   state: "open",
   author: "bob",
+  createdAt: "2026-03-03T12:00:00.000Z",
   labels: ["bug"],
   size: { additions: 10, deletions: 2, files: 1 },
   body: "Opening body",
@@ -954,7 +955,9 @@ describe("Store", () => {
     record(fresh, n, makeSighting(n, { headSha: "c0ffee" }))
     fresh.close()
     const old = new DatabaseSync(dbPath)
-    old.exec("DROP TABLE workflow_runs; PRAGMA user_version = 14")
+    old.exec(
+      "DROP TABLE workflow_runs; ALTER TABLE threads DROP COLUMN created_at; PRAGMA user_version = 14",
+    )
     old.close()
 
     const store = makeStore(dbPath)
@@ -976,6 +979,29 @@ describe("Store", () => {
       },
     ])
     expect(store.inboxRows()[0]!.failedRuns).toEqual([{ name: "CI", url: "run/9" }])
+  })
+
+  test("migrates a version-15 database with no creation times, which each thread gets at its next sighting", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    const fresh = new Store(dbPath, "live")
+    const n = makeNotification({ id: "1" })
+    record(fresh, n, makeSighting(n))
+    fresh.close()
+    const old = new DatabaseSync(dbPath)
+    old.exec("ALTER TABLE threads DROP COLUMN created_at; PRAGMA user_version = 15")
+    old.close()
+
+    const store = makeStore(dbPath)
+    const created = () => store.inboxRows().map((r) => r.createdAt)
+    expect(created()).toEqual([null])
+    const n1 = makeNotification({ id: "1", updatedAt: "2026-11-20T11:00:00.000Z" })
+    record(store, n1, makeSighting(n1))
+    expect(created()).toEqual(["2026-03-03T12:00:00.000Z"])
+    // The time stays when a later sighting's subject couldn't be fetched
+    const n2 = makeNotification({ id: "1", updatedAt: "2026-11-20T12:00:00.000Z" })
+    record(store, n2, makeSighting(n2, { createdAt: null }))
+    expect(created()).toEqual(["2026-03-03T12:00:00.000Z"])
   })
 
   test("records the sighting a thread was last opened at, and never an older one", () => {

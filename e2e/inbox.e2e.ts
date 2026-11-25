@@ -196,6 +196,24 @@ test.describe("the list", () => {
 })
 
 test.describe("moving around", () => {
+  test("a thread's page shows when the thread was opened beside its author, whatever the latest activity", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "a",
+      title: "Crash on save",
+      kind: "Issue",
+      createdAt: "2025-03-03T12:00:00.000Z",
+      events: [comment("bob", "Still happening", 20)],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await page.getByText("Crash on save").click()
+    await expect(page.locator(".thread-meta time")).toContainText("Mar 3, 2025")
+  })
+
   test("a thread opens from a direct link, from the list, and goes back with either back button", async ({
     page,
     github,

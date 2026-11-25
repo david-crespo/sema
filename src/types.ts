@@ -336,6 +336,9 @@ export const ThreadRow = z.object({
   arrived: z.number(),
   state: ThreadState.nullable(),
   author: z.string().nullable(),
+  /** When the subject was opened, or published for a release. Null for a
+   *  subject with no such time or not fetched since schema 16. */
+  createdAt: z.string().nullable(),
   labels: z.array(z.string()),
   size: ThreadSize.nullable(),
   unsubscribed: z.boolean(),

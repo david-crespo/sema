@@ -58,6 +58,8 @@ export interface ThreadSpec {
   number?: number
   state?: "open" | "draft" | "merged" | "closed" | "not_planned"
   author?: string
+  /** When the subject was opened */
+  createdAt?: string
   reason?: string
   /** Opening post; blank lines separate paragraphs */
   body?: string
@@ -96,6 +98,7 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
     body: spec.body ?? null,
     body_html: spec.body ? html(spec.body) : null,
     user: { login: spec.author ?? "alice" },
+    created_at: spec.createdAt ?? null,
     labels: [],
     state: state === "open" || state === "draft" ? "open" : "closed",
     draft: state === "draft",

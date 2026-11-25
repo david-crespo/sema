@@ -145,7 +145,8 @@ export function FailedMark({ row }: { row: ThreadRow }) {
 }
 
 /** What a thread's row in a list says: its kind, repo, and number, a red
- *  cross when the newest completed run of a workflow for it failed, a dot
+ *  cross when the newest completed run of a workflow for it failed, when it
+ *  was opened, a dot
  *  before its time when it has activity the user hasn't seen, and its title.
  *  A done thread's row has a badge with who marked it done and why, and the
  *  time of that in place of its latest activity. */
@@ -170,6 +171,11 @@ export function RowSummary({ row }: { row: InboxRow | DoneRow }) {
           {row.failedRuns.length > 0 && <FailedMark row={row} />}
           {k.stateWord && k.stateWord !== "open" && (
             <span class={`row-state shrink-0 state-${k.color}`}>{k.stateWord}</span>
+          )}
+          {row.createdAt && (
+            <time class="nowrap shrink-0" title={`Opened ${fullTime(row.createdAt)}`}>
+              {dayOf(row.createdAt) || ago(row.createdAt)}
+            </time>
           )}
           {"unseen" in row && row.unseen && (
             <span class="row-unseen shrink-0" role="img" aria-label="Unseen activity" />

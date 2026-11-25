@@ -11,6 +11,7 @@ import { errorText } from "./api.ts"
 import { fetchAhead, fetchFiles, useThreadContent } from "./content.ts"
 import { plainClick } from "./gesture.ts"
 import {
+  ago,
   dayOf,
   doneBy,
   FailedMark,
@@ -615,7 +616,11 @@ function Head(props: {
                 {thread.author}
               </span>
             )}
-            <time title={fullTime(thread.updatedAt)}>{when(thread.updatedAt)}</time>
+            {thread.createdAt && (
+              <time title={fullTime(thread.createdAt)}>
+                {dayOf(thread.createdAt) || ago(thread.createdAt)}
+              </time>
+            )}
           </div>
         </div>
         <Actions thread={thread} canAct={props.canAct} preview={props.preview} />

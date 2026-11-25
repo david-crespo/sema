@@ -39,6 +39,9 @@ const Subject = z.object({
   body_html: z.string().nullish(),
   user: Login,
   author: Login,
+  created_at: z.string().nullish(),
+  /** When a release was published. Its `created_at` is its commit's time. */
+  published_at: z.string().nullish(),
   labels: z.array(z.object({ name: z.string() })).nullish(),
   state: z.string().nullish(),
   state_reason: z.string().nullish(),
