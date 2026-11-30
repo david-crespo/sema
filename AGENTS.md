@@ -55,4 +55,5 @@ The server fetches a thread's whole timeline from GitHub and stores all of it. `
 - Before adding stored state or a new table, make sure to consider ways to avoid it. When stored state is needed, store what was observed instead of the one conclusion today's code draws from it, and derive the conclusion where it is read. For example, `sightings.found` has what sema found in a sighting, and whether that sighting adds something is derived from it.
 - Put nothing specific to a page in the header (the top bar). What a thread page says about its thread, such as its repo and number, goes in the page below.
 - For a UI change, look at it before reporting: take screenshots at desktop and phone widths with a small Playwright script that uses `startSema` from `e2e/sema.ts` and the fixtures in `e2e/fixtures.ts`.
+- The user reads sema in dark mode on a desktop, and in the system's theme on a phone. A desktop mockup or screenshot that has only one theme should be dark.
 - A live instance runs against real GitHub on another machine and changes only through `deploy/`. Don't deploy, and don't send it a `POST`, unless asked.
