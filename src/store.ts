@@ -58,7 +58,7 @@ import {
   type WorkflowRun,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 16
+export const SCHEMA_VERSION = 17
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -148,11 +148,13 @@ const THREAD_TABLES = `
     polled_at TEXT NOT NULL,
     reason TEXT NOT NULL,
     latest_comment_url TEXT,
-    -- What sema found since the thread's previous sighting: 'activity' when
-    -- someone other than the user acted, 'own' when only the user did,
-    -- 'changed' when nothing is new but a review thread was resolved or the
-    -- text of an item or the opening post was edited, 'same' when nothing
-    -- differs, or null when sema couldn't judge the sighting
+    -- What sema found since the thread's previous sighting, judged from the
+    -- items the thread page lists: 'activity' when someone other than the
+    -- user has a new item, 'own' when only the user did anything new,
+    -- 'changed' when nothing is new but a review thread was resolved, the
+    -- text of an item or the opening post was edited, or an item is gone,
+    -- 'same' when nothing the page lists differs, or null when sema couldn't
+    -- judge the sighting (see foundSince)
     ${FOUND_COLUMN},
     -- A pull request's head commit when its subject was fetched; null for
     -- anything else and when the subject couldn't be fetched
@@ -343,6 +345,9 @@ const MIGRATIONS: Record<number, string> = {
   13: OWN_IDS,
   14: WORKFLOW_RUNS,
   15: `ALTER TABLE threads ADD COLUMN ${CREATED_AT};`,
+  // A sighting with 'same' adds nothing since schema 17, which changes
+  // only the state derived after the steps
+  16: "/* addsNothing */",
 }
 
 /** Whether the sighting `s` (an SQL alias) newly addresses the user: its
@@ -358,17 +363,15 @@ const addressed = (s: string) =>
      ORDER BY p.updated_at DESC LIMIT 1))`
 
 /** Whether the sighting `s` (an SQL alias) adds nothing to its thread's
- *  state: it found only changes to what the thread had ('changed') and
- *  doesn't newly address the user, such as by an edit that mentions them.
- *  Such a sighting doesn't put the thread in the inbox or change the sighting
- *  its row shows. No rule judges it. A thread's first sighting always adds
- *  something. */
+ *  state: sema found nothing new on the thread page ('changed' or 'same')
+ *  and the sighting doesn't newly address the user, such as by an edit that
+ *  mentions them. Such a sighting doesn't put the thread in the inbox or
+ *  change the sighting its row shows, and the rules aren't run for it. A
+ *  thread's first sighting always adds something. A sighting is stored as
+ *  'same' only after sema found 'same' again at a later sync, in case the
+ *  timeline lagged (see Inbox.#sameStands). */
 const addsNothing = (s: string) =>
-  // Provisional: a sighting that found 'same' adds something, since it looks
-  // like a timeline that hasn't caught up. If rows get a dot with nothing new
-  // on the page, fetch again a little later before counting 'same' as adding
-  // nothing.
-  `(${s}.found IS 'changed' AND NOT ${addressed(s)})`
+  `((${s}.found IS 'changed' OR ${s}.found IS 'same') AND NOT ${addressed(s)})`
 
 /** Whether the merged rule has marked the thread `thread` (an SQL expression)
  *  done since someone else last acted on it: at or after its newest sighting

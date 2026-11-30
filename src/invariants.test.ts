@@ -561,6 +561,9 @@ describe("interleavings", () => {
         .at(-1)
       return DIRECT_REASONS.has(s.reason) && before?.reason !== s.reason
     }
+    /** Whether the sighting `s` adds nothing (see Store) */
+    const addsNothing = (s: Sighting, all: readonly Sighting[]) =>
+      (s.found === "changed" || s.found === "same") && !addressed(s, all)
     const check = () => {
       expect(store.check()).toEqual([])
       if (violations.length)
@@ -576,9 +579,7 @@ describe("interleavings", () => {
           done.set(a.notification_id, a.updated_at)
       const all = db.sightings()
       const unresolved = all.filter(
-        (s) =>
-          s.updated_at > (done.get(s.notification_id) ?? "") &&
-          !(s.found === "changed" && !addressed(s, all)),
+        (s) => s.updated_at > (done.get(s.notification_id) ?? "") && !addsNothing(s, all),
       )
       // The merged, own, and unsubscribed rules never act on a sighting that
       // newly addresses the user: the newest unresolved one of the thread
@@ -607,7 +608,7 @@ describe("interleavings", () => {
             (s) =>
               s.id <= bound &&
               s.updated_at > (doneAt.get(s.notification_id) ?? "") &&
-              !(s.found === "changed" && !addressed(s, all)),
+              !addsNothing(s, all),
           )
           .sort((x, y) => x.updated_at.localeCompare(y.updated_at) || x.id - y.id)
           .at(-1)

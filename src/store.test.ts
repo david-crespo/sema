@@ -1004,6 +1004,26 @@ describe("Store", () => {
     expect(created()).toEqual(["2026-03-03T12:00:00.000Z"])
   })
 
+  test("migrates a version-16 database by deriving each thread's state again, so that a sighting that found nothing adds nothing", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    const fresh = new Store(dbPath, "live")
+    const n0 = makeNotification({ id: "1" })
+    record(fresh, n0, makeSighting(n0))
+    const n1 = makeNotification({ id: "1", updatedAt: at(11) })
+    record(fresh, n1, makeSighting(n1, { found: "same" }))
+    fresh.close()
+    // Schema 16 counted the second sighting as adding something
+    const old = new DatabaseSync(dbPath)
+    old.exec(`UPDATE thread_state SET shown_sighting_id = newest_sighting_id,
+      shown_at = newest_at, activity_sighting_id = newest_sighting_id,
+      judged_sighting_id = newest_sighting_id; PRAGMA user_version = 16`)
+    old.close()
+
+    const store = makeStore(dbPath)
+    expect(store.inboxRows().map((r) => r.updatedAt)).toEqual([T0])
+  })
+
   test("records the sighting a thread was last opened at, and never an older one", () => {
     const store = makeStore()
     const T1 = "2026-11-20T11:00:00.000Z"

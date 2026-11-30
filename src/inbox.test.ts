@@ -18,8 +18,8 @@ import {
   failedRunTitle,
   hasLatestComment,
   Inbox,
+  foundSince,
   onlyOwn,
-  sinceStored,
 } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
@@ -1444,7 +1444,8 @@ describe("Inbox", () => {
     })
   })
 
-  describe("sinceStored", () => {
+  describe("foundSince", () => {
+    const me = { login: "me", name: "Me Myself" }
     const comment: TimelineEvent = {
       event: "commented",
       id: 1,
@@ -1464,12 +1465,16 @@ describe("Inbox", () => {
     const reply: TimelineEvent = { ...review(), id: 6, who: "me", inReplyTo: 5 }
     const stored = [comment, review(false), reply]
     const previous = { updatedAt: T0, polledAt: T0, headSha: "a" }
-    const pr: { headSha: string | null; body: string | null } = {
-      headSha: "a",
-      body: "Opening",
+    const pr = {
+      kind: "PullRequest",
+      author: "alice",
+      updatedAt: T1,
+      headSha: "a" as string | null,
+      body: "Opening" as string | null,
     }
-    /** The verdict on `events` against the stored timeline and opening post */
-    const since = (
+    /** What a sighting at T1 found from `events`, against the stored
+     *  timeline and opening post */
+    const judged = (
       events: TimelineEvent[],
       t = pr,
       before: { events: TimelineEvent[] | null; body: string | null } = {
@@ -1477,7 +1482,8 @@ describe("Inbox", () => {
         body: "Opening",
       },
       prev: typeof previous | null = previous,
-    ) => sinceStored(events, t, prev, before)
+    ) => foundSince(events, t, prev, before, me)
+    const since = (...args: Parameters<typeof judged>) => judged(...args).found
     const bobLater: TimelineEvent = { ...comment, id: 2, at: "2026-11-20T10:30:00.000Z" }
 
     test("a review thread resolved since, by anyone, is a change", () => {
@@ -1495,15 +1501,21 @@ describe("Inbox", () => {
       expect(since(stored, { ...pr, body: "Opening, edited" })).toBe("changed")
     })
 
-    test("a review thread stored before sema kept unresolved ones is unchanged while it stays unresolved, and unknown once resolved", () => {
-      // How a timeline stored before then has an unresolved review thread:
-      // without `resolved`
-      const old = [comment, review(), reply]
-      const before = { events: old, body: "Opening" }
+    test("a review thread unresolved since is a change", () => {
+      const resolved = [comment, review(true), reply]
+      expect(since(stored, pr, { events: resolved, body: "Opening" })).toBe("changed")
+    })
+
+    test("a review thread whose resolved state is unknown, then or now, is no change", () => {
+      // A timeline stored before sema kept unresolved review threads, or one
+      // fetched when the review threads couldn't be read, has no `resolved`
+      const unknown = [comment, review(), reply]
+      const before = { events: unknown, body: "Opening" }
       expect(since([comment, review(false), reply], pr, before)).toBe("same")
+      expect(since([comment, review(true), reply], pr, before)).toBe("same")
+      expect(since(unknown)).toBe("same")
       const edited = { ...comment, body: "Please rename it" }
       expect(since([edited, review(false), reply], pr, before)).toBe("changed")
-      expect(since([comment, review(true), reply], pr, before)).toBeNull()
     })
 
     test("a label event stored before sema kept its label and color is unchanged", () => {
@@ -1520,47 +1532,61 @@ describe("Inbox", () => {
       expect(
         since(stored, { ...pr, body: "Opening, edited" }, { events: stored, body: null }),
       ).toBe("same")
+      // Nor can a new head without its commits
+      expect(since(stored, { ...pr, headSha: "b" })).toBe("same")
     })
 
-    test("anything new by anyone, with a change or without, is null", () => {
+    test("a new item by someone else is activity, whatever its date, with or without a change", () => {
       const edited = { ...comment, body: "Please rename it" }
-      expect(since([comment, review(true), reply, bobLater])).toBeNull()
-      expect(since([edited, review(false), reply, bobLater])).toBeNull()
-      expect(since([comment, review(true), reply, { ...bobLater, who: "me" }])).toBeNull()
-      // Undated, or dated before the previous sighting but missing from its timeline
-      expect(since([comment, review(true), reply, { ...bobLater, at: null }])).toBeNull()
-      expect(
-        since([comment, review(true), reply, { ...bobLater, at: comment.at }]),
-      ).toBeNull()
-      // A new head, whatever its commits' dates
-      expect(since([comment, review(true), reply], { ...pr, headSha: "b" })).toBeNull()
+      const missed = { ...bobLater, at: comment.at }
+      expect(judged([comment, review(true), reply, bobLater])).toEqual({
+        found: "activity",
+        added: ["commented:2"],
+      })
+      expect(since([edited, review(false), reply, bobLater])).toBe("activity")
+      expect(since([...stored, missed])).toBe("activity")
+      const commit: TimelineEvent = { event: "committed", sha: "b", who: "Alice", at: T0 }
+      expect(since([...stored, commit], { ...pr, headSha: "b" })).toBe("activity")
     })
 
-    test("an item gone or changed other than in its text is null", () => {
-      expect(since([comment, review(true)])).toBeNull()
-      expect(since([{ ...comment, url: "elsewhere" }, review(true), reply])).toBeNull()
+    test("anything new by the user alone is own, whether the page lists it or not", () => {
+      expect(since([...stored, { ...bobLater, who: "me" }])).toBe("own")
+      const deleted: TimelineEvent = { event: "head_ref_deleted", id: 7, who: "me", at: T1 }
+      expect(since([...stored, deleted])).toBe("own")
+      // With someone else's new item too, it is activity
+      expect(since([...stored, deleted, bobLater])).toBe("activity")
     })
 
-    test("stored items dated after the previous sighting are null, since they may be new", () => {
-      const late = [bobLater, review(false)]
-      expect(
-        since([bobLater, review(true)], pr, { events: late, body: "Opening" }),
-      ).toBeNull()
+    test("someone else's new event that the page doesn't list is no change", () => {
+      const connected: TimelineEvent = { event: "connected", id: 8, who: "alice", at: T1 }
+      const undated = { ...bobLater, at: null }
+      expect(since([...stored, connected])).toBe("same")
+      expect(since([...stored, undated])).toBe("same")
+      expect(since([comment, review(true), reply, connected])).toBe("changed")
     })
 
-    test("an unknown earlier state is null", () => {
-      const resolved = [comment, review(true), reply]
-      expect(since(resolved, pr, { events: null, body: "Opening" })).toBeNull()
-      expect(since(resolved, pr, undefined, null)).toBeNull()
-      // The resolved threads couldn't be read at the previous sighting, or now
-      const unknown = [comment, review(), reply]
-      expect(since(resolved, pr, { events: unknown, body: "Opening" })).toBeNull()
-      expect(since(unknown)).toBeNull()
+    test("an item gone is a change, and an item that differs other than in its text is not", () => {
+      expect(since([comment, review(false)])).toBe("changed")
+      expect(since([{ ...comment, url: "elsewhere" }, review(false), reply])).toBe("same")
     })
 
-    test("a thread unresolved since is null", () => {
-      const resolved = [comment, review(true), reply]
-      expect(since(stored, pr, { events: resolved, body: "Opening" })).toBeNull()
+    test("a stored item dated after the previous sighting was polled is new, since the stored timeline was fetched later, unless it is a commit", () => {
+      const late = [...stored, bobLater]
+      expect(since(late, pr, { events: late, body: "Opening" })).toBe("activity")
+      const commit: TimelineEvent = { event: "committed", sha: "a", who: "Alice", at: T1 }
+      const pushed = [...stored, commit]
+      expect(since(pushed, pr, { events: pushed, body: "Opening" })).toBe("same")
+    })
+
+    test("with no stored timeline or no previous sighting, onlyOwn decides, and the new items are those dated after the previous sighting", () => {
+      const none = { events: null, body: "Opening" }
+      expect(judged([...stored, bobLater], pr, none)).toEqual({
+        found: "activity",
+        added: ["commented:2"],
+      })
+      expect(since([...stored, { ...bobLater, who: "me" }], pr, none)).toBe("own")
+      expect(since(stored, pr, none)).toBe("activity")
+      expect(since(stored, pr, undefined, null)).toBe("activity")
     })
   })
 
@@ -1634,20 +1660,144 @@ describe("Inbox", () => {
         )
       })
     }
+  })
 
-    test("with no difference found is new activity, and the log says so", async () => {
+  describe("a sighting with nothing new on the page", () => {
+    const sec = (s: number) => `2026-11-20T10:00:${String(s).padStart(2, "0")}.000Z`
+    /** A pull request with bob's comment and review comment at its first
+     *  sighting, at 10:00:00 */
+    const setup = async () => {
+      const { state, client } = makeFakeGitHub()
+      state.timelines["o/r#7"] = [comment(1, "bob", sec(0))]
+      state.reviewComments["o/r#7"] = [
+        { event: "review_comment", id: 5, who: "bob", at: sec(0), body: "here" },
+      ]
+      state.inbox = [prSighting("1", sec(0))]
+      const { inbox, store } = makeInbox(client)
+      await syncIdle(inbox)
+      /** List the notification again at `s` seconds past 10:00 */
+      const relist = async (s: number) => {
+        state.inbox = [prSighting("1", sec(s))]
+        await syncIdle(inbox)
+      }
+      const rows = async () => (await inbox.view()).rows.map((r) => [r.updatedAt, r.unseen])
+      const open = () =>
+        inbox.markSeen(id("1"), arrivedAt(id("1"), sec(0)), [
+          "commented:1",
+          "review_comment:5",
+        ])
+      const newest = () => store.threadData(id("1"))?.newestUpdatedAt
+      return { state, inbox, relist, rows, open, newest }
+    }
+    /** Fake only the clock, from now on, so that `later` moves it */
+    const fakeClock = () => {
+      vi.useFakeTimers({ toFake: ["Date"] })
+      onTestFinished(() => void vi.useRealTimers())
+    }
+    const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
+
+    test("someone else's event that the page doesn't list leaves an opened row without a dot", async () => {
+      const { state, relist, rows, open, newest } = await setup()
+      open()
+      fakeClock()
+      state.timelines["o/r#7"]!.push({
+        event: "connected",
+        id: 50,
+        who: "alice",
+        at: sec(30),
+      })
+      await relist(31)
+      later(31_000)
+      await relist(31)
+      expect(newest()).toBe(sec(31))
+      expect(await rows()).toEqual([[sec(0), false]])
+    })
+
+    test("someone else's event that the page doesn't list leaves a done thread done", async () => {
+      const { state, inbox, relist, rows, newest } = await setup()
+      inbox.act(shown(id("1")), "done")
+      await pastDeadline(inbox)
+      expect(await rows()).toEqual([])
+      fakeClock()
+      state.timelines["o/r#7"]!.push({
+        event: "cross-referenced",
+        who: "alice",
+        at: sec(30),
+      })
+      await relist(31)
+      later(31_000)
+      await relist(31)
+      expect(newest()).toBe(sec(31))
+      expect(await rows()).toEqual([])
+    })
+
+    test("a second listing after the user's comment, with only earlier or unlisted differences, leaves the thread done", async () => {
+      const { state, inbox, relist, rows, newest } = await setup()
+      inbox.act(shown(id("1")), "done")
+      await pastDeadline(inbox)
+      // The user comments, and the own rule marks the thread done
+      state.timelines["o/r#7"]!.push(comment(2, "me", sec(20)))
+      await relist(20)
+      expect(await rows()).toEqual([])
+      fakeClock()
+      // Listed again 20 seconds later. The review threads can't be read, and
+      // someone else has an event the page doesn't list, dated earlier.
+      state.resolvedError = new Error("GitHub 502")
+      state.timelines["o/r#7"]!.push({
+        event: "subscribed",
+        id: 60,
+        who: "carol",
+        at: sec(10),
+      })
+      await relist(40)
+      later(31_000)
+      await relist(40)
+      expect(newest()).toBe(sec(40))
+      expect(await rows()).toEqual([])
+    })
+
+    test("is judged again with a fresh timeline before it counts, and a comment the timeline lacked at first dots the row", async () => {
       const log = captureLog()
-      const { inbox, sync, rows } = await setup()
-      inbox.markSeen(id("1"), arrivedAt(id("1"), at(0)), [
-        "commented:1",
-        "review_comment:5",
-        "commented:2",
-      ])
-      await sync(45)
-      expect(await rows()).toEqual([[id("1"), at(45), true]])
+      const { state, relist, rows, open, newest } = await setup()
+      open()
+      fakeClock()
+      // The notification is of a review comment that the timeline lacks for now
+      await relist(30)
+      expect(newest()).toBe(sec(0))
+      expect(await rows()).toEqual([[sec(0), false]])
+      expect(log).toContainEqual(expect.stringContaining("1 to judge again"))
+      state.reviewComments["o/r#7"]!.push({
+        event: "review_comment",
+        id: 6,
+        who: "carol",
+        at: sec(29),
+        body: "and here",
+      })
+      later(31_000)
+      await relist(30)
+      expect(newest()).toBe(sec(30))
+      expect(await rows()).toEqual([[sec(30), true]])
+      expect(log).toContainEqual(
+        expect.stringMatching(/^activity on o\/r#7 at .*:30\.000Z: review_comment:6$/),
+      )
+    })
+
+    test("with still nothing new at least 30 seconds later adds nothing, and the log says so", async () => {
+      const log = captureLog()
+      const { relist, rows, open, newest } = await setup()
+      open()
+      fakeClock()
+      await relist(30)
+      later(10_000)
+      await relist(30)
+      expect(newest()).toBe(sec(0))
+      later(21_000)
+      await relist(30)
+      expect(newest()).toBe(sec(30))
+      expect(await rows()).toEqual([[sec(0), false]])
       expect(log).toContainEqual(
         expect.stringMatching(
-          /^nothing new on o\/r#7 at .*:45\.000Z, and no change found$/,
+          /^nothing new on o\/r#7 at .*:30\.000Z, and no change found$/,
         ),
       )
     })
@@ -2275,7 +2425,7 @@ describe("Inbox", () => {
         inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
         await expect.poll(() => actors()).toEqual(["user done"])
         state.files["o/r#7"] = modified("src/lib.rs")
-        expect(await sight(5, [], "subscribed", FIX)).toEqual([id("t")])
+        expect(await sight(5, [comment(2, "bob", 4)], "subscribed", FIX)).toEqual([id("t")])
         expect(state.fileFetches).toBe(1)
         expect(kept(log)).toEqual(["kept o/r#7: rule nexus", "kept o/r#7: rule nexus"])
 
@@ -2283,7 +2433,13 @@ describe("Inbox", () => {
         inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(5)) }], "done")
         await expect.poll(() => actors()).toEqual(["user done", "user done"])
         state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "beef" } }
-        expect(await sight(10, [], "subscribed", FIX)).toEqual([])
+        const push: TimelineEvent = {
+          event: "committed",
+          sha: "beef",
+          who: "Bob",
+          at: at(9),
+        }
+        expect(await sight(10, [push], "subscribed", FIX)).toEqual([])
         expect(state.fileFetches).toBe(2)
         expect(actors()).toEqual(["user done", "user done", "filter done"])
       })
@@ -2417,6 +2573,7 @@ describe("Inbox", () => {
       const { state, inbox, unseen } = await setup()
       inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])
       inbox.markSeen(id("r"), arrivedAt(id("r"), T0), [])
+      state.timelines["o/r#7"]!.push(comment(2, "bob", T1))
       state.inbox = state.inbox.map((n) => ({ ...n, updatedAt: T1 }))
       await inbox.sync()
       expect(await unseen()).toEqual({ p: true, r: true })

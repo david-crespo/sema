@@ -12,7 +12,6 @@
 
 import { createHash } from "node:crypto"
 import { stat } from "node:fs/promises"
-import { isDeepStrictEqual } from "node:util"
 import { match } from "ts-pattern"
 import { z } from "zod"
 import {
@@ -87,6 +86,9 @@ const RUN_MATCH_MS = 5 * 60_000
 /** How many syncs look for a workflow run notification's run before it is a
  *  thread of its own */
 const RUN_TRIES = 3
+/** How long after sema first finds `same` at a sighting before a sync judges
+ *  the sighting again, since a timeline can lag its notification */
+const SAME_AGAIN_MS = 30_000
 
 /** The workflow and branch from a workflow run notification's title (such
  *  as "CI workflow run failed for main branch"), or null */
@@ -328,53 +330,72 @@ export function onlyOwn(
   )
 }
 
-/** An event without the parts that change in place: its text and whether
- *  its review thread is resolved. Its assignee, label, and milestone are left
- *  out too, since a timeline stored before sema kept them has none. */
-const fixedPart = (e: TimelineEvent) => ({
-  ...e,
-  body: null,
-  bodyHtml: null,
-  resolved: null,
-  assignee: null,
-  label: null,
-  labelColor: null,
-  milestone: null,
-})
-
-/** How a sighting's timeline `events` and opening post differ from `before`,
- *  the timeline stored for the `previous` sighting and the opening post then.
- *  `"changed"` when they have the same items in the same order and only these
- *  changes: a review thread became resolved, by anyone, or the text of an item
- *  or of the opening post was edited. `"same"` when nothing differs. `null`
- *  when anything else differs, the head moved, an item is dated after
- *  `previous`, or the earlier state is unknown, including whether a review
- *  thread was resolved. */
-export function sinceStored(
-  events: readonly TimelineEvent[],
-  t: { headSha: string | null; body: string | null },
+/** What sema found at a sighting since the `previous` one (see Found in
+ *  AGENTS.md), from its timeline `events` and opening post, and `before`,
+ *  the timeline stored for `previous` and the opening post then. Only the
+ *  items the thread page lists (see newsOf) can make it `activity`,
+ *  `changed`, or `same`.
+ *
+ *  An event is new when its key (see itemKey) isn't in the stored timeline.
+ *  When the fetch at `previous` failed, the stored timeline was fetched later
+ *  and can already have what came since, so an event dated after `previous`
+ *  was polled is new too. A commit is dated when it was written, so only its
+ *  key counts.
+ *
+ *  - `activity`: a new item by someone else
+ *  - `own`: anything new by the user, of any kind, and no new item by
+ *    someone else
+ *  - `changed`: nothing new, but a listed item's text or resolved state, or
+ *    the opening post, differs, or an item is gone
+ *  - `same`: nothing the page lists differs
+ *
+ *  A first sighting, or a later one with no stored timeline to compare, is
+ *  `own` when onlyOwn holds and `activity` otherwise. `added` has the keys of
+ *  the new items by someone else, by date when there is nothing to compare. */
+export function foundSince(
+  events: TimelineEvent[],
+  t: {
+    kind: string
+    author: string | null
+    updatedAt: string
+    headSha: string | null
+    body: string | null
+  },
   previous: PreviousSighting | null,
-  before: { events: readonly TimelineEvent[] | null; body: string | null },
-): "changed" | "same" | null {
-  const was = before.events
-  if (!previous || !was || t.headSha !== previous.headSha || events.length !== was.length)
-    return null
-  let changed = before.body !== null && t.body !== null && t.body !== before.body
-  for (const [i, e] of events.entries()) {
-    const w = was[i]!
-    if ((e.at ?? "") > previous.updatedAt || !isDeepStrictEqual(fixedPart(e), fixedPart(w)))
-      return null
-    // A timeline stored before unresolved review threads were marked has
-    // no `resolved` for them: one still unresolved is unchanged, and one
-    // resolved now may have been resolved before
-    const unmarked = w.resolved === undefined && e.resolved === false
-    if (e.resolved !== w.resolved && !unmarked) {
-      if (!(w.resolved === false && e.resolved)) return null
-      changed = true
-    }
-    if (e.body !== w.body) changed = true
+  before: { events: TimelineEvent[] | null; body: string | null },
+  me: Me,
+): { found: Found; added: string[] } {
+  const listed = (es: TimelineEvent[]) => newsOf(es, null, me.login)
+  const byOthers = (es: TimelineEvent[]) =>
+    listed(es).flatMap((e) => (byMe(e, me) ? [] : [itemKey(e)]))
+  if (!previous || !before.events) {
+    const dated = events.filter((e) => e.at && e.at > (previous?.updatedAt ?? ""))
+    const found = onlyOwn(events, t, previous, me) ? "own" : "activity"
+    return { found, added: byOthers(dated) }
   }
-  return changed ? "changed" : "same"
+  const was = new Map(before.events.map((e) => [itemKey(e), e]))
+  const fresh = events.filter(
+    (e) =>
+      !was.has(itemKey(e)) ||
+      (e.event !== "committed" && !!e.at && e.at > previous.polledAt),
+  )
+  const added = byOthers(fresh)
+  if (added.length) return { found: "activity", added }
+  if (fresh.some((e) => byMe(e, me))) return { found: "own", added }
+  const items = listed(events)
+  const keys = new Set(items.map(itemKey))
+  // A review thread's resolved state is unknown when it couldn't be read,
+  // and in a timeline stored before sema kept unresolved ones
+  const edited = items.some((e) => {
+    const w = was.get(itemKey(e))
+    const known = e.resolved !== undefined && w?.resolved !== undefined
+    return !!w && (e.body !== w.body || (known && e.resolved !== w.resolved))
+  })
+  const changed =
+    edited ||
+    listed(before.events).some((w) => !keys.has(itemKey(w))) ||
+    (before.body !== null && t.body !== null && t.body !== before.body)
+  return { found: changed ? "changed" : "same", added }
 }
 
 /** The news since the user last cleared the thread, without the user's own items */
@@ -551,6 +572,10 @@ export class Inbox {
   /** How many syncs have found no run for a workflow run notification, by
    *  `notification@updatedAt` */
   #runTries = new Map<string, number>()
+  /** For each notification with a sighting that isn't stored yet because
+   *  sema found `same` there, the sighting's time and when, by Date.now(),
+   *  sema first found `same` (see #sameStands) */
+  #sameAt = new Map<string, { updatedAt: string; at: number }>()
   /** The sighting at which each notification was last logged as kept */
   #keptAt = new Map<string, string>()
   /** Rules' dones that GitHub accepted only some requests of, or that a held
@@ -995,6 +1020,8 @@ export class Inbox {
     const runs = await this.#listRuns(changed)
     // Workflow run notifications whose run this sync didn't find
     let waiting = 0
+    // Sightings that found nothing, to judge again (see #sameStands)
+    let judgeAgain = 0
 
     // Workflow run notifications go after the others, so that a pull request
     // in the same listing has its head commit stored. Notifications about the
@@ -1043,6 +1070,14 @@ export class Inbox {
               }),
               isPull(t) ? this.#changedFiles(t) : undefined,
             ])
+            // A failed run is activity by someone other than the user,
+            // whatever else the timeline has
+            const found = n.reason === "ci_activity" ? "activity" : judged.found
+            if (found === "same" && !this.#sameStands(n)) {
+              judgeAgain++
+              continue
+            }
+            this.#sameAt.delete(n.id)
             const filter = await this.#filter(
               {
                 ...t,
@@ -1054,9 +1089,6 @@ export class Inbox {
               async () => files,
             )
             if (this.#closed) return
-            // A failed run is activity by someone other than the user,
-            // whatever else the timeline has
-            const found = n.reason === "ci_activity" ? "activity" : judged.found
             const fetched = { ...subject, ...judged, found, filter, files }
             const { id, sighting, rule } = db.record(n, fetched, key)
             fetchedIds.add(id)
@@ -1106,9 +1138,10 @@ export class Inbox {
 
     if (this.#closed) return false
     // A full listing at the next sync while the merged rule has a thread to
-    // judge again or a notification has no run yet
+    // judge again, a notification has no run yet, or a sighting is to be
+    // judged again
     if (listing && !failed.length) {
-      const again = unjudged().length || waiting
+      const again = unjudged().length || waiting || judgeAgain
       db.setMeta("last_modified", again ? null : listing.lastModified)
     }
     db.setMeta("synced_at", new Date().toISOString())
@@ -1124,6 +1157,7 @@ export class Inbox {
     const parts = [
       listing ? `${listing.threads.length} listed, ${newSightings} new` : "not modified",
       ...(waiting ? [`${waiting} waiting for their workflow run`] : []),
+      ...(judgeAgain ? [`${judgeAgain} to judge again`] : []),
       ...(marked.length
         ? [`rules marked ${marked.length} done (${rules.join(", ")})`]
         : []),
@@ -1473,14 +1507,14 @@ export class Inbox {
   }
 
   /** Judge a new sighting for the automatic rules from a freshly fetched
-   *  timeline, and find what happened since the previous sighting: someone
-   *  else's activity, only the user's (see onlyOwn), or nothing new (see
-   *  sinceStored, which compares with the stored timeline and `previousBody`,
-   *  the opening post at the previous sighting). When the timeline can't be
-   *  fetched or is behind the notification, `news`, `found`, and `closedOwn`
-   *  are null, and `failure` has why. A thread with no timeline has the news
-   *  of newsWithoutTimeline, and `found` and `closedOwn` are null. A thread
-   *  not stored yet (`id` null) has no previous sighting. */
+   *  timeline, and find what happened since the previous sighting (see
+   *  foundSince, which compares with the stored timeline and `previousBody`,
+   *  the opening post at the previous sighting). What sema found at a later
+   *  sighting is logged, with the new items when it is `activity`. When the
+   *  timeline can't be fetched or is behind the notification, `news`,
+   *  `found`, and `closedOwn` are null, and `failure` has why. A thread with no timeline
+   *  has the news of newsWithoutTimeline, and `found` and `closedOwn` are
+   *  null. A thread not stored yet (`id` null) has no previous sighting. */
   async #judge(t: {
     id: number | null
     repo: string
@@ -1509,27 +1543,49 @@ export class Inbox {
         this.#who(),
         this.#fetchEvents({ ...t, number: t.number! }, t.latestCommentUrl),
       ])
-      const since = sinceStored(events, t, previous, {
-        events: before,
-        body: t.previousBody,
-      })
+      const { found, added } = foundSince(
+        events,
+        t,
+        previous,
+        { events: before, body: t.previousBody },
+        me,
+      )
+      const on = `${nameOf(t)} at ${t.updatedAt}`
       // A failed run is activity whatever the timeline has (see #pull)
-      if (since && t.reason !== "ci_activity")
-        log(
-          `nothing new on ${nameOf(t)} at ${t.updatedAt}, ${since === "changed" ? "only changes" : "and no change found"}`,
-        )
+      if (previous && t.reason !== "ci_activity")
+        match(found)
+          .with("activity", () => {
+            const compared = before ? "" : " (no stored timeline)"
+            log(`activity on ${on}${compared}: ${added.join(", ") || "nothing listed"}`)
+          })
+          .with("changed", () => log(`nothing new on ${on}, only changes`))
+          .with("same", () => log(`nothing new on ${on}, and no change found`))
+          .with("own", () => {})
+          .exhaustive()
       return {
         news: newsOf(events, previous?.updatedAt ?? null, me.login),
-        // sinceStored finds something only when no event is dated after the
-        // previous sighting. onlyOwn needs such an event by the user, so both
-        // can't hold.
-        found: since ?? (onlyOwn(events, t, previous, me) ? "own" : "activity"),
+        found,
         closedOwn: closedByOwn(events, me),
         events,
       }
     } catch (e) {
       return { news: null, found: null, closedOwn: null, failure: e }
     }
+  }
+
+  /** Whether a finding of `same` at the sighting of `n` stands: a sync at
+   *  least SAME_AGAIN_MS earlier found `same` for it too. Otherwise the time
+   *  of this first finding is kept and the sighting isn't stored, so a later
+   *  sync judges it again with a fresh timeline. A comment that the timeline
+   *  lacked at first then makes it `activity`. Until the sighting is stored,
+   *  GitHub lists the notification at a time sema hasn't stored, so no done
+   *  is sent for the thread (see #unchanged). The first finding is only in
+   *  memory, so after a restart the sighting is judged once more. */
+  #sameStands(n: ThreadNotification): boolean {
+    const first = this.#sameAt.get(n.id)
+    if (first?.updatedAt === n.updatedAt) return Date.now() - first.at >= SAME_AGAIN_MS
+    this.#sameAt.set(n.id, { updatedAt: n.updatedAt, at: Date.now() })
+    return false
   }
 
   /** Count a failed timeline fetch for the merged rule at the `sighting` of
