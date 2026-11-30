@@ -451,7 +451,7 @@ describe("github client", () => {
     expect((await undated.getTimeline("o/r", 1)).map((e) => e.at)).toEqual([null])
   })
 
-  test("normalizes timeline timestamps, requested_team, and rename payloads", async () => {
+  test("normalizes timeline timestamps, requested_team, rename, assignee, label, and milestone payloads", async () => {
     const client = createGitHubClient(
       ONE_TOKEN,
       async () =>
@@ -470,6 +470,27 @@ describe("github client", () => {
               actor: { login: "bob" },
               created_at: "2026-11-20T10:00:00.500Z",
               rename: { from: "Old", to: "New" },
+            },
+            {
+              event: "assigned",
+              id: 3,
+              actor: { login: "carol" },
+              created_at: "2026-11-20T10:00:01Z",
+              assignee: { login: "dave" },
+            },
+            {
+              event: "unlabeled",
+              id: 4,
+              actor: { login: "carol" },
+              created_at: "2026-11-20T10:00:02Z",
+              label: { name: "bug", color: "d73a4a" },
+            },
+            {
+              event: "milestoned",
+              id: 5,
+              actor: { login: "carol" },
+              created_at: "2026-11-20T10:00:03Z",
+              milestone: { title: "19" },
             },
           ]),
           { status: 200 },
@@ -496,6 +517,37 @@ describe("github client", () => {
         bodyHtml: null,
         url: null,
         rename: { from: "Old", to: "New" },
+      },
+      {
+        event: "assigned",
+        id: 3,
+        who: "carol",
+        at: "2026-11-20T10:00:01.000Z",
+        body: null,
+        bodyHtml: null,
+        url: null,
+        assignee: "dave",
+      },
+      {
+        event: "unlabeled",
+        id: 4,
+        who: "carol",
+        at: "2026-11-20T10:00:02.000Z",
+        body: null,
+        bodyHtml: null,
+        url: null,
+        label: "bug",
+        labelColor: "d73a4a",
+      },
+      {
+        event: "milestoned",
+        id: 5,
+        who: "carol",
+        at: "2026-11-20T10:00:03.000Z",
+        body: null,
+        bodyHtml: null,
+        url: null,
+        milestone: "19",
       },
     ])
   })

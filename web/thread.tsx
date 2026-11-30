@@ -56,7 +56,9 @@ import {
   hasText,
   hunkLines,
   itemLook,
+  labelTint,
   commitSubject,
+  descSubject,
   oneLineDesc,
   seenOnOpen,
   timeline,
@@ -984,6 +986,17 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
             </a>
           ) : (
             action
+          )}
+          {descSubject(e) && (
+            <>
+              {" "}
+              <span
+                class={`event-subject is-${look.icon}`}
+                style={labelTint(e) && `--label: ${labelTint(e)}`}
+              >
+                {descSubject(e)}
+              </span>
+            </>
           )}
           {subject && `: ${subject}`}
         </span>

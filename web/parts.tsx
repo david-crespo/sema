@@ -82,7 +82,7 @@ export function kindInfo(row: Pick<ThreadRow, "kind" | "state">) {
     .with("PullRequest", () => s.pr)
     .with("Issue", () => s.issue)
     .with("Discussion", () => "discussion")
-    .with("Release", () => "release")
+    .with("Release", () => "tag")
     .with("CheckSuite", () => "play")
     .otherwise(() => null)
   const kindWord = match(row.kind)

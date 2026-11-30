@@ -32,9 +32,39 @@ export function oneLineDesc(e: ThreadItem): string {
       "review_requested",
       () => `requested review from ${e.mentionsYou ? "you" : e.requested || "someone"}`,
     )
+    .with("assigned", () =>
+      e.assignee === e.who ? "self-assigned" : e.assignee ? "assigned" : "assigned someone",
+    )
+    .with("unassigned", () =>
+      e.assignee === e.who
+        ? "unassigned themselves"
+        : e.assignee
+          ? "unassigned"
+          : "unassigned someone",
+    )
+    .with("labeled", () => (e.label ? "added the label" : "added a label"))
+    .with("unlabeled", () => (e.label ? "removed the label" : "removed a label"))
+    .with("milestoned", () =>
+      e.milestone ? "added this to the milestone" : "added this to a milestone",
+    )
+    .with("demilestoned", () =>
+      e.milestone ? "removed this from the milestone" : "removed this from a milestone",
+    )
     .with("reviewed", () => reviewStateText(e.state))
     .with("committed", () => (commitSubject(e) ? "committed" : "pushed a commit"))
     .otherwise((event) => event.replaceAll("_", " "))
+}
+
+/** The label, milestone, or other person's login an item is about, which the
+ *  page has after the item's words */
+export const descSubject = (e: ThreadItem) =>
+  e.label ?? e.milestone ?? (e.assignee === e.who ? undefined : e.assignee)
+
+/** The color of a label's pill as CSS, or undefined for a label that is gray
+ *  on GitHub or has no color stored, which has the page's gray */
+export function labelTint(e: ThreadItem): string | undefined {
+  const rgb = e.labelColor?.match(/../g)?.map((hex) => parseInt(hex, 16))
+  return rgb && Math.max(...rgb) - Math.min(...rgb) >= 16 ? `#${e.labelColor}` : undefined
 }
 
 /** The first line of a commit's message, cut at 100 characters */
@@ -65,6 +95,12 @@ const BOOK_ICONS: Partial<Record<string, IconName>> = {
   convert_to_draft: "pr-draft",
   review_requested: "eye",
   renamed: "pencil",
+  assigned: "person",
+  unassigned: "person",
+  labeled: "tag",
+  unlabeled: "tag",
+  milestoned: "milestone",
+  demilestoned: "milestone",
 }
 
 /** Whether an item is something a person wrote, a decision, or bookkeeping,

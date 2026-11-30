@@ -1390,6 +1390,30 @@ describe("Inbox", () => {
       ]).toEqual([true, false])
     })
 
+    test("someone else's event that isn't news doesn't stop the own rule, and one that is does", () => {
+      const issue = { kind: "Issue", author: "alice", updatedAt: T1, headSha: null }
+      const previous = { updatedAt: T0, polledAt: T0, headSha: null }
+      const assigned: TimelineEvent = {
+        event: "assigned",
+        id: 3,
+        who: "me",
+        at: comment.at,
+        assignee: "fakemonster",
+      }
+      const by = (event: string, who: string): TimelineEvent => ({
+        event,
+        id: 4,
+        who,
+        at: "2026-11-20T10:10:00.000Z",
+      })
+      expect([
+        onlyOwn([by("added_to_project_v2", "bot"), assigned], issue, previous, me),
+        onlyOwn([{ ...by("subscribed", "bob"), at: null }, assigned], issue, previous, me),
+        onlyOwn([by("milestoned", "bob"), assigned], issue, previous, me),
+        onlyOwn([{ ...by("labeled", "bob"), at: null }, assigned], issue, previous, me),
+      ]).toEqual([true, true, false, false])
+    })
+
     test("a sighting after someone else's push stays, and after the user's push is marked done", async () => {
       const kept = async (who: string) => {
         const { state, client } = makeFakeGitHub()
@@ -1480,6 +1504,13 @@ describe("Inbox", () => {
       const edited = { ...comment, body: "Please rename it" }
       expect(since([edited, review(false), reply], pr, before)).toBe("changed")
       expect(since([comment, review(true), reply], pr, before)).toBeNull()
+    })
+
+    test("a label event stored before sema kept its label and color is unchanged", () => {
+      const labeled: TimelineEvent = { event: "labeled", id: 9, who: "bob", at: comment.at }
+      const before = { events: [...stored, labeled], body: "Opening" }
+      const fresh = { ...labeled, label: "bug", labelColor: "d73a4a" }
+      expect(since([...stored, fresh], pr, before)).toBe("same")
     })
 
     test("nothing different is no change", () => {

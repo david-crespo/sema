@@ -260,6 +260,18 @@ const RawEvent = z.object({
   requested_reviewer: Login,
   requested_team: z.object({ slug: z.string() }).nullish(),
   rename: z.object({ from: z.string(), to: z.string() }).nullish(),
+  assignee: Login,
+  label: z
+    .object({
+      name: z.string(),
+      color: z
+        .string()
+        .regex(/^[0-9a-f]{6}$/i)
+        .nullish()
+        .catch(null),
+    })
+    .nullish(),
+  milestone: z.object({ title: z.string() }).nullish(),
   path: z.string().nullish(),
   line: z.number().nullish(),
   original_line: z.number().nullish(),
@@ -370,6 +382,10 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
     ...((e.line ?? e.original_line) && { line: (e.line ?? e.original_line)! }),
     ...(e.diff_hunk && { diffHunk: e.diff_hunk.split("\n").slice(-4).join("\n") }),
     ...(e.rename && { rename: { from: e.rename.from, to: e.rename.to } }),
+    ...(e.assignee && { assignee: e.assignee.login }),
+    ...(e.label && { label: e.label.name }),
+    ...(e.label?.color && { labelColor: e.label.color }),
+    ...(e.milestone && { milestone: e.milestone.title }),
     ...(e.pull_request_review_id != null && { reviewId: e.pull_request_review_id }),
     ...(e.in_reply_to_id != null && { inReplyTo: e.in_reply_to_id }),
   }

@@ -49,7 +49,7 @@ During a sync, `sema` checks each new notification against four rules, in this o
 
 - merged: you merged or closed the pull request or issue, and nobody reopened it or acted on it at or after the close.
 - unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed` or `state_change`, and nothing new mentions you.
-- own: everything since the previous notification is your own activity. On a pull request, nobody else has pushed to it since then. A commit counts as yours when its git author name is your GitHub profile name.
+- own: you acted since the previous notification, and nobody else did anything that the thread page shows. Events by others that it doesn't show, such as adding the thread to a project, don't count. On a pull request, nobody else has pushed to it since then. A commit counts as yours when its git author name is your GitHub profile name.
 - filter: a rule in `filters.json` matches (see below).
 
 The merged, unsubscribed, and own rules never mark a thread done when the notification newly mentions you, mentions your team, requests your review, assigns you, or is about a failed workflow run of yours. A filter rule has this exception only when its `skipIfAddressed` is `true`. The unsubscribed, own, and filter rules act only when the thread has no earlier notification since it was last marked done. A thread that a rule marked done comes back with its next notification that no rule marks done. It then shows everything since you last marked it done yourself. When a rule marks a thread done and GitHub refuses the request, or a throttle or a pending action of yours delays it, `sema` sends it again at the next sync if no new notification for the thread has arrived.

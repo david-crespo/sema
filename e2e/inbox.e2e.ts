@@ -372,6 +372,37 @@ test.describe("reading a thread", () => {
     await expect(item(page, /merged/i)).toContainText("carol")
   })
 
+  test("assignment, label, and milestone changes each show as a line", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "issue",
+      title: "Disks go missing",
+      kind: "Issue",
+      events: [
+        event("assigned", "bob", 60, { assignee: "carol" }),
+        event("unassigned", "carol", 50, { assignee: "carol" }),
+        event("labeled", "bob", 40, { label: "bug" }),
+        event("unlabeled", "bob", 30, { label: "triage" }),
+        event("milestoned", "alice", 20, { milestone: "19" }),
+        event("demilestoned", "alice", 10, { milestone: "18" }),
+      ],
+    })
+    const sema = await start()
+    await page.goto(sema.url)
+    await openThread(page, "Disks go missing")
+    await expectOrder(page, [
+      "removed this from the milestone 18",
+      "added this to the milestone 19",
+      "removed the label triage",
+      "added the label bug",
+      "unassigned themselves",
+      "assigned carol",
+    ])
+  })
+
   test("a pull request whose CI fails has a red cross beside its number and a link to each failed run on its page, until a re-run passes", async ({
     page,
     github,

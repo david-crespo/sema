@@ -39,6 +39,7 @@ import {
 import {
   CLOSED,
   MERGED,
+  NEWS_EVENTS,
   errorMessage,
   itemKey,
   latestCommentOf,
@@ -292,14 +293,17 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
 }
 
 /** True when the timeline shows `me` acting between the `previous` sighting
- *  and `updatedAt` and nobody else since `previous`: no other actor in that
- *  window or after it, since a done would clear that too, no undated event by
- *  someone else, and, on a first sighting (`previous` null), `me` opened the
- *  thread. A commit is dated when it was written, not pushed, so a later
- *  sighting of a pull request needs both sightings' heads. With the same head,
- *  commits dated after the previous sighting was polled weren't pushed since,
- *  so they are left out. With a new head, it must be `me`'s commit. It shows
- *  only who pushed last, so the commits dated since still count. */
+ *  and `updatedAt`, with no news by another actor in that window or after it,
+ *  since a done would clear that too, and no undated news by another actor.
+ *  On a first sighting (`previous` null), `me` must also have opened the
+ *  thread. Other events by someone else, such as adding the thread to a
+ *  project, don't count, since the thread page doesn't show them. Any event
+ *  by `me` counts as acting. A commit is dated when it was written, not
+ *  pushed, so a later sighting of a pull request needs both sightings' heads.
+ *  With the same head, commits dated after the previous sighting was polled
+ *  weren't pushed since, so they are left out. With a new head, it must be
+ *  `me`'s commit. It shows only who pushed last, so the commits dated since
+ *  still count. */
 export function onlyOwn(
   events: readonly TimelineEvent[],
   t: { kind: string; author: string | null; updatedAt: string; headSha: string | null },
@@ -320,17 +324,22 @@ export function onlyOwn(
   )
   return (
     since.some((e) => e.at && e.at <= t.updatedAt && byMe(e, me)) &&
-    since.every((e) => byMe(e, me))
+    since.every((e) => byMe(e, me) || !NEWS_EVENTS.has(e.event))
   )
 }
 
 /** An event without the parts that change in place: its text and whether
- *  its review thread is resolved */
+ *  its review thread is resolved. Its assignee, label, and milestone are left
+ *  out too, since a timeline stored before sema kept them has none. */
 const fixedPart = (e: TimelineEvent) => ({
   ...e,
   body: null,
   bodyHtml: null,
   resolved: null,
+  assignee: null,
+  label: null,
+  labelColor: null,
+  milestone: null,
 })
 
 /** How a sighting's timeline `events` and opening post differ from `before`,

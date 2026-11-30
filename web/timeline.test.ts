@@ -3,6 +3,8 @@ import {
   fileLabel,
   fileThreads,
   hunkLines,
+  descSubject,
+  labelTint,
   oneLineDesc,
   seenOnOpen,
   timeline,
@@ -309,6 +311,60 @@ describe("timeline", () => {
     expect(oneLineDesc(item({ event: "closed", body: null }))).toBe("closed")
     expect(oneLineDesc(item({ event: "reopened", body: null }))).toBe("reopened")
   })
+
+  test("assignment, label, and milestone events say whom or what, or less without it", () => {
+    const desc = (over: Partial<ThreadItem>) => oneLineDesc(item({ body: null, ...over }))
+    expect([
+      desc({ event: "assigned", assignee: "bob" }),
+      desc({ event: "assigned", assignee: "alice" }),
+      desc({ event: "assigned" }),
+      desc({ event: "unassigned", assignee: "bob" }),
+      desc({ event: "unassigned", assignee: "alice" }),
+      desc({ event: "unassigned" }),
+      desc({ event: "labeled", label: "bug" }),
+      desc({ event: "labeled" }),
+      desc({ event: "unlabeled", label: "bug" }),
+      desc({ event: "unlabeled" }),
+      desc({ event: "milestoned", milestone: "19" }),
+      desc({ event: "milestoned" }),
+      desc({ event: "demilestoned", milestone: "19" }),
+      desc({ event: "demilestoned" }),
+    ]).toEqual([
+      "assigned",
+      "self-assigned",
+      "assigned someone",
+      "unassigned",
+      "unassigned themselves",
+      "unassigned someone",
+      "added the label",
+      "added a label",
+      "removed the label",
+      "removed a label",
+      "added this to the milestone",
+      "added this to a milestone",
+      "removed this from the milestone",
+      "removed this from a milestone",
+    ])
+    expect([
+      descSubject(item({ event: "labeled", label: "bug" })),
+      descSubject(item({ event: "milestoned", milestone: "19" })),
+      descSubject(item({ event: "assigned", assignee: "bob" })),
+      descSubject(item({ event: "assigned", assignee: "alice" })),
+    ]).toEqual(["bug", "19", "bob", undefined])
+  })
+})
+
+test("a label's pill has its color unless the color is a gray or isn't stored", () => {
+  const tint = (labelColor?: string) =>
+    labelTint(item({ event: "labeled", label: "bug", labelColor }))
+  expect(["d73a4a", "bfd4f2", "ffffff", "ededed", "000000", undefined].map(tint)).toEqual([
+    "#d73a4a",
+    "#bfd4f2",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ])
 })
 
 describe("files", () => {

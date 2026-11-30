@@ -128,9 +128,15 @@ export const NewsEventKind = z.enum([
   "ready_for_review",
   "convert_to_draft",
   "renamed",
+  "assigned",
+  "unassigned",
+  "labeled",
+  "unlabeled",
+  "milestoned",
+  "demilestoned",
 ])
 export type NewsEventKind = z.infer<typeof NewsEventKind>
-const NEWS_EVENTS: ReadonlySet<string> = new Set(NewsEventKind.options)
+export const NEWS_EVENTS: ReadonlySet<string> = new Set(NewsEventKind.options)
 
 /** A notification as GitHub's listing has it, normalized at the GitHub
  *  boundary. GitHub lists notifications as threads of its own, so `id` is
@@ -173,6 +179,13 @@ export const TimelineEvent = z.object({
   line: z.number().optional(),
   diffHunk: z.string().optional(),
   rename: z.object({ from: z.string(), to: z.string() }).optional(),
+  /** The login assigned or unassigned, the name and six-digit hex color of
+   *  the label added or removed, and the title of the milestone set or
+   *  cleared. Events stored before sema kept these fields lack them. */
+  assignee: z.string().optional(),
+  label: z.string().optional(),
+  labelColor: z.string().optional(),
+  milestone: z.string().optional(),
   /** For a review comment, the review it belongs to and the comment it replies to */
   reviewId: z.number().optional(),
   inReplyTo: z.number().optional(),
@@ -386,6 +399,10 @@ export const ThreadItem = TimelineEvent.pick({
   line: true,
   diffHunk: true,
   rename: true,
+  assignee: true,
+  label: true,
+  labelColor: true,
+  milestone: true,
   resolved: true,
 }).extend({
   event: NewsEventKind,
@@ -511,7 +528,15 @@ export const latestCommentOf = (n: ThreadNotification): string | null =>
 export function itemKey(e: TimelineEvent): string {
   if (e.event === "committed" && e.sha) return `committed:${e.sha}`
   if (e.id != null) return `${e.event}:${e.id}`
-  const extra = e.sha ?? e.requested ?? (e.path ? `${e.path}:${e.line ?? ""}` : "")
+  // GitHub records several assignees or labels added in one action as
+  // separate events with the same time and actor
+  const extra =
+    e.sha ??
+    e.requested ??
+    e.assignee ??
+    e.label ??
+    e.milestone ??
+    (e.path ? `${e.path}:${e.line ?? ""}` : "")
   return `${e.event}:${e.at ?? ""}:${e.who ?? ""}:${extra}`
 }
 
@@ -589,6 +614,10 @@ export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
     ...(e.line !== undefined && { line: e.line }),
     ...(e.diffHunk && { diffHunk: e.diffHunk }),
     ...(e.rename && { rename: e.rename }),
+    ...(e.assignee && { assignee: e.assignee }),
+    ...(e.label && { label: e.label }),
+    ...(e.labelColor && { labelColor: e.labelColor }),
+    ...(e.milestone && { milestone: e.milestone }),
     ...(e.reviewId !== undefined && { review: `reviewed:${e.reviewId}` }),
     ...(e.inReplyTo !== undefined && { replyTo: `review_comment:${e.inReplyTo}` }),
     ...(e.resolved && { resolved: true }),
