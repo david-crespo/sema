@@ -150,13 +150,22 @@ function entry(item: ThreadItem): TimelineEntry {
   }
 }
 
+/** Whether an item is a review with no body or verdict, which has nothing
+ *  to show beyond the threads under it */
+const bareReview = (e: ThreadItem) =>
+  e.event === "reviewed" &&
+  !hasText(e.bodyHtml, e.body) &&
+  reviewStateText(e.state) === "reviewed"
+
 /** Group time-ordered items into units, newest first, with units at the same
  *  time in list order. A review comment joins the thread of its earliest
  *  ancestor in the list. A thread stays under the review of its first comment
  *  while every comment in it belongs to that review. A review with no body or
  *  verdict and no thread under it is left out when some of its comments are in
- *  the list, since their threads show them elsewhere. The close that comes
- *  with a merge is left out too. */
+ *  the list, since their threads show them elsewhere. Adjacent
+ *  reviews with no body or verdict by one person are one unit at the newest
+ *  review, with their threads oldest first. The close that comes with a
+ *  merge is left out too. */
 export function timeline(items: ThreadItem[]): TimelineUnit[] {
   const index = new Map(items.map((e, i) => [e.key, i]))
   const threads = new Map<number, number[]>()
@@ -197,11 +206,7 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
     if (e.event === "review_comment") continue
     const own = hosted.get(e.key) ?? []
     const shownElsewhere =
-      e.event === "reviewed" &&
-      !own.length &&
-      !hasText(e.bodyHtml, e.body) &&
-      reviewStateText(e.state) === "reviewed" &&
-      items.some((c) => c.review === e.key)
+      bareReview(e) && !own.length && items.some((c) => c.review === e.key)
     if (shownElsewhere) continue
     // GitHub records a merge as a merge and a close by the same person at the
     // same time
@@ -213,9 +218,24 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
     units.push([last, { kind: "item", entry: entry(e), threads: own.map(thread) }])
   }
   const at = (i: number) => items[i]!.at ?? ""
-  return units
-    .sort((a, b) => at(b[0]).localeCompare(at(a[0])) || a[0] - b[0])
-    .map(([, u]) => u)
+  const merged: TimelineUnit[] = []
+  for (const [, u] of units.sort(
+    (a, b) => at(b[0]).localeCompare(at(a[0])) || a[0] - b[0],
+  )) {
+    const newer = merged.at(-1)
+    if (
+      newer?.kind === "item" &&
+      u.kind === "item" &&
+      bareReview(newer.entry.item) &&
+      bareReview(u.entry.item) &&
+      newer.entry.item.who === u.entry.item.who
+    ) {
+      newer.threads.unshift(...u.threads)
+    } else {
+      merged.push(u)
+    }
+  }
+  return merged
 }
 
 /** The keys of the unseen items that the page reports as seen when the

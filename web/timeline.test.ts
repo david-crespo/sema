@@ -106,6 +106,32 @@ describe("timeline", () => {
     ])
   })
 
+  test("reviews with no body or verdict by one person, with nothing between them, are one unit", () => {
+    const units = timeline([
+      rc(1, 10, undefined, { at: "2026-01-01T01:00:00Z" }),
+      review(10, { at: "2026-01-01T01:00:00Z" }),
+      rc(2, 20, undefined, { at: "2026-01-01T02:00:00Z" }),
+      review(20, { at: "2026-01-01T02:00:00Z" }),
+      rc(3, 30, undefined, { at: "2026-01-01T03:00:00Z" }),
+      review(30, { at: "2026-01-01T03:00:00Z", body: "Last one" }),
+      rc(4, 40, undefined, { at: "2026-01-01T04:00:00Z" }),
+      review(40, { at: "2026-01-01T04:00:00Z" }),
+      rc(5, 50, undefined, { at: "2026-01-01T05:00:00Z", who: "bob" }),
+      review(50, { at: "2026-01-01T05:00:00Z", who: "bob" }),
+      item({ key: "c1", at: "2026-01-01T06:00:00Z" }),
+      rc(6, 60, undefined, { at: "2026-01-01T07:00:00Z", who: "bob" }),
+      review(60, { at: "2026-01-01T07:00:00Z", who: "bob" }),
+    ])
+    expect(shape(units)).toEqual([
+      ["reviewed:60", ["review_comment:6"]],
+      ["c1"],
+      ["reviewed:50", ["review_comment:5"]],
+      ["reviewed:40", ["review_comment:4"]],
+      ["reviewed:30", ["review_comment:3"]],
+      ["reviewed:20", ["review_comment:1"], ["review_comment:2"]],
+    ])
+  })
+
   test("a reply to a reply lands in the thread of the root", () => {
     const units = timeline([rc(1, 10), rc(2, 20, 1), rc(3, 30, 2)])
     expect(shape(units)).toEqual([
