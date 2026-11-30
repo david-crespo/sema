@@ -174,7 +174,11 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
     const entries = comments.map((i) => entry(items[i]!))
     const open = entries.findIndex((c) => !c.collapsed)
     return {
-      comments: entries,
+      // A seen comment after an unseen one stays open. It is usually the
+      // user's own reply, which is hard to follow as a collapsed line.
+      comments: entries.map((c, i) =>
+        open >= 0 && i > open ? { ...c, collapsed: false } : c,
+      ),
       folded: open < 0 ? entries.length : open,
       resolved: !!entries[0]!.item.resolved,
     }

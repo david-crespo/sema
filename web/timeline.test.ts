@@ -253,6 +253,13 @@ describe("timeline", () => {
       true,
       false,
     ])
+    // A seen comment after an unseen one is open, as the user's own reply is
+    expect(threads[0] && threads[0].comments.map((c) => c.collapsed)).toEqual([
+      true,
+      true,
+      false,
+      false,
+    ])
   })
 
   test("a thread is resolved when its first comment is, with its new comments tracked", () => {
