@@ -66,7 +66,7 @@ Some notifications have nothing new on the thread page. Either nothing it shows 
 | `authors`         | The login of whoever opened the thread                                                                                                                                              |
 | `title`           | A term in the title                                                                                                                                                                 |
 | `body`            | A term in the title, in the opening description until you first mark the thread done, or in anything new, such as a comment or the file path of a review comment                    |
-| `itemActors`      | New activity since the previous notification, when all of it is by these logins                                                                                                     |
+| `itemActors`      | New activity since the previous notification, when all of it that isn't your own is by these logins                                                                                 |
 | `files`           | A pull request that changes a path matching one of these patterns, where `*` matches within a directory and `**` across directories. A renamed file matches at its old or new path. |
 | `excludeTitle`    | Doesn't match when a term is in the title                                                                                                                                           |
 | `excludeBody`     | Doesn't match when a term appears anywhere that `body` matches                                                                                                                      |

@@ -134,6 +134,8 @@ export interface FilterItem {
   body?: string | null
   path?: string
   mentionsYou?: boolean
+  /** Whether the user did it */
+  own?: boolean
 }
 
 export interface FilterInput {
@@ -297,9 +299,11 @@ export function evaluateFilters(
       (DIRECT_REASONS.has(input.reason) || (addressed && !pushesOnly))
     )
       return null
+    // The user's own items don't count for or against the actors
     const actors = c.itemActors
+    const others = items?.filter((i) => !i.own) ?? []
     const byActors =
-      !!items?.length && items.every((i) => !!i.who && !!actors?.has(i.who.toLowerCase()))
+      !!others.length && others.every((i) => !!i.who && !!actors?.has(i.who.toLowerCase()))
     if (actors && !byActors) return null
 
     const globs = rule.files ?? []
@@ -313,7 +317,7 @@ export function evaluateFilters(
 
     const named = { rule: rule.id, name: rule.name }
     if (file) return { ...named, condition: "files", term: file }
-    if (actors) return { ...named, condition: "itemActors", items: items?.length }
+    if (actors) return { ...named, condition: "itemActors", items: others.length }
     if (body) return { ...named, condition: "body", term: body.term }
     if (title) return { ...named, condition: "title", term: title.term }
     if (c.authors) return { ...named, condition: "authors", term: input.author ?? "" }

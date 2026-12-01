@@ -1275,10 +1275,16 @@ export class Inbox {
    *  where a renamed file has its old path too. A keep is logged once per
    *  sighting, once no later fetch can change it. */
   async #filter(
-    t: Omit<FilterInput, "files"> & ThreadRef & { notification: string; updatedAt: string },
+    thread: Omit<FilterInput, "files" | "items"> &
+      ThreadRef & { notification: string; updatedAt: string; items: NewsItem[] | null },
     files: () => Promise<ChangedFile[] | null | undefined>,
   ): Promise<RuleMatch | null> {
     const { rules } = this.#filters
+    const me = thread.items ? await this.#who().catch(() => NOBODY) : NOBODY
+    const t = {
+      ...thread,
+      items: thread.items?.map((e) => ({ ...e, own: byMe(e, me) })) ?? null,
+    }
     let result = evaluateFilters(rules, { ...t, files: null })
     let known: ChangedFile[] | null | undefined = null
     if (result.needsFiles) {

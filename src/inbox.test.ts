@@ -2229,6 +2229,29 @@ describe("Inbox", () => {
       expect(mixed.actors()).toEqual([])
     })
 
+    test("an item rule leaves out the user's own items, and needs one by someone else", async () => {
+      const mine: TimelineEvent = {
+        event: "committed",
+        sha: "abc",
+        who: "Me Myself",
+        at: at(0),
+      }
+      const opened = setup([BOTS], { author: "me" })
+      expect(await opened.sight(1, [mine, comment(1, "ci[bot]", 1)], "author")).toEqual([])
+      expect(opened.actors()).toEqual(["filter done"])
+      expect(storedWhy(opened.store, id("t"))).toMatchObject({ rule: "bots", items: 1 })
+
+      const withBob = setup([BOTS], { author: "me" })
+      const both = [mine, comment(1, "ci[bot]", 1), comment(2, "bob", 1)]
+      expect(await withBob.sight(1, both, "author")).toEqual([id("t")])
+      expect(withBob.actors()).toEqual([])
+
+      // With only the user's own items, the own rule decides, not the filter
+      const alone = setup([BOTS], { author: "me" })
+      expect(await alone.sight(1, [mine, comment(1, "me", 1)], "author")).toEqual([])
+      expect(alone.actors()).toEqual(["own done"])
+    })
+
     test("a rule that skips addressed threads keeps a mention and a team mention", async () => {
       const mention = setup([TITLE])
       const ping = comment(1, "bob", 0, "@me can you look")
