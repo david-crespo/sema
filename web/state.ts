@@ -312,6 +312,16 @@ export async function refresh() {
   }
 }
 
+/** Dismiss a thread's failed-action error on every open page */
+export async function dismiss(thread: number) {
+  try {
+    const res = await serial(() => api.dismiss.$post({ json: { thread } }))
+    if (!res.ok) throw await httpError(res)
+  } catch (e) {
+    showToast(`Couldn't dismiss: ${errorText(e)}`, { ms: 4000 })
+  }
+}
+
 export const ACT_LABELS: Record<UserAct, { past: string; verb: string }> = {
   done: { past: "Marked done", verb: "mark done" },
   unsubscribe: { past: "Unsubscribed", verb: "unsubscribe" },

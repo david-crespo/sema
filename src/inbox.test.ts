@@ -2801,6 +2801,27 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
+    test("a failed done's error goes when it is dismissed, or when the thread leaves the inbox", async () => {
+      const { state, errors, inbox, store, rows, failures } = await start()
+      const fail = async (n: string) => {
+        errors.set(`done ${n}`, new Error("GitHub 503: Server Error"))
+        inbox.act(shown(id(n)), "done")
+        await pastDeadline(inbox)
+      }
+      await fail("1")
+      await fail("2")
+      expect((await failures()).map((f) => f.threadId)).toEqual([id("1"), id("2")])
+
+      inbox.dismiss(id("1"))
+      expect((await failures()).map((f) => f.threadId)).toEqual([id("2")])
+      expect(await rows()).toEqual([id("1"), id("2")])
+
+      store.write({ actor: "user", ...shown(id("2"))[0]!, kind: "done" }, ["2"])
+      expect(await rows()).toEqual([id("1")])
+      expect(await failures()).toEqual([])
+      expect(state.writes).toEqual(["done 1", "done 2"])
+    })
+
     test("an Unsubscribe whose subscription request fails sends no done and writes nothing", async () => {
       const { state, errors, inbox, store, rows, failures } = await start()
       errors.set("unsubscribe 1", new Error("GitHub 422: nope"))

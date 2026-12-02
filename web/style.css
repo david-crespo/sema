@@ -233,10 +233,27 @@ a.btn {
   padding: 8px var(--gutter);
   overflow-wrap: anywhere;
   font-size: 13px;
-  color: var(--danger);
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  /* Red softened toward the text color, to read on the tint */
+  color: color-mix(in srgb, var(--danger) 70%, var(--ink-strong));
+  background: color-mix(in srgb, var(--danger) 16%, var(--page-bg));
   justify-content: space-between;
+  gap: 12px;
+}
+
+.banner-dismiss {
+  flex: none;
+  width: 28px;
+  min-height: 28px;
+  margin: -4px 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  opacity: 0.75;
+  &:hover {
+    background: transparent;
+    opacity: 1;
+  }
 }
 
 /* Inbox list */
@@ -344,8 +361,8 @@ a.btn {
   }
 }
 
-/* The Done and Unsubscribe buttons over the right end of a hovered row. A
-   touch screen has the swipe gestures instead. */
+/* The GitHub link and the Unsubscribe and Done buttons over the right end of
+   a hovered row. A touch screen has the swipe gestures instead. */
 .row-actions {
   display: none;
   position: absolute;

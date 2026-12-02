@@ -461,7 +461,8 @@ export type ThreadContent = z.infer<typeof ThreadContent>
 
 /** A user action's request that failed, or a user action dropped because
  *  the sync before it failed, kept for the thread until the user acts on it
- *  again or sema restarts. `kind` is the request it tried. */
+ *  again, the user dismisses the error, the thread leaves the inbox, or sema
+ *  restarts. `kind` is the request it tried. */
 export const SendError = z.object({
   threadId: z.number(),
   title: z.string(),

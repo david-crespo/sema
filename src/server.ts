@@ -120,6 +120,11 @@ const ActBody = z.object({
 const THREAD_ERROR = "thread must be a thread's id"
 const ITEMS_ERROR = "items must be an array of non-empty strings"
 const ARRIVED_ERROR = "arrived must be the id of the sighting the page has last"
+/** The thread whose failed-action error the user dismissed */
+const DismissBody = z.object({
+  thread: z.number(THREAD_ERROR).int(THREAD_ERROR).min(1, THREAD_ERROR),
+})
+
 /** The thread whose page is open with its content for when its sighting
  *  `arrived` had arrived last, and the items the user has seen on it */
 const SeenBody = z.object({
@@ -218,6 +223,10 @@ export function createApp(options: ServerOptions) {
           : c.text("Too late to undo: it is past its deadline", 409)
       },
     )
+    .post("/api/dismiss", valid("json", DismissBody), (c) => {
+      inbox.dismiss(c.req.valid("json").thread)
+      return c.json({ ok: true }, 200)
+    })
     .post("/api/refresh", (c) => {
       void inbox.sync(true)
       return c.json({ ok: true }, 200)

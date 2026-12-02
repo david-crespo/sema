@@ -1,6 +1,6 @@
 // The inbox and Done lists, under their tabs. An inbox row swipes right for
 // Done and left for Unsubscribe. Under a mouse, it has buttons for the same
-// actions.
+// actions and a link to the thread on GitHub.
 
 import { signal } from "@preact/signals"
 import type { ComponentChildren } from "preact"
@@ -18,6 +18,7 @@ import {
   ACT_LABELS,
   commitAction,
   current,
+  dismiss,
   doneError,
   doneList,
   fetchListAhead,
@@ -94,6 +95,15 @@ export function ListView() {
       {v?.failures.map((f) => (
         <div key={f.threadId} class="banner-error row">
           <span>{`Couldn't ${ACT_LABELS[f.kind].verb}: ${f.title} (${f.error})`}</span>
+          <button
+            type="button"
+            class="btn banner-dismiss"
+            title="Dismiss"
+            aria-label="Dismiss"
+            onClick={() => void dismiss(f.threadId)}
+          >
+            <Icon name="x" />
+          </button>
         </div>
       ))}
       {done ? (
@@ -271,6 +281,16 @@ function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boole
       </a>
       {!done && (
         <div class="row-actions row">
+          <a
+            class="btn"
+            href={row.url}
+            target="_blank"
+            rel="noreferrer"
+            title="Open on GitHub"
+            aria-label="Open on GitHub"
+          >
+            <Icon name="mark-github" />
+          </a>
           {row.unsubscribable && (
             <button
               type="button"

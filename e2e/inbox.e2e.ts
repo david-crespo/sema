@@ -790,6 +790,15 @@ test.describe("acting on threads", () => {
 
     await expect(button("Crash on save", "Done")).not.toBeVisible()
     await row(page, "Crash on save").hover()
+    const onGitHub = page
+      .locator(".row-wrap")
+      .filter({ has: page.getByRole("link", { name: "Crash on save" }) })
+      .getByRole("link", { name: "Open on GitHub" })
+    await expect(onGitHub).toHaveAttribute(
+      "href",
+      /^https:\/\/github\.com\/.+\/issues\/\d+$/,
+    )
+    await expect(onGitHub).toHaveAttribute("target", "_blank")
     await expect(button("Add caching", "Done")).not.toBeVisible()
     await button("Crash on save", "Done").click()
     await expect(row(page, "Crash on save")).toHaveCount(0)
@@ -1082,6 +1091,14 @@ test.describe("sema's own rules and state", () => {
     github.client.listInbox = listInbox
     await page.getByRole("button", { name: /refresh/i }).click()
     await expect(page.getByText(/GitHub 502/)).toBeHidden()
+
+    // Dismissing the error leaves the thread where it is
+    await failed.getByRole("button", { name: "Dismiss" }).click()
+    await expect(failed).toBeHidden()
+    await expect(row(page, "Crash on save")).toBeVisible()
+    await openThread(page, "Crash on save")
+    await page.getByRole("button", { name: "Done", exact: true }).click()
+    await expect(failed).toBeVisible()
 
     // Done again clears the error, and goes through
     github.client.write = write

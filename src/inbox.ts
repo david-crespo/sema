@@ -554,7 +554,8 @@ export class Inbox {
   #error: string | null = null
   /** Held actions, by a random id that the page has for Undo */
   #held = new Map<string, Held>()
-  /** Each thread's last failed user request, until the user acts on it again */
+  /** Each thread's last failed user request, until the user acts on it again,
+   *  the user dismisses the error, or the thread leaves the inbox */
   #errors = new Map<number, SendError>()
   #closed = false
   #boot = `${Date.now()}`
@@ -667,9 +668,12 @@ export class Inbox {
     if (!inBackground) this.#lastAsked = Date.now()
 
     const hidden = this.#hidden()
+    const inbox = this.#store.inboxRows()
+    // A thread that left the inbox some other way has nothing left to retry
+    const present = new Set(inbox.map((r) => r.id))
+    for (const id of this.#errors.keys()) if (!present.has(id)) this.#errors.delete(id)
     const rows = await Promise.all(
-      this.#store
-        .inboxRows()
+      inbox
         .filter((r) => !hidden.has(r.id))
         .map(async ({ opened, ...r }) => ({
           ...r,
@@ -1639,6 +1643,11 @@ export class Inbox {
     this.#held.delete(batch)
     this.#changed()
     return held.threads.map((t) => t.id)
+  }
+
+  /** Drop the error from a thread's last failed user request, if any */
+  dismiss(threadId: number) {
+    if (this.#errors.delete(threadId)) this.#changed()
   }
 
   /** Record that the user has the thread's page open with its content for

@@ -297,6 +297,13 @@ describe("HTTP server", () => {
     const other = await seen({ arrived: 99, items: [] })
     expect([other.status, await other.text()]).toEqual([404, "Thread not found"])
 
+    const dismissed = await fetch(`${base}/api/dismiss`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ thread: 1 }),
+    })
+    expect([dismissed.status, await dismissed.json()]).toEqual([200, { ok: true }])
+
     // An act on a sighting other than the one that arrived last is refused
     const act = (arrived: unknown) =>
       fetch(`${base}/api/act`, {
