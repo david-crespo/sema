@@ -252,6 +252,32 @@ const NOBODY: Me = { login: "", name: null }
 const byMe = (e: TimelineEvent, me: Me): boolean =>
   e.who !== null && (e.who === me.login || (e.event === "committed" && e.who === me.name))
 
+const AUTO_MERGE_ENABLED = new Set([
+  "auto_merge_enabled",
+  "auto_squash_enabled",
+  "auto_rebase_enabled",
+])
+
+/** A check of whether `me` performed an event in one timeline's `events`.
+ *  An auto-merge's `merged` and `closed` events aren't `me`'s. GitHub records
+ *  them as by whoever enabled auto-merge, but the pull request merges later,
+ *  once its requirements are met, so the merge is news to the user. A merge
+ *  is an auto-merge when the latest event before it that enables or disables
+ *  auto-merge is an enable. */
+function ownIn(events: readonly TimelineEvent[], me: Me): (e: TimelineEvent) => boolean {
+  const auto = new Set<string>()
+  let enabled = false
+  const dated = events.filter((e) => e.at !== null)
+  for (const e of dated.sort((a, b) => (a.at! < b.at! ? -1 : a.at! > b.at! ? 1 : 0))) {
+    if (AUTO_MERGE_ENABLED.has(e.event)) enabled = true
+    else if (e.event === "auto_merge_disabled") enabled = false
+    else if (e.event === "merged" && enabled) auto.add(e.at!)
+  }
+  return (e) =>
+    byMe(e, me) &&
+    !((e.event === "merged" || e.event === "closed") && e.at !== null && auto.has(e.at))
+}
+
 const LATEST_EVENTS: Record<string, string> = {
   "issues/comments": "commented",
   "pulls/comments": "review_comment",
@@ -273,24 +299,23 @@ export function hasLatestComment(events: readonly TimelineEvent[], url: string):
  *  reopen follows it. An undated event by someone else may be later, so it
  *  also counts. Commits don't count: GitHub adds no commits to a closed pull
  *  request, so a commit after the close comes with a reopen, which already
- *  rules out the close. */
+ *  rules out the close. An auto-merge isn't the user's merge (see ownIn). */
 export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch | null {
+  const own = ownIn(events, me)
   const ends = events.filter((e) => ["closed", "merged", "reopened"].includes(e.event))
   const closedAt = ends
-    .flatMap((e) => (e.event !== "reopened" && e.who === me.login && e.at ? [e.at] : []))
+    .flatMap((e) => (e.event !== "reopened" && own(e) && e.at ? [e.at] : []))
     .sort()
     .at(-1)
   if (
     !closedAt ||
     ends.some((e) => e.event === "reopened" && (e.at ?? closedAt) >= closedAt) ||
     !events.every(
-      (e) => e.event === "committed" || byMe(e, me) || (e.at !== null && e.at < closedAt),
+      (e) => e.event === "committed" || own(e) || (e.at !== null && e.at < closedAt),
     )
   )
     return null
-  const merged = ends.some(
-    (e) => e.event === "merged" && e.who === me.login && e.at === closedAt,
-  )
+  const merged = ends.some((e) => e.event === "merged" && own(e) && e.at === closedAt)
   return merged ? MERGED : CLOSED
 }
 
@@ -313,11 +338,12 @@ export function onlyOwn(
   me: Me,
 ): boolean {
   if (!previous && t.author !== me.login) return false
+  const own = ownIn(events, me)
   const pr = t.kind === "PullRequest" && previous
   if (pr && (!pr.headSha || !t.headSha)) return false
   const head = events.find((e) => e.event === "committed" && e.sha === t.headSha)
   const pushed = pr && pr.headSha !== t.headSha
-  if (pushed && !(head && byMe(head, me))) return false
+  if (pushed && !(head && own(head))) return false
   const unpushed = pr && !pushed ? pr.polledAt : null
   const since = events.filter(
     (e) =>
@@ -325,8 +351,8 @@ export function onlyOwn(
       !(unpushed && e.event === "committed" && e.at && e.at > unpushed),
   )
   return (
-    since.some((e) => e.at && e.at <= t.updatedAt && byMe(e, me)) &&
-    since.every((e) => byMe(e, me) || !NEWS_EVENTS.has(e.event))
+    since.some((e) => e.at && e.at <= t.updatedAt && own(e)) &&
+    since.every((e) => own(e) || !NEWS_EVENTS.has(e.event))
   )
 }
 
@@ -366,8 +392,9 @@ export function foundSince(
   me: Me,
 ): { found: Found; added: string[] } {
   const listed = (es: TimelineEvent[]) => newsOf(es, null, me.login)
+  const own = ownIn(events, me)
   const byOthers = (es: TimelineEvent[]) =>
-    listed(es).flatMap((e) => (byMe(e, me) ? [] : [itemKey(e)]))
+    listed(es).flatMap((e) => (own(e) ? [] : [itemKey(e)]))
   if (!previous || !before.events) {
     const dated = events.filter((e) => e.at && e.at > (previous?.updatedAt ?? ""))
     const found = onlyOwn(events, t, previous, me) ? "own" : "activity"
@@ -381,7 +408,7 @@ export function foundSince(
   )
   const added = byOthers(fresh)
   if (added.length) return { found: "activity", added }
-  if (fresh.some((e) => byMe(e, me))) return { found: "own", added }
+  if (fresh.some(own)) return { found: "own", added }
   const items = listed(events)
   const keys = new Set(items.map(itemKey))
   // A review thread's resolved state is unknown when it couldn't be read,
@@ -410,7 +437,8 @@ function newItems(
     .with("merged", () => mergedByUserAt(events, t, me.login) ?? clearedSince)
     .with("user", "own", null, () => clearedSince)
     .exhaustive()
-  const items = newsOf(events, since, me.login).filter((e) => !byMe(e, me))
+  const own = ownIn(events, me)
+  const items = newsOf(events, since, me.login).filter((e) => !own(e))
   return { cleared: since !== null, items }
 }
 
@@ -1088,6 +1116,7 @@ export class Inbox {
                 notification: n.id,
                 reason: n.reason,
                 cleared: !!stored?.clearedSince,
+                events: judged.events ?? null,
                 items: judged.news,
               },
               async () => files,
@@ -1280,14 +1309,20 @@ export class Inbox {
    *  sighting, once no later fetch can change it. */
   async #filter(
     thread: Omit<FilterInput, "files" | "items"> &
-      ThreadRef & { notification: string; updatedAt: string; items: NewsItem[] | null },
+      ThreadRef & {
+        notification: string
+        updatedAt: string
+        events: TimelineEvent[] | null
+        items: NewsItem[] | null
+      },
     files: () => Promise<ChangedFile[] | null | undefined>,
   ): Promise<RuleMatch | null> {
     const { rules } = this.#filters
     const me = thread.items ? await this.#who().catch(() => NOBODY) : NOBODY
+    const own = ownIn(thread.events ?? [], me)
     const t = {
       ...thread,
-      items: thread.items?.map((e) => ({ ...e, own: byMe(e, me) })) ?? null,
+      items: thread.items?.map((e) => ({ ...e, own: own(e) })) ?? null,
     }
     let result = evaluateFilters(rules, { ...t, files: null })
     let known: ChangedFile[] | null | undefined = null

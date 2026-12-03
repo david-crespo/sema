@@ -47,7 +47,7 @@ In `simulate` mode, the default, `sema` reads from GitHub and records what you a
 
 During a sync, `sema` checks each new notification against four rules, in this order, and marks the thread done when one matches:
 
-- merged: you merged or closed the pull request or issue, and nobody reopened it or acted on it at or after the close.
+- merged: you merged or closed the pull request or issue, and nobody reopened it or acted on it at or after the close. A merge by auto-merge isn't yours, though GitHub records it under the name of whoever enabled auto-merge. It doesn't count as your own activity for this rule, the own rule, or a filter's `itemActors`, so the thread comes to the inbox when the pull request merges.
 - unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed` or `state_change`, and nothing new mentions you.
 - own: you acted since the previous notification, and nobody else did anything that the thread page shows. Events by others that it doesn't show, such as adding the thread to a project, don't count. On a pull request, nobody else has pushed to it since then. A commit counts as yours when its git author name is your GitHub profile name.
 - filter: a rule in `filters.json` matches (see below).

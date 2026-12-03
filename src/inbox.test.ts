@@ -26,6 +26,7 @@ import { captureLog } from "./test-log.ts"
 import {
   CLOSED,
   MERGED,
+  itemKey,
   type ChangedFile,
   type ThreadContent,
   type ThreadNotification,
@@ -1303,6 +1304,21 @@ describe("Inbox", () => {
       ]).toEqual([null, null, null, null, null])
     })
 
+    test("is null for an auto-merge, unless auto-merge was disabled before the merge", () => {
+      const merge = [event("merged", "me", 10), event("closed", "me", 10)]
+      const enabled = event("auto_squash_enabled", "me", 1)
+      const disabled = event("auto_merge_disabled", "me", 2)
+      expect([
+        closedByOwn([enabled, ...merge], me),
+        closedByOwn([event("auto_merge_enabled", "bob", 1), ...merge], me),
+        closedByOwn(
+          [enabled, disabled, event("auto_rebase_enabled", "me", 3), ...merge],
+          me,
+        ),
+        closedByOwn([enabled, disabled, ...merge], me),
+      ]).toEqual([null, null, null, MERGED])
+    })
+
     test("is the user's close after someone else reopened the thread", () => {
       const reopened = [comment(1, "bob", 0), closed, event("reopened", "bob", 20)]
       expect(closedByOwn([...reopened, event("closed", "me", 30)], me)).toEqual(CLOSED)
@@ -1485,6 +1501,31 @@ describe("Inbox", () => {
     ) => foundSince(events, t, prev, before, me)
     const since = (...args: Parameters<typeof judged>) => judged(...args).found
     const bobLater: TimelineEvent = { ...comment, id: 2, at: "2026-11-20T10:30:00.000Z" }
+
+    test("the user's merge is their own, and an auto-merge is activity", () => {
+      const by = (event: string, minute: number): TimelineEvent => ({
+        event,
+        id: 900 + minute,
+        who: "me",
+        at: at(minute),
+      })
+      const merge = [by("merged", 40), by("closed", 40)]
+      const enabled = { ...by("auto_squash_enabled", 0), at: "2026-11-20T08:00:00.000Z" }
+      expect(judged([...stored, ...merge])).toEqual({ found: "own", added: [] })
+      expect(
+        judged([...stored, enabled, ...merge], pr, {
+          events: [...stored, enabled],
+          body: "Opening",
+        }),
+      ).toEqual({
+        found: "activity",
+        added: merge.map(itemKey),
+      })
+      // With no stored timeline, onlyOwn decides
+      const unstored = { events: null, body: null }
+      expect(since([...stored, ...merge], pr, unstored)).toBe("own")
+      expect(since([...stored, enabled, ...merge], pr, unstored)).toBe("activity")
+    })
 
     test("a review thread resolved since, by anyone, is a change", () => {
       expect(since([comment, review(true), reply])).toBe("changed")
