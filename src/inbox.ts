@@ -20,7 +20,7 @@ import {
   type FilterInput,
   type LoadedFilters,
 } from "./filters.ts"
-import { RequestError, type GitHubClient, type Subject } from "./github.ts"
+import { RequestError, type GitHubClient, type RepoMerge, type Subject } from "./github.ts"
 import { log, logError } from "./log.ts"
 import {
   SCHEMA_VERSION,
@@ -52,6 +52,9 @@ import {
   type DoneView,
   type Health,
   type InboxView,
+  type AutoMerge,
+  type MergeInfo,
+  type MergeMethod,
   type Mode,
   type NewsItem,
   type Preview,
@@ -80,6 +83,13 @@ export const POLL_MS = 60_000
 const RATE_LIMIT_MS = 60_000
 const OPEN_MS = 90_000
 const WAIT_MS = 25_000
+/** How long a page open goes without reading a repo's merge settings again */
+const REPO_MERGE_MS = 60 * 60_000
+type RepoMergeEntry = {
+  at: number
+  value: RepoMerge | null
+  pending: Promise<RepoMerge | null> | null
+}
 /** How long before a workflow run notification its run can have ended. GitHub
  *  lists the notification about 25 seconds after the run. */
 const RUN_MATCH_MS = 5 * 60_000
@@ -258,21 +268,29 @@ const AUTO_MERGE_ENABLED = new Set([
   "auto_rebase_enabled",
 ])
 
-/** A check of whether `me` performed an event in one timeline's `events`.
- *  An auto-merge's `merged` and `closed` events aren't `me`'s. GitHub records
- *  them as by whoever enabled auto-merge, but the pull request merges later,
- *  once its requirements are met, so the merge is news to the user. A merge
- *  is an auto-merge when the latest event before it that enables or disables
- *  auto-merge is an enable. */
-function ownIn(events: readonly TimelineEvent[], me: Me): (e: TimelineEvent) => boolean {
-  const auto = new Set<string>()
+/** The auto-merges in a timeline's `events`: the times of its merges that
+ *  were auto-merges, and whether auto-merge is enabled after its last event.
+ *  Auto-merge is enabled at a point when the latest event before it that
+ *  enables or disables auto-merge is an enable. */
+function autoMergesIn(events: readonly TimelineEvent[]) {
+  const merges = new Set<string>()
   let enabled = false
   const dated = events.filter((e) => e.at !== null)
   for (const e of dated.sort((a, b) => (a.at! < b.at! ? -1 : a.at! > b.at! ? 1 : 0))) {
     if (AUTO_MERGE_ENABLED.has(e.event)) enabled = true
     else if (e.event === "auto_merge_disabled") enabled = false
-    else if (e.event === "merged" && enabled) auto.add(e.at!)
+    else if (e.event === "merged" && enabled) merges.add(e.at!)
   }
+  return { merges, enabled }
+}
+
+/** A check of whether `me` performed an event in one timeline's `events`.
+ *  An auto-merge's `merged` and `closed` events (see autoMergesIn) aren't
+ *  `me`'s. GitHub records them as by whoever enabled auto-merge, but the pull
+ *  request merges later, once its requirements are met, so the merge is news
+ *  to the user. */
+function ownIn(events: readonly TimelineEvent[], me: Me): (e: TimelineEvent) => boolean {
+  const auto = autoMergesIn(events).merges
   return (e) =>
     byMe(e, me) &&
     !((e.event === "merged" || e.event === "closed") && e.at !== null && auto.has(e.at))
@@ -528,6 +546,8 @@ export interface InboxOptions {
   /** How often to sync while no page has requested the inbox recently. With 0,
    *  the default, the inbox syncs only while a page is in view. */
   idleSyncMs?: number
+  /** The owners with a fine-grained token, which a merge needs */
+  fineGrainedOwners?: Iterable<string>
 }
 
 /** A user action held in memory until its requests are sent: the threads not
@@ -548,6 +568,8 @@ export class Inbox {
   #store: Store
   #github: GitHubClient
   #skipRepos: Set<string>
+  /** The lowercase owners with a fine-grained token */
+  #fineGrainedOwners: Set<string>
   #filtersPath: string | null
   #filters: LoadedFilters = { rules: [], error: null }
   /** filters.json's modification time when it was loaded, null when it was
@@ -579,6 +601,11 @@ export class Inbox {
   #pulled = { at: -1, complete: false }
   /** Until when GitHub throttles requests: no sync or send starts before then */
   #notBefore = 0
+  /** Each repo's merge settings, by its lowercase name: when they were last
+   *  read, the `value` of the last read that settled, and the read in
+   *  flight, if any. In memory only, since GitHub has them and they rarely
+   *  change. */
+  #repoMerge = new Map<string, RepoMergeEntry>()
   #error: string | null = null
   /** Held actions, by a random id that the page has for Undo */
   #held = new Map<string, Held>()
@@ -642,9 +669,19 @@ export class Inbox {
       getResolvedThreads: (repo, number) => read(github.getResolvedThreads(repo, number)),
       listRuns: (repo) => read(github.listRuns(repo)),
       viewer: () => read(github.viewer()),
+      getMergeInfo: (repo, number) => read(github.getMergeInfo(repo, number)),
+      getAutoMerge: (repo, number) => read(github.getAutoMerge(repo, number)),
+      getRepoMerge: (repo) => read(github.getRepoMerge(repo)),
+      merge: (repo, number, sha, method) => github.merge(repo, number, sha, method),
+      enableAutoMerge: (repo, nodeId, sha, method) =>
+        github.enableAutoMerge(repo, nodeId, sha, method),
+      disableAutoMerge: (repo, nodeId) => github.disableAutoMerge(repo, nodeId),
       write: (op, notificationId) => github.write(op, notificationId),
     }
     this.#skipRepos = new Set((options.skipRepos ?? []).map((r) => r.toLowerCase()))
+    this.#fineGrainedOwners = new Set(
+      [...(options.fineGrainedOwners ?? [])].map((o) => o.toLowerCase()),
+    )
     this.#filtersPath = options.filtersPath ?? null
     this.#undoMs = options.undoMs ?? UNDO_MS
     this.#waitMs = options.waitMs ?? WAIT_MS
@@ -790,14 +827,24 @@ export class Inbox {
     const d = t.detail
     const refreshable = t.privateRepo !== false && isIssueOrPr(d)
     const refresh = refreshable && !storedOnly
-    const [activity, files, bodyHtml] = await Promise.all([
+    const canMerge = d.inbox && d.state === "open" && this.#mergeRefusal(d) === null
+    const [activity, files, bodyHtml, repoMerge] = await Promise.all([
       this.#activity(t, storedOnly, refresh),
       this.#pageFiles(t, storedOnly),
       refresh ? this.#freshHtml(d, d.bodyHtml) : d.bodyHtml,
+      canMerge ? this.#repoMergeOf(d.repo, storedOnly) : null,
     ])
     if (!activity || files === undefined) return null
     if (storedOnly && activity.preview && activity.preview.state !== "ready") return null
-    const content = { ...d, bodyHtml, ...activity, files }
+    const content = {
+      ...d,
+      bodyHtml,
+      ...activity,
+      files,
+      canMerge,
+      mergeMethods: repoMerge?.methods ?? null,
+      autoMergeAllowed: repoMerge?.autoMergeAllowed ?? null,
+    }
     if (t.privateRepo === false) return withPermanentUploads(content)
     const stale = [bodyHtml, ...activity.items.map((e) => e.bodyHtml)].some(hasSignedUpload)
     return storedOnly && refreshable && stale ? null : content
@@ -864,10 +911,20 @@ export class Inbox {
     t: StoredThread,
     storedOnly: boolean,
     refresh = false,
-  ): Promise<{ cleared: boolean; items: ThreadItem[]; preview: Preview | null } | null> {
+  ): Promise<{
+    cleared: boolean
+    items: ThreadItem[]
+    preview: Preview | null
+    autoMerge: boolean
+  } | null> {
     const d = t.detail
     if (!isIssueOrPr(d))
-      return { cleared: t.clearedSince !== null, items: [], preview: null }
+      return {
+        cleared: t.clearedSince !== null,
+        items: [],
+        preview: null,
+        autoMerge: false,
+      }
     const [me, events] = await Promise.all(
       storedOnly
         ? [this.#viewer, this.#store.timeline(d.id, t.newestUpdatedAt)]
@@ -889,7 +946,8 @@ export class Inbox {
     )
     const listed = threadViewItems(items, cleared, all)
     const preview = await this.#preview(d, events, !storedOnly)
-    if (!refresh) return { cleared, items: listed, preview }
+    const { enabled: autoMerge } = autoMergesIn(events)
+    if (!refresh) return { cleared, items: listed, preview, autoMerge }
     const ids = new Map(all.map((e) => [itemKey(e), e.id]))
     const refreshed = listed.map(async (e) => {
       const id = ids.get(e.key)
@@ -899,7 +957,7 @@ export class Inbox {
         bodyHtml: await this.#freshHtml(d, e.bodyHtml, { event: e.event, id }),
       }
     })
-    return { cleared, items: await Promise.all(refreshed), preview }
+    return { cleared, items: await Promise.all(refreshed), preview, autoMerge }
   }
 
   /** A pull request's changed files for its page, each with its place in the
@@ -924,6 +982,167 @@ export class Inbox {
       if (!this.#closed) this.#store.saveFiles(d.id, t.headSha, files)
     }
     return { list: files && files.map((f) => ({ ...f, url: diffUrl(d.url, f.path) })) }
+  }
+
+  /** The merge settings of `repo` for a page that offers Merge, as last read.
+   *  They are read again from GitHub when they are an hour old or were never
+   *  read, except for `storedOnly`, which never reads or waits for a read in
+   *  flight. Other pages share a read in flight. A failed read is logged,
+   *  keeps the settings as they were, or null, and isn't tried again for an
+   *  hour. */
+  async #repoMergeOf(repo: string, storedOnly: boolean): Promise<RepoMerge | null> {
+    const key = repo.toLowerCase()
+    const known = this.#repoMerge.get(key)
+    if (known?.pending && !storedOnly) return known.pending
+    const fresh = known && Date.now() - known.at < REPO_MERGE_MS
+    if (storedOnly || fresh || Date.now() < this.#notBefore) return known?.value ?? null
+    const entry: RepoMergeEntry = {
+      at: Date.now(),
+      value: known?.value ?? null,
+      pending: null,
+    }
+    entry.pending = this.#github
+      .getRepoMerge(repo)
+      .then(
+        (value) => (entry.value = value),
+        (e: unknown) => {
+          logError(`couldn't read the merge settings of ${repo}: ${errorMessage(e)}`)
+          return entry.value
+        },
+      )
+      .finally(() => (entry.pending = null))
+    this.#repoMerge.set(key, entry)
+    return entry.pending
+  }
+
+  /** Keep `repo`'s merge settings from a read of what a merge needs */
+  #noteRepoMerge(repo: string, { methods, autoMergeAllowed }: RepoMerge) {
+    const value = { methods, autoMergeAllowed }
+    this.#repoMerge.set(repo.toLowerCase(), { at: Date.now(), value, pending: null })
+  }
+
+  /** Why sema can't ask GitHub to merge `t`, or null when it can: it isn't a
+   *  pull request, its repo is in skipRepos, for which nothing is sent, or
+   *  sema has no fine-grained token for its owner */
+  #mergeRefusal(t: ThreadRef & { kind: string }) {
+    const owner = t.repo.split("/")[0]!
+    return !isPull(t)
+      ? "it isn't a pull request"
+      : this.#skipRepos.has(t.repo.toLowerCase())
+        ? `${t.repo} is in skipRepos`
+        : !this.#fineGrainedOwners.has(owner.toLowerCase())
+          ? `sema has no fine-grained token for ${owner}`
+          : null
+  }
+
+  /** The pull request `id` when sema can ask GitHub to merge it, or why it
+   *  can't (see #mergeRefusal), or null for an unknown thread */
+  #mergeable(id: number) {
+    if (this.#closed) throw new Error("Inbox is closed")
+    const t = this.#store.threadData(id)?.detail
+    if (!t) return null
+    const why = this.#mergeRefusal(t)
+    return isPull(t) && !why ? t : { refused: `Can't merge ${nameOf(t)}: ${why}` }
+  }
+
+  /** What the merge of the pull request `id` needs from GitHub (see
+   *  GitHubClient.getMergeInfo), why sema can't merge it, or null for an
+   *  unknown thread. Throws GitHub's error. */
+  async mergeInfo(id: number): Promise<MergeInfo | { refused: string } | null> {
+    const m = this.#mergeable(id)
+    if (!m || "refused" in m) return m
+    const info = await this.#github.getMergeInfo(m.repo, m.number)
+    this.#noteRepoMerge(m.repo, info)
+    return { headSha: info.headSha, state: info.state, methods: info.methods }
+  }
+
+  /** Merge the pull request `id` at its head commit `sha` with `method`, and
+   *  wake the sync when GitHub accepts it (see wake), or in simulate, only
+   *  log that it would have been sent. Nothing is stored: the merge comes in
+   *  the pull request's timeline at its next notification. Returns why sema can't merge it, or
+   *  null for an unknown thread. Throws GitHub's error. */
+  async merge(
+    id: number,
+    sha: string,
+    method: MergeMethod,
+  ): Promise<{ ok: true } | { refused: string } | null> {
+    const m = this.#mergeable(id)
+    if (!m || "refused" in m) return m
+    const { repo, number } = m
+    await this.#sendAtOnce(`merge ${nameOf(m)}`, `by ${method} at ${sha}`, () =>
+      this.#github.merge(repo, number, sha, method),
+    )
+    return { ok: true }
+  }
+
+  /** Enable the auto-merge of the pull request `id` with the first merge
+   *  method its repo allows, or disable it, and wake the sync when GitHub
+   *  accepts it (see wake), or in simulate, only log that it would have been
+   *  sent. What GitHub has decides first: enabling refuses a pull request
+   *  that is a draft, is merged or closed, or has conflicts, or whose repo
+   *  doesn't allow auto-merge, and sends nothing when auto-merge is already
+   *  as asked. A refusal is in words that follow "Couldn't enable
+   *  auto-merge: ". Nothing is stored. Returns the method of the auto-merge, null once it is
+   *  disabled, why sema refused, or null for an unknown thread. Throws
+   *  GitHub's error. */
+  async autoMerge(
+    id: number,
+    enable: boolean,
+  ): Promise<AutoMerge | { refused: string } | null> {
+    const m = this.#mergeable(id)
+    if (!m || "refused" in m) return m
+    const { repo, number } = m
+    if (!enable) {
+      const { nodeId, autoMerge } = await this.#github.getAutoMerge(repo, number)
+      if (autoMerge) {
+        await this.#sendAtOnce(`disable auto-merge ${nameOf(m)}`, "", () =>
+          this.#github.disableAutoMerge(repo, nodeId),
+        )
+      }
+      return { method: null }
+    }
+    const info = await this.#github.getMergeInfo(repo, number)
+    this.#noteRepoMerge(repo, info)
+    if (info.autoMerge) return { method: info.autoMerge }
+    const method = info.methods[0]
+    const name = nameOf(m)
+    const refused = !info.autoMergeAllowed
+      ? `${repo} doesn't allow auto-merge`
+      : match(info.state)
+          .with("draft", () => `${name} is a draft`)
+          .with("merged", () => `${name} is already merged`)
+          .with("closed", () => `${name} is closed`)
+          .with("dirty", () => `${name} has conflicts with its base branch`)
+          .otherwise(() => null)
+    if (refused) return { refused }
+    if (!method) return { refused: `${repo} allows no merge method` }
+    await this.#sendAtOnce(
+      `enable auto-merge ${nameOf(m)}`,
+      `by ${method} at ${info.headSha}`,
+      () => this.#github.enableAutoMerge(repo, info.nodeId, info.headSha, method),
+    )
+    return { method }
+  }
+
+  /** Send a merge or auto-merge request for the user with `send` now, not
+   *  held as Done is, log it as `what` and then `how`, and wake the sync
+   *  when GitHub accepts it (see wake), or in simulate, only log that it
+   *  would have been sent */
+  async #sendAtOnce(what: string, how: string, send: () => Promise<void>) {
+    const line = `user ${what}${how && ` ${how}`}`
+    if (this.mode === "simulate") {
+      log(`action ${line}, simulated: nothing sent`)
+      return
+    }
+    try {
+      await send()
+    } catch (e) {
+      const result = this.#throttle(e) ? "throttled" : "failed"
+      logError(`request ${what} ${result}: ${errorMessage(e)}`)
+      throw e
+    }
+    log(`action ${line}`)
+    this.wake()
   }
 
   /** A page of the threads that aren't in the inbox (see Store.doneRows) */

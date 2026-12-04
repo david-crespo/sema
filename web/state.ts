@@ -328,13 +328,20 @@ export const ACT_LABELS: Record<UserAct, { past: string; verb: string }> = {
 }
 
 /** Act on a thread as the page showed it. The server refuses the act when the
- *  thread has changed since `shown`. */
-export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: boolean) {
+ *  thread has changed since `shown`. Each toast starts with `note` when there
+ *  is one, such as what came before the act. */
+export async function commitAction(
+  shown: ThreadRow,
+  act: UserAct,
+  fromThread: boolean,
+  note?: string,
+) {
   const { id, arrived, title } = shown
   const { past, verb } = ACT_LABELS[act]
+  const lead = note ? `${note} · ` : ""
   setGone(id, arrived)
   if (fromThread) goToList(false)
-  const text = `${past}: ${title}`
+  const text = `${lead}${past}: ${title}`
   showToast(text, { ms: 0 })
   const g = toastGen()
   const started = Date.now()
@@ -352,13 +359,13 @@ export async function commitAction(shown: ThreadRow, act: UserAct, fromThread: b
   } catch (e) {
     setGone(id, null)
     if (!(e instanceof HttpError && e.status === 409)) {
-      showToast(`Couldn't ${verb}: ${errorText(e)}`, { ms: 5000 })
+      showToast(`${lead}Couldn't ${verb}: ${errorText(e)}`, { ms: 5000 })
       return
     }
     // The thread changed since it was shown: show it again instead of acting
     await load().catch(() => {})
     if (fromThread) replaceWithThread(id)
-    showToast(`New activity, not changed: ${title}`, { ms: 5000 })
+    showToast(`${lead}New activity, not changed: ${title}`, { ms: 5000 })
   }
 }
 

@@ -445,7 +445,17 @@ export interface FetchedSighting {
 
 /** A thread's content as GET /api/thread has it, without the timeline and
  *  the changed files */
-export type ThreadDetail = Omit<ThreadContent, "cleared" | "items" | "preview" | "files">
+export type ThreadDetail = Omit<
+  ThreadContent,
+  | "cleared"
+  | "items"
+  | "preview"
+  | "files"
+  | "canMerge"
+  | "autoMerge"
+  | "mergeMethods"
+  | "autoMergeAllowed"
+>
 
 export interface StoredThread {
   detail: ThreadDetail

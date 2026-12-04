@@ -83,7 +83,7 @@ type Look = {
 const DECISIONS: Partial<Record<string, Look>> = {
   approved: { kind: "decision", icon: "check", tone: "open" },
   "requested changes": { kind: "decision", icon: "file-diff", tone: "closed" },
-  merged: { kind: "decision", icon: "pr-merged", tone: "done" },
+  merged: { kind: "decision", icon: "git-merge", tone: "done" },
   closed: { kind: "decision", icon: "pr-closed", tone: "closed" },
   reopened: { kind: "decision", icon: "issue-reopened", tone: "open" },
 }

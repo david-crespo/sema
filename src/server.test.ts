@@ -9,7 +9,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { afterEach, describe, expect, test, vi } from "vitest"
-import type { GitHubClient, Listing, Subject } from "./github.ts"
+import type { GitHubClient, Listing, PullMergeInfo, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { createApp, normalizeHost } from "./server.ts"
 import { SCHEMA_VERSION, Store } from "./store.ts"
@@ -17,11 +17,17 @@ import { captureLog } from "./test-log.ts"
 import {
   DoneView,
   Health,
+  AutoMerge,
+  MergeInfo,
+  Merged,
   type InboxView,
+  type Mode,
   type ThreadContent,
   type ThreadNotification,
   type TimelineEvent,
 } from "./types.ts"
+
+const SHA = "0123456789abcdef0123456789abcdef01234567"
 
 // A stand-in for the built page
 const STATIC_DIR = mkdtempSync(join(tmpdir(), "sema-page-"))
@@ -120,6 +126,25 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     async viewer() {
       return { login: "me", name: "Me Myself" }
     },
+    async getMergeInfo() {
+      return {
+        headSha: SHA,
+        state: "clean",
+        methods: ["squash"],
+        nodeId: "PR_1",
+        autoMerge: null,
+        autoMergeAllowed: true,
+      }
+    },
+    async getAutoMerge() {
+      return { nodeId: "PR_1", autoMerge: null }
+    },
+    async getRepoMerge() {
+      return { methods: ["squash"], autoMergeAllowed: true }
+    },
+    async merge() {},
+    async enableAutoMerge() {},
+    async disableAutoMerge() {},
     async write() {},
   }
 }
@@ -177,13 +202,19 @@ describe("HTTP server", () => {
   let server: ServerType | null = null
   let inbox: Inbox | null = null
 
-  async function start(allowedHosts: string[] = [], title?: string, body?: string) {
-    const store = new Store(":memory:", "simulate")
-    const github = makeClient(title, body)
+  async function start(
+    allowedHosts: string[] = [],
+    title?: string,
+    body?: string,
+    opts: { mode?: Mode; fineGrainedOwners?: string[]; github?: GitHubClient } = {},
+  ) {
+    const store = new Store(":memory:", opts.mode ?? "simulate")
+    const github = opts.github ?? makeClient(title, body)
     inbox = new Inbox({
       store,
       github,
       undoMs: UNDO_MS,
+      fineGrainedOwners: opts.fineGrainedOwners,
     })
     const app = createApp({ inbox, staticDir: STATIC_DIR, allowedHosts })
     const { port } = await new Promise<AddressInfo>((r) => {
@@ -563,6 +594,188 @@ describe("HTTP server", () => {
     await expect
       .poll(() => store.actionsFor(1).map((a) => a.kind), { timeout: 3000 })
       .toEqual(["unsubscribe", "done"])
+  })
+
+  test("merges a pull request, with what the merge needs first, and answers GitHub's refusal with a 502 and its message", async () => {
+    const merges: string[] = []
+    let refusal: Error | null = null
+    const client = makeClient()
+    const github: GitHubClient = {
+      ...client,
+      async getMergeInfo(repo, number) {
+        if (refusal) throw refusal
+        return client.getMergeInfo(repo, number)
+      },
+      async merge(repo, number, sha, method) {
+        merges.push(`${repo}#${number} ${sha} ${method}`)
+        if (refusal) throw refusal
+      },
+    }
+    const { port } = await start([], undefined, undefined, {
+      mode: "live",
+      fineGrainedOwners: ["acme"],
+      github,
+    })
+    const base = `http://127.0.0.1:${port}`
+    await (await fetch(`${base}/api/inbox`)).text()
+    await inbox!.idle()
+    const merge = (body: unknown) =>
+      fetch(`${base}/api/merge`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      })
+    const answer = async (res: Promise<Response>) => {
+      const r = await res
+      return [r.status, await r.text()]
+    }
+
+    const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
+    expect(thread.canMerge).toBe(true)
+    const info = await fetch(`${base}/api/merge?id=1`)
+    expect([info.status, MergeInfo.parse(await info.json())]).toEqual([
+      200,
+      {
+        headSha: SHA,
+        state: "clean",
+        methods: ["squash"],
+      },
+    ])
+    const merged = await merge({ thread: 1, sha: SHA, method: "squash" })
+    expect([merged.status, Merged.parse(await merged.json())]).toEqual([200, { ok: true }])
+    expect(merges).toEqual([`acme/core#5 ${SHA} squash`])
+
+    captureLog()
+    refusal = new Error("GitHub 405 merging: Pull Request is not mergeable")
+    expect(await answer(merge({ thread: 1, sha: SHA, method: "merge" }))).toEqual([
+      502,
+      "GitHub 405 merging: Pull Request is not mergeable",
+    ])
+    expect(await answer(fetch(`${base}/api/merge?id=1`))).toEqual([
+      502,
+      "GitHub 405 merging: Pull Request is not mergeable",
+    ])
+    refusal = null
+
+    expect(await answer(fetch(`${base}/api/merge?id=99`))).toEqual([
+      404,
+      "Thread not found",
+    ])
+    expect(await answer(fetch(`${base}/api/merge?id=x`))).toEqual([
+      400,
+      "Invalid id parameter",
+    ])
+    expect(await answer(merge({ thread: 99, sha: SHA, method: "merge" }))).toEqual([
+      404,
+      "Thread not found",
+    ])
+    for (const sha of ["main", "", "c0ffee", SHA.toUpperCase(), `${SHA}0`, 7]) {
+      expect(await answer(merge({ thread: 1, sha, method: "merge" }))).toEqual([
+        400,
+        "sha must be a commit's full hex SHA",
+      ])
+    }
+    expect(await answer(merge({ thread: 1, sha: SHA, method: "ff" }))).toEqual([
+      400,
+      "method must be one of squash, merge, rebase",
+    ])
+    expect(merges).toHaveLength(2)
+  })
+
+  test("enables auto-merge with the method the server picks, disables it, and answers a refusal with a 400 and GitHub's with a 502", async () => {
+    const sent: string[] = []
+    let info: Partial<PullMergeInfo> = {}
+    let refusal: Error | null = null
+    const client = makeClient()
+    const github: GitHubClient = {
+      ...client,
+      async getMergeInfo(repo, number) {
+        return { ...(await client.getMergeInfo(repo, number)), ...info }
+      },
+      async getAutoMerge() {
+        return { nodeId: "PR_1", autoMerge: info.autoMerge ?? null }
+      },
+      async enableAutoMerge(repo, nodeId, sha, method) {
+        sent.push(`enable ${repo} ${nodeId} ${sha} ${method}`)
+        if (refusal) throw refusal
+      },
+      async disableAutoMerge(repo, nodeId) {
+        sent.push(`disable ${repo} ${nodeId}`)
+      },
+    }
+    const { port } = await start([], undefined, undefined, {
+      mode: "live",
+      fineGrainedOwners: ["acme"],
+      github,
+    })
+    const base = `http://127.0.0.1:${port}`
+    await (await fetch(`${base}/api/inbox`)).text()
+    await inbox!.idle()
+    const autoMerge = async (body: unknown) => {
+      const r = await fetch(`${base}/api/auto-merge`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      })
+      return [r.status, r.ok ? AutoMerge.parse(await r.json()) : await r.text()]
+    }
+
+    const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
+    expect(thread.autoMerge).toBe(false)
+    info = { methods: ["merge", "rebase"] }
+    expect(await autoMerge({ thread: 1, enable: true })).toEqual([200, { method: "merge" }])
+    info = { autoMerge: "merge" }
+    expect(await autoMerge({ thread: 1, enable: true })).toEqual([200, { method: "merge" }])
+    expect(await autoMerge({ thread: 1, enable: false })).toEqual([200, { method: null }])
+    expect(sent).toEqual([`enable acme/core PR_1 ${SHA} merge`, "disable acme/core PR_1"])
+
+    info = { state: "dirty" }
+    expect(await autoMerge({ thread: 1, enable: true })).toEqual([
+      400,
+      "acme/core#5 has conflicts with its base branch",
+    ])
+    info = {}
+    captureLog()
+    refusal = new Error(
+      "GitHub enabling auto-merge: Pull request Pull request is in clean status",
+    )
+    expect(await autoMerge({ thread: 1, enable: true })).toEqual([
+      502,
+      "GitHub enabling auto-merge: Pull request Pull request is in clean status",
+    ])
+    expect(await autoMerge({ thread: 99, enable: true })).toEqual([404, "Thread not found"])
+    expect(await autoMerge({ thread: 1, enable: "yes" })).toEqual([
+      400,
+      "enable must be true or false",
+    ])
+    expect(await autoMerge({ thread: 1 })).toEqual([400, "enable must be true or false"])
+    expect(sent).toHaveLength(3)
+  })
+
+  test("refuses a merge or auto-merge without a fine-grained token for the owner, and doesn't offer one", async () => {
+    const { port } = await start()
+    const base = `http://127.0.0.1:${port}`
+    await (await fetch(`${base}/api/inbox`)).text()
+    await inbox!.idle()
+    const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
+    expect(thread.canMerge).toBe(false)
+    const why = "Can't merge acme/core#5: sema has no fine-grained token for acme"
+    const info = await fetch(`${base}/api/merge?id=1`)
+    expect([info.status, await info.text()]).toEqual([400, why])
+    const merged = await fetch(`${base}/api/merge`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ thread: 1, sha: SHA, method: "squash" }),
+    })
+    expect([merged.status, await merged.text()]).toEqual([400, why])
+    for (const enable of [true, false]) {
+      const auto = await fetch(`${base}/api/auto-merge`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ thread: 1, enable }),
+      })
+      expect([auto.status, await auto.text()]).toEqual([400, why])
+    }
   })
 
   test("lists done threads with who marked them done, a page at a time", async () => {

@@ -4,7 +4,7 @@
 // swipe.
 
 import { test as base, expect, type Locator, type Page } from "@playwright/test"
-import { makeFakeGitHub } from "../src/fake-github.ts"
+import { HEAD_SHA, makeFakeGitHub } from "../src/fake-github.ts"
 import type { ChangedFile, ThreadKind, TimelineEvent, WorkflowRun } from "../src/types.ts"
 import { startSema, type Sema, type SemaOptions } from "./sema.ts"
 
@@ -107,7 +107,7 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
     // Without a list, the pull request is too large for GitHub to return, so
     // it has no head and no size
     ...(spec.files && {
-      head: { sha: spec.head ?? "c0ffee" },
+      head: { sha: spec.head ?? HEAD_SHA },
       additions: spec.files.reduce((n, f) => n + f.additions, 0),
       deletions: spec.files.reduce((n, f) => n + f.deletions, 0),
       changed_files: spec.files.length,
@@ -175,7 +175,7 @@ let eventId = 1000
 export function failRun(
   github: FakeGitHub,
   workflow: string,
-  { head = "c0ffee", branch = "fix", pull = null as number | null } = {},
+  { head = HEAD_SHA, branch = "fix", pull = null as number | null } = {},
 ) {
   const repo = "acme/widgets"
   const id = eventId++

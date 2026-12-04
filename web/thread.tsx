@@ -10,6 +10,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { errorText } from "./api.ts"
 import { fetchAhead, fetchFiles, useThreadContent } from "./content.ts"
 import { plainClick } from "./gesture.ts"
+import { MergeMenu } from "./merge.tsx"
 import {
   ago,
   dayOf,
@@ -71,6 +72,7 @@ import type {
   DoneRow,
   FailedRun,
   InboxRow,
+  MergeMethod,
   PullFiles,
   ThreadComment,
   Preview,
@@ -358,6 +360,10 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
         done={data?.done}
         failedRuns={(row ?? thread).failedRuns}
         preview={data?.preview ?? null}
+        canMerge={data?.canMerge ?? false}
+        autoMerge={data?.autoMerge ?? false}
+        mergeMethods={data?.mergeMethods ?? null}
+        autoMergeAllowed={data?.autoMergeAllowed ?? null}
       />
       {pull && (
         <Tabs
@@ -589,6 +595,10 @@ function Head(props: {
   done?: Done | null
   failedRuns: FailedRun[]
   preview: Preview | null
+  canMerge: boolean
+  autoMerge: boolean
+  mergeMethods: MergeMethod[] | null
+  autoMergeAllowed: boolean | null
 }) {
   const { thread, post, solo } = props
   const k = kindInfo(thread)
@@ -602,7 +612,17 @@ function Head(props: {
           </a>
           <h1 class="thread-title">{thread.title}</h1>
           <div class="thread-meta row muted">
-            {k.stateWord ? (
+            {props.canMerge && props.canAct ? (
+              <MergeMenu
+                thread={thread}
+                autoMerge={props.autoMerge}
+                mergeMethods={props.mergeMethods}
+                autoMergeAllowed={props.autoMergeAllowed}
+              >
+                {k.icon && <Icon name={k.icon} title={k.label} />}
+                {k.stateWord}
+              </MergeMenu>
+            ) : k.stateWord ? (
               <span class={`state-pill row pill-${k.color}`}>
                 {k.icon && <Icon name={k.icon} title={k.label} />}
                 {k.stateWord}
@@ -703,7 +723,7 @@ function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview |
           rel="noreferrer"
           title="Open on GitHub"
         >
-          <Icon name="link-external" />
+          <Icon name="mark-github" />
           <span class="btn-label">GitHub ↗</span>
         </a>
         <button

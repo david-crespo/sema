@@ -21,6 +21,9 @@ export interface SemaOptions {
   undoMs?: number
   /** The write mode, which with the fake GitHub client sends nothing anywhere */
   mode?: Mode
+  /** The owners with a fine-grained token, which a merge needs: `o` unless
+   *  given */
+  fineGrainedOwners?: string[]
 }
 
 export async function startSema(github: GitHubClient, options: SemaOptions = {}) {
@@ -29,7 +32,8 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
   if (options.filters) writeFileSync(filtersPath, JSON.stringify(options.filters))
   const store = new Store(":memory:", options.mode ?? "simulate")
   const undoMs = options.undoMs ?? 2500
-  const inbox = new Inbox({ store, github, filtersPath, undoMs })
+  const fineGrainedOwners = options.fineGrainedOwners ?? ["o"]
+  const inbox = new Inbox({ store, github, filtersPath, undoMs, fineGrainedOwners })
   // When the last action was taken, for settle()
   let actedAt = 0
   const act = inbox.act.bind(inbox)

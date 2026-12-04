@@ -1,5 +1,5 @@
 import { tmpdir } from "node:os"
-import { describe, expect, test } from "vitest"
+import { describe, expect, test, vi } from "vitest"
 import {
   checkRequest,
   checkToken,
@@ -14,14 +14,21 @@ import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
 import type { ActionKind } from "./types.ts"
 
-const ONE_TOKEN: Tokens = { notifications: "tok", read: new Map() }
+const ONE_TOKEN: Tokens = { notifications: "tok", fineGrained: new Map() }
+/** One token, and a fine-grained token for the owner `o` */
+const O_TOKENS: Tokens = { notifications: "tok", fineGrained: new Map([["o", "o-tok"]]) }
+const API = "https://api.github.com"
+const GRAPHQL = `${API}/graphql`
+const SHA = "0123456789abcdef0123456789abcdef01234567"
+const OXIDE_MERGE = `${API}/repos/OxideComputer/omicron/pulls/7/merge`
+const MERGE_BODY = JSON.stringify({ sha: SHA, merge_method: "squash" })
 
 const NOTIFICATIONS = "ghp_notifications_secret"
 const OXIDE = "github_pat_oxide_secret"
 const DAVID = "github_pat_david_secret"
 const TOKENS: Tokens = {
   notifications: NOTIFICATIONS,
-  read: new Map([
+  fineGrained: new Map([
     ["oxidecomputer", OXIDE],
     ["david-crespo", DAVID],
   ]),
@@ -30,15 +37,54 @@ const SECRETS = [NOTIFICATIONS, OXIDE, DAVID]
 const FALLBACK = "fallback-secret"
 const ENV = {
   SEMA_NOTIFICATIONS_TOKEN: ` ${NOTIFICATIONS} `,
-  SEMA_READ_TOKEN_OXIDECOMPUTER: OXIDE,
-  SEMA_READ_TOKEN_DAVID_CRESPO: ` ${DAVID}\n`,
-  SEMA_READ_TOKEN_EMPTY: " ",
+  SEMA_FG_TOKEN_OXIDECOMPUTER: OXIDE,
+  SEMA_FG_TOKEN_DAVID_CRESPO: ` ${DAVID}\n`,
+  SEMA_FG_TOKEN_EMPTY: " ",
   SEMA_GITHUB_TOKEN: FALLBACK,
 }
 const FALLBACK_ENV = {
   SEMA_GITHUB_TOKEN: ` ${FALLBACK} `,
-  SEMA_READ_TOKEN_OXIDECOMPUTER: OXIDE,
+  SEMA_FG_TOKEN_OXIDECOMPUTER: OXIDE,
 }
+
+/** The review-thread query's body as the client writes it, for a pull
+ *  request of `owner` */
+async function reviewThreadsBody(owner: string) {
+  const bodies: string[] = []
+  const client = createGitHubClient(TOKENS, async (_input, init) => {
+    bodies.push(String(init?.body))
+    return Response.json({})
+  })
+  await client.getResolvedThreads(`${owner}/omicron`, 7).catch(() => {})
+  return bodies[0]!
+}
+
+/** The bodies of the mutations that enable auto-merge, by squash, and
+ *  disable it, as the client writes them */
+async function autoMergeBodies() {
+  const bodies: string[] = []
+  const client = createGitHubClient(O_TOKENS, async (_input, init) => {
+    bodies.push(String(init?.body))
+    return Response.json({ data: {} })
+  })
+  await client.enableAutoMerge("o/r", "PR_kwDOAbc123", SHA, "squash")
+  await client.disableAutoMerge("o/r", "PR_kwDOAbc123")
+  return bodies as [string, string]
+}
+
+/** A pull request as GitHub returns it, open and clean unless `fields` say
+ *  otherwise */
+const openPull = (fields: Record<string, unknown>) => ({
+  node_id: "PR_kwDOAbc123",
+  auto_merge: null,
+  head: { sha: SHA },
+  state: "open",
+  draft: false,
+  merged: false,
+  mergeable: true,
+  mergeable_state: "clean",
+  ...fields,
+})
 
 /** The promise's error message, or "started" when it resolves */
 const refusal = (p: Promise<unknown>) => p.then(() => "started", String)
@@ -73,9 +119,13 @@ function tokenClient(tokens: Tokens, respond = (_url: string) => new Response("{
 }
 
 /** Client whose fetch records every request and answers 204 */
-function recordingClient(status = 204, headers: Record<string, string> = {}) {
+function recordingClient(
+  status = 204,
+  headers: Record<string, string> = {},
+  tokens = ONE_TOKEN,
+) {
   const sent: { method: string; url: string; body: unknown; redirect: unknown }[] = []
-  const client = createGitHubClient(ONE_TOKEN, async (input, init) => {
+  const client = createGitHubClient(tokens, async (input, init) => {
     sent.push({
       method: init?.method ?? "GET",
       url: String(input),
@@ -234,7 +284,7 @@ describe("github client", () => {
     const secret = "ghp_super_secret_token_value"
     const log = captureLog()
     const client = createGitHubClient(
-      { notifications: secret, read: new Map() },
+      { notifications: secret, fineGrained: new Map() },
       async () =>
         new Response("rate limit exceeded", {
           status: 429,
@@ -257,7 +307,7 @@ describe("github client", () => {
     expect(log).toHaveLength(4)
     expect(log.join()).not.toContain(secret)
 
-    // A run of the inbox and the server with read tokens set too, over a fetch
+    // A run of the inbox and the server with fine-grained tokens set too, over a fetch
     // that answers the listing and the subject and refuses everything else
     log.length = 0
     const PR = "https://api.github.com/repos/oxidecomputer/omicron/pulls/5"
@@ -577,7 +627,7 @@ describe("github client", () => {
     ])
   })
 
-  test("reads the first comment ids of resolved review threads a page at a time, with the owner's read token", async () => {
+  test("reads the first comment ids of resolved review threads a page at a time, with the owner's fine-grained token", async () => {
     const thread = (isResolved: boolean, databaseId: number | null) => ({
       isResolved,
       comments: { nodes: [{ databaseId }] },
@@ -616,10 +666,10 @@ describe("github client", () => {
     )
   })
 
-  test("asks nothing for resolved review threads without a read token, and fails on a GraphQL error", async () => {
+  test("asks nothing for resolved review threads without a fine-grained token, and fails on a GraphQL error", async () => {
     const { client, sent } = tokenClient(TOKENS)
     expect(await client.getResolvedThreads("rust-lang/rust", 1)).toBeNull()
-    const fallback = tokenClient({ notifications: FALLBACK, read: new Map() })
+    const fallback = tokenClient({ notifications: FALLBACK, fineGrained: new Map() })
     expect(await fallback.client.getResolvedThreads("oxidecomputer/omicron", 1)).toBeNull()
     expect([...sent, ...fallback.sent]).toEqual([])
 
@@ -628,7 +678,7 @@ describe("github client", () => {
     const notFound = { data: { repository: null }, errors: [{ type: "NOT_FOUND" }] }
     await expect(
       answer(Response.json(notFound)).getResolvedThreads("oxidecomputer/r", 1),
-    ).rejects.toThrow(/GitHub 200 reading review threads/)
+    ).rejects.toThrow(/^GitHub reading review threads$/)
     await expect(
       answer(new Response("{}", { status: 502 })).getResolvedThreads("oxidecomputer/r", 1),
     ).rejects.toThrow(/GitHub 502/)
@@ -875,6 +925,422 @@ describe("github client", () => {
     }
   })
 
+  test("checkRequest allows only a pull request's merge, as the client writes it, with PUT", () => {
+    const merge = `${API}/repos/o/r/pulls/7/merge`
+    const ok = [
+      MERGE_BODY,
+      JSON.stringify({ sha: SHA, merge_method: "merge" }),
+      JSON.stringify({ sha: SHA, merge_method: "rebase" }),
+      JSON.stringify({ sha: "a".repeat(64), merge_method: "squash" }),
+    ]
+    for (const body of ok)
+      expect(() => checkRequest("PUT", merge, body), body).not.toThrow()
+    expect(() => checkRequest("PUT", OXIDE_MERGE, MERGE_BODY)).not.toThrow()
+
+    const body = (fields: Record<string, unknown>) =>
+      JSON.stringify({ sha: SHA, merge_method: "squash", ...fields })
+    const badBodies = [
+      undefined,
+      "",
+      "{}",
+      `${MERGE_BODY} `,
+      MERGE_BODY.replace("{", "{ "),
+      JSON.stringify({ merge_method: "squash", sha: SHA }),
+      JSON.stringify({ sha: SHA }),
+      JSON.stringify({ merge_method: "squash" }),
+      body({ commit_title: "x" }),
+      body({ commit_message: "x" }),
+      body({ merge_method: "fast-forward" }),
+      body({ merge_method: "Squash" }),
+      body({ sha: SHA.toUpperCase() }),
+      body({ sha: SHA.slice(0, 7) }),
+      body({ sha: `${SHA}0` }),
+      body({ sha: "main" }),
+      body({ sha: null }),
+      MERGE_BODY.replace('{"sha":', '{"sha":"main","sha":'),
+      JSON.stringify([JSON.parse(MERGE_BODY)]),
+    ]
+    for (const b of badBodies) {
+      expect(() => checkRequest("PUT", merge, b), String(b)).toThrow()
+    }
+    for (const [method, url] of [
+      ["PUT", `${merge}/`],
+      ["PUT", `${merge}?merge_method=merge`],
+      ["PUT", `${merge}?`],
+      ["PUT", `${merge}#`],
+      ["PUT", `${API}/repos/o/r/pulls/7`],
+      ["PUT", `${API}/repos/o/r/pulls/x/merge`],
+      ["PUT", `${API}/repos/o/r/issues/7/merge`],
+      ["PUT", `${API}/repos/o/pulls/7/merge`],
+      ["PUT", `${API}/repos/o/r/x/pulls/7/merge`],
+      ["PUT", `${API}/repos/o/r/merges`],
+      ["PUT", `${API}/repos/o/r/pulls/7/../../../git/refs/heads/main`],
+      ["PUT", `${API}/repos/o/r/pulls/%37/merge`],
+      ["PUT", "https://evil.example/repos/o/r/pulls/7/merge"],
+      ["POST", merge],
+      ["PATCH", merge],
+      ["DELETE", merge],
+      ["put", merge],
+    ] as const) {
+      expect(() => checkRequest(method, url, MERGE_BODY), `${method} ${url}`).toThrow()
+    }
+  })
+
+  describe("getMergeInfo", () => {
+    /** A client whose pull request is each of `pulls` in turn, the last one
+     *  from then on, in a repo with `repo`. Records each path asked for. */
+    function mergeClient(pulls: Record<string, unknown>[], repo: Record<string, unknown>) {
+      const paths: string[] = []
+      const client = createGitHubClient(ONE_TOKEN, async (input) => {
+        const { pathname } = new URL(String(input))
+        paths.push(pathname)
+        const pulled = paths.filter((p) => p.includes("/pulls/")).length
+        return Response.json(
+          pathname.includes("/pulls/") ? pulls[Math.min(pulled, pulls.length) - 1] : repo,
+        )
+      })
+      return { client, paths }
+    }
+    const ALL = {
+      allow_squash_merge: true,
+      allow_merge_commit: true,
+      allow_rebase_merge: true,
+    }
+
+    test("has the head commit, what the merge would meet, and the repo's methods in the order squash, merge, rebase", async () => {
+      const cases: [Record<string, unknown>, string][] = [
+        [{}, "clean"],
+        [{ mergeable_state: "has_hooks" }, "clean"],
+        [{ mergeable_state: "unstable" }, "unstable"],
+        [{ mergeable_state: "blocked" }, "blocked"],
+        [{ mergeable_state: "behind" }, "behind"],
+        [{ mergeable: false, mergeable_state: "dirty" }, "dirty"],
+        [{ mergeable_state: "draft" }, "draft"],
+        [{ draft: true, mergeable_state: "clean" }, "draft"],
+        [{ mergeable_state: "something_new" }, "unknown"],
+        [{ state: "closed", mergeable: null, mergeable_state: "unknown" }, "closed"],
+        [{ state: "closed", merged: true, mergeable: null }, "merged"],
+      ]
+      for (const [fields, state] of cases) {
+        const { client } = mergeClient([openPull(fields)], ALL)
+        expect(await client.getMergeInfo("o/r", 7), JSON.stringify(fields)).toEqual({
+          headSha: SHA,
+          state,
+          methods: ["squash", "merge", "rebase"],
+          nodeId: "PR_kwDOAbc123",
+          autoMerge: null,
+          autoMergeAllowed: true,
+        })
+      }
+      const auto = async (pull: Record<string, unknown>, repo: Record<string, unknown>) => {
+        const info = await mergeClient([openPull(pull)], repo).client.getMergeInfo("o/r", 7)
+        return [info.autoMerge, info.autoMergeAllowed]
+      }
+      const enabled = {
+        auto_merge: { merge_method: "rebase", enabled_by: { login: "me" } },
+      }
+      expect(await auto(enabled, { ...ALL, allow_auto_merge: true })).toEqual([
+        "rebase",
+        true,
+      ])
+      expect(await auto({}, { ...ALL, allow_auto_merge: false })).toEqual([null, false])
+      // GitHub leaves it out for a token that can't push to the repo
+      expect(await auto({}, ALL)).toEqual([null, true])
+      const methods = async (repo: Record<string, unknown>) =>
+        (await mergeClient([openPull({})], repo).client.getMergeInfo("o/r", 7)).methods
+      expect(await methods({ ...ALL, allow_squash_merge: false })).toEqual([
+        "merge",
+        "rebase",
+      ])
+      expect(
+        await methods({ ...ALL, allow_merge_commit: false, allow_rebase_merge: false }),
+      ).toEqual(["squash"])
+      // GitHub leaves them out for a token that can't push to the repo
+      expect(await methods({})).toEqual(["squash", "merge", "rebase"])
+      expect(
+        await methods({
+          allow_squash_merge: null,
+          allow_merge_commit: null,
+          allow_rebase_merge: null,
+        }),
+      ).toEqual(["squash", "merge", "rebase"])
+    })
+
+    test("reads the pull request again about a second apart while GitHub hasn't worked out whether it can merge, a few times at most", async () => {
+      vi.useFakeTimers()
+      try {
+        const unknown = openPull({ mergeable: null, mergeable_state: "unknown" })
+        const known = openPull({ mergeable: true, mergeable_state: "blocked" })
+        const later = mergeClient([unknown, unknown, known], ALL)
+        const info = later.client.getMergeInfo("o/r", 7)
+        await vi.advanceTimersByTimeAsync(999)
+        expect(later.paths.filter((p) => p.includes("/pulls/"))).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(5000)
+        expect((await info).state).toBe("blocked")
+        expect(later.paths).toEqual([
+          "/repos/o/r/pulls/7",
+          "/repos/o/r",
+          "/repos/o/r/pulls/7",
+          "/repos/o/r/pulls/7",
+        ])
+
+        const never = mergeClient([unknown], ALL)
+        const unsure = never.client.getMergeInfo("o/r", 7)
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect((await unsure).state).toBe("unknown")
+        expect(never.paths.filter((p) => p.includes("/pulls/"))).toHaveLength(4)
+
+        // Nor is a closed pull request or a draft
+        for (const fields of [{ state: "closed" }, { draft: true }]) {
+          const c = mergeClient([{ ...unknown, ...fields }], ALL)
+          expect((await c.client.getMergeInfo("o/r", 7)).state).toBe(
+            fields.draft ? "draft" : "closed",
+          )
+          expect(c.paths.filter((p) => p.includes("/pulls/"))).toHaveLength(1)
+        }
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test("reads the pull request no more once reading the repo has failed", async () => {
+      vi.useFakeTimers()
+      captureLog()
+      try {
+        const paths: string[] = []
+        const client = createGitHubClient(ONE_TOKEN, async (input) => {
+          const { pathname } = new URL(String(input))
+          paths.push(pathname)
+          return pathname.includes("/pulls/")
+            ? Response.json(openPull({ mergeable: null, mergeable_state: "unknown" }))
+            : Response.json({ message: "Bad gateway" }, { status: 502 })
+        })
+        const info = client.getMergeInfo("o/r", 7)
+        const failed = expect(info).rejects.toThrow(/^GitHub 502 reading the repository/)
+        await vi.advanceTimersByTimeAsync(10_000)
+        await failed
+        expect(paths).toEqual(["/repos/o/r/pulls/7", "/repos/o/r"])
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test("fails with GitHub's status and message", async () => {
+      captureLog()
+      const client = createGitHubClient(ONE_TOKEN, async () =>
+        Response.json(
+          { message: "Resource not accessible by personal access token" },
+          { status: 403 },
+        ),
+      )
+      await expect(client.getMergeInfo("o/r", 7)).rejects.toThrow(
+        /^GitHub 403 reading the (pull request|repository) to merge: Resource not accessible by personal access token$/,
+      )
+    })
+  })
+
+  test("getRepoMerge reads the repo's merge methods and whether it allows auto-merge, with one GET", async () => {
+    const paths: string[] = []
+    const client = createGitHubClient(ONE_TOKEN, async (input) => {
+      paths.push(new URL(String(input)).pathname)
+      return Response.json({ allow_squash_merge: false, allow_auto_merge: false })
+    })
+    expect(await client.getRepoMerge("o/r")).toEqual({
+      methods: ["merge", "rebase"],
+      autoMergeAllowed: false,
+    })
+    expect(paths).toEqual(["/repos/o/r"])
+  })
+
+  test("getAutoMerge reads the pull request's node id and auto-merge once, even while GitHub hasn't worked out whether it can merge", async () => {
+    const paths: string[] = []
+    const pull = (fields: Record<string, unknown>) =>
+      createGitHubClient(ONE_TOKEN, async (input) => {
+        paths.push(new URL(String(input)).pathname)
+        return Response.json(openPull({ mergeable: null, ...fields }))
+      })
+    expect(await pull({}).getAutoMerge("o/r", 7)).toEqual({
+      nodeId: "PR_kwDOAbc123",
+      autoMerge: null,
+    })
+    const enabled = { auto_merge: { merge_method: "squash" } }
+    expect(await pull(enabled).getAutoMerge("o/r", 7)).toEqual({
+      nodeId: "PR_kwDOAbc123",
+      autoMerge: "squash",
+    })
+    expect(paths).toEqual(["/repos/o/r/pulls/7", "/repos/o/r/pulls/7"])
+  })
+
+  test("merge sends the head commit and the method and nothing else, without following redirects", async () => {
+    const { client, sent } = recordingClient(200, {}, O_TOKENS)
+    await client.merge("o/r", 7, SHA, "rebase")
+    expect(sent).toEqual([
+      {
+        method: "PUT",
+        url: `${API}/repos/o/r/pulls/7/merge`,
+        body: JSON.stringify({ sha: SHA, merge_method: "rebase" }),
+        redirect: "manual",
+      },
+    ])
+    // The client refuses a body checkRequest would
+    await expect(client.merge("o/r", 7, "main", "merge")).rejects.toThrow(/Refusing/)
+    await expect(client.merge("o/r/x", 7, SHA, "merge")).rejects.toThrow(/Refusing/)
+    expect(sent).toHaveLength(1)
+  })
+
+  test("a refused merge fails with GitHub's status and message, and only a throttle that refused it has a rateLimit", async () => {
+    captureLog()
+    const refuse = (status: number, message: string, headers = {}) =>
+      createGitHubClient(O_TOKENS, async () =>
+        Response.json({ message }, { status, headers }),
+      ).merge("o/r", 7, SHA, "squash")
+    await expect(refuse(405, "Pull Request is not mergeable")).rejects.toThrow(
+      /^GitHub 405 merging: Pull Request is not mergeable$/,
+    )
+    await expect(
+      refuse(409, "Head branch was modified. Review and try the merge again."),
+    ).rejects.toThrow(/^GitHub 409 merging: Head branch was modified/)
+    const notAllowed = await refuse(403, "Resource not accessible by personal access token")
+      .then(() => null)
+      .catch((e: unknown) => e)
+    expect(notAllowed).toMatchObject({
+      message: expect.stringMatching(/^GitHub 403 merging/),
+    })
+    expect(notAllowed).not.toHaveProperty("rateLimit")
+    await expect(refuse(404, "Not Found")).rejects.toThrow(
+      /^GitHub 404 merging: Not Found$/,
+    )
+    await expect(refuse(429, "slow down", { "retry-after": "7" })).rejects.toMatchObject({
+      rateLimit: { retryAfterMs: 7000 },
+    })
+    const server = await refuse(502, "Bad gateway", { "retry-after": "7" })
+      .then(() => null)
+      .catch((e: unknown) => e)
+    expect(server).not.toHaveProperty("rateLimit")
+  })
+
+  describe("auto-merge", () => {
+    test("checkRequest allows only the two auto-merge mutations as the client writes them, with POST to /graphql", async () => {
+      const [enable, disable] = await autoMergeBodies()
+      expect(() => checkRequest("POST", GRAPHQL, enable)).not.toThrow()
+      expect(() => checkRequest("POST", GRAPHQL, disable)).not.toThrow()
+      const e = JSON.parse(enable) as { query: string; variables: Record<string, unknown> }
+      const d = JSON.parse(disable) as { query: string; variables: Record<string, unknown> }
+      const near = [
+        // Another order, extra space, or another variable
+        JSON.stringify({ variables: e.variables, query: e.query }),
+        `${enable} `,
+        JSON.stringify({ ...e, variables: { ...e.variables, owner: "o" } }),
+        JSON.stringify({ ...d, variables: { ...d.variables, includeStack: true } }),
+        JSON.stringify({ ...e, operationName: "x" }),
+        // A variable missing, or of another kind
+        JSON.stringify({ ...e, variables: { ...e.variables, expectedHeadOid: undefined } }),
+        JSON.stringify({ ...e, variables: { ...e.variables, mergeMethod: "squash" } }),
+        JSON.stringify({ ...e, variables: { ...e.variables, mergeMethod: "MERGE_QUEUE" } }),
+        JSON.stringify({ ...e, variables: { ...e.variables, expectedHeadOid: "main" } }),
+        JSON.stringify({ ...d, variables: { pullRequestId: "PR_1 } x" } }),
+        JSON.stringify({ ...d, variables: { pullRequestId: 7 } }),
+        // The enable's variables with the disable's query, and another query
+        JSON.stringify({ query: d.query, variables: e.variables }),
+        JSON.stringify({ ...d, query: d.query.replace("disable", "enable") }),
+        JSON.stringify({ ...d, query: `${d.query} ` }),
+        JSON.stringify({
+          query:
+            "mutation($id: ID!) { mergePullRequest(input: {pullRequestId: $id}) { clientMutationId } }",
+          variables: { id: "PR_1" },
+        }),
+      ]
+      for (const body of near) {
+        expect(() => checkRequest("POST", GRAPHQL, body), body).toThrow(/Refusing/)
+      }
+      for (const [method, url] of [
+        ["PUT", GRAPHQL],
+        ["post", GRAPHQL],
+        ["POST", `${GRAPHQL}?x=1`],
+        ["POST", `${GRAPHQL}/`],
+        ["POST", `${API}/repos/o/r/pulls/7/merge`],
+      ] as const) {
+        expect(() => checkRequest(method, url, enable), `${method} ${url}`).toThrow()
+      }
+    })
+
+    test("enabling and disabling send the node id, and the head commit and method to enable, with the owner's fine-grained token", async () => {
+      const { client, sent } = tokenClient(TOKENS, () => Response.json({ data: {} }))
+      const bodies: unknown[] = []
+      const recording = createGitHubClient(TOKENS, async (_input, init) => {
+        bodies.push(JSON.parse(String(init?.body)).variables)
+        expect(init).not.toHaveProperty("owner")
+        expect(init?.redirect).toBe("manual")
+        return Response.json({ data: {} })
+      })
+      await client.enableAutoMerge("OxideComputer/omicron", "PR_1", SHA, "rebase")
+      await client.disableAutoMerge("David-Crespo/sema", "PR_2")
+      expect(sent).toEqual([
+        `POST /graphql Bearer ${OXIDE}`,
+        `POST /graphql Bearer ${DAVID}`,
+      ])
+      await recording.enableAutoMerge("oxidecomputer/omicron", "PR_1", SHA, "squash")
+      await recording.disableAutoMerge("oxidecomputer/omicron", "PR_1")
+      expect(bodies).toEqual([
+        { pullRequestId: "PR_1", mergeMethod: "SQUASH", expectedHeadOid: SHA },
+        { pullRequestId: "PR_1" },
+      ])
+      // No fine-grained token for the owner, so none is sent
+      await expect(
+        client.enableAutoMerge("rust-lang/rust", "PR_3", SHA, "merge"),
+      ).rejects.toThrow(/Refusing a token other than a fine-grained token/)
+      await expect(client.disableAutoMerge("rust-lang/rust", "PR_3")).rejects.toThrow(
+        /Refusing a token other than a fine-grained token/,
+      )
+      expect(sent).toHaveLength(2)
+    })
+
+    test("GitHub's refusal fails with its message, from GraphQL errors in a 200 too, and a rate limit has a rateLimit", async () => {
+      captureLog()
+      const answer = (res: Response) => createGitHubClient(O_TOKENS, async () => res)
+      const enable = (res: Response) =>
+        answer(res).enableAutoMerge("o/r", "PR_1", SHA, "squash")
+      const clean = {
+        data: { enablePullRequestAutoMerge: null },
+        errors: [
+          {
+            type: "UNPROCESSABLE",
+            message: "Pull request Pull request is in clean status",
+          },
+        ],
+      }
+      await expect(enable(Response.json(clean))).rejects.toThrow(
+        /^GitHub enabling auto-merge: Pull request Pull request is in clean status$/,
+      )
+      const two = { errors: [{ message: "One" }, { message: "two" }] }
+      await expect(
+        answer(Response.json(two)).disableAutoMerge("o/r", "PR_1"),
+      ).rejects.toThrow(/^GitHub disabling auto-merge: One; two$/)
+      await expect(enable(Response.json({ data: null }))).rejects.toThrow(
+        /^GitHub enabling auto-merge$/,
+      )
+      await expect(enable(new Response("not json"))).rejects.toThrow(
+        /^GitHub enabling auto-merge$/,
+      )
+      const denied = await enable(
+        Response.json({ message: "Bad credentials" }, { status: 401 }),
+      )
+        .then(() => null)
+        .catch((e: unknown) => e)
+      expect(denied).toMatchObject({
+        message: "GitHub 401 enabling auto-merge: Bad credentials",
+      })
+      expect(denied).not.toHaveProperty("rateLimit")
+      const limited = {
+        errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded" }],
+      }
+      await expect(enable(Response.json(limited))).rejects.toMatchObject({
+        message: "GitHub enabling auto-merge: API rate limit exceeded",
+        rateLimit: { retryAfterMs: null },
+      })
+    })
+  })
+
   test("authenticated GETs never leave the API origin", async () => {
     const { client, sent } = recordingClient(200)
     await expect(
@@ -937,7 +1403,7 @@ test("getComment gets the Markdown a comment has now, or null when it is gone", 
   ])
 })
 
-test("getBodyHtml gets the HTML of an opening post or of one comment, review comment, or review, with the owner's read token", async () => {
+test("getBodyHtml gets the HTML of an opening post or of one comment, review comment, or review, with the owner's fine-grained token", async () => {
   const sent: string[] = []
   const client = createGitHubClient(TOKENS, async (input, init) => {
     const { pathname } = new URL(String(input))
@@ -971,7 +1437,7 @@ test("getBodyHtml gets the HTML of an opening post or of one comment, review com
 })
 
 describe("tokens", () => {
-  test("writes use the notifications token, also for a thread in a repo with a read token", async () => {
+  test("writes use the notifications token, also for a thread in a repo with a fine-grained token", async () => {
     const { client, sent } = tokenClient(TOKENS)
     await client.getSubject("https://api.github.com/repos/oxidecomputer/omicron/issues/1")
     await client.write("done", "42")
@@ -983,37 +1449,123 @@ describe("tokens", () => {
     ])
   })
 
-  test("checkToken refuses every read token on every request but a GET and the review-thread POST", () => {
-    for (const token of TOKENS.read.values()) {
-      expect(() => checkToken("GET", token, TOKENS)).not.toThrow()
-      expect(() => checkToken("POST", token, TOKENS)).not.toThrow()
-      for (const method of ["DELETE", "PUT", "PATCH", "get", "post", ""]) {
-        expect(() => checkToken(method, token, TOKENS), method).toThrow(/read token/)
+  test("checkToken lets a fine-grained token carry only a GET, and the review-thread query and a merge for its own owner", async () => {
+    const query = await reviewThreadsBody("oxidecomputer")
+    const done = `${API}/notifications/threads/1`
+    const subscription = `${done}/subscription`
+    for (const token of TOKENS.fineGrained.values()) {
+      expect(() => checkToken("GET", `${API}/user`, undefined, token, TOKENS)).not.toThrow()
+      const refused: [string, string, string | undefined][] = [
+        ["DELETE", done, undefined],
+        ["PUT", subscription, '{"ignored":true}'],
+        ["PATCH", done, undefined],
+        ["get", `${API}/user`, undefined],
+        ["post", GRAPHQL, query],
+        ["", done, undefined],
+      ]
+      for (const [method, url, body] of refused) {
+        const check = () => checkToken(method, url, body, token, TOKENS)
+        expect(check, method).toThrow(/other than the notifications token/)
         try {
-          checkToken(method, token, TOKENS)
+          check()
         } catch (e) {
           for (const secret of SECRETS) expect(String(e)).not.toContain(secret)
         }
       }
     }
-    expect(() => checkToken("PUT", NOTIFICATIONS, TOKENS)).not.toThrow()
-    expect(() => checkToken("DELETE", "some-other-token", TOKENS)).toThrow(/read token/)
+    expect(() => checkToken("POST", GRAPHQL, query, OXIDE, TOKENS)).not.toThrow()
+    expect(() => checkToken("PUT", OXIDE_MERGE, MERGE_BODY, OXIDE, TOKENS)).not.toThrow()
+    // Another owner's fine-grained token
+    expect(() => checkToken("POST", GRAPHQL, query, DAVID, TOKENS)).toThrow(
+      /other than oxidecomputer's fine-grained token/,
+    )
+    expect(() => checkToken("PUT", OXIDE_MERGE, MERGE_BODY, DAVID, TOKENS)).toThrow(
+      /other than oxidecomputer's fine-grained token/,
+    )
+    expect(() => checkToken("DELETE", done, undefined, NOTIFICATIONS, TOKENS)).not.toThrow()
+    expect(() =>
+      checkToken("PUT", subscription, '{"ignored":true}', NOTIFICATIONS, TOKENS),
+    ).not.toThrow()
+    expect(() => checkToken("DELETE", done, undefined, "some-other-token", TOKENS)).toThrow(
+      /other than the notifications token/,
+    )
   })
 
-  test("the notifications token never carries a POST to /graphql", async () => {
-    expect(() => checkToken("POST", NOTIFICATIONS, TOKENS)).toThrow(/other than a read/)
-    expect(() => checkToken("POST", "some-other-token", TOKENS)).toThrow(
-      /other than a read/,
+  test("checkToken lets only a fine-grained token, of any owner, carry an auto-merge mutation", async () => {
+    const [enable, disable] = await autoMergeBodies()
+    for (const body of [enable, disable]) {
+      for (const token of [OXIDE, DAVID]) {
+        expect(() => checkToken("POST", GRAPHQL, body, token, TOKENS)).not.toThrow()
+      }
+      for (const token of [NOTIFICATIONS, "some-other-token"]) {
+        expect(() => checkToken("POST", GRAPHQL, body, token, TOKENS)).toThrow(
+          /^Refusing a token other than a fine-grained token on a POST request$/,
+        )
+      }
+      // A fine-grained token that is the notifications token too
+      const same: Tokens = {
+        notifications: OXIDE,
+        fineGrained: new Map([["oxidecomputer", OXIDE]]),
+      }
+      expect(() => checkToken("POST", GRAPHQL, body, OXIDE, same)).toThrow(
+        /other than a fine-grained token/,
+      )
+    }
+  })
+
+  test("the notifications token never carries a POST to /graphql or a merge, even when it is a fine-grained token too", async () => {
+    const query = await reviewThreadsBody("oxidecomputer")
+    for (const token of [NOTIFICATIONS, "some-other-token"]) {
+      expect(() => checkToken("POST", GRAPHQL, query, token, TOKENS)).toThrow(
+        /other than oxidecomputer's fine-grained token/,
+      )
+      expect(() => checkToken("PUT", OXIDE_MERGE, MERGE_BODY, token, TOKENS)).toThrow(
+        /other than oxidecomputer's fine-grained token/,
+      )
+    }
+    // A fine-grained token that is the notifications token too is refused
+    const same: Tokens = {
+      notifications: OXIDE,
+      fineGrained: new Map([["oxidecomputer", OXIDE]]),
+    }
+    expect(() => checkToken("POST", GRAPHQL, query, OXIDE, same)).toThrow(
+      /fine-grained token/,
     )
-    // A read token that is the notifications token too is refused
-    const same: Tokens = { notifications: OXIDE, read: new Map([["oxidecomputer", OXIDE]]) }
-    expect(() => checkToken("POST", OXIDE, same)).toThrow(/other than a read/)
+    expect(() => checkToken("PUT", OXIDE_MERGE, MERGE_BODY, OXIDE, same)).toThrow(
+      /fine-grained token/,
+    )
+    // It counts as the notifications token, which marks a thread done
+    const done = `${API}/notifications/threads/1`
+    expect(() => checkToken("DELETE", done, undefined, OXIDE, same)).not.toThrow()
     const { client, sent } = tokenClient(same)
     await expect(client.getResolvedThreads("oxidecomputer/omicron", 1)).rejects.toThrow()
+    await expect(client.merge("oxidecomputer/omicron", 7, SHA, "squash")).rejects.toThrow()
+    await expect(
+      client.enableAutoMerge("oxidecomputer/omicron", "PR_1", SHA, "squash"),
+    ).rejects.toThrow(/fine-grained token/)
+    await expect(client.disableAutoMerge("oxidecomputer/omicron", "PR_1")).rejects.toThrow(
+      /fine-grained token/,
+    )
     expect(sent).toEqual([])
   })
 
-  test("GETs under /repos/{owner}/ use the owner's read token, others the notifications token", async () => {
+  test("a merge and the reads before it use the owner's fine-grained token, and a merge without one sends nothing", async () => {
+    const { client, sent } = tokenClient(TOKENS, (url) =>
+      Response.json(url.includes("/pulls/") ? openPull({}) : {}),
+    )
+    await client.getMergeInfo("OxideComputer/omicron", 7)
+    await client.merge("OxideComputer/omicron", 7, SHA, "squash")
+    await expect(client.merge("rust-lang/rust", 1, SHA, "merge")).rejects.toThrow(
+      /other than rust-lang's fine-grained token/,
+    )
+    expect(sent).toEqual([
+      `GET /repos/OxideComputer/omicron/pulls/7 Bearer ${OXIDE}`,
+      `GET /repos/OxideComputer/omicron Bearer ${OXIDE}`,
+      `PUT /repos/OxideComputer/omicron/pulls/7/merge Bearer ${OXIDE}`,
+    ])
+  })
+
+  test("GETs under /repos/{owner}/ use the owner's fine-grained token, others the notifications token", async () => {
     const { client, sent } = tokenClient(TOKENS, (url) =>
       url.includes("/notifications") ? new Response("[]") : new Response("{}"),
     )
@@ -1031,7 +1583,7 @@ describe("tokens", () => {
     ])
   })
 
-  test("later pages of a repo listing keep the owner's read token", async () => {
+  test("later pages of a repo listing keep the owner's fine-grained token", async () => {
     // GitHub's link to the next page has the repo's id, not its owner and name
     const next =
       "https://api.github.com/repositories/249571104/issues/1/timeline?per_page=100&page=2"
@@ -1047,20 +1599,35 @@ describe("tokens", () => {
     ])
   })
 
-  test("resolveTokens reads every SEMA_READ_TOKEN_{OWNER} with the suffix rule", async () => {
+  test("resolveTokens reads every SEMA_FG_TOKEN_{OWNER} with the suffix rule", async () => {
     const { tokens, summary } = await resolveTokens("simulate", ENV, noFetch)
     expect(tokens).toEqual(TOKENS)
     expect(summary).toBe(
-      "SEMA_NOTIFICATIONS_TOKEN, read tokens for oxidecomputer, david-crespo",
+      "SEMA_NOTIFICATIONS_TOKEN, fine-grained tokens for oxidecomputer, david-crespo",
     )
     for (const secret of SECRETS) expect(summary).not.toContain(secret)
   })
 
-  test("simulate mode falls back to SEMA_GITHUB_TOKEN for every request, with a warning", async () => {
+  test("simulate mode falls back to SEMA_GITHUB_TOKEN for the notifications token, with a warning, and keeps the fine-grained tokens", async () => {
     const { tokens, summary } = await resolveTokens("simulate", FALLBACK_ENV, noFetch)
-    expect(tokens).toEqual({ notifications: FALLBACK, read: new Map() })
-    expect(summary).toMatch(/^warning: .*SEMA_GITHUB_TOKEN for every request/)
+    expect(tokens).toEqual({
+      notifications: FALLBACK,
+      fineGrained: new Map([["oxidecomputer", OXIDE]]),
+    })
+    expect(summary).toMatch(/^warning: .*using SEMA_GITHUB_TOKEN in its place/)
+    expect(summary).toMatch(/fine-grained tokens for oxidecomputer$/)
     for (const secret of [...SECRETS, FALLBACK]) expect(summary).not.toContain(secret)
+  })
+
+  test("refuses to start with a token under the old name SEMA_READ_TOKEN_", async () => {
+    for (const mode of ["simulate", "live"] as const) {
+      for (const env of [ENV, FALLBACK_ENV]) {
+        const old = { ...env, SEMA_READ_TOKEN_ACME: OXIDE }
+        const error = await refusal(resolveTokens(mode, old, noFetch))
+        expect(error).toMatch(/SEMA_READ_TOKEN_ACME must be renamed to SEMA_FG_TOKEN_/)
+        expect(error).not.toContain(OXIDE)
+      }
+    }
   })
 
   test("live mode refuses to start without SEMA_NOTIFICATIONS_TOKEN", async () => {

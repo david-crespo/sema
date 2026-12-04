@@ -52,7 +52,11 @@ export const errorText = (e: unknown) => (e instanceof Error ? e.message : Strin
 
 let writes: Promise<unknown> = Promise.resolve()
 
-/** Run writes one at a time, in the order the page makes them */
+/** Run writes one at a time, in the order the page makes them, so that an
+ *  undo reaches the server after the act it undoes. These are the writes the
+ *  server answers without waiting on GitHub. A merge or auto-merge request
+ *  waits on GitHub, for seconds at times, so it doesn't go through here,
+ *  where it would hold up an undo past its deadline. */
 export function serial<T>(send: () => Promise<T>): Promise<T> {
   const res = writes.then(send)
   writes = res.catch(() => {})

@@ -33,6 +33,7 @@ async function main() {
     skipRepos: config.skipRepos,
     filtersPath: config.filtersPath,
     idleSyncMs: config.idleSyncSeconds * 1000,
+    fineGrainedOwners: tokens.fineGrained.keys(),
   })
   const app = createApp({
     inbox,

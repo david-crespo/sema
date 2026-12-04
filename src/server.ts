@@ -18,7 +18,7 @@ import { join } from "node:path"
 import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
 import { log } from "./log.ts"
-import { USER_ACTS, type Health } from "./types.ts"
+import { CommitSha, errorMessage, MergeMethod, USER_ACTS, type Health } from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SHUTDOWN_GRACE_MS = 1000
@@ -133,6 +133,28 @@ const SeenBody = z.object({
   items: z.array(z.string().min(1, ITEMS_ERROR), ITEMS_ERROR),
 })
 
+const SHA_ERROR = "sha must be a commit's full hex SHA"
+/** A merge of the pull request `thread` at its head commit `sha` */
+const MergeBody = z.object({
+  thread: z.number(THREAD_ERROR).int(THREAD_ERROR).min(1, THREAD_ERROR),
+  sha: z.string(SHA_ERROR).refine((s) => CommitSha.safeParse(s).success, SHA_ERROR),
+  method: z.enum(
+    MergeMethod.options,
+    `method must be one of ${MergeMethod.options.join(", ")}`,
+  ),
+})
+
+/** Enabling or disabling the auto-merge of the pull request `thread` */
+const AutoMergeBody = z.object({
+  thread: z.number(THREAD_ERROR).int(THREAD_ERROR).min(1, THREAD_ERROR),
+  enable: z.boolean("enable must be true or false"),
+})
+
+/** Throw GitHub's error, or any other from asking it, as a 502 */
+const upstream = (e: unknown): never => {
+  throw new HTTPException(502, { message: errorMessage(e) })
+}
+
 /** The build of a built page (see InboxView): the path of its entry script */
 const buildOf = (page: string) =>
   /<script type="module"[^>]*\ssrc="([^"]+)"/.exec(page)?.[1] ?? null
@@ -205,6 +227,26 @@ export function createApp(options: ServerOptions) {
     .get("/api/done", valid("query", DoneQuery), (c) => {
       const { before, limit } = c.req.valid("query")
       return c.json(inbox.done(before ?? null, limit), 200)
+    })
+    .get("/api/merge", valid("query", ThreadQuery), async (c) => {
+      const info = await inbox.mergeInfo(c.req.valid("query").id).catch(upstream)
+      if (!info) return c.text("Thread not found", 404)
+      if ("refused" in info) return c.text(info.refused, 400)
+      return c.json(info, 200)
+    })
+    .post("/api/merge", valid("json", MergeBody), async (c) => {
+      const { thread, sha, method } = c.req.valid("json")
+      const merged = await inbox.merge(thread, sha, method).catch(upstream)
+      if (!merged) return c.text("Thread not found", 404)
+      if ("refused" in merged) return c.text(merged.refused, 400)
+      return c.json(merged, 200)
+    })
+    .post("/api/auto-merge", valid("json", AutoMergeBody), async (c) => {
+      const { thread, enable } = c.req.valid("json")
+      const result = await inbox.autoMerge(thread, enable).catch(upstream)
+      if (!result) return c.text("Thread not found", 404)
+      if ("refused" in result) return c.text(result.refused, 400)
+      return c.json(result, 200)
     })
     .post("/api/act", valid("json", ActBody), (c) => {
       const { threads, act } = c.req.valid("json")

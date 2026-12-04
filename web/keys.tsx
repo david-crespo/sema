@@ -23,9 +23,10 @@ import type { UserAct } from "../src/types.ts"
 /** The highlighted row */
 const target = () => listRows.value.find((r) => r.id === current.value)
 
-/** The open thread's action bar control for a key, if the bar has it */
+/** The open thread's control for a key, in its action bar or its merge menu,
+ *  if it has one */
 const control = (key: string) =>
-  document.querySelector<HTMLElement>(`.thread-actions [data-key="${key}"]`)
+  document.querySelector<HTMLElement>(`.thread-head [data-key="${key}"]`)
 
 /** Move the highlight `by` rows, to the first or last row when there is none */
 function move(by: 1 | -1) {
@@ -127,6 +128,18 @@ const KEYS: {
     },
   },
   {
+    key: "m",
+    label: "Merge pull request",
+    only: ["pull"],
+    run: () => control("m")?.click(),
+  },
+  {
+    key: "M",
+    label: "Enable or disable auto-merge",
+    only: ["pull"],
+    run: () => control("M")?.click(),
+  },
+  {
     key: "y",
     label: "Copy GitHub link",
     only: THREADS,
@@ -156,7 +169,7 @@ const KEYS: {
     key: "?",
     label: "Show shortcuts",
     run: () => {
-      const help = document.querySelector("dialog")
+      const help = document.querySelector<HTMLDialogElement>("dialog.keys")
       if (help?.open) help.close()
       else help?.showModal()
     },
@@ -192,7 +205,8 @@ export function onKey(e: KeyboardEvent) {
     return void undo()
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return
-  if (document.querySelector("dialog")?.open && e.key !== "?") return
+  const menu = document.querySelector<HTMLElement>(".merge-menu:popover-open")
+  if (menu && moveInMenu(menu, e.key)) return e.preventDefault()
   const after = prefix.key && Date.now() - prefix.at < PREFIX_MS ? prefix.key : ""
   prefix = { key: "", at: 0 }
   if (!after && KEYS.some((k) => k.key.startsWith(`${e.key} `) && works(k))) {
@@ -208,7 +222,27 @@ export function onKey(e: KeyboardEvent) {
   // Only a list's highlight moves while j or k is held
   if (!k || (e.repeat && !("jk".includes(k.key) && k.only === LISTS))) return
   e.preventDefault()
+  menu?.hidePopover()
   k.run()
+}
+
+/** When `key` is ArrowDown, ArrowUp, Home, or End, focus the item of the
+ *  open merge `menu` it moves to, even if none has focus, and return true.
+ *  Otherwise return false. */
+function moveInMenu(menu: HTMLElement, key: string) {
+  const items = [...menu.querySelectorAll<HTMLElement>("[role=menuitem]:enabled")]
+  const at = items.findIndex((b) => b === document.activeElement)
+  const last = items.length - 1
+  const moves: Record<string, number> = {
+    ArrowDown: at < last ? at + 1 : 0,
+    ArrowUp: at > 0 ? at - 1 : last,
+    Home: 0,
+    End: last,
+  }
+  const to = moves[key]
+  if (to === undefined) return false
+  items[to]?.focus()
+  return true
 }
 
 const SCROLL_KEYS = new Set([
@@ -225,11 +259,11 @@ const SCROLL_KEYS = new Set([
 export function KeyHelp() {
   return (
     <dialog
-      class="keys"
+      class="dialog keys"
       aria-labelledby="keys-title"
       onClick={(e) => e.target === e.currentTarget && e.currentTarget.close()}
     >
-      <div class="keys-body">
+      <div class="dialog-body">
         <h2 id="keys-title">Keyboard</h2>
         <dl>
           {KEYS.filter(works).map((k) => (

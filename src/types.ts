@@ -442,6 +442,50 @@ export const Preview = z.object({
 })
 export type Preview = z.infer<typeof Preview>
 
+/** A commit's full SHA in lowercase hex: SHA-1's 40 characters, or
+ *  SHA-256's 64 */
+export const CommitSha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+
+/** How a pull request can merge, from first choice to last */
+export const MergeMethod = z.enum(["squash", "merge", "rebase"])
+export type MergeMethod = z.infer<typeof MergeMethod>
+
+/** What a pull request's merge would meet, from GitHub's `mergeable_state`:
+ *  `clean` when it can merge, `unstable` with checks failing or running,
+ *  `blocked` by a required review or check, `behind` its base branch, `dirty`
+ *  with conflicts, a `draft`, `unknown` when GitHub hasn't said, and
+ *  `merged` or `closed` when it isn't open */
+export const MergeState = z.enum([
+  "clean",
+  "unstable",
+  "blocked",
+  "behind",
+  "dirty",
+  "draft",
+  "unknown",
+  "merged",
+  "closed",
+])
+export type MergeState = z.infer<typeof MergeState>
+
+/** Response payload for GET /api/merge: the head commit a merge is for, what
+ *  it would meet, and the merge methods the repo allows, in MergeMethod's
+ *  order */
+export const MergeInfo = z.object({
+  headSha: z.string(),
+  state: MergeState,
+  methods: z.array(MergeMethod),
+})
+export type MergeInfo = z.infer<typeof MergeInfo>
+
+/** Response to POST /api/merge */
+export const Merged = z.object({ ok: z.literal(true) })
+
+/** Response to POST /api/auto-merge: the method of the pull request's
+ *  auto-merge, or null once it is disabled */
+export const AutoMerge = z.object({ method: MergeMethod.nullable() })
+export type AutoMerge = z.infer<typeof AutoMerge>
+
 /** Full thread payload returned by GET /api/thread */
 export const ThreadContent = ThreadRow.extend({
   inbox: z.boolean(),
@@ -456,6 +500,20 @@ export const ThreadContent = ThreadRow.extend({
   preview: Preview.nullable(),
   /** A pull request's changed files, or null for anything else */
   files: PullFiles.nullable(),
+  /** Whether the page offers Merge: for an open pull request in the inbox
+   *  whose repo isn't skipped and whose owner has a fine-grained token. The
+   *  merge may still be refused. */
+  canMerge: z.boolean(),
+  /** Whether the timeline has auto-merge enabled: the latest of its events
+   *  that enable or disable auto-merge is an enable */
+  autoMerge: z.boolean(),
+  /** The merge methods the repo allows, in MergeMethod's order, as sema last
+   *  read them, or null when the page doesn't offer Merge or sema hasn't
+   *  read them */
+  mergeMethods: z.array(MergeMethod).nullable(),
+  /** Whether the repo allows auto-merge, known when `mergeMethods` is, or
+   *  else null */
+  autoMergeAllowed: z.boolean().nullable(),
 })
 export type ThreadContent = z.infer<typeof ThreadContent>
 

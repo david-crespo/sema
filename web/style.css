@@ -6,6 +6,9 @@
   --page-bg: light-dark(#ffffff, #0d1117);
   /* Filled bars, code blocks, and hovered rows and buttons */
   --surface: light-dark(#f6f8fa, #161b22);
+  /* A card above the page, such as a menu or the thread shown at the bottom */
+  --card: light-dark(#ffffff, #1c222b);
+  --card-border: light-dark(#d0d7de, #3d444d);
   --avatar-bg: light-dark(#e4e8ec, #2a313c);
   --ink: light-dark(#1f2328, #d1d7e0);
   --ink-strong: light-dark(#1f2328, #f0f6fc);
@@ -22,6 +25,8 @@
   --state-gray: light-dark(#656d76, #8b949e);
   --danger: light-dark(#cf222e, #f85149);
   --mode-ink: light-dark(#9a6700, #e3b341);
+  /* What needs a look before going on, such as a merge GitHub may refuse */
+  --attention: light-dark(#9a6700, #d29922);
   --mode-bg: light-dark(#fff8c5, rgba(187, 128, 9, 0.15));
   --mode-border: light-dark(#d4a72c, rgba(210, 153, 34, 0.5));
   --diff-add: light-dark(rgba(46, 160, 67, 0.14), rgba(46, 160, 67, 0.2));
@@ -188,6 +193,9 @@ a.topbar-title {
   border: 1px solid var(--border);
   border-radius: 6px;
   font-weight: 500;
+  /* A whole number, so the space over the text and under it are the same.
+     With a fraction, Chromium puts the odd part of a pixel under it. */
+  line-height: 20px;
   white-space: nowrap;
   touch-action: manipulation;
   @media (max-width: 699px) {
@@ -683,6 +691,132 @@ a.btn {
   .icon {
     width: 16px;
     height: 16px;
+  }
+}
+
+/* An open pull request's state pill as a button, with a caret, that opens
+   its merge menu. The caret turns over while the menu is open. */
+.pill-menu {
+  border: 0;
+  padding-right: 8px;
+  anchor-name: --merge-pill;
+  transition: filter 120ms ease-out;
+  &:hover {
+    filter: brightness(1.12);
+  }
+  &:focus-visible {
+    outline: 2px solid var(--link);
+    outline-offset: 2px;
+  }
+  > .icon:last-child {
+    width: 12px;
+    height: 12px;
+    opacity: 0.85;
+    transition: transform 160ms ease-out;
+  }
+  &:has(+ :popover-open) {
+    filter: brightness(0.92);
+    > .icon:last-child {
+      transform: rotate(180deg);
+    }
+  }
+  /* While auto-merge is enabled: a hairline, then a bolt close to the caret */
+  .pill-auto {
+    gap: 7px;
+    margin: 0 -2px 0 2px;
+    &::before {
+      content: "";
+      width: 1px;
+      height: 12px;
+      background: currentColor;
+      opacity: 0.35;
+    }
+  }
+}
+
+/* The menu under the pill: Merge, and Enable or Disable auto-merge, each with
+   an icon and, on a wide screen, its key. It is a card above the page, like
+   the thread shown at the bottom, and grows from the pill's corner. */
+.merge-menu {
+  --menu-shadow: light-dark(rgba(31, 35, 40, 0.12), rgba(1, 4, 9, 0.55));
+  position-anchor: --merge-pill;
+  position-area: bottom span-right;
+  inset: auto;
+  margin: 6px 0 0;
+  width: max-content;
+  min-width: 220px;
+  padding: 5px;
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--card-border);
+  border-radius: 10px;
+  box-shadow:
+    0 1px 2px var(--menu-shadow),
+    0 12px 32px var(--menu-shadow);
+  font-size: 14px;
+  transform-origin: top left;
+  transition:
+    opacity 140ms ease-out,
+    transform 140ms ease-out,
+    overlay 140ms allow-discrete,
+    display 140ms allow-discrete;
+  &:not(:popover-open) {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  @starting-style {
+    &:popover-open {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.97);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    transition: none;
+  }
+  button {
+    display: grid;
+    grid-template-columns: 16px 1fr auto;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 34px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    background: none;
+    color: inherit;
+    line-height: 20px;
+    text-align: left;
+    white-space: nowrap;
+    &:hover:not(:disabled),
+    &:focus-visible {
+      background: light-dark(rgba(31, 35, 40, 0.06), rgba(240, 246, 252, 0.08));
+      outline: none;
+    }
+    &:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    @media (max-width: 699px) {
+      min-height: 44px;
+      font-size: 15px;
+      kbd {
+        display: none;
+      }
+    }
+  }
+  button + button {
+    margin-top: 2px;
+  }
+  /* The key, quiet beside its label */
+  kbd {
+    min-width: 0;
+    padding: 0;
+    margin-left: 12px;
+    background: none;
+    border: 0;
+    font: 12px/20px var(--mono);
+    color: var(--muted);
   }
 }
 
@@ -1533,9 +1667,8 @@ a.btn {
   }
 }
 
-/* The keyboard shortcuts, opened with ? */
-.keys {
-  width: 320px;
+/* A dialog over the page: the keyboard shortcuts, and the merge */
+.dialog {
   max-width: calc(100vw - 32px);
   padding: 0;
   background: var(--page-bg);
@@ -1543,7 +1676,7 @@ a.btn {
   border: 1px solid var(--border);
   border-radius: 10px;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
-  /* The dialog takes focus itself, having nothing focusable inside */
+  /* The dialog takes focus itself until there is something to choose in it */
   &:focus-visible {
     outline: none;
   }
@@ -1560,6 +1693,20 @@ a.btn {
     font-weight: 600;
     color: var(--ink-strong);
   }
+}
+
+.dialog-body {
+  padding: 16px 18px 18px;
+}
+
+.dialog-actions {
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+
+/* The keyboard shortcuts, opened with ? */
+.keys {
+  width: 320px;
   dl {
     display: grid;
     grid-template-columns: auto 1fr;
@@ -1578,8 +1725,62 @@ a.btn {
   }
 }
 
-.keys-body {
-  padding: 16px 18px 18px;
+/* The merge of a pull request, opened with Merge or m */
+.merge {
+  width: 420px;
+  h2 {
+    margin-bottom: 8px;
+  }
+  p {
+    margin: 0;
+  }
+}
+
+.merge-ref {
+  font-size: 13px;
+}
+
+.merge-title {
+  font-weight: 600;
+  color: var(--ink-strong);
+  overflow-wrap: anywhere;
+}
+
+.merge-status {
+  margin-top: 14px !important;
+  &.is-clean {
+    color: var(--state-open);
+  }
+  &.is-warning {
+    color: var(--attention);
+  }
+}
+
+.merge-methods {
+  display: grid;
+  gap: 6px;
+  margin: 14px 0 0;
+  padding: 0;
+  border: 0;
+  legend {
+    padding: 0;
+    margin-bottom: 6px;
+    font-size: 13px;
+  }
+  label {
+    gap: 8px;
+    cursor: pointer;
+  }
+  input {
+    margin: 0;
+    accent-color: var(--link);
+  }
+}
+
+.merge-error {
+  margin-top: 14px !important;
+  overflow-wrap: anywhere;
+  color: var(--danger);
 }
 
 @keyframes keys-in {
@@ -1621,8 +1822,6 @@ kbd {
 /* One card. The dock is the size of the one that is up, and a card that
    another takes the place of leaves from the same corner. */
 .peek {
-  --card: light-dark(#ffffff, #1c222b);
-  --card-border: light-dark(#d0d7de, #3d444d);
   position: relative;
   display: flex;
   width: min(460px, calc(100vw - 2 * var(--gutter)));
@@ -1816,8 +2015,8 @@ kbd {
   .peek.is-leaving {
     display: none;
   }
-  .keys,
-  .keys::backdrop,
+  .dialog,
+  .dialog::backdrop,
   .btn-copy .icon {
     animation: none;
   }

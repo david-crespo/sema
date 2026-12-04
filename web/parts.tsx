@@ -68,7 +68,7 @@ const STATES: Record<
 > = {
   open: { color: "open", word: "open", pr: "pr-open", issue: "issue-open" },
   draft: { color: "gray", word: "draft", pr: "pr-draft", issue: "issue-open" },
-  merged: { color: "done", word: "merged", pr: "pr-merged", issue: "issue-open" },
+  merged: { color: "done", word: "merged", pr: "git-merge", issue: "issue-open" },
   closed: { color: "closed", word: "closed", pr: "pr-closed", issue: "issue-open" },
   completed: { color: "done", word: "closed", pr: "pr-open", issue: "issue-closed" },
   "not planned": { color: "gray", word: "closed", pr: "pr-open", issue: "issue-skip" },

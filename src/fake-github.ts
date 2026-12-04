@@ -1,15 +1,20 @@
 // In-memory GitHub client for tests: a mutable `state` holds the notification
 // listing, subjects, timelines, PR review comments, resolved review threads,
-// PR files, bodies' fresh HTML, and failed workflow runs that the client
-// serves, and records listing requests and writes.
+// PR files, bodies' fresh HTML, failed workflow runs, and what a merge
+// needs that the client serves, and records listing requests, writes, and
+// merges.
 
-import type { GitHubClient, Listing, Subject } from "./github.ts"
+import type { GitHubClient, Listing, PullMergeInfo, RepoMerge, Subject } from "./github.ts"
 import type {
   ChangedFile,
+  MergeMethod,
   ThreadNotification,
   TimelineEvent,
   WorkflowRun,
 } from "./types.ts"
+
+/** The head commit of the fake's pull requests, unless a test gives another */
+export const HEAD_SHA = "c0ffee0000000000000000000000000000000000"
 
 export const PR_URL = "https://api.github.com/repos/o/r/pulls/7"
 const PR_8_URL = "https://api.github.com/repos/o/r/pulls/8"
@@ -68,7 +73,7 @@ export function makeFakeGitHub() {
         additions: 120,
         deletions: 30,
         changed_files: 4,
-        head: { sha: "c0ffee" },
+        head: { sha: HEAD_SHA },
       },
       [PR_8_URL]: {
         html_url: "https://github.com/o/r/pull/8",
@@ -119,8 +124,41 @@ export function makeFakeGitHub() {
     runFetches: [] as string[],
     runsError: null as Error | null,
     writes: [] as string[],
+    /** What getMergeInfo and getAutoMerge return for each pull request, by
+     *  "repo#number", in place of the defaults: clean, unless its subject is
+     *  merged, closed, or a draft, at its subject's head commit, with node id
+     *  "pr:repo#number", with its repo's settings in `repoMerge`, and with
+     *  the auto-merge in `autoMerge` */
+    mergeInfo: {} as Record<string, Partial<PullMergeInfo>>,
+    mergeInfoError: null as Error | null,
+    /** Each repo's merge settings, in place of the defaults: every merge
+     *  method and auto-merge allowed */
+    repoMerge: {} as Record<string, Partial<RepoMerge>>,
+    /** The repo of each read of its merge settings alone */
+    repoMergeReads: [] as string[],
+    repoMergeError: null as Error | null,
+    /** While set, each read of a repo's merge settings waits for it */
+    repoMergeHold: null as Promise<void> | null,
+    /** Each merge requested, as "repo#number sha method", refused or not */
+    merges: [] as string[],
+    mergeError: null as Error | null,
+    /** The method of each pull request's auto-merge, by "repo#number", which
+     *  the auto-merge requests that aren't refused change */
+    autoMerge: {} as Record<string, MergeMethod>,
+    /** Each auto-merge request, as "enable repo#number sha method" or
+     *  "disable repo#number", refused or not */
+    autoMerges: [] as string[],
+    autoMergeError: null as Error | null,
+    /** While set, each merge and auto-merge request waits for it before it
+     *  is recorded, as one does while GitHub hasn't answered */
+    mergeHold: null as Promise<void> | null,
   }
 
+  const repoMerge = (repo: string): RepoMerge => ({
+    methods: ["squash", "merge", "rebase"],
+    autoMergeAllowed: true,
+    ...state.repoMerge[repo],
+  })
   // The poll interval GitHub gave with the last listing
   let polled = 0
   const client: GitHubClient = {
@@ -182,6 +220,57 @@ export function makeFakeGitHub() {
     },
     async viewer() {
       return { login: "me", name: "Me Myself" }
+    },
+    async getMergeInfo(repo, number) {
+      if (state.mergeInfoError) throw state.mergeInfoError
+      const key = `${repo}#${number}`
+      const s = state.subjects[`https://api.github.com/repos/${repo}/pulls/${number}`]
+      return {
+        headSha: s?.head?.sha ?? HEAD_SHA,
+        state: s?.merged
+          ? "merged"
+          : s?.state === "closed"
+            ? "closed"
+            : s?.draft
+              ? "draft"
+              : "clean",
+        nodeId: `pr:${key}`,
+        autoMerge: state.autoMerge[key] ?? null,
+        ...repoMerge(repo),
+        ...state.mergeInfo[key],
+      }
+    },
+    async getRepoMerge(repo) {
+      state.repoMergeReads.push(repo)
+      await state.repoMergeHold
+      if (state.repoMergeError) throw state.repoMergeError
+      return repoMerge(repo)
+    },
+    async getAutoMerge(repo, number) {
+      if (state.mergeInfoError) throw state.mergeInfoError
+      const key = `${repo}#${number}`
+      const { nodeId = `pr:${key}`, autoMerge = state.autoMerge[key] ?? null } =
+        state.mergeInfo[key] ?? {}
+      return { nodeId, autoMerge }
+    },
+    async merge(repo, number, sha, method) {
+      await state.mergeHold
+      state.merges.push(`${repo}#${number} ${sha} ${method}`)
+      if (state.mergeError) throw state.mergeError
+    },
+    async enableAutoMerge(_repo, nodeId, sha, method) {
+      const key = nodeId.replace(/^pr:/, "")
+      await state.mergeHold
+      state.autoMerges.push(`enable ${key} ${sha} ${method}`)
+      if (state.autoMergeError) throw state.autoMergeError
+      state.autoMerge[key] = method
+    },
+    async disableAutoMerge(_repo, nodeId) {
+      const key = nodeId.replace(/^pr:/, "")
+      await state.mergeHold
+      state.autoMerges.push(`disable ${key}`)
+      if (state.autoMergeError) throw state.autoMergeError
+      delete state.autoMerge[key]
     },
     async write(op, id) {
       state.writes.push(`${op} ${id}`)

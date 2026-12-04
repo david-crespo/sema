@@ -376,7 +376,8 @@ describe("interleavings", () => {
       },
     }
     store = new Store(path, "live")
-    const inbox = new Inbox({ store, github, undoMs: UNDO_MS })
+    // With a fine-grained token for o, so that sema could merge o/r#7
+    const inbox = new Inbox({ store, github, undoMs: UNDO_MS, fineGrainedOwners: ["o"] })
     const db = reader(path)
     const reasons: Record<string, string> = { p: "subscribed", q: "mention" }
     let eventId = 1
@@ -571,6 +572,9 @@ describe("interleavings", () => {
       if (state.pollViolations.length)
         throw new Error(`a listing too soon: ${state.pollViolations}`)
       expect(unrecorded(state.writes, db), "requests without an action").toEqual([])
+      // Only the user merges or sets auto-merge, through the page, which this
+      // test never does
+      expect([...state.merges, ...state.autoMerges], "merge requests").toEqual([])
       // The unresolved sightings: those after their notification's last done
       // that add something
       const done = new Map<string, string>()
