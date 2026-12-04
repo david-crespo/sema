@@ -253,6 +253,61 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "b")).toEqual([["done", "user"]])
   })
 
+  test("d in a thread that is already done goes to the list", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThree(github)
+    const sema = await start()
+    await page.goto(sema.url)
+    await page.keyboard.press("j")
+    await page.keyboard.press("Enter")
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Crash on save")
+    const thread = page.url()
+    await page.keyboard.press("d")
+    await expect.poll(() => actions(sema, "a")).toEqual([["done", "user"]])
+
+    await page.goto(thread)
+    await expect(page.locator(".done-callout")).toBeVisible()
+    await page.keyboard.press("d")
+    await expect(row(page, "Add caching")).toBeVisible()
+    expect(new URL(page.url()).pathname).toBe("/")
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
+  })
+
+  test("d in a thread marked done from its page and opened again from Done goes back to Done, from Activity or Files, so Back doesn't return to it", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThree(github)
+    const sema = await start()
+    await page.goto(sema.url)
+    await row(page, "Crash on save").click()
+    await page.locator('.thread-head [data-key="d"]').click()
+    await expect.poll(() => actions(sema, "a")).toEqual([["done", "user"]])
+    await page.keyboard.press("g")
+    await page.keyboard.press("d")
+    for (const tab of ["", "f"]) {
+      await row(page, "Crash on save").click()
+      await expect(page.getByRole("heading", { level: 1 })).toHaveText("Crash on save")
+      if (tab) {
+        await page.keyboard.press(tab)
+        await expect(page).toHaveURL(/\/files$/)
+      }
+      await expect(page.locator('.thread-head [data-key="d"]')).toHaveCount(0)
+      await page.keyboard.press("d")
+      await expect(page).toHaveURL(/\/done$/)
+      await page.goBack()
+      await expect(row(page, "Add caching")).toBeVisible()
+      expect(new URL(page.url()).pathname).toBe("/")
+      await page.goForward()
+      await expect(page).toHaveURL(/\/done$/)
+    }
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
+  })
+
   test("in a thread, j and k show the next or previous thread and pressed again go to it; Enter goes, and Escape, a scroll, a click, or another key closes it", async ({
     page,
     github,

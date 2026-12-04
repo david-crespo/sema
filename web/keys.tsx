@@ -2,7 +2,7 @@
 // lists them. One table has each key, its label, and what it does.
 
 import { leave } from "./list.tsx"
-import { list, showTab, tabbed, threadId, type List } from "./route.ts"
+import { goToList, list, showTab, tabbed, threadId, type List } from "./route.ts"
 import {
   closePeek,
   current,
@@ -41,9 +41,16 @@ function move(by: 1 | -1) {
 }
 
 /** Act on the open thread through its action bar, or on the highlighted row,
- *  moving the highlight to the row that takes its place */
+ *  moving the highlight to the row that takes its place. Done on an open
+ *  thread with no Done button, as when it is already done, goes to the list,
+ *  where Done would have gone. */
 function act(kind: UserAct) {
-  if (threadId.value !== null) return control(kind === "done" ? "d" : "u")?.click()
+  if (threadId.value !== null) {
+    const button = control(kind === "done" ? "d" : "u")
+    if (button) button.click()
+    else if (kind === "done") goToList(true)
+    return
+  }
   const row = target()
   if (!row || (kind === "unsubscribe" && !row.unsubscribable)) return
   const ids = listed.value.map((r) => r.id)

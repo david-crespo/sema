@@ -140,7 +140,7 @@ In a thread, `j` brings up a card at the bottom of the window with the next thre
 | `Enter`, `Escape` | Goes to the thread on the card, or closes the card              |
 | `g` `i`           | Goes to the inbox                                               |
 | `g` `d`           | Goes to the Done list                                           |
-| `d`               | Marks the thread done                                           |
+| `d`               | Marks the thread done, or leaves a thread that is already done  |
 | `u`               | Unsubscribes from the thread                                    |
 | `o`               | Opens the thread on GitHub in a new tab                         |
 | `y`               | Copies the open thread's GitHub link                            |
