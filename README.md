@@ -132,22 +132,22 @@ In a thread, `d`, `u`, and `o` act on that thread. In the inbox, they act on the
 
 In a thread, `j` brings up a card at the bottom of the window with the next thread in the list, and `k` with the previous one. Pressed again, the same key goes to that thread and the card stays up with the one after it. The other key turns the card around without moving. `Enter` also goes to the thread on the card. `Escape`, a scroll, a click outside the card, or any other shortcut closes it, and it goes away by itself two seconds after the last of these keys unless the pointer is over it. Back returns to the list with the last thread highlighted. At phone width, two lines at the end of the page, just above the action bar, have the previous and next threads. A tap on a line goes to its thread, and so do `j` and `k`, at once.
 
-| Key               | What it does                                                    |
-| ----------------- | --------------------------------------------------------------- |
-| `j`, `k`          | In a list, highlights the next or previous row                  |
-| `Enter`           | Opens the highlighted thread                                    |
-| `j`, `k`          | In a thread, shows the next or previous thread, then goes to it |
-| `Enter`, `Escape` | Goes to the thread on the card, or closes the card              |
-| `g` `i`           | Goes to the inbox                                               |
-| `g` `d`           | Goes to the Done list                                           |
-| `d`               | Marks the thread done, or leaves a thread that is already done  |
-| `u`               | Unsubscribes from the thread                                    |
-| `o`               | Opens the thread on GitHub in a new tab                         |
-| `y`               | Copies the open thread's GitHub link                            |
-| `p`               | Opens the thread's Vercel preview in a new tab                  |
-| `a`, `f`          | Shows a pull request's Activity or Files                        |
-| `z`               | Undoes the last action while Undo is showing                    |
-| `?`               | Shows these shortcuts                                           |
+| Key                    | What it does                                                    |
+| ---------------------- | --------------------------------------------------------------- |
+| `j`, `k`               | In a list, highlights the next or previous row                  |
+| `Enter`                | Opens the highlighted thread                                    |
+| `j`, `k`               | In a thread, shows the next or previous thread, then goes to it |
+| `Enter`, `Escape`      | Goes to the thread on the card, or closes the card              |
+| `g` `i`                | Goes to the inbox                                               |
+| `g` `d`                | Goes to the Done list                                           |
+| `d`                    | Marks the thread done, or leaves a thread that is already done  |
+| `u`                    | Unsubscribes from the thread                                    |
+| `o`                    | Opens the thread on GitHub in a new tab                         |
+| `y`                    | Copies the open thread's GitHub link                            |
+| `p`                    | Opens the thread's Vercel preview in a new tab                  |
+| `a`, `f`               | Shows a pull request's Activity or Files                        |
+| `z`, `Cmd+Z`, `Ctrl+Z` | Undoes the last action while Undo is showing                    |
+| `?`                    | Shows these shortcuts                                           |
 
 ## Development
 

@@ -69,11 +69,13 @@ const THREADS: Here[] = ["thread", "pull"]
 const here = (): Here =>
   threadId.value === null ? list.value : tabbed.value ? "pull" : "thread"
 
-/** The shortcuts. A `key` with a space is two keys pressed in turn. `only` has
- *  the views a key works in, when it isn't all of them, and `when` says
- *  whether it does something there now. */
+/** The shortcuts. A `key` with a space is two keys pressed in turn. `chord`
+ *  is another key that does the same, for the dialog to list. `only` has the
+ *  views a key works in, when it isn't all of them. `when` returns whether it
+ *  does something there now. */
 const KEYS: {
   key: string
+  chord?: string
   label: string
   only?: Here[]
   when?: () => boolean
@@ -143,6 +145,8 @@ const KEYS: {
   { key: "g d", label: "Go to Done", run: () => showList("done") },
   {
     key: "z",
+    // Either works anywhere. The dialog lists the one the platform uses.
+    chord: navigator.userAgent.includes("Mac") ? "⌘Z" : "Ctrl+Z",
     label: "Undo",
     run: () => {
       if (toast.value?.batch) void undo()
@@ -175,6 +179,18 @@ export function onKey(e: KeyboardEvent) {
   if (editing || e.isComposing) return
   // A key pressed in a thread leaves its row highlighted when the list is back
   if (openId.value !== null) current.value = openId.value
+  // No shortcut works while a dialog is open, but ? closes the shortcuts
+  const dialog = document.querySelector("dialog[open]")
+  if (dialog && !(dialog.matches(".keys") && e.key === "?")) return
+  // Cmd+Z or Ctrl+Z undoes as z does, and is left to the browser otherwise.
+  // Caps Lock gives Z with no Shift.
+  const undoChord =
+    e.key.toLowerCase() === "z" && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey
+  if (undoChord && toast.value?.batch) {
+    e.preventDefault()
+    closePeek()
+    return void undo()
+  }
   if (e.metaKey || e.ctrlKey || e.altKey) return
   if (document.querySelector("dialog")?.open && e.key !== "?") return
   const after = prefix.key && Date.now() - prefix.at < PREFIX_MS ? prefix.key : ""
@@ -222,6 +238,12 @@ export function KeyHelp() {
                 {k.key.split(" ").map((key) => (
                   <kbd key={key}>{key}</kbd>
                 ))}
+                {k.chord && (
+                  <>
+                    {" "}
+                    <span class="muted">or</span> <kbd>{k.chord}</kbd>
+                  </>
+                )}
               </dt>
               <dd>{k.label}</dd>
             </div>

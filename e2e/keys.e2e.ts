@@ -104,6 +104,74 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "d")).toEqual([["done", "user"]])
   })
 
+  test("Cmd+Z undoes the last action while Undo is showing", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThree(github)
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(row(page, "Crash on save")).toBeVisible()
+
+    await page.keyboard.press("j")
+    await page.keyboard.press("d")
+    await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
+    await page.keyboard.press("Meta+z")
+    await expect(toast(page)).toContainText(/undone/i)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    expect(await actions(sema, "a")).toEqual([])
+  })
+
+  test("Ctrl+Z, and Cmd+Z with Caps Lock, undo as Cmd+Z does, but not while a dialog is open; without Undo showing the browser has Cmd+Z", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThree(github)
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    const undoButton = toast(page).getByRole("button", { name: /undo/i })
+
+    await page.keyboard.press("j")
+    await page.keyboard.press("d")
+    await expect(undoButton).toBeVisible()
+    await page.keyboard.press("Control+z")
+    await expect(toast(page)).toContainText(/undone/i)
+    await expect(row(page, "Crash on save")).toBeVisible()
+
+    await page.keyboard.press("d")
+    await expect(undoButton).toBeVisible()
+    // Caps Lock gives Z with no Shift
+    await page.evaluate(() =>
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Z", metaKey: true })),
+    )
+    await expect(toast(page)).toContainText(/undone/i)
+
+    await page.keyboard.press("d")
+    await expect(undoButton).toBeVisible()
+    await page.keyboard.press("?")
+    // The shortcuts list the chord with z
+    await expect(page.getByRole("dialog", { name: "Keyboard" })).toContainText(
+      "z or ⌘ZUndo",
+    )
+    await page.keyboard.press("Meta+z")
+    await page.keyboard.press("?")
+    await expect(undoButton).toBeVisible()
+    await page.keyboard.press("z")
+    await expect(toast(page)).toContainText(/undone/i)
+    for (const id of ["a", "b", "c"]) expect(await actions(sema, id)).toEqual([])
+
+    // With no Undo showing, nothing takes Cmd+Z from the browser
+    const prevented = await page.evaluate(() => {
+      const e = new KeyboardEvent("keydown", { key: "z", metaKey: true, cancelable: true })
+      document.dispatchEvent(e)
+      return e.defaultPrevented
+    })
+    expect(prevented).toBe(false)
+  })
+
   test("u on a release does nothing", async ({ page, github, start }) => {
     putThread(github, { id: "r", title: "v2.0.0", kind: "Release" })
     const sema = await start()
