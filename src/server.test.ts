@@ -722,7 +722,8 @@ describe("HTTP server", () => {
 
     const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
     expect(thread.autoMerge).toBe(false)
-    info = { methods: ["merge", "rebase"] }
+    // Blocked by a required review, so that there is something to wait for
+    info = { methods: ["merge", "rebase"], state: "blocked" }
     expect(await autoMerge({ thread: 1, enable: true })).toEqual([200, { method: "merge" }])
     info = { autoMerge: "merge" }
     expect(await autoMerge({ thread: 1, enable: true })).toEqual([200, { method: "merge" }])
@@ -734,14 +735,14 @@ describe("HTTP server", () => {
       400,
       "acme/core#5 has conflicts with its base branch",
     ])
-    info = {}
+    info = { state: "blocked" }
     captureLog()
     refusal = new Error(
-      "GitHub enabling auto-merge: Pull request Pull request is in clean status",
+      "GitHub enabling auto-merge: Resource not accessible by personal access token",
     )
     expect(await autoMerge({ thread: 1, enable: true })).toEqual([
       502,
-      "GitHub enabling auto-merge: Pull request Pull request is in clean status",
+      "GitHub enabling auto-merge: Resource not accessible by personal access token",
     ])
     expect(await autoMerge({ thread: 99, enable: true })).toEqual([404, "Thread not found"])
     expect(await autoMerge({ thread: 1, enable: "yes" })).toEqual([

@@ -650,10 +650,9 @@ const ErrorBody = z.union([
 ])
 
 /** The error for a failed response, and the throttle it asks for (see
- *  throttleOf). Its message, which the page shows, has the status unless it
- *  is a GraphQL error's 200, `what` failed when given, and GitHub's `message`,
- *  or its GraphQL errors' messages, when the body is JSON with them, cut to
- *  MESSAGE_MAX characters. The log gets the request and the whole body.
+ *  throttleOf), with GitHub's `message`, or its GraphQL errors' messages,
+ *  when the body is JSON with them (see gitHubError). The log gets the
+ *  request and the whole body.
  *  Neither has a token, since only the authorization header does. */
 async function failure(res: Response, method: string, url: string, what = "") {
   const body = await res.text()
@@ -663,15 +662,22 @@ async function failure(res: Response, method: string, url: string, what = "") {
     json = JSON.parse(body)
   } catch {}
   const parsed = ErrorBody.safeParse(json).data
-  const message = (
+  const message =
     parsed &&
     ("message" in parsed ? parsed.message : parsed.errors.map((e) => e.message).join("; "))
-  )?.trim()
-  const cut =
-    message && message.length > MESSAGE_MAX ? `${message.slice(0, MESSAGE_MAX)}…` : message
-  const status = res.ok ? "" : ` ${res.status}`
-  const error = new Error(`GitHub${status}${what && ` ${what}`}${cut ? `: ${cut}` : ""}`)
+  const error = gitHubError(res.ok ? null : res.status, what, message)
   return { error, throttle: throttleOf(res, body) }
+}
+
+/** The error for GitHub's answer with `status`, or null for a GraphQL
+ *  error's 200, when `what` failed, with GitHub's `message` cut to
+ *  MESSAGE_MAX characters. The page shows its message. */
+export function gitHubError(status: number | null, what: string, message?: string | null) {
+  const m = message?.trim()
+  const cut = m && m.length > MESSAGE_MAX ? `${m.slice(0, MESSAGE_MAX)}…` : m
+  return new Error(
+    `GitHub${status === null ? "" : ` ${status}`}${what && ` ${what}`}${cut ? `: ${cut}` : ""}`,
+  )
 }
 
 /** The error for a failed write, with its throttle as its `rateLimit` only

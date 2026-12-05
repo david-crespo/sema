@@ -526,7 +526,8 @@ describe("interleavings", () => {
           await advance(UNDO_MS + 1)
           acts.length = 0
           // A user's done covers only what the page had: each sighting of
-          // its notification arrived by then
+          // its notification arrived by then, or found only the user's own
+          // activity
           for (const a of db.actions()) {
             if (before.has(a.id) || a.actor !== "user" || a.kind !== "done") continue
             const covered = db
@@ -536,7 +537,7 @@ describe("interleavings", () => {
                   s.notification_id === a.notification_id && s.updated_at <= a.updated_at,
               )
             expect(
-              covered.filter((s) => s.id > through),
+              covered.filter((s) => s.id > through && s.found !== "own"),
               `done ${a.id} covers sightings after ${through}`,
             ).toEqual([])
           }

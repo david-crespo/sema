@@ -10,10 +10,11 @@ import {
   makeNotification,
   PR_URL,
   T0,
+  type Mergeable,
   T1,
   vercelBody,
 } from "./fake-github.ts"
-import { createGitHubClient, type GitHubClient, type PullMergeInfo } from "./github.ts"
+import { createGitHubClient, type GitHubClient, type Subject } from "./github.ts"
 import {
   closedByOwn,
   failedRunTitle,
@@ -278,10 +279,11 @@ describe("Inbox", () => {
   describe("merging a pull request", () => {
     const SHA = "0123456789abcdef0123456789abcdef01234567"
     const ISSUE_URL = "https://api.github.com/repos/o/r/issues/9"
-    /** An inbox in `mode` with pull requests 7 and 8 and issue 9 of o/r, and a
-     *  fine-grained token for `owners` */
+    /** An inbox in `mode` with pull requests 7, at SHA, and 8 and issue 9 of
+     *  o/r, and a fine-grained token for `owners` */
     const start = async (mode: Mode, owners = ["O"]) => {
       const fake = makeFakeGitHub()
+      fake.state.subjects[PR_URL]!.head = { sha: SHA }
       const issue = makeNotification("3")
       fake.state.inbox.push({
         ...issue,
@@ -318,7 +320,8 @@ describe("Inbox", () => {
 
     test("reads what the merge needs, and refuses a thread that isn't a pull request or whose owner has no fine-grained token", async () => {
       const { state, inbox } = await start("live")
-      state.mergeInfo["o/r#7"] = { headSha: SHA, state: "behind", methods: ["merge"] }
+      state.mergeable["o/r#7"] = "behind"
+      state.repoMerge["o/r"] = { methods: ["merge"] }
       expect(await inbox.mergeInfo(id("1"))).toEqual({
         headSha: SHA,
         state: "behind",
@@ -401,6 +404,7 @@ describe("Inbox", () => {
       expect(await settings(id("1"))).toEqual([["rebase"], true])
       // As does enabling auto-merge
       state.repoMerge["o/r"] = { methods: ["merge"] }
+      state.mergeable["o/r#7"] = "blocked"
       await inbox.autoMerge(id("1"), true)
       expect(await settings(id("1"))).toEqual([["merge"], true])
       expect(state.repoMergeReads).toEqual(["o/r", "o/r"])
@@ -481,6 +485,60 @@ describe("Inbox", () => {
       ])
     })
 
+    /** Merge pull request 7 as the page does, with a Done after it, and
+     *  return the log from then on */
+    const mergeAndDone = async (t: Awaited<ReturnType<typeof start>>) => {
+      // With the latest comment, so that the timeline is stored
+      t.state.timelines["o/r#7"] = [comment(99, "bob", 1)]
+      await syncIdle(t.inbox, true)
+      const log = captureLog()
+      expect(await t.inbox.merge(id("1"), SHA, "squash")).toEqual({ ok: true })
+      return { log, acted: t.inbox.act(shown(id("1")), "done") }
+    }
+
+    test("then Done covers the merge's own notification, which arrives while the Done is held, so the thread stays done and merged", async () => {
+      const t = await start("live")
+      const { log } = await mergeAndDone(t)
+      await pastDeadline(t.inbox)
+      // The listing before the Done is sent has the merge's notification
+      expect(log).toEqual([
+        `action user merge o/r#7 by squash at ${SHA}`,
+        expect.stringMatching(/^sync \d+ms: 3 listed, 1 new$/),
+        "request done o/r#7 accepted",
+        "action user done o/r#7",
+      ])
+      await syncIdle(t.inbox)
+      expect(await rowIds(t.inbox)).not.toContain(id("1"))
+      expect(kinds(lastStore!, id("1"))).toEqual([["user", "done"]])
+      expect(t.state.writes).toEqual(["done 1"])
+      expect(t.state.merges).toEqual([`o/r#7 ${SHA} squash`])
+      const c = (await t.inbox.thread(id("1")))!
+      expect([c.state, c.inbox, c.canMerge]).toEqual(["merged", false, false])
+      expect(c.items.map((i) => [i.event, i.who])).toEqual([
+        ["commented", "bob"],
+        ["merged", "me"],
+        ["closed", "me"],
+      ])
+    })
+
+    test("then Undo brings the thread back until the merge's notification, which the merged rule marks done", async () => {
+      const t = await start("live")
+      const { log, acted } = await mergeAndDone(t)
+      t.inbox.undo(acted.batch!)
+      await pastDeadline(t.inbox)
+      expect(await rowIds(t.inbox)).toContain(id("1"))
+      await syncIdle(t.inbox)
+      expect(await rowIds(t.inbox)).not.toContain(id("1"))
+      expect(kinds(lastStore!, id("1"))).toEqual([["merged", "done"]])
+      expect(log.slice(1)).toEqual([
+        "request done o/r#7 accepted",
+        "action merged done o/r#7",
+        expect.stringMatching(
+          /^sync \d+ms: 3 listed, 1 new, rules marked 1 done \(merged 1\)$/,
+        ),
+      ])
+    })
+
     test("in simulate sends nothing and only logs it", async () => {
       const { state, inbox } = await start("simulate")
       const log = captureLog()
@@ -506,7 +564,7 @@ describe("Inbox", () => {
     test("in live throws GitHub's refusal and logs it, and a throttle holds back the next sync", async () => {
       const { state, inbox } = await start("live")
       const log = captureLog()
-      state.mergeError = new Error("GitHub 405 merging: Pull Request is not mergeable")
+      state.mergeable["o/r#7"] = "dirty"
       const wake = vi.spyOn(inbox, "wake")
       await expect(inbox.merge(id("1"), SHA, "squash")).rejects.toThrow(/not mergeable/)
       expect(wake).not.toHaveBeenCalled()
@@ -526,13 +584,15 @@ describe("Inbox", () => {
 
   describe("auto-merge", () => {
     const SHA = "0123456789abcdef0123456789abcdef01234567"
-    /** An inbox in `mode` with pull requests 7 and 8 of o/r, both of them
-     *  open and clean, and a fine-grained token for o */
+    /** An inbox in `mode` with pull requests 7, at SHA, and 8 of o/r, both of
+     *  them open and blocked by a required review, so that GitHub allows
+     *  auto-merge, and a fine-grained token for o */
     const start = async (mode: Mode) => {
       const fake = makeFakeGitHub()
+      fake.state.subjects[PR_URL]!.head = { sha: SHA }
+      fake.state.mergeable = { "o/r#7": "blocked", "o/r#8": "blocked" }
       const { inbox } = makeInbox(fake.client, { mode, fineGrainedOwners: ["o"] })
       await syncIdle(inbox)
-      fake.state.mergeInfo["o/r#7"] = { headSha: SHA }
       return { ...fake, inbox }
     }
 
@@ -569,11 +629,7 @@ describe("Inbox", () => {
       const { state, client, inbox } = await start("live")
       const log = captureLog()
       const wake = vi.spyOn(inbox, "wake")
-      state.mergeInfo["o/r#7"] = {
-        headSha: SHA,
-        methods: ["merge", "rebase"],
-        state: "blocked",
-      }
+      state.repoMerge["o/r"] = { methods: ["merge", "rebase"] }
       expect(await inbox.autoMerge(id("1"), true)).toEqual({ method: "merge" })
       expect(await inbox.autoMerge(id("1"), true)).toEqual({ method: "merge" })
       // Disabling needs only the pull request's node id and auto-merge
@@ -594,30 +650,41 @@ describe("Inbox", () => {
 
     test("refuses a pull request it can't wait on, or in a repo that doesn't allow it, before sending anything", async () => {
       const { state, inbox } = await start("live")
-      const refusal = async (info: Partial<PullMergeInfo>) => {
-        state.mergeInfo["o/r#7"] = { headSha: SHA, ...info }
+      const pr7 = state.subjects[PR_URL]!
+      const refusal = async (
+        subject: Partial<Subject>,
+        mergeable: Mergeable = "blocked",
+      ) => {
+        state.subjects[PR_URL] = { ...pr7, ...subject }
+        state.mergeable["o/r#7"] = mergeable
+        state.timelines["o/r#7"] = []
         return inbox.autoMerge(id("1"), true)
       }
+      state.repoMerge["o/r"] = { autoMergeAllowed: false }
+      expect(await refusal({})).toEqual({ refused: "o/r doesn't allow auto-merge" })
+      state.repoMerge["o/r"] = { methods: [] }
+      expect(await refusal({})).toEqual({ refused: "o/r allows no merge method" })
+      state.repoMerge = {}
       expect([
-        await refusal({ autoMergeAllowed: false }),
-        await refusal({ state: "draft" }),
-        await refusal({ state: "merged" }),
+        await refusal({ draft: true }),
+        await refusal({ state: "closed", merged: true }),
         await refusal({ state: "closed" }),
-        await refusal({ state: "dirty" }),
-        await refusal({ methods: [] }),
+        await refusal({}, "dirty"),
+        // GitHub refuses one that can merge now, since there is nothing to wait for
+        await refusal({}, "clean"),
+        await refusal({}, "unstable"),
       ]).toEqual([
-        { refused: "o/r doesn't allow auto-merge" },
         { refused: "o/r#7 is a draft" },
         { refused: "o/r#7 is already merged" },
         { refused: "o/r#7 is closed" },
         { refused: "o/r#7 has conflicts with its base branch" },
-        { refused: "o/r allows no merge method" },
+        { refused: "o/r#7 can merge now, so auto-merge has nothing to wait for" },
+        { refused: "o/r#7 can merge now, so auto-merge has nothing to wait for" },
       ])
       expect(state.autoMerges).toEqual([])
       // GitHub decides in any other state
-      for (const s of ["clean", "unstable", "blocked", "behind", "unknown"] as const) {
-        delete state.autoMerge["o/r#7"]
-        expect(await refusal({ state: s }), s).toEqual({ method: "squash" })
+      for (const s of ["blocked", "behind", "unknown"] as const) {
+        expect(await refusal({}, s), s).toEqual({ method: "squash" })
       }
       expect(await inbox.autoMerge(id("2"), true)).toEqual({ method: "squash" })
       expect(await inbox.autoMerge(9999, true)).toBeNull()
@@ -630,11 +697,56 @@ describe("Inbox", () => {
       }
     })
 
+    test("enabled and then Done leaves the thread done with auto-merge on, and GitHub's merge later brings it back, since the merge is news", async () => {
+      const t = await start("live")
+      // With the latest comment, so that the timeline is stored
+      t.state.timelines["o/r#7"] = [comment(99, "bob", 1)]
+      await syncIdle(t.inbox, true)
+      expect(await t.inbox.autoMerge(id("1"), true)).toEqual({ method: "squash" })
+      t.inbox.act(shown(id("1")), "done")
+      // Its own notification arrives with the listing before the Done is sent
+      await pastDeadline(t.inbox)
+      await syncIdle(t.inbox)
+      expect(await rowIds(t.inbox)).not.toContain(id("1"))
+      expect(kinds(lastStore!, id("1"))).toEqual([["user", "done"]])
+      const stored = (await t.inbox.thread(id("1"), { storedOnly: true }))!
+      expect([stored.state, stored.autoMerge, stored.inbox]).toEqual(["open", true, false])
+
+      t.autoMerge("o/r", 7)
+      await syncIdle(t.inbox)
+      expect(await rowIds(t.inbox)).toContain(id("1"))
+      expect(kinds(lastStore!, id("1"))).toEqual([["user", "done"]])
+      const c = (await t.inbox.thread(id("1")))!
+      expect([c.state, c.inbox]).toEqual(["merged", true])
+      // The merge is recorded as by the user, who enabled auto-merge
+      expect(c.items.filter((i) => !i.seen).map((i) => [i.event, i.who])).toEqual([
+        ["merged", "me"],
+        ["closed", "me"],
+      ])
+      expect(t.state.writes).toEqual(["done 1"])
+    })
+
+    test("disabled leaves the thread in the inbox, and its stored timeline has it disabled", async () => {
+      const t = await start("live")
+      t.state.timelines["o/r#7"] = [
+        comment(99, "bob", 1),
+        { ...event("auto_squash_enabled", "me", 2), id: 7 },
+      ]
+      await syncIdle(t.inbox, true)
+      expect((await t.inbox.thread(id("1"), { storedOnly: true }))!.autoMerge).toBe(true)
+      expect(await t.inbox.autoMerge(id("1"), false)).toEqual({ method: null })
+      await syncIdle(t.inbox)
+      expect(await rowIds(t.inbox)).toContain(id("1"))
+      expect((await t.inbox.thread(id("1"), { storedOnly: true }))!.autoMerge).toBe(false)
+      expect(t.state.autoMerges).toEqual(["disable o/r#7"])
+      expect(t.state.writes).toEqual([])
+    })
+
     test("in simulate reads GitHub but sends nothing and only logs it", async () => {
       const { state, inbox } = await start("simulate")
       const log = captureLog()
       expect(await inbox.autoMerge(id("1"), true)).toEqual({ method: "squash" })
-      state.mergeInfo["o/r#7"] = { headSha: SHA, autoMerge: "rebase" }
+      state.timelines["o/r#7"] = [event("auto_rebase_enabled", "me", 1)]
       expect(await inbox.autoMerge(id("1"), false)).toEqual({ method: null })
       expect(state.autoMerges).toEqual([])
       expect(log).toEqual([
@@ -648,11 +760,11 @@ describe("Inbox", () => {
       const log = captureLog()
       const wake = vi.spyOn(inbox, "wake")
       state.autoMergeError = new Error(
-        "GitHub enabling auto-merge: Pull request Pull request is in clean status",
+        "GitHub enabling auto-merge: Resource not accessible by personal access token",
       )
-      await expect(inbox.autoMerge(id("1"), true)).rejects.toThrow(/clean status/)
+      await expect(inbox.autoMerge(id("1"), true)).rejects.toThrow(/not accessible/)
       expect(log).toEqual([
-        "stderr: request enable auto-merge o/r#7 failed: GitHub enabling auto-merge: Pull request Pull request is in clean status",
+        "stderr: request enable auto-merge o/r#7 failed: GitHub enabling auto-merge: Resource not accessible by personal access token",
       ])
       state.mergeInfoError = new Error("GitHub 403 reading the pull request to merge")
       await expect(inbox.autoMerge(id("1"), false)).rejects.toThrow(/403/)
@@ -3402,11 +3514,12 @@ describe("Inbox", () => {
       await inbox.idle()
 
       // With thread 1's first sighting not done, the own rule leaves the
-      // second, and the user's done of the first is dropped for it
-      expect(store.actionsFor(id("1"))).toEqual([])
-      expect(state.writes).toEqual(["done 2"])
+      // second, which the user's done covers, since it is only the user's own
+      // activity
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
+      expect(state.writes).toEqual(["done 1", "done 2"])
       expect(kinds(store, id("2"))).toEqual([["user", "done"]])
-      expect(await rows()).toEqual([id("1")])
+      expect(await rows()).toEqual([])
     })
 
     test("two actions due together share a complete sync, and after an incomplete one the next syncs again", async () => {

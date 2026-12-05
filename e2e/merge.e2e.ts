@@ -110,12 +110,13 @@ test("m and then Enter merge with the first method the repo allows @touch", asyn
   start,
 }) => {
   putPulls(github)
-  github.state.mergeInfo["o/r#7"] = { headSha: SHA, state: "clean", methods: ["merge"] }
+  github.state.repoMerge["o/r"] = { methods: ["merge"] }
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
   await openThread(page, "Fix the widget")
   await pill(page).tap()
-  await mergeButton(page).tap()
+  // The menu's merge has the repo's one method
+  await menu(page).getByRole("menuitem", { name: "Create a merge commit…" }).tap()
   const d = dialog(page)
   // The only method is on the button, with nothing to choose
   await expect(d.getByRole("button", { name: "Create a merge commit" })).toBeEnabled()
@@ -140,7 +141,7 @@ test("a merge GitHub refuses, or a check that fails, shows GitHub's error in the
 }) => {
   allowErrors(/502/)
   putPulls(github)
-  github.state.mergeError = new Error("GitHub 405 merging: Pull Request is not mergeable")
+  github.state.mergeable["o/r#7"] = "blocked"
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
   await openThread(page, "Fix the widget")
@@ -149,7 +150,7 @@ test("a merge GitHub refuses, or a check that fails, shows GitHub's error in the
   const squash = d.getByRole("button", { name: "Squash and merge" })
   await squash.click()
   await expect(d.getByRole("alert")).toHaveText(
-    "Couldn't merge: GitHub 405 merging: Pull Request is not mergeable",
+    "Couldn't merge: GitHub 405 merging: At least 1 approving review is required by reviewers with write access.",
   )
   await expect(d).toBeVisible()
   await expect(squash).toBeEnabled()
@@ -179,15 +180,21 @@ test("Merge is off while GitHub says the pull request can't merge or the repo al
   await openThread(page, "Fix the widget")
   const d = dialog(page)
   const squash = d.getByRole("button", { name: "Squash and merge" })
+  const pr = github.state.subjects["https://api.github.com/repos/o/r/pulls/7"]!
   const cases = [
-    ["dirty", "Has conflicts with its base branch.", false],
-    ["draft", "Still a draft.", false],
-    ["merged", "Already merged.", false],
-    ["blocked", "Blocked by a required review or check.", true],
-    ["unknown", "GitHub hasn't said yet whether it can merge.", true],
+    [{}, "dirty", "Has conflicts with its base branch.", false],
+    [{ draft: true }, "clean", "Still a draft.", false],
+    [{ state: "closed", merged: true }, "clean", "Already merged.", false],
+    [{}, "blocked", "Blocked by a required review or check.", true],
+    [{}, "unknown", "GitHub hasn't said yet whether it can merge.", true],
   ] as const
-  for (const [state, text, enabled] of cases) {
-    github.state.mergeInfo["o/r#7"] = { headSha: SHA, state, methods: ["squash", "merge"] }
+  github.state.repoMerge["o/r"] = { methods: ["squash", "merge"] }
+  for (const [subject, mergeable, text, enabled] of cases) {
+    github.state.subjects["https://api.github.com/repos/o/r/pulls/7"] = {
+      ...pr,
+      ...subject,
+    }
+    github.state.mergeable["o/r#7"] = mergeable
     await page.keyboard.press("m")
     await expect(d.locator(".merge-status")).toHaveText(text)
     await expect(d.locator(".merge-status")).toHaveClass(/is-warning/)
@@ -196,7 +203,9 @@ test("Merge is off while GitHub says the pull request can't merge or the repo al
     await d.getByRole("button", { name: "Cancel" }).click()
     await expect(d).toBeHidden()
   }
-  github.state.mergeInfo["o/r#7"] = { headSha: SHA, state: "clean", methods: [] }
+  github.state.subjects["https://api.github.com/repos/o/r/pulls/7"] = pr
+  github.state.mergeable["o/r#7"] = "clean"
+  github.state.repoMerge["o/r"] = { methods: [] }
   await page.keyboard.press("m")
   await expect(d.locator(".merge-status")).toHaveText(
     "The repository allows no merge method.",
@@ -212,7 +221,8 @@ test("Auto-merge enables auto-merge at once with the first method the repo allow
   start,
 }) => {
   putPulls(github)
-  github.state.mergeInfo["o/r#7"] = { methods: ["merge", "rebase"], state: "blocked" }
+  github.state.repoMerge["o/r"] = { methods: ["merge", "rebase"] }
+  github.state.mergeable["o/r#7"] = "blocked"
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
   await openThread(page, "Add caching")
@@ -243,7 +253,7 @@ test("Disable auto-merge in the menu disables it at once and leaves the thread, 
   start,
 }) => {
   putPulls(github, [event("auto_rebase_enabled", "me", 20)])
-  github.state.autoMerge["o/r#7"] = "rebase"
+  github.state.mergeable["o/r#7"] = "blocked"
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
   await openThread(page, "Fix the widget")
@@ -278,7 +288,7 @@ test("a refused auto-merge shows why in a toast and leaves the thread", async ({
 }) => {
   allowErrors(/400|502/)
   putPulls(github)
-  github.state.mergeInfo["o/r#7"] = { state: "dirty" }
+  github.state.mergeable["o/r#7"] = "dirty"
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
   await openThread(page, "Fix the widget")
@@ -286,16 +296,22 @@ test("a refused auto-merge shows why in a toast and leaves the thread", async ({
   await expect(toast(page)).toContainText(
     "Couldn't enable auto-merge: o/r#7 has conflicts with its base branch",
   )
+  // GitHub would refuse one that can merge now
+  github.state.mergeable["o/r#7"] = "clean"
+  await page.keyboard.press("M")
+  await expect(toast(page)).toContainText(
+    "Couldn't enable auto-merge: o/r#7 can merge now, so auto-merge has nothing to wait for",
+  )
   expect(github.state.autoMerges).toEqual([])
 
-  github.state.mergeInfo["o/r#7"] = {}
+  github.state.mergeable["o/r#7"] = "blocked"
   github.state.autoMergeError = new Error(
-    "GitHub enabling auto-merge: Pull request Pull request is in clean status",
+    "GitHub enabling auto-merge: Resource not accessible by personal access token",
   )
   await pill(page).click()
   await autoMergeButton(page).click()
   await expect(toast(page)).toContainText(
-    "Couldn't enable auto-merge: GitHub enabling auto-merge: Pull request Pull request is in clean status",
+    "Couldn't enable auto-merge: GitHub enabling auto-merge: Resource not accessible by personal access token",
   )
   await expect(autoMergeButton(page)).toBeEnabled()
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Fix the widget")
@@ -305,6 +321,7 @@ test("a refused auto-merge shows why in a toast and leaves the thread", async ({
 
 test("m and M work on the Files tab too", async ({ page, github, start }) => {
   putPulls(github)
+  github.state.mergeable["o/r#7"] = "blocked"
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
   await openThread(page, "Fix the widget")
@@ -314,7 +331,7 @@ test("m and M work on the Files tab too", async ({ page, github, start }) => {
     .click()
   await expect(page).toHaveURL(/\/files$/)
   await page.keyboard.press("m")
-  await expect(dialog(page)).toContainText("Ready to merge.")
+  await expect(dialog(page)).toContainText("Blocked by a required review or check.")
   await page.keyboard.press("Escape")
   await expect(dialog(page)).toBeHidden()
   await page.keyboard.press("M")
@@ -325,7 +342,53 @@ test("m and M work on the Files tab too", async ({ page, github, start }) => {
   expect(await actions(sema, "a")).toEqual([["done", "user"]])
 })
 
-test("Undo after Merge or Auto-merge brings the thread back and undoes only the done", async ({
+const PR = "https://api.github.com/repos/o/r/pulls/7"
+
+/** The activity's one-line items, such as "me merged" */
+const lines = (page: Page) => page.locator(".event-line")
+
+for (const early of [true, false]) {
+  test(`a merge and its Done leave the thread done and merged, with the merge in its activity, when the merge's notification arrives ${early ? "while the Done is held" : "with the listing before the Done is sent"}`, async ({
+    page,
+    github,
+    start,
+  }) => {
+    putPulls(github)
+    const sema = await start({ mode: "live" })
+    await page.goto(sema.url)
+    await openThread(page, "Fix the widget")
+    await page.keyboard.press("m")
+    await expect(
+      dialog(page).getByRole("button", { name: "Squash and merge" }),
+    ).toBeFocused()
+    await page.keyboard.press("Enter")
+    await expect(toast(page)).toContainText("Merged · Marked done: Fix the widget")
+    await expect(row(page, "Fix the widget")).toHaveCount(0)
+    if (early) {
+      await sema.sync()
+      await expect(row(page, "Fix the widget")).toHaveCount(0)
+    }
+    await sema.settle()
+    await sema.sync()
+    await expect(row(page, "Fix the widget")).toHaveCount(0)
+    await expect(page.getByText(/couldn't/i)).toHaveCount(0)
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
+    expect(github.state.merges).toEqual([`o/r#7 ${SHA} squash`])
+
+    await page.keyboard.press("g")
+    await page.keyboard.press("d")
+    const done = page
+      .locator(".thread-list .thread-row")
+      .filter({ hasText: "Fix the widget" })
+    await expect(done.locator(".done-badge")).toHaveText("You")
+    await done.click()
+    await expect(page.locator("span.state-pill")).toHaveText(/merged$/i)
+    await expect(pill(page)).toHaveCount(0)
+    await expect(lines(page).filter({ hasText: /^me\s*merged/ })).toHaveCount(1)
+  })
+}
+
+test("Undo after Merge brings the thread back until the merge's notification, which the merged rule marks done", async ({
   page,
   github,
   start,
@@ -341,7 +404,26 @@ test("Undo after Merge or Auto-merge brings the thread back and undoes only the 
   await toast(page).getByRole("button", { name: /undo/i }).click()
   await expect(toast(page)).toContainText(/undone/i)
   await expect(row(page, "Fix the widget")).toBeVisible()
+  await sema.sync()
+  await expect(row(page, "Fix the widget")).toHaveCount(0)
+  expect(await actions(sema, "a")).toEqual([["done", "merged"]])
+  await page.keyboard.press("g")
+  await page.keyboard.press("d")
+  await expect(
+    page.locator(".thread-list .thread-row").filter({ hasText: "Fix the widget" }),
+  ).toContainText("Merged rule · you merged it")
+  expect(github.state.merges).toEqual([`o/r#7 ${SHA} squash`])
+})
 
+test("Undo after Auto-merge brings the thread back and undoes only the done, and once its notification is in, the page and a reload show auto-merge on", async ({
+  page,
+  github,
+  start,
+}) => {
+  putPulls(github)
+  github.state.mergeable["o/r#7"] = "blocked"
+  const sema = await start({ mode: "live" })
+  await page.goto(sema.url)
   await openThread(page, "Fix the widget")
   await page.keyboard.press("M")
   await expect(toast(page)).toContainText("Auto-merge enabled (squash) · Marked done")
@@ -350,8 +432,128 @@ test("Undo after Merge or Auto-merge brings the thread back and undoes only the 
   await page.keyboard.press("z")
   await expect(toast(page)).toContainText(/undone/i)
   await expect(row(page, "Fix the widget")).toBeVisible()
-  expect(github.state.merges).toEqual([`o/r#7 ${SHA} squash`])
+  await sema.sync()
+  await openThread(page, "Fix the widget")
+  await expect(autoMergePill(page)).toBeVisible()
+  await expect(autoMergeButton(page, "Disable auto-merge")).toHaveCount(1)
+  await page.reload()
+  await expect(autoMergePill(page)).toBeVisible()
+  await expect(autoMergeButton(page, "Disable auto-merge")).toHaveCount(1)
   expect(github.state.autoMerges).toEqual([`enable o/r#7 ${SHA} squash`])
+  expect(await actions(sema, "a")).toEqual([])
+})
+
+test("after Auto-merge and a sync the thread is done with auto-merge on, and GitHub's merge later brings it back as merged", async ({
+  page,
+  github,
+  start,
+}) => {
+  putPulls(github)
+  github.state.mergeable["o/r#7"] = "blocked"
+  const sema = await start({ mode: "live" })
+  await page.goto(sema.url)
+  await openThread(page, "Fix the widget")
+  await page.keyboard.press("M")
+  await expect(toast(page)).toContainText("Auto-merge enabled (squash) · Marked done")
+  await sema.settle()
+  await sema.sync()
+  await expect(row(page, "Fix the widget")).toHaveCount(0)
+  expect(await actions(sema, "a")).toEqual([["done", "user"]])
+
+  github.autoMerge("o/r", 7)
+  await sema.sync()
+  await expect(row(page, "Fix the widget")).toBeVisible()
+  await openThread(page, "Fix the widget")
+  await expect(page.locator("span.state-pill")).toHaveText(/merged$/i)
+  await expect(lines(page).filter({ hasText: /^me\s*merged/ })).toHaveCount(1)
+  expect(await actions(sema, "a")).toEqual([["done", "user"]])
+})
+
+test("a done thread's page shows that auto-merge is on", async ({
+  page,
+  github,
+  start,
+}) => {
+  // Known gap: only the merge menu has the bolt. A done thread has no merge
+  // menu, because `canMerge` requires the thread to be in the inbox. After
+  // Auto-merge marks the thread done, the thread's page neither shows that
+  // auto-merge is on nor offers Disable auto-merge.
+  test.fail()
+  putPulls(github)
+  github.state.mergeable["o/r#7"] = "blocked"
+  const sema = await start({ mode: "live" })
+  await page.goto(sema.url)
+  await openThread(page, "Fix the widget")
+  await page.keyboard.press("M")
+  await expect(toast(page)).toContainText("Auto-merge enabled (squash) · Marked done")
+  await sema.settle()
+  await sema.sync()
+  await page.goto(new URL(`/thread/${sema.id("a")}`, sema.url).href)
+  await expect(page.locator(".done-callout")).toBeVisible()
+  await expect(page.getByLabel("Open, auto-merge enabled")).toBeVisible({ timeout: 2000 })
+})
+
+test("Disable auto-merge, a sync, and a reload leave the pill without the bolt", async ({
+  page,
+  github,
+  start,
+}) => {
+  putPulls(github, [event("auto_rebase_enabled", "me", 20)])
+  github.state.mergeable["o/r#7"] = "blocked"
+  const sema = await start({ mode: "live" })
+  await page.goto(sema.url)
+  await openThread(page, "Fix the widget")
+  await expect(autoMergePill(page)).toBeVisible()
+  await pill(page).click()
+  await autoMergeButton(page, "Disable auto-merge").click()
+  await expect(toast(page)).toContainText("Auto-merge disabled")
+  await sema.sync()
+  await page.reload()
+  await expect(pill(page)).toHaveAccessibleName(/^open$/i)
+  await expect(pill(page).locator(".pill-auto")).toHaveCount(0)
+  await expect(autoMergeButton(page)).toHaveCount(1)
+  expect(github.state.autoMerges).toEqual(["disable o/r#7"])
+  expect(await actions(sema, "a")).toEqual([])
+})
+
+test("GitHub's refusal of a merge after the pull request changed since the dialog opened shows in the dialog: a push, or a merge elsewhere", async ({
+  page,
+  github,
+  start,
+  allowErrors,
+}) => {
+  allowErrors(/502/)
+  putPulls(github)
+  const sema = await start({ mode: "live" })
+  await page.goto(sema.url)
+  await openThread(page, "Fix the widget")
+  const d = dialog(page)
+  const squash = d.getByRole("button", { name: "Squash and merge" })
+  await page.keyboard.press("m")
+  await expect(d).toContainText("Ready to merge.")
+  // Someone pushes
+  const pushed = "fedcba9876543210fedcba9876543210fedcba98"
+  github.state.subjects[PR] = { ...github.state.subjects[PR], head: { sha: pushed } }
+  await squash.click()
+  await expect(d.getByRole("alert")).toHaveText(
+    "Couldn't merge: GitHub 409 merging: Head branch was modified. Review and try the merge again.",
+  )
+  await d.getByRole("button", { name: "Cancel" }).click()
+
+  await page.keyboard.press("m")
+  await expect(d).toContainText("Ready to merge.")
+  // Someone merges it on GitHub
+  github.state.subjects[PR] = {
+    ...github.state.subjects[PR],
+    state: "closed",
+    merged: true,
+  }
+  await squash.click()
+  await expect(d.getByRole("alert")).toHaveText(
+    "Couldn't merge: GitHub 405 merging: Pull Request is not mergeable",
+  )
+  await d.getByRole("button", { name: "Cancel" }).click()
+  expect(github.state.merges).toEqual([`o/r#7 ${SHA} squash`, `o/r#7 ${pushed} squash`])
   expect(await actions(sema, "a")).toEqual([])
 })
 
@@ -369,6 +571,7 @@ test("while an auto-merge is in flight, Merge and Auto-merge are off, and after 
   start,
 }) => {
   putPulls(github)
+  github.state.mergeable["o/r#7"] = "blocked"
   const release = holdMerges(github)
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
@@ -394,6 +597,7 @@ test("an auto-merge answered after the page moved on marks its thread done and l
   start,
 }) => {
   putPulls(github)
+  github.state.mergeable["o/r#7"] = "blocked"
   const release = holdMerges(github)
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
@@ -426,7 +630,7 @@ test("a merge answered after its dialog is gone shows GitHub's refusal in a toas
   allowErrors(/502/)
   putPulls(github)
   let release = holdMerges(github)
-  github.state.mergeError = new Error("GitHub 405 merging: Pull Request is not mergeable")
+  github.state.mergeable["o/r#7"] = "blocked"
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
   await openThread(page, "Fix the widget")
@@ -438,11 +642,12 @@ test("a merge answered after its dialog is gone shows GitHub's refusal in a toas
   await expect(d).toHaveCount(0)
   release()
   await expect(toast(page)).toContainText(
-    "Couldn't merge: GitHub 405 merging: Pull Request is not mergeable",
+    "Couldn't merge: GitHub 405 merging: At least 1 approving review is required by reviewers with write access.",
   )
   await expect(row(page, "Fix the widget")).toBeVisible()
 
-  github.state.mergeError = null
+  // The review comes, and the pull request can merge
+  github.state.mergeable["o/r#7"] = "clean"
   release = holdMerges(github)
   await openThread(page, "Fix the widget")
   await page.keyboard.press("m")
@@ -488,7 +693,6 @@ test("with several methods the menu's merge is Merge…, and Disable auto-merge 
   start,
 }) => {
   putPulls(github, [event("auto_rebase_enabled", "me", 20)])
-  github.state.autoMerge["o/r#7"] = "rebase"
   github.state.repoMerge["o/r"] = { methods: ["squash", "rebase"], autoMergeAllowed: false }
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)

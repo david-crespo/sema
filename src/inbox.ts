@@ -1081,10 +1081,11 @@ export class Inbox {
    *  sent. What GitHub has decides first: enabling refuses a pull request
    *  that is a draft, is merged or closed, or has conflicts, or whose repo
    *  doesn't allow auto-merge, and sends nothing when auto-merge is already
-   *  as asked. A refusal is in words that follow "Couldn't enable
-   *  auto-merge: ". Nothing is stored. Returns the method of the auto-merge, null once it is
-   *  disabled, why sema refused, or null for an unknown thread. Throws
-   *  GitHub's error. */
+   *  as asked. It also refuses one that can merge now, clean or unstable,
+   *  which GitHub would refuse. A refusal is in words that follow "Couldn't
+   *  enable auto-merge: ". Nothing is stored. Returns the method of the
+   *  auto-merge, null once it is disabled, why sema refused, or null for an
+   *  unknown thread. Throws GitHub's error. */
   async autoMerge(
     id: number,
     enable: boolean,
@@ -1113,6 +1114,11 @@ export class Inbox {
           .with("merged", () => `${name} is already merged`)
           .with("closed", () => `${name} is closed`)
           .with("dirty", () => `${name} has conflicts with its base branch`)
+          .with(
+            "clean",
+            "unstable",
+            () => `${name} can merge now, so auto-merge has nothing to wait for`,
+          )
           .otherwise(() => null)
     if (refused) return { refused }
     if (!method) return { refused: `${repo} allows no merge method` }

@@ -850,13 +850,21 @@ export class Store {
     return problems
   }
 
-  /** Whether nothing has arrived on a thread since the sighting `arrived`
-   *  (see thread_state), so that what was decided or shown then still holds */
+  /** Whether no sighting has arrived on a thread after its sighting
+   *  `arrived`, except sightings with only the user's own activity that don't
+   *  newly address the user. When true, what was decided or shown at
+   *  `arrived` still holds, and a done covers those sightings too, such as
+   *  the one for a merge that arrives while the user's Done is held. */
   unchanged(threadId: number, arrived: number): boolean {
-    const row = this.#db
-      .prepare("SELECT arrived_sighting_id FROM thread_state WHERE thread_id = ?")
-      .get(threadId)
-    return row?.arrived_sighting_id === arrived
+    const newer = this.#db
+      .prepare(
+        `SELECT
+           EXISTS (SELECT 1 FROM sightings WHERE id = ?2 AND thread_id = ?1) AS known,
+           EXISTS (SELECT 1 FROM sightings s WHERE thread_id = ?1 AND id > ?2
+             AND (found IS NOT 'own' OR ${addressed("s")})) AS newer`,
+      )
+      .get(threadId, arrived)
+    return newer?.known === 1 && newer.newer === 0
   }
 
   /** A rule's done, as it stands now: its sighting is the one the rules judge
