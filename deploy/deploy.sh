@@ -3,8 +3,10 @@
 # copies the release into whichever of /opt/sema/a and /opt/sema/b
 # /opt/sema/current doesn't point to, installs production dependencies there
 # when the lockfile changed, installs the systemd units, points
-# /opt/sema/current at the new release, restarts sema, and waits for
-# /api/health. The other directory keeps the previous release for a rollback.
+# /opt/sema/current at the new release, replaces the tokens in
+# /etc/sema/sema.env with those of this checkout's .env (see tokens.sh),
+# restarts sema, and waits for /api/health. The other directory keeps the previous release for a rollback.
+# The mode and the other settings stay as settings.sh wrote them.
 #
 # `tailscale ssh` checks the VM's host key against the one the tailnet
 # advertises for it, so the laptop needs no known_hosts entry for the VM.
@@ -17,6 +19,7 @@ set -o errexit -o nounset -o pipefail
 host=${1:-$("$(dirname "$0")/host.sh")}
 cd "$(dirname "$0")/.."
 
+tokens=$(deploy/tokens.sh)
 npm run build
 
 # Check the first-time setup, empty the release directory that isn't live,
@@ -47,6 +50,13 @@ COPYFILE_DISABLE=1 tar --create --gzip --no-mac-metadata --no-xattrs --file=- \
   tailscale ssh "$host" sudo tar --extract --gzip --no-same-owner --file=- \
     --directory="/opt/sema/$slot"
 
+# The new /etc/sema/sema.env: the VM's lines other than tokens, then this
+# checkout's tokens. The script below moves it into place just before the
+# restart. Until then, systemd would restart a crashed sema with the old file.
+kept=$(tailscale ssh "$host" sudo grep --invert-match "'^SEMA_[A-Z]*_TOKEN'" /etc/sema/sema.env)
+printf '%s\n' "$kept" "$tokens" |
+  tailscale ssh "$host" sudo install --mode 0600 /dev/stdin /etc/sema/sema.env.next
+
 tailscale ssh "$host" sudo bash -s "$slot" <<'EOF'
 set -o errexit -o nounset -o pipefail
 slot=$1
@@ -63,6 +73,7 @@ systemctl daemon-reload
 rm --force /opt/sema/current.next
 ln --symbolic "$slot" /opt/sema/current.next
 mv --no-target-directory /opt/sema/current.next /opt/sema/current
+mv /etc/sema/sema.env.next /etc/sema/sema.env
 systemctl enable sema.service sema-backup.timer
 systemctl restart sema.service
 systemctl start sema-backup.timer

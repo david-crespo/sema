@@ -21,7 +21,7 @@ Then from the laptop:
 
 ## Deploy
 
-1. From the repo on the laptop: `deploy/deploy.sh` (or `deploy/deploy.sh <user>@<host>`). In check mode, open the link it prints.
+1. From the repo on the laptop: `deploy/deploy.sh` (or `deploy/deploy.sh <user>@<host>`). In check mode, open the link it prints. It also replaces the tokens in `/etc/sema/sema.env` with those of the checkout's `.env`, so a deploy fails before it changes anything when `.env` has no `SEMA_NOTIFICATIONS_TOKEN`. The mode and the other settings stay as they are.
 2. It prints sema's `/api/health` when the new release is up, or the last 30 lines of its log when it isn't.
 
 An open page reloads by itself when the server's build differs from its own. If a toast, such as the undo toast, is up, the page reloads after it closes. A page from a release before this check doesn't reload, so reload it by hand.
@@ -32,6 +32,8 @@ An open page reloads by itself when the server's build differs from its own. If 
 2. Point the link at the other one, for example: `sudo ln --symbolic --no-dereference --force a /opt/sema/current`
 3. `sudo systemctl restart sema`
 
+The tokens aren't rolled back: the older release starts with the tokens that `/etc/sema/sema.env` has now.
+
 A release with a newer schema migrates an older database when it starts. Older releases refuse to start on a migrated database. Before migrating, sema copies the database to `<database path>.v<old schema version>`, such as `/var/lib/sema/sema-live.db.v7`. To roll back past a migration, stop sema, switch `/opt/sema/current` as in steps 1 and 2, replace the database with that copy as in "Restore a backup" below, and start sema. Changes recorded after the migration are lost.
 
 ## Change the filters
@@ -40,15 +42,14 @@ A release with a newer schema migrates an older database when it starts. Older r
 
 ## Change the mode or tokens
 
-1. From the repo on the laptop: `deploy/settings.sh <simulate|live>`. It rewrites the settings from the checkout's `.env`, restarts sema, and copies the filters too. Each mode has its own database, `/var/lib/sema/sema-<mode>.db`.
+1. From the repo on the laptop: `deploy/settings.sh <simulate|live>`. It rewrites the settings from the checkout's `.env`, restarts sema, and copies the filters too. Each mode has its own database, `/var/lib/sema/sema-<mode>.db`. A deploy also replaces the tokens, so use this to change the mode, or to change the tokens without deploying.
 
 ## Renaming the fine-grained tokens
 
-`SEMA_READ_TOKEN_<OWNER>` is now `SEMA_FG_TOKEN_<OWNER>`. A release with the new name refuses to start while `/etc/sema/sema.env` has the old one. `deploy/settings.sh` also refuses a `.env` with the old name. For the first deploy of such a release:
+`SEMA_READ_TOKEN_<OWNER>` is now `SEMA_FG_TOKEN_<OWNER>`. A release with the new name refuses to start while `/etc/sema/sema.env` has the old one. `deploy/deploy.sh` and `deploy/settings.sh` refuse a `.env` with the old name. For the first deploy of such a release:
 
 1. In the checkout's `.env` on the laptop, rename each `SEMA_READ_TOKEN_<OWNER>` to `SEMA_FG_TOKEN_<OWNER>`. To merge from sema, also give each token Contents read and write on GitHub. For auto-merge, give it Pull requests read and write too.
-2. `deploy/settings.sh <simulate|live>`. The running release ignores the new name, so until the next step it reads only public repositories.
-3. `deploy/deploy.sh`.
+2. `deploy/deploy.sh`, which replaces the old token lines in `/etc/sema/sema.env` with the new ones.
 
 ## Restore a backup
 
