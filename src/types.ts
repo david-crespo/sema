@@ -138,6 +138,16 @@ export const NewsEventKind = z.enum([
 export type NewsEventKind = z.infer<typeof NewsEventKind>
 export const NEWS_EVENTS: ReadonlySet<string> = new Set(NewsEventKind.options)
 
+/** News that GitHub sends no notification for, so sema finds it only at a
+ *  sighting for something else. Someone else's news of these kinds doesn't
+ *  make a sighting activity or dot a row. */
+export const UNNOTIFIED_EVENTS: ReadonlySet<string> = new Set<NewsEventKind>([
+  "labeled",
+  "unlabeled",
+  "milestoned",
+  "demilestoned",
+])
+
 /** A notification as GitHub's listing has it, normalized at the GitHub
  *  boundary. GitHub lists notifications as threads of its own, so `id` is
  *  GitHub's id for one, and each listing of one at a new `updatedAt` is a

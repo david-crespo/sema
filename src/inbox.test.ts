@@ -1907,7 +1907,7 @@ describe("Inbox", () => {
       ]).toEqual([true, false])
     })
 
-    test("someone else's event that isn't news doesn't stop the own rule, and one that is does", () => {
+    test("someone else's event that isn't news, or is a label or milestone change, doesn't stop the own rule; other news does", () => {
       const issue = { kind: "Issue", author: "alice", updatedAt: T1, headSha: null }
       const previous = { updatedAt: T0, polledAt: T0, headSha: null }
       const assigned: TimelineEvent = {
@@ -1928,7 +1928,9 @@ describe("Inbox", () => {
         onlyOwn([{ ...by("subscribed", "bob"), at: null }, assigned], issue, previous, me),
         onlyOwn([by("milestoned", "bob"), assigned], issue, previous, me),
         onlyOwn([{ ...by("labeled", "bob"), at: null }, assigned], issue, previous, me),
-      ]).toEqual([true, true, false, false])
+        onlyOwn([by("renamed", "bob"), assigned], issue, previous, me),
+        onlyOwn([{ ...by("unassigned", "bob"), at: null }, assigned], issue, previous, me),
+      ]).toEqual([true, true, true, true, false, false])
     })
 
     test("a sighting after someone else's push stays, and after the user's push is marked done", async () => {
@@ -2097,6 +2099,36 @@ describe("Inbox", () => {
       expect(since([...stored, deleted])).toBe("own")
       // With someone else's new item too, it is activity
       expect(since([...stored, deleted, bobLater])).toBe("activity")
+    })
+
+    test("someone else's new label or milestone change, which GitHub sends no notification for, isn't activity", () => {
+      // The user's review, with a milestone set by someone else since the
+      // previous sighting
+      const milestoned: TimelineEvent = {
+        event: "milestoned",
+        id: 8,
+        who: "alice",
+        at: "2026-11-20T10:05:00.000Z",
+        milestone: "15",
+      }
+      const reviewed: TimelineEvent = {
+        event: "reviewed",
+        id: 9,
+        who: "me",
+        at: T1,
+        state: "COMMENTED",
+      }
+      const mine = { ...reply, id: 10, at: T1, reviewId: 9 }
+      expect(judged([...stored, milestoned, reviewed, mine])).toEqual({
+        found: "own",
+        added: [],
+      })
+      const labeled = { ...milestoned, event: "labeled", label: "bug" }
+      expect(since([...stored, milestoned, labeled])).toBe("changed")
+      expect(since([...stored, labeled, bobLater])).toBe("activity")
+      // With no stored timeline, onlyOwn agrees
+      const none = { events: null, body: "Opening" }
+      expect(since([...stored, milestoned, reviewed, mine], pr, none)).toBe("own")
     })
 
     test("someone else's new event that the page doesn't list is no change", () => {
@@ -3148,6 +3180,30 @@ describe("Inbox", () => {
       expect((await unseen()).r).toBe(false)
       expect(inbox.markSeen(id("r"), arrivedAt(id("r"), T0), [])).toBe(true)
       expect((await unseen()).r).toBe(false)
+    })
+
+    test("isn't set by someone else's unseen label or milestone change, which the page still lists as unseen", async () => {
+      const { state, inbox, unseen } = await setup()
+      inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])
+      // The user comments, after alice set a milestone, which GitHub sent no
+      // notification for
+      const milestoned: TimelineEvent = {
+        event: "milestoned",
+        id: 3,
+        who: "alice",
+        at: "2026-11-20T10:30:00.000Z",
+        milestone: "15",
+      }
+      state.timelines["o/r#7"]!.push(milestoned, comment(2, "me", T1))
+      state.inbox = state.inbox.map((n) => (n.id === "p" ? { ...n, updatedAt: T1 } : n))
+      await inbox.sync()
+      expect(await unseen()).toEqual({ p: false, r: true })
+      const items = (await inbox.thread(id("p")))?.items
+      expect(items?.map((e) => [e.event, e.seen])).toEqual([
+        ["commented", true],
+        ["milestoned", false],
+        ["commented", true],
+      ])
     })
 
     test("a seen report changes the inbox's version only when it records something new", async () => {

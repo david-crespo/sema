@@ -39,6 +39,7 @@ import {
   CLOSED,
   MERGED,
   NEWS_EVENTS,
+  UNNOTIFIED_EVENTS,
   errorMessage,
   itemKey,
   latestCommentOf,
@@ -342,7 +343,8 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
  *  since a done would clear that too, and no undated news by another actor.
  *  On a first sighting (`previous` null), `me` must also have opened the
  *  thread. Other events by someone else, such as adding the thread to a
- *  project, don't count, since the thread page doesn't show them. Any event
+ *  project, don't count, since the thread page doesn't show them. Nor do
+ *  label and milestone changes (see UNNOTIFIED_EVENTS). Any event
  *  by `me` counts as acting. A commit is dated when it was written, not
  *  pushed, so a later sighting of a pull request needs both sightings' heads.
  *  With the same head, commits dated after the previous sighting was polled
@@ -370,7 +372,9 @@ export function onlyOwn(
   )
   return (
     since.some((e) => e.at && e.at <= t.updatedAt && own(e)) &&
-    since.every((e) => own(e) || !NEWS_EVENTS.has(e.event))
+    since.every(
+      (e) => own(e) || !NEWS_EVENTS.has(e.event) || UNNOTIFIED_EVENTS.has(e.event),
+    )
   )
 }
 
@@ -386,16 +390,20 @@ export function onlyOwn(
  *  was polled is new too. A commit is dated when it was written, so only its
  *  key counts.
  *
- *  - `activity`: a new item by someone else
+ *  - `activity`: a new item by someone else, other than a label or
+ *    milestone change, which GitHub sends no notification for (see
+ *    UNNOTIFIED_EVENTS)
  *  - `own`: anything new by the user, of any kind, and no new item by
- *    someone else
- *  - `changed`: nothing new, but a listed item's text or resolved state, or
- *    the opening post, differs, or an item is gone
+ *    someone else that is activity
+ *  - `changed`: the only new items are someone else's label or milestone
+ *    changes, or nothing is new and a listed item's text or resolved state,
+ *    or the opening post, differs, or an item is gone
  *  - `same`: nothing the page lists differs
  *
  *  A first sighting, or a later one with no stored timeline to compare, is
  *  `own` when onlyOwn holds and `activity` otherwise. `added` has the keys of
- *  the new items by someone else, by date when there is nothing to compare. */
+ *  the new items that make it activity, by date when there is nothing to
+ *  compare. */
 export function foundSince(
   events: TimelineEvent[],
   t: {
@@ -412,7 +420,9 @@ export function foundSince(
   const listed = (es: TimelineEvent[]) => newsOf(es, null, me.login)
   const own = ownIn(events, me)
   const byOthers = (es: TimelineEvent[]) =>
-    listed(es).flatMap((e) => (own(e) ? [] : [itemKey(e)]))
+    listed(es).flatMap((e) =>
+      own(e) || UNNOTIFIED_EVENTS.has(e.event) ? [] : [itemKey(e)],
+    )
   if (!previous || !before.events) {
     const dated = events.filter((e) => e.at && e.at > (previous?.updatedAt ?? ""))
     const found = onlyOwn(events, t, previous, me) ? "own" : "activity"
@@ -436,7 +446,10 @@ export function foundSince(
     const known = e.resolved !== undefined && w?.resolved !== undefined
     return !!w && (e.body !== w.body || (known && e.resolved !== w.resolved))
   })
+  // With nothing new by the user or that is activity, a new listed item is
+  // someone else's label or milestone change
   const changed =
+    listed(fresh).length > 0 ||
     edited ||
     listed(before.events).some((w) => !keys.has(itemKey(w))) ||
     (before.body !== null && t.body !== null && t.body !== before.body)
@@ -765,7 +778,8 @@ export class Inbox {
 
   /** Whether an inbox thread has activity the user hasn't seen: it hasn't
    *  been `opened` since the sighting its row shows, or its page shows
-   *  an item the user hasn't seen. When what is stored isn't enough for the
+   *  an item the user hasn't seen, other than a label or milestone change
+   *  (see UNNOTIFIED_EVENTS). When what is stored isn't enough for the
    *  page, or the thread isn't an issue or pull request, opening it is
    *  enough. */
   async #unseen(id: number, opened: boolean): Promise<boolean> {
@@ -779,7 +793,7 @@ export class Inbox {
     if (unseen === undefined) {
       const t = this.#store.threadData(id)
       const activity = t && (await this.#activity(t, true))
-      unseen = !!activity?.items.some((e) => !e.seen)
+      unseen = !!activity?.items.some((e) => !e.seen && !UNNOTIFIED_EVENTS.has(e.event))
       if (this.#unseenVersion === version) this.#unseenItems.set(id, unseen)
     }
     return unseen
