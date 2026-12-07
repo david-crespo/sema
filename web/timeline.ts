@@ -4,7 +4,7 @@
 
 import { match } from "ts-pattern"
 import type { IconName } from "./icons.ts"
-import type { ThreadItem } from "../src/types.ts"
+import type { Reactions, ThreadItem } from "../src/types.ts"
 
 const MESSAGE_EVENTS = new Set(["commented", "review_comment", "reviewed"])
 
@@ -65,6 +65,29 @@ export const descSubject = (e: ThreadItem) =>
 export function labelTint(e: ThreadItem): string | undefined {
   const rgb = e.labelColor?.match(/../g)?.map((hex) => parseInt(hex, 16))
   return rgb && Math.max(...rgb) - Math.min(...rgb) >= 16 ? `#${e.labelColor}` : undefined
+}
+
+/** Each reaction's emoji and name, in the order GitHub shows them */
+const REACTION_LOOKS = [
+  { key: "+1", emoji: "👍", name: "thumbs up" },
+  { key: "-1", emoji: "👎", name: "thumbs down" },
+  { key: "laugh", emoji: "😄", name: "laugh" },
+  { key: "hooray", emoji: "🎉", name: "hooray" },
+  { key: "confused", emoji: "😕", name: "confused" },
+  { key: "heart", emoji: "❤️", name: "heart" },
+  { key: "rocket", emoji: "🚀", name: "rocket" },
+  { key: "eyes", emoji: "👀", name: "eyes" },
+] satisfies { key: keyof Reactions; emoji: string; name: string }[]
+
+/** A comment's reactions in GitHub's order, each with its emoji, name, and
+ *  count, and an accessible label that lists them */
+export function reactionChips(r: Reactions | undefined) {
+  const chips = REACTION_LOOKS.flatMap(({ key, ...look }) => {
+    const count = r?.[key]
+    return count ? [{ ...look, count }] : []
+  })
+  const label = `Reactions: ${chips.map((c) => `${c.name} ${c.count}`).join(", ")}`
+  return { chips, label }
 }
 
 /** The first line of a commit's message, cut at 100 characters */

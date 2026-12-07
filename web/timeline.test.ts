@@ -6,6 +6,7 @@ import {
   descSubject,
   labelTint,
   oneLineDesc,
+  reactionChips,
   seenOnOpen,
   timeline,
   type ReviewThread,
@@ -385,6 +386,17 @@ describe("timeline", () => {
       descSubject(item({ event: "assigned", assignee: "alice" })),
     ]).toEqual(["bug", "19", "bob", undefined])
   })
+})
+
+test("reactions are in GitHub's order with only those a comment has, and have an accessible label that lists them", () => {
+  const { chips, label } = reactionChips({ eyes: 1, "+1": 3, heart: 2 })
+  expect(chips.map((c) => [c.emoji, c.count])).toEqual([
+    ["👍", 3],
+    ["❤️", 2],
+    ["👀", 1],
+  ])
+  expect(label).toBe("Reactions: thumbs up 3, heart 2, eyes 1")
+  expect(reactionChips(undefined).chips).toEqual([])
 })
 
 test("a label's pill has its color unless the color is a gray or isn't stored", () => {

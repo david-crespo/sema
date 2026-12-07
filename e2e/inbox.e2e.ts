@@ -612,6 +612,77 @@ test.describe("review threads", () => {
   })
 })
 
+test("a comment's reactions show under it when open and after its verb when collapsed, and a collapsed review thread's summary has its last comment's", async ({
+  page,
+  github,
+  start,
+}) => {
+  const at = (path: string, line: number) => ({
+    path,
+    line,
+    code: "x",
+    body: `Look at ${path}`,
+  })
+  const [cache, store, verdict] = review("bob", 60, {
+    comments: [at("src/cache.ts", 12), at("src/store.ts", 40)],
+  })
+  const [renamed, renamedReview] = reply(cache!, "me", "Renamed it", 50)
+  putThread(github, {
+    id: "pr",
+    title: "Add caching",
+    events: [
+      cache!,
+      store!,
+      verdict!,
+      { ...renamed!, reactions: { "+1": 2 } },
+      renamedReview!,
+      { ...comment("me", "Pushed a fix", 40), reactions: { "+1": 1 } },
+    ],
+  })
+  const sema = await start()
+  await page.goto(sema.url)
+  await openThread(page, "Add caching")
+  await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(3)
+  await page.getByRole("button", { name: /inbox/i }).click()
+
+  const [moved, movedReview] = reply(store!, "carol", "Moved it", 3)
+  addEvents(github, "pr", [
+    { ...moved!, reactions: { heart: 1 } },
+    movedReview!,
+    { ...comment("bob", "Ship it", 2), reactions: { hooray: 1, "+1": 3 } },
+  ])
+  await sema.sync()
+  await openThread(page, "Add caching")
+
+  // An open comment has them under its text, and not in its bar too
+  const ship = item(page, "Ship it")
+  await expect(ship.locator(".event-card-content .reactions")).toHaveAccessibleName(
+    "Reactions: thumbs up 3, hooray 1",
+  )
+  await expect(ship.locator(".reactions")).toHaveCount(1)
+  // A collapsed one has them after its verb
+  const fix = item(page, "Pushed a fix")
+  await expect(fix.getByRole("button")).toContainText("commented👍140m")
+  await fix.getByRole("button").click()
+  await expect(fix.locator(".event-card-head .reactions")).toHaveCount(0)
+  await expect(fix.locator(".event-card-content .reactions")).toBeVisible()
+  // A review thread's reply, open, has them under its text
+  await expect(
+    thread(page, "Moved it").locator(".event-card-content .reactions"),
+  ).toHaveAccessibleName("Reactions: heart 1")
+  // A collapsed review thread's line has its last comment's, and its other
+  // comments have theirs once it opens
+  const line = page.getByRole("button", { name: /src\/cache\.ts:12/ })
+  await expect(line).toHaveAttribute("aria-expanded", "false")
+  await expect(line.locator(".reactions")).toHaveAccessibleName("Reactions: thumbs up 2")
+  await expect(line.locator(".reactions")).toBeVisible()
+  await line.click()
+  await expect(line.locator(".reactions")).toBeHidden()
+  await expect(
+    thread(page, "Renamed it").locator(".event-card-content .reactions"),
+  ).toBeVisible()
+})
+
 test.describe("seen and new activity", () => {
   test("rows with nothing to read count as seen on open, and a comment only once it is on screen", async ({
     page,

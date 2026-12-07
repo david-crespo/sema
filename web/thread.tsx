@@ -61,6 +61,7 @@ import {
   commitSubject,
   descSubject,
   oneLineDesc,
+  reactionChips,
   seenOnOpen,
   timeline,
   type ReviewThread,
@@ -912,14 +913,17 @@ function CommentThread({ t }: { t: ReviewThread }) {
               </bdi>
             </code>
             <span class="event-summary">
-              <span class="event-action truncate">
-                {[
-                  t.resolved && "Resolved",
-                  n === 1 ? `1 comment by ${who}` : `${n} comments, last ${who}`,
-                  fresh && `${fresh} new`,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
+              <span class="row">
+                <span class="event-action truncate">
+                  {[
+                    t.resolved && "Resolved",
+                    n === 1 ? `1 comment by ${who}` : `${n} comments, last ${who}`,
+                    fresh && `${fresh} new`,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+                <Reactions of={last} />
               </span>
             </span>
           </span>
@@ -1041,6 +1045,7 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
           <span class="event-desc">
             {who}
             {action}
+            {collapsed && <Reactions of={e} />}
           </span>
           {(!e.url || verbLink) && when}
           <span class="event-chevron row" aria-hidden="true"></span>
@@ -1076,10 +1081,28 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
       <div class="event-card-content">
         <div>
           <div {...markdown(e.bodyHtml, e.body)} />
+          <Reactions of={e} />
         </div>
       </div>
       {end}
     </article>
+  )
+}
+
+/** A comment's reactions, each as its emoji and count, or nothing when it
+ *  has none */
+function Reactions({ of }: { of: ThreadItem }) {
+  const { chips, label } = reactionChips(of.reactions)
+  if (!chips.length) return null
+  return (
+    <span class="reactions" role="img" aria-label={label}>
+      {chips.map((c) => (
+        <span key={c.name} class="reaction">
+          <span class="reaction-emoji">{c.emoji}</span>
+          {c.count}
+        </span>
+      ))}
+    </span>
   )
 }
 

@@ -627,6 +627,38 @@ describe("github client", () => {
     ])
   })
 
+  test("keeps the reactions a comment or review comment has, and none for one without", async () => {
+    const reactions = (counts: Record<string, number>) => ({
+      url: "https://api.github.com/repos/acme/core/issues/comments/1/reactions",
+      total_count: Object.values(counts).reduce((a, b) => a + b, 0),
+      ...Object.fromEntries(
+        ["+1", "-1", "laugh", "hooray", "confused", "heart", "rocket", "eyes"].map((r) => [
+          r,
+          counts[r] ?? 0,
+        ]),
+      ),
+    })
+    const client = createGitHubClient(ONE_TOKEN, async (input) =>
+      Response.json(
+        String(input).includes("/timeline")
+          ? [
+              { event: "commented", id: 1, reactions: reactions({ heart: 1, "+1": 2 }) },
+              { event: "commented", id: 2, reactions: reactions({}) },
+              { event: "reviewed", id: 3 },
+            ]
+          : [{ id: 4, path: "a.ts", reactions: reactions({ eyes: 1 }) }],
+      ),
+    )
+    const timeline = await client.getTimeline("acme/core", 7)
+    const inline = await client.getReviewComments("acme/core", 7)
+    expect([...timeline, ...inline].map((e) => e.reactions)).toEqual([
+      { "+1": 2, heart: 1 },
+      undefined,
+      undefined,
+      { eyes: 1 },
+    ])
+  })
+
   test("reads the first comment ids of resolved review threads a page at a time, with the owner's fine-grained token", async () => {
     const thread = (isResolved: boolean, databaseId: number | null) => ({
       isResolved,

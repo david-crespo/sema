@@ -398,7 +398,7 @@ export function onlyOwn(
  *  - `changed`: the only new items are someone else's label or milestone
  *    changes, or nothing is new and a listed item's text or resolved state,
  *    or the opening post, differs, or an item is gone
- *  - `same`: nothing the page lists differs
+ *  - `same`: nothing the page lists differs other than reactions
  *
  *  A first sighting, or a later one with no stored timeline to compare, is
  *  `own` when onlyOwn holds and `activity` otherwise. `added` has the keys of

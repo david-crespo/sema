@@ -29,6 +29,7 @@ import {
   MergeMethod,
   type MergeInfo,
   type MergeState,
+  REACTIONS,
   type ThreadNotification,
   type TimelineEvent,
   type Mode,
@@ -418,6 +419,8 @@ const RawEvent = z.object({
   diff_hunk: z.string().nullish(),
   pull_request_review_id: z.number().nullish(),
   in_reply_to_id: z.number().nullish(),
+  /** Each reaction's count, with `url` and `total_count` */
+  reactions: z.record(z.string(), z.unknown()).nullish(),
 })
 type RawEvent = z.infer<typeof RawEvent>
 
@@ -507,6 +510,10 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
         ? `${org}/${e.requested_team.slug}`
         : e.requested_team.slug
       : undefined)
+  const reactions = REACTIONS.flatMap((r) => {
+    const n = e.reactions?.[r]
+    return typeof n === "number" && n > 0 ? [[r, n] as const] : []
+  })
   return {
     event,
     ...(e.id != null && { id: e.id }),
@@ -528,6 +535,7 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
     ...(e.milestone && { milestone: e.milestone.title }),
     ...(e.pull_request_review_id != null && { reviewId: e.pull_request_review_id }),
     ...(e.in_reply_to_id != null && { inReplyTo: e.in_reply_to_id }),
+    ...(reactions.length > 0 && { reactions: Object.fromEntries(reactions) }),
   }
 }
 

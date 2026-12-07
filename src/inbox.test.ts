@@ -2069,6 +2069,14 @@ describe("Inbox", () => {
       expect(since([...stored, fresh], pr, before)).toBe("same")
     })
 
+    test("a reaction added or removed is no change", () => {
+      const liked = { ...comment, reactions: { "+1": 1 } }
+      expect(since([liked, review(false), reply])).toBe("same")
+      expect(
+        since(stored, pr, { events: [liked, review(false), reply], body: "Opening" }),
+      ).toBe("same")
+    })
+
     test("nothing different is no change", () => {
       expect(since(stored)).toBe("same")
       // A body that wasn't fetched at either sighting can't tell an edit

@@ -167,6 +167,22 @@ export interface ThreadNotification {
   }
 }
 
+/** GitHub's reactions, in the order its pages show them */
+export const REACTIONS = [
+  "+1",
+  "-1",
+  "laugh",
+  "hooray",
+  "confused",
+  "heart",
+  "rocket",
+  "eyes",
+] as const
+
+/** How many of each reaction a comment has, with only those it has */
+export const Reactions = z.partialRecord(z.enum(REACTIONS), z.number())
+export type Reactions = z.infer<typeof Reactions>
+
 /** Normalized timeline event or PR review comment, as stored */
 export const TimelineEvent = z.object({
   event: z.string(),
@@ -202,6 +218,8 @@ export const TimelineEvent = z.object({
   /** On the first comment of a review thread, true when GitHub has it
    *  resolved and false when it doesn't. Absent when that is unknown. */
   resolved: z.boolean().optional(),
+  /** On a comment or review comment, its reactions. Absent when it has none. */
+  reactions: Reactions.optional(),
 })
 export type TimelineEvent = z.infer<typeof TimelineEvent>
 
@@ -414,6 +432,7 @@ export const ThreadItem = TimelineEvent.pick({
   labelColor: true,
   milestone: true,
   resolved: true,
+  reactions: true,
 }).extend({
   event: NewsEventKind,
   key: z.string(),
@@ -690,6 +709,7 @@ export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
     ...(e.reviewId !== undefined && { review: `reviewed:${e.reviewId}` }),
     ...(e.inReplyTo !== undefined && { replyTo: `review_comment:${e.inReplyTo}` }),
     ...(e.resolved && { resolved: true }),
+    ...(e.reactions && { reactions: e.reactions }),
     mentionsYou: e.mentionsYou,
     seen,
   }

@@ -37,11 +37,15 @@
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   /* The space at the left and right of every view */
   --gutter: 14px;
+  /* The space at the left and right inside a timeline card, tighter on a
+     phone. A card reaches past the timeline's edges by this much. */
+  --card-pad: 12px;
 }
 
 @media (max-width: 699px) {
   :root {
     --gutter: 16px;
+    --card-pad: 8px;
     /* Room under a thread page's content for the action bar fixed at the
        bottom, or a gap when the neighbors' lines come after the content and
        leave the room themselves */
@@ -1365,7 +1369,7 @@ a.btn {
    outside it. Only the timeline's own boxes have this frame, not the
    comment cards in a review thread. */
 .timeline > .event-card {
-  margin-inline: -9px;
+  margin-inline: calc(-1px - var(--card-pad));
   border: 1px solid var(--border);
   border-radius: 4px;
   overflow: clip;
@@ -1378,7 +1382,7 @@ a.btn {
 }
 
 .event-card-head {
-  padding: 10px 8px;
+  padding: 10px var(--card-pad);
 }
 
 /* The content has one child without padding, and opens and closes by
@@ -1411,8 +1415,8 @@ a.btn {
   grid-column: 1 / -1;
   grid-row: 1;
   grid-template-columns: subgrid;
-  margin: -10px -8px;
-  padding: 10px 8px;
+  margin: -10px calc(-1 * var(--card-pad));
+  padding: 10px var(--card-pad);
   background: none;
   border: 0;
   text-align: left;
@@ -1447,14 +1451,44 @@ a.btn {
   grid-column: 3;
   grid-row: 1;
   z-index: 1;
-  margin: -10px -8px;
-  padding: 10px 8px;
+  margin: -10px calc(-1 * var(--card-pad));
+  padding: 10px var(--card-pad);
   text-decoration: underline color-mix(in srgb, currentColor 45%, transparent);
   text-underline-offset: 3px;
 }
 
 .event-card .event-body {
-  padding: 12px 8px;
+  padding: 12px var(--card-pad);
+}
+
+/* A comment's reactions: each emoji with its count in the muted color, with
+   no pill around it. They follow the text in a bar and sit under the text in
+   an open card. */
+.reactions {
+  display: inline-flex;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.reaction {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.event-desc > .reactions {
+  margin-left: 8px;
+}
+
+.event-card-content .reactions {
+  display: flex;
+  margin-top: -4px;
+  padding: 0 var(--card-pad) 8px;
+  line-height: 20px;
 }
 
 /* A review thread: its location in the bar, then its diff and its comments,
@@ -1478,8 +1512,13 @@ a.btn {
 .review-thread {
   .event-action {
     display: block;
+    min-width: 0;
     font-size: 13px;
     line-height: 18px;
+  }
+  /* The summary is cut to keep the last comment's reactions after it */
+  .event-summary .reactions {
+    flex-shrink: 0;
   }
   :is(.event-card, .body-more) {
     margin: 0;
@@ -1487,7 +1526,7 @@ a.btn {
   }
   .body-more {
     min-height: 44px;
-    padding: 0 8px;
+    padding: 0 var(--card-pad);
   }
   .event-body {
     padding-top: 0;
@@ -1503,7 +1542,7 @@ a.btn {
   span {
     display: inline-block;
     min-width: 100%;
-    padding: 0 8px;
+    padding: 0 var(--card-pad);
   }
 }
 
