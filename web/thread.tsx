@@ -11,6 +11,7 @@ import { errorText } from "./api.ts"
 import { fetchAhead, fetchFiles, useThreadContent } from "./content.ts"
 import { plainClick } from "./gesture.ts"
 import { MergeMenu } from "./merge.tsx"
+import { Reactions } from "./reactions.tsx"
 import {
   ago,
   dayOf,
@@ -61,7 +62,6 @@ import {
   commitSubject,
   descSubject,
   oneLineDesc,
-  reactionChips,
   seenOnOpen,
   timeline,
   type ReviewThread,
@@ -1081,28 +1081,11 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
       <div class="event-card-content">
         <div>
           <div {...markdown(e.bodyHtml, e.body)} />
-          <Reactions of={e} />
+          <Reactions of={e} who />
         </div>
       </div>
       {end}
     </article>
-  )
-}
-
-/** A comment's reactions, each as its emoji and count, or nothing when it
- *  has none */
-function Reactions({ of }: { of: ThreadItem }) {
-  const { chips, label } = reactionChips(of.reactions)
-  if (!chips.length) return null
-  return (
-    <span class="reactions" role="img" aria-label={label}>
-      {chips.map((c) => (
-        <span key={c.name} class="reaction">
-          <span class="reaction-emoji">{c.emoji}</span>
-          {c.count}
-        </span>
-      ))}
-    </span>
   )
 }
 

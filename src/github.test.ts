@@ -627,6 +627,44 @@ describe("github client", () => {
     ])
   })
 
+  test("reads who reacted to a comment or review comment a page at a time, grouped in GitHub's order of reactions", async () => {
+    const reaction = (content: string, login: string | null) => ({
+      id: 1,
+      content,
+      user: login && { login },
+      created_at: "2026-11-20T10:00:00Z",
+    })
+    const pages = [
+      [reaction("heart", "bob"), reaction("+1", "carol"), reaction("heart", null)],
+      [reaction("+1", "dave"), reaction("unknown", "erin")],
+    ]
+    const urls: string[] = []
+    const client = createGitHubClient(ONE_TOKEN, async (input) => {
+      const url = new URL(String(input))
+      urls.push(`${url.pathname}${url.search}`)
+      const page = Number(url.searchParams.get("page") ?? 1)
+      const next = `<https://api.github.com/repositories/1/issues/comments/5/reactions?page=${page + 1}>; rel="next"`
+      if (url.pathname.includes("/pulls/")) return Response.json([])
+      return Response.json(pages[page - 1], {
+        headers: page < pages.length ? { link: next } : {},
+      })
+    })
+    // A deleted account is GitHub's ghost, and a reaction sema doesn't know
+    // is left out
+    expect(await client.getReactors("acme/core", { event: "commented", id: 5 })).toEqual({
+      "+1": ["carol", "dave"],
+      heart: ["bob", "ghost"],
+    })
+    expect(
+      await client.getReactors("acme/core", { event: "review_comment", id: 6 }),
+    ).toEqual({})
+    expect(urls).toEqual([
+      "/repos/acme/core/issues/comments/5/reactions?per_page=100",
+      "/repos/acme/core/issues/comments/5/reactions?per_page=100&page=2",
+      "/repos/acme/core/pulls/comments/6/reactions?per_page=100",
+    ])
+  })
+
   test("keeps the reactions a comment or review comment has, and none for one without", async () => {
     const reactions = (counts: Record<string, number>) => ({
       url: "https://api.github.com/repos/acme/core/issues/comments/1/reactions",

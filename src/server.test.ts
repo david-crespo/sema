@@ -20,6 +20,7 @@ import {
   AutoMerge,
   MergeInfo,
   Merged,
+  Reactors,
   type InboxView,
   type Mode,
   type ThreadContent,
@@ -110,6 +111,9 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     },
     async getComment() {
       return null
+    },
+    async getReactors() {
+      return {}
     },
     async getReviewComments() {
       return []
@@ -680,6 +684,44 @@ describe("HTTP server", () => {
       "method must be one of squash, merge, rebase",
     ])
     expect(merges).toHaveLength(2)
+  })
+
+  test("reads who reacted to a comment from GitHub at each request, and answers GitHub's error with a 502", async () => {
+    const reads: string[] = []
+    let error: Error | null = null
+    const github: GitHubClient = {
+      ...makeClient(),
+      async getReactors(repo, { event, id }) {
+        reads.push(`${repo} ${event}:${id}`)
+        if (error) throw error
+        return { "+1": ["bob", "carol"], eyes: ["dave"] }
+      },
+    }
+    const { port } = await start([], undefined, undefined, { github })
+    const base = `http://127.0.0.1:${port}`
+    await (await fetch(`${base}/api/inbox`)).text()
+    await inbox!.idle()
+    expect(reads).toEqual([])
+    const answer = async (query: string) => {
+      const r = await fetch(`${base}/api/reactions?${query}`)
+      return [r.status, r.ok ? Reactors.parse(await r.json()) : await r.text()]
+    }
+
+    const reactors = { "+1": ["bob", "carol"], eyes: ["dave"] }
+    expect(await answer("id=1&item=commented:77")).toEqual([200, reactors])
+    expect(await answer("id=1&item=review_comment:8")).toEqual([200, reactors])
+    expect(reads).toEqual(["acme/core commented:77", "acme/core review_comment:8"])
+
+    captureLog()
+    error = new Error("GitHub 404: Not Found")
+    expect(await answer("id=1&item=commented:77")).toEqual([502, "GitHub 404: Not Found"])
+    expect(await answer("id=99&item=commented:77")).toEqual([404, "Thread not found"])
+    const bad = "item must be the key of a comment or review comment"
+    for (const item of ["", "reviewed:5", "commented:", "commented:5:6", "commented:x"]) {
+      expect(await answer(`id=1&item=${item}`)).toEqual([400, bad])
+    }
+    expect(await answer("id=1")).toEqual([400, bad])
+    expect(reads).toHaveLength(3)
   })
 
   test("enables auto-merge with the method the server picks, disables it, and answers a refusal with a 400 and GitHub's with a 502", async () => {

@@ -205,8 +205,11 @@ export function onKey(e: KeyboardEvent) {
     return void undo()
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return
-  const menu = document.querySelector<HTMLElement>(".merge-menu:popover-open")
-  if (menu && moveInMenu(menu, e.key)) return e.preventDefault()
+  const popover = document.querySelector<HTMLElement>(":popover-open")
+  if (popover?.matches(".merge-menu") && moveInMenu(popover, e.key))
+    return e.preventDefault()
+  // With a popover open, Escape closes it and does nothing else
+  if (popover && e.key === "Escape") return popover.hidePopover()
   const after = prefix.key && Date.now() - prefix.at < PREFIX_MS ? prefix.key : ""
   prefix = { key: "", at: 0 }
   if (!after && KEYS.some((k) => k.key.startsWith(`${e.key} `) && works(k))) {
@@ -222,7 +225,7 @@ export function onKey(e: KeyboardEvent) {
   // Only a list's highlight moves while j or k is held
   if (!k || (e.repeat && !("jk".includes(k.key) && k.only === LISTS))) return
   e.preventDefault()
-  menu?.hidePopover()
+  popover?.hidePopover()
   k.run()
 }
 

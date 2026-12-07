@@ -26,10 +26,12 @@ import {
   CommitSha,
   type ActionKind,
   type ChangedFile,
+  type CommentRef,
   MergeMethod,
   type MergeInfo,
   type MergeState,
   REACTIONS,
+  type Reactors,
   type ThreadNotification,
   type TimelineEvent,
   type Mode,
@@ -118,6 +120,9 @@ export interface GitHubClient {
   /** The Markdown an issue's or pull request's comment has now, or null when
    *  it is gone (404 or 410) */
   getComment(repo: string, id: number): Promise<string | null>
+  /** For each reaction to a comment or review comment, the logins of those
+   *  who reacted with it, with "ghost" for a deleted account */
+  getReactors(repo: string, comment: CommentRef): Promise<Reactors>
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
   /** The files a pull request changes, in GitHub's order, or null when GitHub
@@ -425,6 +430,9 @@ const RawEvent = z.object({
 type RawEvent = z.infer<typeof RawEvent>
 
 const User = z.object({ login: z.string(), name: z.string().nullish() })
+
+/** One reaction to a comment. A deleted account's has no user. */
+const Reaction = z.object({ content: z.string(), user: Login })
 
 /** A file GitHub lists for a pull request. Its status can also be `copied`,
  *  which is a new file, and `changed` or `unchanged`, which count as modified. */
@@ -870,6 +878,22 @@ export function createGitHubClient(
     async getComment(repo, id) {
       const s = await this.getSubject(`${API}/repos/${repo}/issues/comments/${id}`)
       return s?.body ?? null
+    },
+
+    async getReactors(repo, { event, id }) {
+      const path = event === "commented" ? "issues" : "pulls"
+      const all = await getAll(
+        `${API}/repos/${repo}/${path}/comments/${id}/reactions?per_page=100`,
+        Reaction,
+      )
+      return Object.fromEntries(
+        REACTIONS.flatMap((r) => {
+          const logins = all.flatMap((a) =>
+            a.content === r ? [a.user?.login ?? "ghost"] : [],
+          )
+          return logins.length ? [[r, logins]] : []
+        }),
+      )
     },
 
     async getTimeline(repo: string, number: number): Promise<TimelineEvent[]> {

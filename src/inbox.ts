@@ -50,6 +50,7 @@ import {
   type ActionKind,
   type ChangedFile,
   type ClearActor,
+  type CommentRef,
   type DoneView,
   type Health,
   type InboxView,
@@ -59,6 +60,7 @@ import {
   type Mode,
   type NewsItem,
   type Preview,
+  type Reactors,
   type RuleMatch,
   type SendError,
   type ShownThread,
@@ -676,6 +678,7 @@ export class Inbox {
       getSubject: (url) => read(github.getSubject(url)),
       getBodyHtml: (repo, number, item) => read(github.getBodyHtml(repo, number, item)),
       getComment: (repo, id) => read(github.getComment(repo, id)),
+      getReactors: (repo, comment) => read(github.getReactors(repo, comment)),
       getTimeline: (repo, number) => read(github.getTimeline(repo, number)),
       getReviewComments: (repo, number) => read(github.getReviewComments(repo, number)),
       getFiles: (repo, number) => read(github.getFiles(repo, number)),
@@ -914,6 +917,15 @@ export class Inbox {
     if (this.#closed) throw new Error("Inbox is closed")
     const t = this.#store.threadData(id)
     return t && ((await this.#pageFiles(t, false)) ?? null)
+  }
+
+  /** Who reacted to `comment` in the thread `id`, as GitHub has it now, or
+   *  null when the thread is unknown or isn't an issue or pull request.
+   *  Nothing is stored. Throws GitHub's error. */
+  async reactors(id: number, comment: CommentRef): Promise<Reactors | null> {
+    if (this.#closed) throw new Error("Inbox is closed")
+    const t = this.#store.threadData(id)?.detail
+    return t && isIssueOrPr(t) ? this.#github.getReactors(t.repo, comment) : null
   }
 
   /** Whether the user has cleared a thread, the items its page lists, and

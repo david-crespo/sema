@@ -1,8 +1,8 @@
 // In-memory GitHub client for tests: a mutable `state` holds the notification
 // listing, subjects, timelines, PR review comments, resolved review threads,
-// PR files, bodies' fresh HTML, failed workflow runs, and each pull request's
-// mergeability and repo's merge settings, and records listing requests,
-// writes, merges, and auto-merge requests.
+// PR files, bodies' fresh HTML, who reacted to comments, failed workflow
+// runs, and each pull request's mergeability and repo's merge settings, and
+// records listing requests, writes, merges, and auto-merge requests.
 //
 // A merge and the auto-merge mutations update that state as GitHub does: they
 // refuse what GitHub refuses, throwing the same error as the real client, and
@@ -21,6 +21,7 @@ import type {
   ChangedFile,
   MergeMethod,
   MergeState,
+  Reactors,
   ThreadNotification,
   TimelineEvent,
   WorkflowRun,
@@ -131,6 +132,12 @@ export function makeFakeGitHub() {
     /** Each fetch of a comment, keyed like `comments` */
     commentFetches: [] as string[],
     commentError: null as Error | null,
+    /** Who reacted to each comment or review comment, keyed by
+     *  `owner/repo event:id`. A comment with no entry has no reactions. */
+    reactors: {} as Record<string, Reactors>,
+    /** Each read of who reacted, keyed like `reactors` */
+    reactorFetches: [] as string[],
+    reactorsError: null as Error | null,
     /** Each repo's completed workflow runs, newest first */
     runs: {} as Record<string, WorkflowRun[]>,
     /** The repo of each listing of runs */
@@ -272,6 +279,12 @@ export function makeFakeGitHub() {
       state.commentFetches.push(key)
       if (state.commentError) throw state.commentError
       return state.comments[key] ?? null
+    },
+    async getReactors(repo, { event, id }) {
+      const key = `${repo} ${event}:${id}`
+      state.reactorFetches.push(key)
+      if (state.reactorsError) throw state.reactorsError
+      return state.reactors[key] ?? {}
     },
     async getTimeline(repo: string, number: number) {
       state.timelineFetches++

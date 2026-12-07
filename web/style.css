@@ -9,6 +9,8 @@
   /* A card above the page, such as a menu or the thread shown at the bottom */
   --card: light-dark(#ffffff, #1c222b);
   --card-border: light-dark(#d0d7de, #3d444d);
+  /* A hovered item on a card, or a button with no fill of its own */
+  --hover-tint: light-dark(rgba(31, 35, 40, 0.06), rgba(240, 246, 252, 0.08));
   --avatar-bg: light-dark(#e4e8ec, #2a313c);
   --ink: light-dark(#1f2328, #d1d7e0);
   --ink-strong: light-dark(#1f2328, #f0f6fc);
@@ -738,18 +740,12 @@ a.btn {
   }
 }
 
-/* The menu under the pill: Merge, and Enable or Disable auto-merge, each with
-   an icon and, on a wide screen, its key. It is a card above the page, like
-   the thread shown at the bottom, and grows from the pill's corner. */
-.merge-menu {
+/* A popover is a card above the page, like the thread shown at the bottom,
+   that grows from the corner of what opened it */
+:is(.merge-menu, .reactors) {
   --menu-shadow: light-dark(rgba(31, 35, 40, 0.12), rgba(1, 4, 9, 0.55));
-  position-anchor: --merge-pill;
-  position-area: bottom span-right;
   inset: auto;
   margin: 6px 0 0;
-  width: max-content;
-  min-width: 220px;
-  padding: 5px;
   background: var(--card);
   color: var(--ink);
   border: 1px solid var(--card-border);
@@ -757,7 +753,6 @@ a.btn {
   box-shadow:
     0 1px 2px var(--menu-shadow),
     0 12px 32px var(--menu-shadow);
-  font-size: 14px;
   transform-origin: top left;
   transition:
     opacity 140ms ease-out,
@@ -777,6 +772,17 @@ a.btn {
   @media (prefers-reduced-motion: reduce) {
     transition: none;
   }
+}
+
+/* The menu under the pill: Merge, and Enable or Disable auto-merge, each with
+   an icon and, on a wide screen, its key */
+.merge-menu {
+  position-anchor: --merge-pill;
+  position-area: bottom span-right;
+  width: max-content;
+  min-width: 220px;
+  padding: 5px;
+  font-size: 14px;
   button {
     display: grid;
     grid-template-columns: 16px 1fr auto;
@@ -794,7 +800,7 @@ a.btn {
     white-space: nowrap;
     &:hover:not(:disabled),
     &:focus-visible {
-      background: light-dark(rgba(31, 35, 40, 0.06), rgba(240, 246, 252, 0.08));
+      background: var(--hover-tint);
       outline: none;
     }
     &:disabled {
@@ -1484,11 +1490,142 @@ a.btn {
   margin-left: 8px;
 }
 
+/* Under an open comment, the reactions are a button for the popover of who
+   reacted. The button's margins keep the reactions where they would be
+   without it: 8px under the text, at the card's padding. With a mouse, a tint
+   on hover and while the popover is open reaches 8px past them. On a phone,
+   that tint would reach the card's edge, so there is none. */
 .event-card-content .reactions {
   display: flex;
-  margin-top: -4px;
-  padding: 0 var(--card-pad) 8px;
+  width: fit-content;
+  margin: -6px calc(var(--card-pad) - 8px) 6px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
   line-height: 20px;
+  @media (hover: hover) {
+    &:hover,
+    &:has(+ :popover-open) {
+      background: var(--hover-tint);
+      color: var(--ink);
+    }
+  }
+  &:focus-visible {
+    outline: 2px solid var(--link);
+    outline-offset: 0;
+  }
+}
+
+/* Who reacted: a row for each reaction, with its emoji, then the logins,
+   wrapping under the first. Each row's emoji lines up with the comment's
+   text and the button's reactions. With a mouse, the popover is 4px under
+   the button's hover tint, with its left edge at the tint's. On a phone, it
+   is where a card after the comment's would start, 8px under it, with its left edge at the card's, and
+   no wider than the card. */
+.reactors {
+  position-area: bottom span-right;
+  position-try-fallbacks: flip-block;
+  width: max-content;
+  max-width: min(320px, 100vw - 2 * (var(--gutter) - var(--card-pad) - 1px));
+  margin-top: 4px;
+  padding: 0;
+  overflow: clip;
+  @media (max-width: 699px) {
+    /* The button's 6px margin, the card's border, and the 8px between cards */
+    margin: 15px 0 0 -1px;
+  }
+  font-size: 13px;
+  line-height: 18px;
+  p {
+    margin: 0;
+  }
+}
+
+/* A long list scrolls. While there is more below, a gradient that sticks to
+   the bottom fades the lower edge. */
+.reactors-list {
+  --pad-left: 7px;
+  max-height: min(266px, 50vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 7px 10px 7px var(--pad-left);
+  @media (max-width: 699px) {
+    --pad-left: 8px;
+  }
+  &::after {
+    content: "";
+    position: sticky;
+    bottom: -7px;
+    display: block;
+    height: 32px;
+    margin: -32px -10px 0 calc(-1 * var(--pad-left));
+    background: linear-gradient(transparent, var(--card));
+    pointer-events: none;
+    opacity: 0;
+    animation: reactors-more linear both;
+    animation-timeline: scroll();
+  }
+}
+
+@keyframes reactors-more {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+/* The space between reactions is more than twice that between the lines of
+   one reaction's logins */
+.reactors-row {
+  display: grid;
+  /* An emoji is drawn 14px wide, with space after it that the column leaves
+     out */
+  grid-template-columns: 14px 1fr;
+  gap: 8px;
+  & + & {
+    margin-top: 8px;
+  }
+}
+
+.reactors-emoji {
+  font-size: 14px;
+}
+
+/* A placeholder for a login while who reacted loads, about as wide as one
+   with its comma. Placeholders wrap at the spaces between them, as logins
+   do. */
+.reactors-bar {
+  display: inline-block;
+  width: 32px;
+  height: 8px;
+  & + & {
+    margin-left: 2px;
+  }
+  border-radius: 4px;
+  background: var(--avatar-bg);
+  vertical-align: middle;
+  animation: reactors-pulse 1s ease-in-out infinite alternate;
+}
+
+@keyframes reactors-pulse {
+  to {
+    opacity: 0.5;
+  }
+}
+
+/* What failed, then GitHub's message */
+.reactors-error {
+  max-width: 260px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+  strong {
+    display: block;
+    font-weight: 600;
+    color: var(--danger);
+  }
 }
 
 /* A review thread: its location in the bar, then its diff and its comments,

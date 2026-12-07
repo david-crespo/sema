@@ -18,7 +18,14 @@ import { join } from "node:path"
 import { z } from "zod"
 import type { Inbox } from "./inbox.ts"
 import { log } from "./log.ts"
-import { CommitSha, errorMessage, MergeMethod, USER_ACTS, type Health } from "./types.ts"
+import {
+  CommitSha,
+  errorMessage,
+  MergeMethod,
+  USER_ACTS,
+  type CommentRef,
+  type Health,
+} from "./types.ts"
 
 const MAX_BODY_BYTES = 1024 * 1024
 const SHUTDOWN_GRACE_MS = 1000
@@ -93,6 +100,18 @@ const positive = (name: string) => {
 
 /** A query with a thread's id */
 const ThreadQuery = z.object({ id: positive("id") })
+const ITEM_ERROR = "item must be the key of a comment or review comment"
+/** A query with a thread's id and the key of one of its comments or review
+ *  comments, such as `commented:123` */
+const ReactorsQuery = ThreadQuery.extend({
+  item: z
+    .string(ITEM_ERROR)
+    .regex(/^(commented|review_comment):[0-9]+$/, ITEM_ERROR)
+    .transform((key): CommentRef => {
+      const [event, id] = key.split(":")
+      return { event: event === "commented" ? event : "review_comment", id: Number(id) }
+    }),
+})
 const DoneQuery = z.object({
   before: positive("before").optional(),
   limit: positive("limit").default(50),
@@ -233,6 +252,11 @@ export function createApp(options: ServerOptions) {
       if (!info) return c.text("Thread not found", 404)
       if ("refused" in info) return c.text(info.refused, 400)
       return c.json(info, 200)
+    })
+    .get("/api/reactions", valid("query", ReactorsQuery), async (c) => {
+      const { id, item } = c.req.valid("query")
+      const reactors = await inbox.reactors(id, item).catch(upstream)
+      return reactors ? c.json(reactors, 200) : c.text("Thread not found", 404)
     })
     .post("/api/merge", valid("json", MergeBody), async (c) => {
       const { thread, sha, method } = c.req.valid("json")

@@ -183,6 +183,19 @@ export const REACTIONS = [
 export const Reactions = z.partialRecord(z.enum(REACTIONS), z.number())
 export type Reactions = z.infer<typeof Reactions>
 
+/** Response payload for GET /api/reactions: the logins of who reacted to a
+ *  comment with each reaction, in the order they reacted, with only the
+ *  reactions it has */
+export const Reactors = z.partialRecord(z.enum(REACTIONS), z.array(z.string()))
+export type Reactors = z.infer<typeof Reactors>
+
+/** A comment or review comment, by GitHub's id, which is all a read of its
+ *  reactions needs */
+export interface CommentRef {
+  event: "commented" | "review_comment"
+  id: number
+}
+
 /** Normalized timeline event or PR review comment, as stored */
 export const TimelineEvent = z.object({
   event: z.string(),

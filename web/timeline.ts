@@ -68,7 +68,7 @@ export function labelTint(e: ThreadItem): string | undefined {
 }
 
 /** Each reaction's emoji and name, in the order GitHub shows them */
-const REACTION_LOOKS = [
+export const REACTION_LOOKS = [
   { key: "+1", emoji: "👍", name: "thumbs up" },
   { key: "-1", emoji: "👎", name: "thumbs down" },
   { key: "laugh", emoji: "😄", name: "laugh" },

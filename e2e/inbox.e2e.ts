@@ -19,6 +19,7 @@ import {
   row,
   test,
   toast,
+  type FakeGitHub,
 } from "./fixtures.ts"
 import type { Page } from "@playwright/test"
 
@@ -681,6 +682,155 @@ test("a comment's reactions show under it when open and after its verb when coll
   await expect(
     thread(page, "Renamed it").locator(".event-card-content .reactions"),
   ).toBeVisible()
+})
+
+/** A pull request with a comment and a review comment that have reactions,
+ *  and who reacted with each as GitHub has it now, fresher than the counts */
+function putReacted(github: FakeGitHub) {
+  const [note, noteReview] = review("bob", 60, {
+    comments: [{ path: "src/cache.ts", line: 12, code: "x", body: "Rename this" }],
+  })
+  const ship = { ...comment("bob", "Ship it", 2), reactions: { hooray: 1, "+1": 3 } }
+  putThread(github, {
+    id: "pr",
+    title: "Add caching",
+    events: [{ ...note!, reactions: { eyes: 1 } }, noteReview!, ship],
+  })
+  github.state.reactors[`acme/widgets commented:${ship.id}`] = {
+    "+1": ["alice", "carol"],
+    hooray: ["dave"],
+  }
+  github.state.reactors[`acme/widgets review_comment:${note!.id}`] = { eyes: ["erin"] }
+  return {
+    ship: `acme/widgets commented:${ship.id}`,
+    note: `acme/widgets review_comment:${note!.id}`,
+  }
+}
+
+const chipsOf = (page: Page, text: string) =>
+  item(page, text).getByRole("button", { name: /^Reactions:/ })
+const whoReacted = (page: Page) => page.getByRole("tooltip", { name: "Who reacted" })
+
+test("with a mouse, resting on an open comment's reactions shows who reacted, fetched once, and the popover stays open while the pointer moves into it", async ({
+  page,
+  github,
+  start,
+}) => {
+  const { ship, note } = putReacted(github)
+  const sema = await start()
+  await page.goto(sema.url)
+  await openThread(page, "Add caching")
+  const chips = chipsOf(page, "Ship it")
+  await expect(chips).toHaveAccessibleName("Reactions: thumbs up 3, hooray 1")
+  const who = whoReacted(page)
+  const away = page.locator(".thread-title")
+
+  // Passing over the reactions opens nothing and asks GitHub nothing
+  await chips.hover()
+  await away.hover()
+  await page.waitForTimeout(400)
+  await expect(who).toBeHidden()
+  expect(github.state.reactorFetches).toEqual([])
+
+  // A row for each reaction, in GitHub's order, with the logins GitHub has now
+  await chips.hover()
+  await expect(who.locator(".reactors-row")).toHaveText(["👍alice, carol", "🎉dave"])
+  await expect(who.getByRole("img", { name: "thumbs up" })).toBeVisible()
+  expect(github.state.reactorFetches).toEqual([ship])
+  // A click leaves it open, and so does moving into it
+  await chips.click()
+  await who.hover()
+  await page.waitForTimeout(400)
+  await expect(who).toBeVisible()
+  await away.hover()
+  await expect(who).toBeHidden()
+  await chips.hover()
+  await expect(who).toBeVisible()
+  expect(github.state.reactorFetches).toEqual([ship])
+  // Escape closes it and does nothing else
+  await page.keyboard.press("Escape")
+  await expect(who).toBeHidden()
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Add caching")
+
+  // Focus from the keyboard opens it, and leaving closes it
+  await chips.focus()
+  await page.keyboard.press("Tab")
+  await page.keyboard.press("Shift+Tab")
+  await expect(chips).toBeFocused()
+  await expect(who).toBeVisible()
+  await page.keyboard.press("Tab")
+  await expect(who).toBeHidden()
+
+  // Another comment's opening closes this one, and so does a shortcut
+  await away.hover()
+  await chips.hover()
+  await expect(who).toBeVisible()
+  await thread(page, "Rename this")
+    .getByRole("button", { name: "Reactions: eyes 1" })
+    .hover()
+  await expect(who.filter({ hasText: "erin" })).toBeVisible()
+  await expect(who).toHaveCount(1)
+  await expect(who).toHaveText("👀erin")
+  expect(github.state.reactorFetches).toEqual([ship, note])
+  await page.keyboard.press("?")
+  await expect(who).toBeHidden()
+  await expect(page.getByRole("dialog", { name: "Keyboard" })).toBeVisible()
+})
+
+test("on a touch screen, a tap on an open comment's reactions shows who reacted, and a tap on them again or outside closes it @touch", async ({
+  page,
+  github,
+  start,
+}) => {
+  const { ship, note } = putReacted(github)
+  const sema = await start()
+  await page.goto(sema.url)
+  await openThread(page, "Add caching")
+  const chips = chipsOf(page, "Ship it")
+  const who = whoReacted(page)
+  await chips.tap()
+  await expect(who.locator(".reactors-row")).toHaveText(["👍alice, carol", "🎉dave"])
+  // Within the window
+  const box = (await who.boundingBox())!
+  expect(box.x).toBeGreaterThanOrEqual(0)
+  expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width)
+  await chips.tap()
+  await expect(who).toBeHidden()
+  await chips.tap()
+  await expect(who).toBeVisible()
+  await page.locator(".thread-title").tap()
+  await expect(who).toBeHidden()
+  await chips.tap()
+  await thread(page, "Rename this").getByRole("button", { name: "Reactions: eyes 1" }).tap()
+  await expect(who.filter({ hasText: "erin" })).toBeVisible()
+  await expect(who).toHaveCount(1)
+  await expect(who).toHaveText("👀erin")
+  expect(github.state.reactorFetches).toEqual([ship, note])
+})
+
+test("who reacted shows GitHub's error when it fails to load, and loads when the popover opens again", async ({
+  page,
+  github,
+  start,
+  allowErrors,
+}) => {
+  allowErrors(/502/)
+  const { ship } = putReacted(github)
+  github.state.reactorsError = new Error("GitHub 404: Not Found")
+  const sema = await start()
+  await page.goto(sema.url)
+  await openThread(page, "Add caching")
+  const chips = chipsOf(page, "Ship it")
+  const who = whoReacted(page)
+  await chips.click()
+  await expect(who.getByRole("alert")).toHaveText(
+    "Couldn't load who reactedGitHub 404: Not Found",
+  )
+  await page.keyboard.press("Escape")
+  github.state.reactorsError = null
+  await chips.click()
+  await expect(who.locator(".reactors-row")).toHaveText(["👍alice, carol", "🎉dave"])
+  expect(github.state.reactorFetches).toEqual([ship, ship])
 })
 
 test.describe("seen and new activity", () => {
