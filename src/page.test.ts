@@ -1,12 +1,6 @@
 import { describe, expect, test } from "vitest"
-import {
-  NEWS_FIRST,
-  NEWS_MAX,
-  threadViewItems,
-  toThreadItem,
-  type NewsItem,
-  type ThreadItem,
-} from "./types.ts"
+import { NEWS_FIRST, NEWS_MAX, threadViewItems, toThreadItem } from "./page.ts"
+import type { NewsItem, ThreadItem } from "./types.ts"
 
 /** A news item `minutes` after a fixed start */
 const at = (minutes: number) =>

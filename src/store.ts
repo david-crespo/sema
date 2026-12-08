@@ -31,6 +31,7 @@ import {
   ClosedState,
   DIRECT_REASONS,
   FailedRun,
+  Found,
   OWN,
   ThreadComment,
   ThreadSize,
@@ -48,6 +49,7 @@ import {
   FAILED_CONCLUSIONS,
   type Mode,
   type NewsItem,
+  type PreviousSighting,
   type RuleActor,
   type RuleMatch,
   type ShownThread,
@@ -96,13 +98,9 @@ const AVATARS = `
  *  not listed since schema 12 added it */
 const PRIVATE_REPO = "private_repo INTEGER CHECK (private_repo IN (0, 1))"
 
-/** What sema found since a thread's previous sighting (see THREAD_TABLES) */
-const FOUND = ["activity", "own", "changed", "same"] as const
-export type Found = (typeof FOUND)[number]
-
 /** The sightings column for what sema found. Schema 13 added it in place of
  *  the column `own`, which had only whether the user alone acted. */
-const FOUND_COLUMN = `found TEXT CHECK (found IN (${list(FOUND)}))`
+const FOUND_COLUMN = `found TEXT CHECK (found IN (${list(Found.options)}))`
 
 /** How long a workflow run stays stored after it ended, unless an inbox pull
  *  request has it */
@@ -496,14 +494,6 @@ export interface FilterTarget {
   headSha: string | null
   /** The stored timeline, when fresh for this sighting */
   events: TimelineEvent[] | null
-}
-
-/** A thread's sighting before a new one, as the own rule compares them */
-export interface PreviousSighting {
-  updatedAt: string
-  /** When the poller first saw it, which is after its head was fetched */
-  polledAt: string
-  headSha: string | null
 }
 
 export interface TimelineTarget {

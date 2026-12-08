@@ -113,6 +113,19 @@ export type ThreadState = z.infer<typeof ThreadState>
 /** The states of a merged or closed subject, the only ones the merged rule clears */
 export const ClosedState = ThreadState.exclude(["open", "draft"])
 
+/** What sema found since a thread's previous sighting (see Found in
+ *  AGENTS.md) */
+export const Found = z.enum(["activity", "own", "changed", "same"])
+export type Found = z.infer<typeof Found>
+
+/** A thread's sighting before a new one, as the own rule compares them */
+export interface PreviousSighting {
+  updatedAt: string
+  /** When the poller first saw it, which is after its head was fetched */
+  polledAt: string
+  headSha: string | null
+}
+
 /** Timeline events that count as news. GitHub sends many more, which a
  *  stored timeline keeps as they are. */
 export const NewsEventKind = z.enum([
@@ -637,105 +650,18 @@ export const CanonicalIso = z
 export const latestCommentOf = (n: ThreadNotification): string | null =>
   n.subject.latestCommentUrl !== n.subject.url ? n.subject.latestCommentUrl : null
 
-/** Stable key for a timeline item, used to track seen items across reloads */
-export function itemKey(e: TimelineEvent): string {
-  if (e.event === "committed" && e.sha) return `committed:${e.sha}`
-  if (e.id != null) return `${e.event}:${e.id}`
-  // GitHub records several assignees or labels added in one action as
-  // separate events with the same time and actor
-  const extra =
-    e.sha ??
-    e.requested ??
-    e.assignee ??
-    e.label ??
-    e.milestone ??
-    (e.path ? `${e.path}:${e.line ?? ""}` : "")
-  return `${e.event}:${e.at ?? ""}:${e.who ?? ""}:${extra}`
-}
+/** A thread's id, or null for one not stored yet, and its repo and number
+ *  when it has one */
+export type ThreadRef = Pick<ThreadRow, "repo" | "number"> & { id: number | null }
 
-export const NEWS_FIRST = 20
-export const NEWS_MAX = 50
+/** A thread as the log names it: owner/repo#number, or sema's id for it when
+ *  it has no number */
+export const nameOf = (t: ThreadRef) =>
+  t.number !== null ? `${t.repo}#${t.number}` : t.id !== null ? `thread ${t.id}` : t.repo
 
-/** Extract all newsworthy events after `since`, sorted oldest first, each
- *  marked when it mentions `login`. A team mention is told by the
- *  notification's reason instead. */
-export function newsOf(
-  events: TimelineEvent[],
-  since: string | null,
-  login: string,
-): NewsItem[] {
-  const mention = login
-    ? new RegExp(`(^|[^\\w/])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w/-])`, "i")
-    : null
-  return events
-    .filter(
-      (e): e is TimelineEvent & { event: NewsEventKind; at: string } =>
-        NEWS_EVENTS.has(e.event) && e.at !== null && e.at > (since ?? ""),
-    )
-    .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
-    .map((e) => ({
-      ...e,
-      mentionsYou: !mention
-        ? false
-        : e.event === "review_requested"
-          ? !!e.requested && mention.test(`@${e.requested}`)
-          : !!e.body && e.event !== "committed" && mention.test(e.body),
-    }))
-}
+export const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
+  t.number !== null && (t.kind === "Issue" || t.kind === "PullRequest")
 
-/** The items a thread view gets: the newest of `items` up to the cap, and every
- *  other comment of each review thread a kept comment is in, from `items` or
- *  else from `timeline` (the whole stored timeline's news, oldest first). The
- *  added comments come as seen, since they are context for the kept ones. A
- *  comment's thread is that of the oldest comment its reply links reach in
- *  `timeline`. */
-export function threadViewItems(
-  items: ThreadItem[],
-  cleared: boolean,
-  timeline: NewsItem[],
-): ThreadItem[] {
-  const kept = items.slice(-(cleared ? NEWS_MAX : NEWS_FIRST))
-  const known = new Map(items.map((e) => [e.key, e]))
-  const comments = timeline
-    .filter((e) => e.event === "review_comment")
-    .map((e) => known.get(itemKey(e)) ?? toThreadItem(e, true))
-  const root = new Map<string, string>()
-  for (const c of comments) root.set(c.key, root.get(c.replyTo ?? "") ?? c.key)
-  const roots = new Set(kept.flatMap((e) => root.get(e.key) ?? []))
-  const keys = new Set(kept.map((e) => e.key))
-  const added = comments
-    .filter((c) => roots.has(root.get(c.key)!) && !keys.has(c.key))
-    .map((c) => ({ ...c, seen: true }))
-  if (!added.length) return kept
-  const order = new Map(timeline.map((e, i) => [itemKey(e), i]))
-  return [...kept, ...added].sort((a, b) => order.get(a.key)! - order.get(b.key)!)
-}
-
-/** Build an explicit API ThreadItem without leaking internal event fields */
-export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
-  return {
-    key: itemKey(e),
-    event: e.event,
-    who: e.who,
-    at: e.at,
-    body: e.body ?? null,
-    bodyHtml: e.bodyHtml ?? null,
-    url: e.url ?? null,
-    ...(e.state && { state: e.state }),
-    ...(e.requested && { requested: e.requested }),
-    ...(e.path && { path: e.path }),
-    ...(e.line !== undefined && { line: e.line }),
-    ...(e.diffHunk && { diffHunk: e.diffHunk }),
-    ...(e.rename && { rename: e.rename }),
-    ...(e.assignee && { assignee: e.assignee }),
-    ...(e.label && { label: e.label }),
-    ...(e.labelColor && { labelColor: e.labelColor }),
-    ...(e.milestone && { milestone: e.milestone }),
-    ...(e.reviewId !== undefined && { review: `reviewed:${e.reviewId}` }),
-    ...(e.inReplyTo !== undefined && { replyTo: `review_comment:${e.inReplyTo}` }),
-    ...(e.resolved && { resolved: true }),
-    ...(e.reactions && { reactions: e.reactions }),
-    mentionsYou: e.mentionsYou,
-    seen,
-  }
-}
+export const isPull = <T extends { kind: string; number: number | null }>(
+  t: T,
+): t is T & { number: number } => t.number !== null && t.kind === "PullRequest"

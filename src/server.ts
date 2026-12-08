@@ -236,11 +236,11 @@ export function createApp(options: ServerOptions) {
       return c.json({ ...view, build }, 200)
     })
     .get("/api/thread", valid("query", ThreadQuery), async (c) => {
-      const content = await inbox.thread(c.req.valid("query").id)
+      const content = await inbox.pages.thread(c.req.valid("query").id)
       return content ? c.json(content, 200) : c.text("Thread not found", 404)
     })
     .get("/api/files", valid("query", ThreadQuery), async (c) => {
-      const files = await inbox.files(c.req.valid("query").id)
+      const files = await inbox.pages.files(c.req.valid("query").id)
       return files ? c.json(files, 200) : c.text("Pull request not found", 404)
     })
     .get("/api/done", valid("query", DoneQuery), (c) => {
@@ -248,26 +248,26 @@ export function createApp(options: ServerOptions) {
       return c.json(inbox.done(before ?? null, limit), 200)
     })
     .get("/api/merge", valid("query", ThreadQuery), async (c) => {
-      const info = await inbox.mergeInfo(c.req.valid("query").id).catch(upstream)
+      const info = await inbox.pulls.mergeInfo(c.req.valid("query").id).catch(upstream)
       if (!info) return c.text("Thread not found", 404)
       if ("refused" in info) return c.text(info.refused, 400)
       return c.json(info, 200)
     })
     .get("/api/reactions", valid("query", ReactorsQuery), async (c) => {
       const { id, item } = c.req.valid("query")
-      const reactors = await inbox.reactors(id, item).catch(upstream)
+      const reactors = await inbox.pages.reactors(id, item).catch(upstream)
       return reactors ? c.json(reactors, 200) : c.text("Thread not found", 404)
     })
     .post("/api/merge", valid("json", MergeBody), async (c) => {
       const { thread, sha, method } = c.req.valid("json")
-      const merged = await inbox.merge(thread, sha, method).catch(upstream)
+      const merged = await inbox.pulls.merge(thread, sha, method).catch(upstream)
       if (!merged) return c.text("Thread not found", 404)
       if ("refused" in merged) return c.text(merged.refused, 400)
       return c.json(merged, 200)
     })
     .post("/api/auto-merge", valid("json", AutoMergeBody), async (c) => {
       const { thread, enable } = c.req.valid("json")
-      const result = await inbox.autoMerge(thread, enable).catch(upstream)
+      const result = await inbox.pulls.autoMerge(thread, enable).catch(upstream)
       if (!result) return c.text("Thread not found", 404)
       if ("refused" in result) return c.text(result.refused, 400)
       return c.json(result, 200)
@@ -315,7 +315,7 @@ export function createApp(options: ServerOptions) {
       })
       // A thread's page has its content too, when it can be had without GitHub
       const id = c.req.param("id")
-      const thread = id ? await inbox.thread(Number(id), { storedOnly: true }) : null
+      const thread = id ? await inbox.pages.thread(Number(id), { storedOnly: true }) : null
       const blocks = thread ? view + dataBlock("thread-content", thread) : view
       c.header("content-security-policy", PAGE_CSP)
       c.header("referrer-policy", "no-referrer")
