@@ -81,9 +81,29 @@ const WAIT_MS = 25_000
 /** How long before a workflow run notification its run can have ended. GitHub
  *  lists the notification about 25 seconds after the run. */
 const RUN_MATCH_MS = 5 * 60_000
-/** How many syncs look for a workflow run notification's run before it is a
- *  thread of its own */
-const RUN_TRIES = 3
+/** How many times sema tries a fetch that keeps failing, or looks for a
+ *  workflow run notification's run, before it gives up */
+const TRIES = 3
+
+/** Counts tries by key, such as failed fetches by sighting, up to TRIES for
+ *  each key */
+class Tries<K> {
+  #used = new Map<K, number>()
+  /** Whether `key` has no tries left */
+  spent(key: K): boolean {
+    return (this.#used.get(key) ?? 0) >= TRIES
+  }
+  /** Count a try for `key` and return whether it was the last */
+  use(key: K): boolean {
+    this.#used.set(key, (this.#used.get(key) ?? 0) + 1)
+    return this.spent(key)
+  }
+  /** Forget the tries of `key`, or of every key when none is given */
+  reset(key?: K) {
+    if (key === undefined) this.#used.clear()
+    else this.#used.delete(key)
+  }
+}
 /** How long after sema first finds `same` at a sighting before a sync judges
  *  the sighting again, since a timeline can lag its notification */
 const SAME_AGAIN_MS = 30_000
@@ -288,12 +308,12 @@ export class Inbox {
   #errors = new Map<number, SendError>()
   #boot = `${Date.now()}`
   /** Failed timeline fetches, by sighting */
-  #timelineFailures = new Map<number, number>()
+  #timelineFailures = new Tries<number>()
   /** Failed fetches of pull requests' changed files, by `owner/repo#number@headSha` */
-  #fileFailures = new Map<string, number>()
+  #fileFailures = new Tries<string>()
   /** How many syncs have found no run for a workflow run notification, by
    *  `notification@updatedAt` */
-  #runTries = new Map<string, number>()
+  #runTries = new Tries<string>()
   /** For each notification with a sighting that isn't stored yet because
    *  sema found `same` there, the sighting's time and when, by Date.now(),
    *  sema first found `same` (see #sameStands) */
@@ -434,7 +454,7 @@ export class Inbox {
    *  Resolves to whether the sync fetched everything. */
   sync(force = false): Promise<boolean> {
     if (this.#ctx.closed) return Promise.resolve(false)
-    if (force) this.#timelineFailures.clear()
+    if (force) this.#timelineFailures.reset()
     clearTimeout(this.#syncTimer)
     this.#nextForce ||= force
     this.#asked ||= force
@@ -769,11 +789,10 @@ export class Inbox {
       latestCommentUrl: string | null
     },
   ): Promise<TimelineEvent[] | null> {
-    if ((this.#timelineFailures.get(t.sighting) ?? 0) >= 3 || this.#ctx.throttled)
-      return null
+    if (this.#timelineFailures.spent(t.sighting) || this.#ctx.throttled) return null
     try {
       const events = await this.#timelines.fetch(t, t.latestCommentUrl)
-      this.#timelineFailures.delete(t.sighting)
+      this.#timelineFailures.reset(t.sighting)
       if (this.#ctx.closed) return null
       this.#store.saveTimeline(t.id, t.newestAt, events)
       this.#ctx.changed()
@@ -788,11 +807,9 @@ export class Inbox {
    *  Refresh. The thread stays in the inbox unless a later sighting is
    *  judged. Returns null. */
   #timelineFailed(t: ThreadRef, sighting: number, error: unknown): null {
-    const failures = (this.#timelineFailures.get(sighting) ?? 0) + 1
-    this.#timelineFailures.set(sighting, failures)
-    if (failures === 3)
+    if (this.#timelineFailures.use(sighting))
       logError(
-        `rules gave up on ${nameOf(t)} after 3 failed timeline fetches: ${errorMessage(error)}`,
+        `rules gave up on ${nameOf(t)} after ${TRIES} failed timeline fetches: ${errorMessage(error)}`,
       )
     return null
   }
@@ -849,21 +866,19 @@ export class Inbox {
     const stored = t.id === null ? undefined : this.#store.files(t.id, t.headSha)
     if (stored !== undefined) return stored
     const key = `${nameOf(t)}@${t.headSha}`
-    const failures = this.#fileFailures.get(key) ?? 0
-    if (failures >= 3) return null
+    if (this.#fileFailures.spent(key)) return null
     if (this.#ctx.throttled) return undefined
     let files: ChangedFile[] | null
     try {
       files = await this.#github.getFiles(t.repo, t.number)
     } catch (e) {
-      this.#fileFailures.set(key, failures + 1)
-      if (failures < 2) return undefined
+      if (!this.#fileFailures.use(key)) return undefined
       logError(
-        `gave up on the changed files of ${nameOf(t)} after 3 failed fetches: ${errorMessage(e)}`,
+        `gave up on the changed files of ${nameOf(t)} after ${TRIES} failed fetches: ${errorMessage(e)}`,
       )
       return null
     }
-    this.#fileFailures.delete(key)
+    this.#fileFailures.reset(key)
     if (!this.#ctx.closed && t.id !== null) this.#store.saveFiles(t.id, t.headSha, files)
     return files
   }
@@ -906,7 +921,7 @@ export class Inbox {
    *  thread that isn't a pull request's stays there. It is null while no
    *  stored run matches, so that a later sync looks again, and a try counts
    *  only when this sync `tried` to list the repo's runs, which a throttle
-   *  prevents. After RUN_TRIES tries, or with a title that has no workflow
+   *  prevents. After TRIES tries, or with a title that has no workflow
    *  and branch, the notification is about itself. */
   #runOf(
     n: ThreadNotification,
@@ -932,11 +947,9 @@ export class Inbox {
     const key = `${n.id}@${n.updatedAt}`
     if (title && !run) {
       if (!tried) return null
-      const tries = (this.#runTries.get(key) ?? 0) + 1
-      this.#runTries.set(key, tries)
-      if (tries < RUN_TRIES) return null
+      if (!this.#runTries.use(key)) return null
     }
-    this.#runTries.delete(key)
+    this.#runTries.reset(key)
     if (!run) return { n }
     const pull = stored ? null : (run.pullNumber ?? this.#store.pullAt(n.repo, run.headSha))
     return pull === null ? { n, run } : asPull(pull)
