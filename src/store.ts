@@ -65,62 +65,19 @@ export const SCHEMA_VERSION = 17
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
 
-/** Schema 7's table of the sighting each thread's page was last opened at */
-const THREAD_OPENS_7 = `
-  CREATE TABLE thread_opens (
-    thread_id TEXT PRIMARY KEY REFERENCES threads (id),
-    sighting_id INTEGER NOT NULL,
-    opened_at TEXT NOT NULL,
-    FOREIGN KEY (sighting_id, thread_id) REFERENCES sightings (id, thread_id)
-  ) STRICT;
-`
-
-/** Schema 8's table of the files a pull request changes */
-const PULL_FILES_8 = `
-  CREATE TABLE pull_files (
-    thread_id TEXT PRIMARY KEY REFERENCES threads (id),
-    head_sha TEXT,
-    files_json TEXT
-  ) STRICT;
-`
-
-/** Schema 10's table of stored avatars, which schema 11 drops */
-const AVATARS = `
-  CREATE TABLE avatars (
-    login TEXT PRIMARY KEY,
-    fetched_at TEXT NOT NULL,
-    content_type TEXT,
-    image BLOB
-  ) STRICT;
-`
-
-/** The threads column for whether the repo is private, null for a thread
- *  not listed since schema 12 added it */
-const PRIVATE_REPO = "private_repo INTEGER CHECK (private_repo IN (0, 1))"
-
-/** The sightings column for what sema found. Schema 13 added it in place of
- *  the column `own`, which had only whether the user alone acted. */
-const FOUND_COLUMN = `found TEXT CHECK (found IN (${list(Found.options)}))`
-
 /** How long a workflow run stays stored after it ended, unless an inbox pull
  *  request has it */
 const RUN_DAYS = 28
 
-/** The threads column for when the subject was opened, or published for a
- *  release, added in schema 16. It is null for a subject with no such time,
- *  such as a failed run, and for one not fetched since schema 16. */
-const CREATED_AT = "created_at TEXT"
-
-/** The tables keyed by thread. Schema 14 rebuilt them when threads got ids of
- *  their own (see MIGRATIONS). */
-const THREAD_TABLES = `
+const TABLES = `
   -- What GitHub says about each thread's subject
   CREATE TABLE threads (
     id INTEGER PRIMARY KEY,
     -- What the thread is about (see subjectKey)
     subject_key TEXT NOT NULL UNIQUE,
     repo TEXT NOT NULL,
-    ${PRIVATE_REPO},
+    -- Whether the repo is private, null when no listing has said
+    private_repo INTEGER CHECK (private_repo IN (0, 1)),
     kind TEXT NOT NULL,
     number INTEGER,
     url TEXT NOT NULL,
@@ -132,7 +89,9 @@ const THREAD_TABLES = `
     body TEXT,
     body_html TEXT,
     comment_json TEXT,
-    ${CREATED_AT}
+    -- When the subject was opened, or published for a release. Null for a
+    -- subject with no such time, such as a failed run.
+    created_at TEXT
   ) STRICT;
   -- Each listing of a notification at a new updated_at. A thread's sightings
   -- are those of its notifications. Their ids are in the order they arrived.
@@ -153,7 +112,7 @@ const THREAD_TABLES = `
     -- text of an item or the opening post was edited, or an item is gone,
     -- 'same' when nothing the page lists differs, or null when sema couldn't
     -- judge the sighting (see foundSince)
-    ${FOUND_COLUMN},
+    found TEXT CHECK (found IN (${list(Found.options)})),
     -- A pull request's head commit when its subject was fetched; null for
     -- anything else and when the subject couldn't be fetched
     head_sha TEXT,
@@ -244,9 +203,6 @@ const THREAD_TABLES = `
     -- GitHub gives no list
     files_json TEXT
   ) STRICT;
-`
-
-const WORKFLOW_RUNS = `
   -- The completed workflow runs GitHub listed for each repo, as GitHub has
   -- them at the latest listing
   CREATE TABLE workflow_runs (
@@ -271,82 +227,15 @@ const WORKFLOW_RUNS = `
   CREATE INDEX workflow_runs_pull ON workflow_runs (repo, pull_number);
   CREATE INDEX workflow_runs_head ON workflow_runs (repo, head_sha);
   CREATE INDEX workflow_runs_workflow ON workflow_runs (repo, name, branch, updated_at);
-`
-
-const TABLES = `
-  ${THREAD_TABLES}
-  ${WORKFLOW_RUNS}
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) STRICT;
 `
 
-/** The tables schema 14 rebuilds, children first */
-const REBUILT = [
-  "actions",
-  "thread_opens",
-  "thread_state",
-  "seen_items",
-  "timelines",
-  "pull_files",
-  "sightings",
-  "threads",
-]
-
-/** Schema 14's step: each thread gets its old row's rowid as its id, and its
- *  sightings the id the thread had as their notification's. Each thread's
- *  state is derived again after the steps (see Store). An issue or pull
- *  request is keyed `owner/repo#number` unless an earlier row has that key.
- *  Those that do, and all other threads, are keyed by their notification (see
- *  subjectKey). A release is too, since no subject URL is stored for it. */
-const OWN_IDS = `
-  DROP INDEX actions_thread;
-  DROP TRIGGER actions_unchanged;
-  DROP TRIGGER actions_kept;
-  ${REBUILT.map((t) => `ALTER TABLE ${t} RENAME TO ${t}_13;`).join("\n")}
-  ${THREAD_TABLES.replace(`,\n    ${CREATED_AT}`, "")}
-  INSERT INTO threads SELECT t.rowid,
-    iif(t.kind IN ('Issue', 'PullRequest') AND t.number IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM threads_13 o WHERE o.repo = t.repo AND o.number = t.number
-          AND o.kind IN ('Issue', 'PullRequest') AND o.rowid < t.rowid),
-      t.repo || '#' || t.number, 'notification/' || t.id),
-    t.repo, t.private_repo, t.kind, t.number, t.url, t.title, t.state, t.author,
-    t.labels_json, t.size_json, t.body, t.body_html, t.comment_json
-    FROM threads_13 t;
-  INSERT INTO sightings SELECT s.id, t.rowid, s.thread_id, s.updated_at, s.polled_at,
-    s.reason, s.latest_comment_url, s.found, s.head_sha
-    FROM sightings_13 s JOIN threads_13 t ON t.id = s.thread_id;
-  INSERT INTO actions SELECT a.id, t.rowid, a.sighting_id, a.at, a.actor, a.kind, a.why
-    FROM actions_13 a JOIN threads_13 t ON t.id = a.thread_id;
-  ${Object.entries({
-    seen_items: "item_key, x.seen_at",
-    thread_opens: "sighting_id, x.opened_at",
-    timelines: "updated_at, x.events_json",
-    pull_files: "head_sha, x.files_json",
-  })
-    .map(
-      ([table, rest]) => `INSERT INTO ${table} SELECT t.rowid, x.${rest}
-    FROM ${table}_13 x JOIN threads_13 t ON t.id = x.thread_id;`,
-    )
-    .join("\n")}
-  ${REBUILT.map((t) => `DROP TABLE ${t}_13;`).join("\n")}
-`
-
-/** The SQL that brings a database at each schema version to the next one */
-const MIGRATIONS: Record<number, string> = {
-  7: THREAD_OPENS_7,
-  8: PULL_FILES_8,
-  9: AVATARS,
-  10: "DROP TABLE avatars;",
-  11: `ALTER TABLE threads ADD COLUMN ${PRIVATE_REPO};`,
-  12: `ALTER TABLE sightings ADD COLUMN ${FOUND_COLUMN};
-    UPDATE sightings SET found = CASE own WHEN 1 THEN 'own' WHEN 0 THEN 'activity' END;
-    ALTER TABLE sightings DROP COLUMN own;`,
-  13: OWN_IDS,
-  14: WORKFLOW_RUNS,
-  15: `ALTER TABLE threads ADD COLUMN ${CREATED_AT};`,
-  // A sighting with 'same' adds nothing since schema 17, which changes
-  // only the state derived after the steps
-  16: "/* addsNothing */",
-}
+/** The SQL that brings a database at each schema version to the next one.
+ *  A step is literal SQL that doesn't use TABLES, which is the newest schema.
+ *  Steps start at the oldest schema a live database, or the copy kept for
+ *  rolling it back, can have. Schema 17 is the oldest: an older database is
+ *  first opened with a release from before schema 18. */
+const MIGRATIONS: Record<number, string> = {}
 
 /** Whether the sighting `s` (an SQL alias) newly addresses the user: its
  *  reason is a direct one, and its notification has no earlier sighting or
@@ -461,7 +350,7 @@ export type ThreadDetail = Omit<
 
 export interface StoredThread {
   detail: ThreadDetail
-  /** Whether the repo is private, or null when unknown (see PRIVATE_REPO) */
+  /** Whether the repo is private, or null when no listing has said */
   privateRepo: boolean | null
   /** The newest sighting, which may be newer than the one the row shows */
   newestUpdatedAt: string
