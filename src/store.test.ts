@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -67,6 +67,14 @@ const makeSighting = (
 /** Timestamp at hour `h` of 2026-11-20 */
 const at = (h: number) => `2026-11-20T${h}:00:00.000Z`
 const T0 = at(10)
+
+/** The schema versions that have a file of their tables (src/schema-N.sql):
+ *  the oldest that MIGRATIONS has a step from */
+const readdirSchemas = () =>
+  readdirSync(import.meta.dirname).flatMap((f) => {
+    const version = f.match(/^schema-(\d+)\.sql$/)?.[1]
+    return version ? [Number(version)] : []
+  })
 
 /** The store the last test store was made with */
 let lastStore: Store | null = null
@@ -639,7 +647,7 @@ describe("Store", () => {
       expect(() => raw.exec("DELETE FROM actions")).toThrow("An action is never deleted")
     })
 
-    test("an action on another thread's sighting, and other invalid actions", () => {
+    test("an action on another thread's sighting, a second action of a kind on a sighting, and other invalid actions", () => {
       const { store, raw, now } = setup()
       const [done] = store.actionsFor(id("1"))
       const insert = (columns: string) =>
@@ -647,28 +655,33 @@ describe("Store", () => {
           `INSERT INTO actions (thread_id, sighting_id, at, actor, kind, why)
            VALUES (${columns})`,
         )
-      const sighting = done!.sightingId
-      expect(() => insert(`'2', ${sighting}, '${now}', 'user', 'done', NULL`)).toThrow(
-        /FOREIGN KEY constraint failed/,
+      const marked = done!.sightingId
+      expect(() =>
+        insert(`${id("2")}, ${marked}, '${now}', 'user', 'unsubscribe', NULL`),
+      ).toThrow(/FOREIGN KEY constraint failed/)
+      expect(() => insert(`${id("1")}, ${marked}, '${now}', 'own', 'done', '{}'`)).toThrow(
+        /UNIQUE constraint failed: actions.sighting_id, actions.kind/,
       )
+      const thread = id("2")
+      const sighting = store.sightingAt(thread, T0)
       // A rule that unsubscribes, a rule with no why, and a user with one
       expect(() =>
-        insert(`'1', ${sighting}, '${now}', 'filter', 'unsubscribe', '{}'`),
+        insert(`${thread}, ${sighting}, '${now}', 'filter', 'unsubscribe', '{}'`),
       ).toThrow(/CHECK constraint failed/)
-      expect(() => insert(`'1', ${sighting}, '${now}', 'own', 'done', NULL`)).toThrow(
+      expect(() => insert(`${thread}, ${sighting}, '${now}', 'own', 'done', NULL`)).toThrow(
         /CHECK constraint failed/,
       )
-      expect(() => insert(`'1', ${sighting}, '${now}', 'user', 'done', '{}'`)).toThrow(
-        /CHECK constraint failed/,
-      )
+      expect(() =>
+        insert(`${thread}, ${sighting}, '${now}', 'user', 'done', '{}'`),
+      ).toThrow(/CHECK constraint failed/)
       // An actor or kind sema doesn't know, and a missing kind
-      expect(() => insert(`'1', ${sighting}, '${now}', 'bot', 'done', '{}'`)).toThrow(
+      expect(() => insert(`${thread}, ${sighting}, '${now}', 'bot', 'done', '{}'`)).toThrow(
         /CHECK constraint failed/,
       )
-      expect(() => insert(`'1', ${sighting}, '${now}', 'user', 'subscribe', NULL`)).toThrow(
-        /CHECK constraint failed/,
-      )
-      expect(() => insert(`'1', ${sighting}, '${now}', 'user', NULL, NULL`)).toThrow(
+      expect(() =>
+        insert(`${thread}, ${sighting}, '${now}', 'user', 'subscribe', NULL`),
+      ).toThrow(/CHECK constraint failed/)
+      expect(() => insert(`${thread}, ${sighting}, '${now}', 'user', NULL, NULL`)).toThrow(
         /NOT NULL constraint failed/,
       )
     })
@@ -928,6 +941,45 @@ describe("Store", () => {
     expect(() => makeStore(dbPath)).toThrow(
       `${dbPath} has no recorded mode. Move the file aside to start with a new database.`,
     )
+  })
+
+  test("migrates a database at the oldest schema to the schema a new database has, and keeps its rows", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const oldest = Math.min(...readdirSchemas())
+    const oldPath = join(tmp, "old.db")
+    const old = new DatabaseSync(oldPath)
+    old.exec(readFileSync(join(import.meta.dirname, `schema-${oldest}.sql`), "utf8"))
+    old.exec(`
+      INSERT INTO meta VALUES ('mode', 'live');
+      INSERT INTO threads (id, subject_key, repo, kind, number, url, title, labels_json)
+      VALUES (1, 'acme/core#42', 'acme/core', 'PullRequest', 42,
+        'https://github.com/acme/core/pull/42', 'Fix widget', '[]');
+      INSERT INTO sightings (id, thread_id, notification_id, updated_at, polled_at, reason, found)
+      VALUES (1, 1, '900', '${T0}', '${T0}', 'subscribed', 'activity');
+      INSERT INTO actions (thread_id, sighting_id, at, actor, kind)
+      VALUES (1, 1, '${T0}', 'user', 'done');
+      PRAGMA user_version = ${oldest}`)
+    old.close()
+    const newPath = join(tmp, "new.db")
+    const store = makeStore(oldPath)
+    makeStore(newPath)
+    // Each table, index, and trigger, without comments or layout
+    const schema = (path: string) => {
+      const raw = new DatabaseSync(path, { readOnly: true })
+      const rows = raw
+        .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+        .all()
+      raw.close()
+      return rows.map((r) =>
+        String(r.sql)
+          .replace(/--.*$/gm, "")
+          .replace(/\s+/g, " ")
+          .replace(/ ?([(),]) ?/g, "$1"),
+      )
+    }
+    expect(schema(oldPath)).toEqual(schema(newPath))
+    expect(store.doneRows(null, 10).rows.map((r) => r.title)).toEqual(["Fix widget"])
+    expect(store.actionsFor(1)).toMatchObject([{ actor: "user", kind: "done" }])
   })
 
   test("refuses a database with a schema version it can't migrate and leaves it as it is", () => {

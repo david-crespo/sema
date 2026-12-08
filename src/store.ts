@@ -53,7 +53,7 @@ import {
   type ThreadDetail,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 17
+export const SCHEMA_VERSION = 18
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -164,6 +164,8 @@ const TABLES = `
     CHECK (iif(actor = 'user', why IS NULL, kind = 'done' AND why IS NOT NULL))
   ) STRICT;
   CREATE INDEX actions_thread ON actions (thread_id);
+  -- A sighting has at most one action of each kind
+  CREATE UNIQUE INDEX actions_once ON actions (sighting_id, kind);
   CREATE TRIGGER actions_unchanged BEFORE UPDATE ON actions
   BEGIN SELECT RAISE(ABORT, 'An action is never changed'); END;
   CREATE TRIGGER actions_kept BEFORE DELETE ON actions
@@ -226,9 +228,11 @@ const TABLES = `
 /** The SQL that brings a database at each schema version to the next one.
  *  A step is literal SQL that doesn't use TABLES, which is the newest schema.
  *  Steps start at the oldest schema a live database, or the copy kept for
- *  rolling it back, can have. Schema 17 is the oldest: an older database is
- *  first opened with a release from before schema 18. */
-const MIGRATIONS: Record<number, string> = {}
+ *  rolling it back, can have. src/schema-17.sql has the oldest schema, which
+ *  a test migrates and compares with TABLES. */
+const MIGRATIONS: Record<number, string> = {
+  17: "CREATE UNIQUE INDEX actions_once ON actions (sighting_id, kind);",
+}
 
 /** Whether the sighting `s` (an SQL alias) newly addresses the user: its
  *  reason is a direct one, and its notification has no earlier sighting or
@@ -660,14 +664,6 @@ export class Store {
     each(
       "SELECT id FROM threads t WHERE NOT EXISTS (SELECT 1 FROM sightings WHERE thread_id = t.id)",
       (r) => `thread ${r.id} has no sighting`,
-    )
-    each(
-      "SELECT notification_id FROM sightings GROUP BY 1 HAVING count(DISTINCT thread_id) > 1",
-      (r) => `notification ${r.notification_id} is in more than one thread`,
-    )
-    each(
-      `SELECT sighting_id, kind FROM actions GROUP BY 1, 2 HAVING count(*) > 1`,
-      (r) => `sighting ${r.sighting_id} has more than one ${r.kind}`,
     )
     each(
       `SELECT a.id FROM actions a JOIN threads t ON t.id = a.thread_id
