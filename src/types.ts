@@ -553,34 +553,52 @@ export const Merged = z.object({ ok: z.literal(true) })
 export const AutoMerge = z.object({ method: MergeMethod.nullable() })
 export type AutoMerge = z.infer<typeof AutoMerge>
 
-/** Full thread payload returned by GET /api/thread */
-export const ThreadContent = ThreadRow.extend({
+/** A thread as the store has it for its page: its row, whether it is in the
+ *  inbox, and its opening post and latest comment */
+export const ThreadDetail = ThreadRow.extend({
   inbox: z.boolean(),
   /** The latest done, when the thread isn't in the inbox */
   done: Done.nullable(),
-  cleared: z.boolean(),
   body: z.string().nullable(),
   bodyHtml: z.string().nullable(),
   comment: ThreadComment.nullable(),
-  items: z.array(ThreadItem),
-  /** A pull request's Vercel preview, or null when it has none */
+})
+export type ThreadDetail = z.infer<typeof ThreadDetail>
+
+/** A repo's merge settings: the merge methods it allows, in MergeMethod's
+ *  order, and whether it allows auto-merge */
+export const RepoMerge = z.object({
+  methods: z.array(MergeMethod),
+  autoMergeAllowed: z.boolean(),
+})
+export type RepoMerge = z.infer<typeof RepoMerge>
+
+/** What only a pull request's page has */
+export const PullContent = z.object({
+  files: PullFiles,
+  /** Its Vercel preview, or null when it has none */
   preview: Preview.nullable(),
-  /** A pull request's changed files, or null for anything else */
-  files: PullFiles.nullable(),
+  /** Whether the timeline has auto-merge enabled: the latest of its events
+   *  that enable or disable auto-merge is an enable */
+  autoMerge: z.boolean(),
   /** Whether the page offers Merge: for an open pull request in the inbox
    *  whose repo isn't skipped and whose owner has a fine-grained token. The
    *  merge may still be refused. */
   canMerge: z.boolean(),
-  /** Whether the timeline has auto-merge enabled: the latest of its events
-   *  that enable or disable auto-merge is an enable */
-  autoMerge: z.boolean(),
-  /** The merge methods the repo allows, in MergeMethod's order, as sema last
-   *  read them, or null when the page doesn't offer Merge or sema hasn't
-   *  read them */
-  mergeMethods: z.array(MergeMethod).nullable(),
-  /** Whether the repo allows auto-merge, known when `mergeMethods` is, or
-   *  else null */
-  autoMergeAllowed: z.boolean().nullable(),
+  /** The repo's merge settings as sema last read them, or null when the
+   *  page doesn't offer Merge or sema hasn't read them */
+  repoMerge: RepoMerge.nullable(),
+})
+export type PullContent = z.infer<typeof PullContent>
+
+/** Full thread payload returned by GET /api/thread: the stored thread, its
+ *  activity, and for a pull request, what only a pull request has. A new
+ *  kind of content for one kind of thread goes in a section of its own, as
+ *  `pull` is, and not in more fields here. */
+export const ThreadContent = ThreadDetail.extend({
+  cleared: z.boolean(),
+  items: z.array(ThreadItem),
+  pull: PullContent.nullable(),
 })
 export type ThreadContent = z.infer<typeof ThreadContent>
 

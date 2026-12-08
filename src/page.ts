@@ -239,16 +239,9 @@ export class Pages {
     ])
     if (!activity || files === undefined) return null
     if (storedOnly && activity.preview && activity.preview.state !== "ready") return null
-    const { readAt: _readAt, ...shown } = activity
-    const content = {
-      ...d,
-      bodyHtml,
-      ...shown,
-      files,
-      canMerge,
-      mergeMethods: repoMerge?.methods ?? null,
-      autoMergeAllowed: repoMerge?.autoMergeAllowed ?? null,
-    }
+    const { cleared, items, preview, autoMerge } = activity
+    const pull = files && { files, preview, autoMerge, canMerge, repoMerge }
+    const content = { ...d, bodyHtml, cleared, items, pull }
     if (t.privateRepo === false) return withPermanentUploads(content)
     const stale = [bodyHtml, ...activity.items.map((e) => e.bodyHtml)].some(hasSignedUpload)
     return storedOnly && refreshable && stale ? null : content

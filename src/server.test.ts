@@ -532,7 +532,7 @@ describe("HTTP server", () => {
     }
     await inbox!.sync()
     const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
-    expect(thread.files).toEqual({ error: "GitHub 502" })
+    expect(thread.pull!.files).toEqual({ error: "GitHub 502" })
     expect(thread.items.map((e) => e.key)).toEqual(["commented:77"])
 
     error = null
@@ -635,7 +635,7 @@ describe("HTTP server", () => {
     }
 
     const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
-    expect(thread.canMerge).toBe(true)
+    expect(thread.pull!.canMerge).toBe(true)
     const info = await fetch(`${base}/api/merge?id=1`)
     expect([info.status, MergeInfo.parse(await info.json())]).toEqual([
       200,
@@ -763,7 +763,7 @@ describe("HTTP server", () => {
     }
 
     const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
-    expect(thread.autoMerge).toBe(false)
+    expect(thread.pull!.autoMerge).toBe(false)
     // Blocked by a required review, so that there is something to wait for
     info = { methods: ["merge", "rebase"], state: "blocked" }
     expect(await autoMerge({ thread: 1, enable: true })).toEqual([200, { method: "merge" }])
@@ -801,7 +801,7 @@ describe("HTTP server", () => {
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
     const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
-    expect(thread.canMerge).toBe(false)
+    expect(thread.pull!.canMerge).toBe(false)
     const why = "Can't merge acme/core#5: sema has no fine-grained token for acme"
     const info = await fetch(`${base}/api/merge?id=1`)
     expect([info.status, await info.text()]).toEqual([400, why])

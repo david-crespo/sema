@@ -29,6 +29,7 @@ import {
   type TimelineEvent,
   type Mode,
   type WorkflowRun,
+  type RepoMerge,
 } from "./types.ts"
 
 const execFileAsync = promisify(execFile)
@@ -81,13 +82,6 @@ export const RequestError = z.object({
 export interface Tokens {
   notifications: string
   fineGrained: ReadonlyMap<string, string>
-}
-
-/** A repo's merge settings: the merge methods it allows, in MergeMethod's
- *  order, and whether it allows auto-merge */
-export interface RepoMerge {
-  methods: MergeMethod[]
-  autoMergeAllowed: boolean
 }
 
 /** What GitHub has for a pull request's merge (see MergeInfo) and

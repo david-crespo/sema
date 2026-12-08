@@ -297,8 +297,8 @@ describe("Inbox", () => {
 
     test("is offered for an open pull request whose owner has a fine-grained token", async () => {
       const { state, inbox } = await start("simulate")
-      expect((await inbox.pages.thread(id("1")))!.canMerge).toBe(true)
-      expect((await inbox.pages.thread(id("3")))!.canMerge).toBe(false)
+      expect((await inbox.pages.thread(id("1")))!.pull?.canMerge ?? false).toBe(true)
+      expect((await inbox.pages.thread(id("3")))!.pull?.canMerge ?? false).toBe(false)
       const pr8 = prUrl(8)
       for (const fields of [{ draft: true }, { state: "closed" }, { merged: true }]) {
         state.subjects[pr8] = { ...state.subjects[pr8], ...fields }
@@ -306,9 +306,10 @@ describe("Inbox", () => {
           n.id === "2" ? { ...n, updatedAt: at(1) } : n,
         )
         await syncIdle(inbox, true)
-        expect((await inbox.pages.thread(id("2")))!.canMerge, JSON.stringify(fields)).toBe(
-          false,
-        )
+        expect(
+          (await inbox.pages.thread(id("2")))!.pull?.canMerge ?? false,
+          JSON.stringify(fields),
+        ).toBe(false)
         state.subjects[pr8] = {
           ...state.subjects[pr8],
           draft: false,
@@ -317,7 +318,7 @@ describe("Inbox", () => {
         }
       }
       const other = await start("simulate", ["someone-else"])
-      expect((await other.inbox.pages.thread(id("1")))!.canMerge).toBe(false)
+      expect((await other.inbox.pages.thread(id("1")))!.pull?.canMerge ?? false).toBe(false)
     })
 
     test("reads what the merge needs, and refuses a thread that isn't a pull request or whose owner has no fine-grained token", async () => {
@@ -362,7 +363,7 @@ describe("Inbox", () => {
         fineGrainedOwners: ["o"],
         skipRepos: ["O/R"],
       })
-      expect((await inbox.pages.thread(id("1")))!.canMerge).toBe(false)
+      expect((await inbox.pages.thread(id("1")))!.pull?.canMerge ?? false).toBe(false)
       const refused = { refused: "Can't merge o/r#7: o/r is in skipRepos" }
       expect(await inbox.pulls.mergeInfo(id("1"))).toEqual(refused)
       expect(await inbox.pulls.merge(id("1"), SHA, "squash")).toEqual(refused)
@@ -378,7 +379,10 @@ describe("Inbox", () => {
       const { state, inbox } = await start("live")
       const settings = async (id: number, storedOnly = false) => {
         const c = (await inbox.pages.thread(id, { storedOnly }))!
-        return [c.mergeMethods, c.autoMergeAllowed]
+        return [
+          c.pull?.repoMerge?.methods ?? null,
+          c.pull?.repoMerge?.autoMergeAllowed ?? null,
+        ]
       }
       // With the latest comment, so that the timeline is stored
       state.timelines["o/r#7"] = [comment(99, "bob", 1)]
@@ -419,7 +423,9 @@ describe("Inbox", () => {
       // With the latest comment, so that the timeline is stored
       state.timelines["o/r#7"] = [comment(99, "bob", 1)]
       state.repoMerge["o/r"] = { methods: ["squash"] }
-      expect((await inbox.pages.thread(id("1")))!.mergeMethods).toEqual(["squash"])
+      expect((await inbox.pages.thread(id("1")))!.pull?.repoMerge?.methods ?? null).toEqual(
+        ["squash"],
+      )
 
       state.repoMerge["o/r"] = { methods: ["rebase"] }
       vi.setSystemTime(Date.now() + 60 * 60_000)
@@ -428,14 +434,16 @@ describe("Inbox", () => {
       const reading = inbox.pages.thread(id("1"))
       const sharing = inbox.pages.thread(id("2"))
       expect(
-        (await inbox.pages.thread(id("1"), { storedOnly: true }))!.mergeMethods,
+        (await inbox.pages.thread(id("1"), { storedOnly: true }))!.pull?.repoMerge
+          ?.methods ?? null,
       ).toEqual(["squash"])
       release()
-      expect((await reading)!.mergeMethods).toEqual(["rebase"])
-      expect((await sharing)!.mergeMethods).toEqual(["rebase"])
+      expect((await reading)!.pull?.repoMerge?.methods ?? null).toEqual(["rebase"])
+      expect((await sharing)!.pull?.repoMerge?.methods ?? null).toEqual(["rebase"])
       expect(state.repoMergeReads).toEqual(["o/r", "o/r"])
       expect(
-        (await inbox.pages.thread(id("1"), { storedOnly: true }))!.mergeMethods,
+        (await inbox.pages.thread(id("1"), { storedOnly: true }))!.pull?.repoMerge
+          ?.methods ?? null,
       ).toEqual(["rebase"])
     })
 
@@ -444,7 +452,7 @@ describe("Inbox", () => {
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
       const c = (await inbox.pages.thread(id("1")))!
-      expect([c.canMerge, c.mergeMethods, c.autoMergeAllowed]).toEqual([false, null, null])
+      expect([c.pull!.canMerge, c.pull!.repoMerge]).toEqual([false, null])
       expect(state.repoMergeReads).toEqual([])
     })
 
@@ -455,23 +463,23 @@ describe("Inbox", () => {
       captureLog()
       state.timelines["o/r#7"] = [comment(99, "bob", 1)]
       state.repoMergeError = new Error("GitHub 502")
-      expect((await inbox.pages.thread(id("1")))!.mergeMethods).toBe(null)
-      expect((await inbox.pages.thread(id("1")))!.mergeMethods).toBe(null)
+      expect((await inbox.pages.thread(id("1")))!.pull?.repoMerge?.methods ?? null).toBe(
+        null,
+      )
+      expect((await inbox.pages.thread(id("1")))!.pull?.repoMerge?.methods ?? null).toBe(
+        null,
+      )
       expect(state.repoMergeReads).toEqual(["o/r"])
       state.repoMergeError = null
       vi.setSystemTime(Date.now() + 60 * 60_000)
-      expect((await inbox.pages.thread(id("1")))!.mergeMethods).toEqual([
-        "squash",
-        "merge",
-        "rebase",
-      ])
+      expect((await inbox.pages.thread(id("1")))!.pull?.repoMerge?.methods ?? null).toEqual(
+        ["squash", "merge", "rebase"],
+      )
       state.repoMergeError = new Error("GitHub 502")
       vi.setSystemTime(Date.now() + 60 * 60_000)
-      expect((await inbox.pages.thread(id("1")))!.mergeMethods).toEqual([
-        "squash",
-        "merge",
-        "rebase",
-      ])
+      expect((await inbox.pages.thread(id("1")))!.pull?.repoMerge?.methods ?? null).toEqual(
+        ["squash", "merge", "rebase"],
+      )
       expect(state.repoMergeReads).toEqual(["o/r", "o/r", "o/r"])
     })
 
@@ -480,7 +488,7 @@ describe("Inbox", () => {
       const log = captureLog()
       state.repoMergeError = new Error("GitHub 502 reading the repository's merge settings")
       const c = (await inbox.pages.thread(id("1")))!
-      expect([c.canMerge, c.mergeMethods, c.autoMergeAllowed]).toEqual([true, null, null])
+      expect([c.pull!.canMerge, c.pull!.repoMerge]).toEqual([true, null])
       expect(c.title).toBe("Thread 1")
       expect(log).toEqual([
         "stderr: couldn't read the merge settings of o/r: GitHub 502 reading the repository's merge settings",
@@ -515,7 +523,7 @@ describe("Inbox", () => {
       expect(t.state.writes).toEqual(["done 1"])
       expect(t.state.merges).toEqual([`o/r#7 ${SHA} squash`])
       const c = (await t.inbox.pages.thread(id("1")))!
-      expect([c.state, c.inbox, c.canMerge]).toEqual(["merged", false, false])
+      expect([c.state, c.inbox, c.pull!.canMerge]).toEqual(["merged", false, false])
       expect(c.items.map((i) => [i.event, i.who])).toEqual([
         ["commented", "bob"],
         ["merged", "me"],
@@ -609,7 +617,7 @@ describe("Inbox", () => {
           n.id === "1" ? { ...n, updatedAt: at(minute) } : n,
         )
         await syncIdle(inbox, true)
-        return (await inbox.pages.thread(id("1")))!.autoMerge
+        return (await inbox.pages.thread(id("1")))!.pull!.autoMerge
       }
       expect(await autoMerge()).toBe(false)
       expect(await autoMerge(event("auto_squash_enabled", "me", 1))).toBe(true)
@@ -626,7 +634,7 @@ describe("Inbox", () => {
           comment(3, "bob", 3),
         ),
       ).toBe(true)
-      expect((await inbox.pages.thread(id("2")))!.autoMerge).toBe(false)
+      expect((await inbox.pages.thread(id("2")))!.pull!.autoMerge).toBe(false)
     })
 
     test("enables with the first method the repo allows, sends nothing when it is already enabled, and disables", async () => {
@@ -714,7 +722,11 @@ describe("Inbox", () => {
       expect(await rowIds(t.inbox)).not.toContain(id("1"))
       expect(kinds(lastStore!, id("1"))).toEqual([["user", "done"]])
       const stored = (await t.inbox.pages.thread(id("1"), { storedOnly: true }))!
-      expect([stored.state, stored.autoMerge, stored.inbox]).toEqual(["open", true, false])
+      expect([stored.state, stored.pull!.autoMerge, stored.inbox]).toEqual([
+        "open",
+        true,
+        false,
+      ])
 
       t.autoMerge("o/r", 7)
       await syncIdle(t.inbox)
@@ -737,15 +749,15 @@ describe("Inbox", () => {
         { ...event("auto_squash_enabled", "me", 2), id: 7 },
       ]
       await syncIdle(t.inbox, true)
-      expect((await t.inbox.pages.thread(id("1"), { storedOnly: true }))!.autoMerge).toBe(
-        true,
-      )
+      expect(
+        (await t.inbox.pages.thread(id("1"), { storedOnly: true }))!.pull!.autoMerge,
+      ).toBe(true)
       expect(await t.inbox.pulls.autoMerge(id("1"), false)).toEqual({ method: null })
       await syncIdle(t.inbox)
       expect(await rowIds(t.inbox)).toContain(id("1"))
-      expect((await t.inbox.pages.thread(id("1"), { storedOnly: true }))!.autoMerge).toBe(
-        false,
-      )
+      expect(
+        (await t.inbox.pages.thread(id("1"), { storedOnly: true }))!.pull!.autoMerge,
+      ).toBe(false)
       expect(t.state.autoMerges).toEqual(["disable o/r#7"])
       expect(t.state.writes).toEqual([])
     })
@@ -805,7 +817,8 @@ describe("Inbox", () => {
         "https://github.com/o/r/pull/7/files#diff-6c2f483a634def971f9c98b9b002dfdb5d43ee98f63ccc4f42f7849825130d94"
       for (const storedOnly of [false, true]) {
         const content = await inbox.pages.thread(id("1"), { storedOnly })
-        const list = content!.files && "list" in content!.files ? content!.files.list : null
+        const files = content!.pull!.files
+        const list = "list" in files ? files.list : null
         expect(list?.map((f) => [f.path, f.url])).toEqual([
           ["pkg/cmd/run/shared/shared.go", shared],
           ["README.md", expect.stringMatching(/\/pull\/7\/files#diff-[0-9a-f]{64}$/)],
@@ -825,7 +838,7 @@ describe("Inbox", () => {
       await inbox.sync()
       expect(await inbox.pages.thread(id("1"), { storedOnly: true })).toBeNull()
       const failed = await inbox.pages.thread(id("1"))
-      expect(failed!.files).toEqual({ error: "GitHub 502" })
+      expect(failed!.pull!.files).toEqual({ error: "GitHub 502" })
       expect(failed!.items.map((e) => e.key)).toEqual(["commented:5"])
       expect(await inbox.pages.files(id("1"))).toEqual({ error: "GitHub 502" })
       expect(store.files(id("1"), HEAD_SHA)).toBeUndefined()
@@ -834,7 +847,9 @@ describe("Inbox", () => {
       state.filesError = null
       state.files["o/r#7"] = null
       expect(await inbox.pages.files(id("1"))).toEqual({ list: null })
-      expect((await inbox.pages.thread(id("1"), { storedOnly: true }))!.files).toEqual({
+      expect(
+        (await inbox.pages.thread(id("1"), { storedOnly: true }))!.pull!.files,
+      ).toEqual({
         list: null,
       })
       expect(state.fileFetches).toBe(4)
@@ -846,7 +861,7 @@ describe("Inbox", () => {
       state.inbox = [{ ...n, subject: { ...n.subject, kind: "Release", url: null } }]
       const { inbox } = makeInbox(client)
       await inbox.sync()
-      expect((await inbox.pages.thread(id("r")))!.files).toBeNull()
+      expect((await inbox.pages.thread(id("r")))!.pull).toBeNull()
       expect(await inbox.pages.files(id("r"))).toBeNull()
       expect(state.fileFetches).toBe(0)
     })
@@ -1444,7 +1459,7 @@ describe("Inbox", () => {
       await inbox.sync()
       const content = await inbox.pages.thread(id("1"))
       expect(htmlOf(content)).toEqual([shot(0), shot(1), "<p>None</p>", shot(2), shot(3)])
-      expect(content!.files).toEqual({ list: [] })
+      expect(content!.pull!.files).toEqual({ list: [] })
       expect(
         log.filter((l) => l.includes("couldn't refresh the uploads")).toSorted(),
       ).toEqual([
@@ -1550,7 +1565,7 @@ describe("Inbox", () => {
       state.timelines["o/r#7"] = events
       const { inbox } = makeInbox(client)
       await inbox.sync()
-      expect((await inbox.pages.thread(id("1")))!.preview).toEqual(preview)
+      expect((await inbox.pages.thread(id("1")))!.pull!.preview).toEqual(preview)
     })
   })
 
@@ -1581,18 +1596,18 @@ describe("Inbox", () => {
         state.comments["o/r 9"] = vercelBody(["DEPLOYED", "site-b.vercel.app"])
         expect(await inbox.pages.thread(id("1"), { storedOnly: true })).toBeNull()
         expect(state.commentFetches).toEqual([])
-        expect((await inbox.pages.thread(id("1")))!.preview).toEqual(ready)
-        expect((await inbox.pages.thread(id("1")))!.preview).toEqual(ready)
+        expect((await inbox.pages.thread(id("1")))!.pull!.preview).toEqual(ready)
+        expect((await inbox.pages.thread(id("1")))!.pull!.preview).toEqual(ready)
         expect(state.commentFetches).toEqual(["o/r 9", "o/r 9"])
       },
     )
 
     test("is the stored one when the comment is gone or can't be fetched, which is logged", async () => {
       const { state, inbox } = await setup("FAILED")
-      expect((await inbox.pages.thread(id("1")))!.preview).toEqual(failed)
+      expect((await inbox.pages.thread(id("1")))!.pull!.preview).toEqual(failed)
       state.commentError = new Error("boom")
       const logged = captureLog()
-      expect((await inbox.pages.thread(id("1")))!.preview).toEqual(failed)
+      expect((await inbox.pages.thread(id("1")))!.pull!.preview).toEqual(failed)
       expect(logged.join("\n")).toContain(
         "couldn't refresh the Vercel preview of o/r#7: boom",
       )
@@ -1601,7 +1616,9 @@ describe("Inbox", () => {
     test("a ready preview is never fetched", async () => {
       const { state, inbox } = await setup("DEPLOYED")
       for (const storedOnly of [false, true])
-        expect((await inbox.pages.thread(id("1"), { storedOnly }))!.preview).toEqual(ready)
+        expect((await inbox.pages.thread(id("1"), { storedOnly }))!.pull!.preview).toEqual(
+          ready,
+        )
       expect(state.commentFetches).toEqual([])
     })
   })
@@ -3572,7 +3589,7 @@ describe("Inbox", () => {
         // files and stores them
         expect(store.files(id("t"), HEAD_SHA)).toBeUndefined()
         state.files["o/r#7"] = modified("openapi/nexus/nexus.json")
-        expect((await inbox.pages.thread(id("t")))!.files).toMatchObject({
+        expect((await inbox.pages.thread(id("t")))!.pull!.files).toMatchObject({
           list: [{ path: "openapi/nexus/nexus.json" }],
         })
         expect(store.files(id("t"), HEAD_SHA)).toEqual(modified("openapi/nexus/nexus.json"))

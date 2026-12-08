@@ -46,11 +46,11 @@ import {
   type PreviousSighting,
   type RuleActor,
   type ShownThread,
-  type ThreadContent,
   type ThreadKind,
   type ThreadNotification,
   type ThreadRow,
   type WorkflowRun,
+  type ThreadDetail,
 } from "./types.ts"
 
 export const SCHEMA_VERSION = 17
@@ -315,20 +315,6 @@ export interface FetchedSighting {
    *  fetched */
   files?: ChangedFile[] | null
 }
-
-/** A thread's content as GET /api/thread has it, without the timeline and
- *  the changed files */
-export type ThreadDetail = Omit<
-  ThreadContent,
-  | "cleared"
-  | "items"
-  | "preview"
-  | "files"
-  | "canMerge"
-  | "autoMerge"
-  | "mergeMethods"
-  | "autoMergeAllowed"
->
 
 export interface StoredThread {
   detail: ThreadDetail

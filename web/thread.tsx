@@ -41,8 +41,8 @@ import { hasText, seenOnOpen } from "./timeline.ts"
 import type {
   Done,
   FailedRun,
-  MergeMethod,
   Preview,
+  PullContent,
   ThreadContent,
   ThreadItem,
   ThreadRow,
@@ -169,11 +169,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
         canAct={canAct}
         done={data?.done}
         failedRuns={(row ?? thread).failedRuns}
-        preview={data?.preview ?? null}
-        canMerge={data?.canMerge ?? false}
-        autoMerge={data?.autoMerge ?? false}
-        mergeMethods={data?.mergeMethods ?? null}
-        autoMergeAllowed={data?.autoMergeAllowed ?? null}
+        pull={data?.pull ?? null}
       />
       {pull && (
         <Tabs
@@ -216,7 +212,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
                 <Files
                   id={id}
                   url={thread.url}
-                  files={data.files}
+                  files={data.pull?.files ?? null}
                   items={items}
                   seenNow={seenNow}
                   onJump={(path) => {
@@ -300,13 +296,11 @@ function Head(props: {
   canAct: boolean
   done?: Done | null
   failedRuns: FailedRun[]
-  preview: Preview | null
-  canMerge: boolean
-  autoMerge: boolean
-  mergeMethods: MergeMethod[] | null
-  autoMergeAllowed: boolean | null
+  /** What only a pull request has, once its content has loaded */
+  pull: PullContent | null
 }) {
   const { thread, post, solo } = props
+  const { pull } = props
   const k = kindInfo(thread)
   const look = props.tabbed ? " has-tabs" : solo ? " is-solo" : ""
   return (
@@ -318,13 +312,8 @@ function Head(props: {
           </a>
           <h1 class="thread-title">{thread.title}</h1>
           <div class="thread-meta row muted">
-            {props.canMerge && props.canAct ? (
-              <MergeMenu
-                thread={thread}
-                autoMerge={props.autoMerge}
-                mergeMethods={props.mergeMethods}
-                autoMergeAllowed={props.autoMergeAllowed}
-              >
+            {pull?.canMerge && props.canAct ? (
+              <MergeMenu thread={thread} autoMerge={pull.autoMerge} repo={pull.repoMerge}>
                 {k.icon && <Icon name={k.icon} title={k.label} />}
                 {k.stateWord}
               </MergeMenu>
@@ -352,7 +341,7 @@ function Head(props: {
             )}
           </div>
         </div>
-        <Actions thread={thread} canAct={props.canAct} preview={props.preview} />
+        <Actions thread={thread} canAct={props.canAct} preview={pull?.preview ?? null} />
       </div>
       {props.failedRuns.length > 0 && (
         <p class="ci-failed">

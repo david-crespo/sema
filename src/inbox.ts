@@ -38,7 +38,6 @@ import {
   subjectKey,
   type FetchedSighting,
   type RuleDone,
-  type ThreadDetail,
 } from "./store.ts"
 import { Timelines } from "./timelines.ts"
 import {
@@ -67,6 +66,7 @@ import {
   type TimelineEvent,
   type UserAct,
   type WorkflowRun,
+  type ThreadDetail,
 } from "./types.ts"
 
 /** How long after a user action its requests are sent */

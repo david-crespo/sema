@@ -4,7 +4,7 @@
 
 import { match } from "ts-pattern"
 import type { Context } from "./context.ts"
-import type { PullWrites, RepoMerge } from "./github.ts"
+import type { PullWrites } from "./github.ts"
 import { log, logError } from "./log.ts"
 import {
   errorMessage,
@@ -14,6 +14,7 @@ import {
   type MergeInfo,
   type MergeMethod,
   type ThreadRef,
+  type RepoMerge,
 } from "./types.ts"
 
 /** How long a page open goes without reading a repo's merge settings again */

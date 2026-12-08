@@ -10,13 +10,7 @@
 // notifications again. `autoMerge` merges a pull request with auto-merge
 // enabled, as GitHub does once its requirements are met.
 
-import {
-  gitHubError,
-  type GitHubClient,
-  type Listing,
-  type RepoMerge,
-  type Subject,
-} from "./github.ts"
+import { gitHubError, type GitHubClient, type Listing, type Subject } from "./github.ts"
 import type {
   ChangedFile,
   MergeMethod,
@@ -25,6 +19,7 @@ import type {
   ThreadNotification,
   TimelineEvent,
   WorkflowRun,
+  RepoMerge,
 } from "./types.ts"
 
 /** The head commit of the fake's pull requests, unless a test gives another */

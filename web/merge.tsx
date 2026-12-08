@@ -11,7 +11,13 @@ import { Icon } from "./parts.tsx"
 import { threadId } from "./route.ts"
 import { commitAction, listed } from "./state.ts"
 import { showToast } from "./toast.tsx"
-import type { MergeInfo, MergeMethod, MergeState, ThreadRow } from "../src/types.ts"
+import type {
+  MergeInfo,
+  MergeMethod,
+  MergeState,
+  RepoMerge,
+  ThreadRow,
+} from "../src/types.ts"
 
 /** The threads with a merge or auto-merge request in flight. Merge and
  *  Auto-merge are disabled on a thread while it has one. */
@@ -238,17 +244,16 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void }) {
 export function MergeMenu(props: {
   thread: ThreadRow
   autoMerge: boolean
-  mergeMethods: MergeMethod[] | null
-  autoMergeAllowed: boolean | null
+  repo: RepoMerge | null
   children: ComponentChildren
 }) {
-  const { thread, mergeMethods } = props
+  const { thread, autoMerge, repo } = props
   const [merging, setMerging] = useState(false)
   const sending = sendingFor.value.has(thread.id)
   // Disabled on this visit, until the stored timeline's autoMerge changes
   const [disabledHere, setDisabledHere] = useState(false)
-  useEffect(() => setDisabledHere(false), [props.autoMerge])
-  const enabled = props.autoMerge && !disabledHere
+  useEffect(() => setDisabledHere(false), [autoMerge])
+  const enabled = autoMerge && !disabledHere
   const setAutoMerge = (enable: boolean) =>
     sendForMerge(thread, `${enable ? "enable" : "disable"} auto-merge`, async () => {
       const json = { thread: thread.id, enable }
@@ -271,7 +276,7 @@ export function MergeMenu(props: {
     if (state === "open" && pill?.matches(":focus-visible"))
       menu.current?.querySelector<HTMLElement>("[role=menuitem]:enabled")?.focus()
   }
-  const only = mergeMethods?.length === 1 ? mergeMethods[0]! : null
+  const only = repo?.methods.length === 1 ? repo.methods[0]! : null
   const id = `merge-menu-${thread.id}`
   return (
     <>
@@ -313,7 +318,7 @@ export function MergeMenu(props: {
           <span>{only ? `${METHODS[only]}…` : "Merge…"}</span>
           <kbd aria-hidden="true">m</kbd>
         </button>
-        {(enabled || props.autoMergeAllowed !== false) && (
+        {(enabled || repo?.autoMergeAllowed !== false) && (
           <button
             type="button"
             role="menuitem"
