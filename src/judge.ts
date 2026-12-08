@@ -133,6 +133,7 @@ const READ_EVENTS: ReadonlySet<string> = new Set([
   "review_comment",
   "closed",
   "merged",
+  "transferred",
 ])
 
 /** How long before the user's comment or other action on GitHub an item with
@@ -143,8 +144,10 @@ export const READ_MARGIN_MS = 2 * 60_000
 /** When the user was last on the thread's page on GitHub, as far as its
  *  timeline `events` show, and whether they read someone else's item `e`
  *  there. `at` is the time of the user's newest comment, review, review
- *  comment, close, or merge (see ownIn), or null. A push or a label change
- *  can be made without the page. An item was read when it is dated before
+ *  comment, close, merge, or transfer to another repo (see ownIn), or null.
+ *  A push or a label change can be made without the page. `readAt(posted)`
+ *  is whether the user read text from that time, such as the opening post. An
+ *  item was read when it is dated before
  *  `at`, or more than READ_MARGIN_MS before when it has text to read, since
  *  it can have come while the user was writing. A comment in a pending
  *  review isn't visible to others until the review is submitted, so a review
@@ -152,7 +155,11 @@ export const READ_MARGIN_MS = 2 * 60_000
 export function readByOwn(
   events: readonly TimelineEvent[],
   me: Me,
-): { at: string | null; read: (e: TimelineEvent) => boolean } {
+): {
+  at: string | null
+  readAt: (posted: string) => boolean
+  read: (e: TimelineEvent) => boolean
+} {
   const own = ownIn(events, me)
   const at =
     events
@@ -162,15 +169,15 @@ export function readByOwn(
   const reviews = new Map(
     events.flatMap((e) => (e.event === "reviewed" ? [[e.id, e.at] as const] : [])),
   )
+  const readAt = (posted: string) =>
+    !!at && Date.parse(posted) + READ_MARGIN_MS < Date.parse(at)
   const read = (e: TimelineEvent) => {
     const review = e.reviewId === undefined ? null : reviews.get(e.reviewId)
     const shown = review && e.at && review > e.at ? review : e.at
     if (!at || !shown) return false
-    return hasTextToRead(e)
-      ? Date.parse(shown) + READ_MARGIN_MS < Date.parse(at)
-      : shown < at
+    return hasTextToRead(e) ? readAt(shown) : shown < at
   }
-  return { at, read }
+  return { at, readAt, read }
 }
 
 const LATEST_EVENTS: Record<string, string> = {
@@ -218,7 +225,8 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
  *  and `updatedAt`, with no news by another actor in that window or after it,
  *  since a done would clear that too, and no undated news by another actor.
  *  On a first sighting (`previous` null), `me` must also have opened the
- *  thread. Other events by someone else, such as adding the thread to a
+ *  thread or read its opening post on GitHub (see readByOwn), as when `me`
+ *  transferred someone else's issue from an unwatched repo into a watched one. Other events by someone else, such as adding the thread to a
  *  project, don't count, since the thread page doesn't show them. Nor do
  *  label and milestone changes (see UNNOTIFIED_EVENTS), or items other than
  *  commits that the user read on GitHub (see readByOwn). Any event
@@ -230,11 +238,19 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
  *  still count. */
 export function onlyOwn(
   events: readonly TimelineEvent[],
-  t: { kind: string; author: string | null; updatedAt: string; headSha: string | null },
+  t: {
+    kind: string
+    author: string | null
+    createdAt: string | null
+    updatedAt: string
+    headSha: string | null
+  },
   previous: PreviousSighting | null,
   me: Me,
 ): boolean {
-  if (!previous && t.author !== me.login) return false
+  const { readAt, read } = readByOwn(events, me)
+  const opened = t.author === me.login || (!!t.createdAt && readAt(t.createdAt))
+  if (!previous && !opened) return false
   const own = ownIn(events, me)
   const pr = t.kind === "PullRequest" && previous
   if (pr && (!pr.headSha || !t.headSha)) return false
@@ -247,7 +263,6 @@ export function onlyOwn(
       (!e.at || e.at > (previous?.updatedAt ?? "")) &&
       !(unpushed && e.event === "committed" && e.at && e.at > unpushed),
   )
-  const { read } = readByOwn(events, me)
   return (
     since.some((e) => e.at && e.at <= t.updatedAt && own(e)) &&
     since.every(
@@ -298,6 +313,7 @@ export function foundSince(
   t: {
     kind: string
     author: string | null
+    createdAt: string | null
     updatedAt: string
     headSha: string | null
     body: string | null

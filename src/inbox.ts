@@ -969,6 +969,7 @@ export class Inbox {
     kind: string
     number: number | null
     author: string | null
+    createdAt: string | null
     updatedAt: string
     reason: string
     latestCommentUrl: string | null

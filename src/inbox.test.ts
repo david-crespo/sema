@@ -1798,18 +1798,39 @@ describe("Inbox", () => {
     const me = { login: "me", name: "Me Myself" }
     /** The own rule on `events` at a first sighting at 10:10 of a pull request
      *  opened by `author` */
-    const first = (events: TimelineEvent[], author = "me") =>
+    const first = (
+      events: TimelineEvent[],
+      author = "me",
+      createdAt: string | null = at(0),
+    ) =>
       onlyOwn(
         events,
-        { kind: "PullRequest", author, updatedAt: at(10), headSha: "c0ffee" },
+        { kind: "PullRequest", author, createdAt, updatedAt: at(10), headSha: "c0ffee" },
         null,
         me,
       )
 
     test("needs a thread the user opened, with something the user did", () => {
       expect(first([comment(1, "me", 5)])).toBe(true)
-      expect(first([comment(1, "me", 5)], "alice")).toBe(false)
       expect(first([])).toBe(false)
+    })
+
+    test("counts someone else's thread when the user read its opening post on GitHub", () => {
+      const transfer: TimelineEvent = { ...event("transferred", "me", 5) }
+      const renamed: TimelineEvent = { ...event("renamed", "me", 6) }
+      expect([
+        // A transfer, comment, or close more than two minutes after it opened
+        first([transfer, renamed], "alice"),
+        first([comment(1, "me", 5)], "alice"),
+        first([event("closed", "me", 5)], "alice"),
+        // Within two minutes of the opening, or its time unknown
+        first([transfer], "alice", at(4)),
+        first([transfer], "alice", null),
+        // Only an event that can be made without the page
+        first([renamed], "alice"),
+        // Someone else's transfer
+        first([event("transferred", "bob", 5), renamed], "alice"),
+      ]).toEqual([true, true, true, false, false, false, false])
     })
 
     test("counts a commit under the user's profile name and the user's force push", () => {
@@ -1929,7 +1950,13 @@ describe("Inbox", () => {
     ) =>
       onlyOwn(
         [comment, ...events],
-        { kind: "PullRequest", author: "me", updatedAt: T1, headSha: head },
+        {
+          kind: "PullRequest",
+          author: "me",
+          createdAt: null,
+          updatedAt: T1,
+          headSha: head,
+        },
         { updatedAt: T0, polledAt: "2026-11-20T10:01:00.000Z", headSha: previousHead },
         me,
       )
@@ -1974,7 +2001,13 @@ describe("Inbox", () => {
     })
 
     test("on an issue, the own rule has no heads to compare", () => {
-      const issue = { kind: "Issue", author: "alice", updatedAt: T1, headSha: null }
+      const issue = {
+        kind: "Issue",
+        author: "alice",
+        createdAt: null,
+        updatedAt: T1,
+        headSha: null,
+      }
       const previous = { updatedAt: T0, polledAt: T0, headSha: null }
       expect([
         onlyOwn([comment], issue, previous, me),
@@ -1983,7 +2016,13 @@ describe("Inbox", () => {
     })
 
     test("someone else's event that isn't news, or is a label or milestone change, doesn't stop the own rule; other news does", () => {
-      const issue = { kind: "Issue", author: "alice", updatedAt: T1, headSha: null }
+      const issue = {
+        kind: "Issue",
+        author: "alice",
+        createdAt: null,
+        updatedAt: T1,
+        headSha: null,
+      }
       const previous = { updatedAt: T0, polledAt: T0, headSha: null }
       const assigned: TimelineEvent = {
         event: "assigned",
@@ -2045,8 +2084,15 @@ describe("Inbox", () => {
       ...(kind === "reviewed" && { state: "APPROVED" }),
     })
 
-    test("is the time of the user's newest comment, review, review comment, close, or merge", () => {
-      for (const kind of ["commented", "reviewed", "review_comment", "closed", "merged"])
+    test("is the time of the user's newest comment, review, review comment, close, merge, or transfer", () => {
+      for (const kind of [
+        "commented",
+        "reviewed",
+        "review_comment",
+        "closed",
+        "merged",
+        "transferred",
+      ])
         expect(readByOwn([by(kind, "me", 10), by("commented", "bob", 20)], me).at).toBe(
           at(10),
         )
@@ -2143,6 +2189,7 @@ describe("Inbox", () => {
     const pr = {
       kind: "PullRequest",
       author: "alice",
+      createdAt: null as string | null,
       updatedAt: T1,
       headSha: "a" as string | null,
       body: "Opening" as string | null,
