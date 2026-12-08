@@ -1,20 +1,13 @@
 // GitHub API client and token resolution.
 //
-// A GET under /repos/{owner}/ uses that owner's fine-grained token
-// (SEMA_FG_TOKEN_<OWNER>) when there is one. The one GraphQL query, for a
-// pull request's review threads, the merge of a pull request, and the two
-// GraphQL mutations that enable and disable its auto-merge use it always.
-// Every other request, including the notification-thread writes and
-// everything under /notifications, uses the notifications token:
-// SEMA_NOTIFICATIONS_TOKEN, or without it SEMA_GITHUB_TOKEN or
-// `gh auth token`. Tokens are never logged. Every request passes checkRequest
-// and checkToken just before the authenticated fetch. Requests may only go to
-// the API origin. The only requests that change anything are the two
-// notification-thread writes, the merge, and the two auto-merge mutations,
-// and the only other POST is the review-thread query. A fine-grained token
-// goes only on a GET, on that query or a merge for its own owner, and on an
-// auto-merge mutation, whose body has no owner. Every other request needs the
-// notifications token.
+// The tokens are the notifications token (SEMA_NOTIFICATIONS_TOKEN, or without
+// it SEMA_GITHUB_TOKEN or `gh auth token`) and a fine-grained token for each
+// repository owner that has one (SEMA_FG_TOKEN_<OWNER>). Tokens are never
+// logged. Every request passes checkRequest and checkToken just before the
+// authenticated fetch. Requests may only go to the API origin. A GET may have
+// any token. A GET under /repos/{owner}/ uses that owner's fine-grained token
+// when there is one. ALLOWED lists every other request sema may send, each
+// with the body it must have and the token it needs.
 
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
@@ -105,7 +98,8 @@ export interface PullMergeInfo extends MergeInfo, RepoMerge {
   autoMerge: MergeMethod | null
 }
 
-export interface GitHubClient {
+/** The requests that only read from GitHub */
+export interface GitHubReads {
   listInbox(since: string | null): Promise<Listing | null>
   getSubject(url: string): Promise<Subject | null>
   /** The HTML GitHub renders now for the opening post of an issue or pull
@@ -146,6 +140,17 @@ export interface GitHubClient {
     repo: string,
     number: number,
   ): Promise<{ nodeId: string; autoMerge: MergeMethod | null }>
+}
+
+/** The writes to notifications */
+export interface NotificationWrites {
+  /** Mark done or unsubscribe from the notification with GitHub's id
+   *  `notificationId` */
+  write(op: ActionKind, notificationId: string): Promise<void>
+}
+
+/** The writes to pull requests */
+export interface PullWrites {
   /** Merge a pull request at its head commit `sha` with `method`, and the
    *  commit message GitHub's default for the repo */
   merge(repo: string, number: number, sha: string, method: MergeMethod): Promise<void>
@@ -160,17 +165,10 @@ export interface GitHubClient {
   /** Disable the auto-merge of the pull request in `repo` with the GraphQL
    *  node id `nodeId` */
   disableAutoMerge(repo: string, nodeId: string): Promise<void>
-  /** Mark done or unsubscribe from the notification thread with GitHub's id
-   *  `threadId` */
-  write(op: ActionKind, threadId: string): Promise<void>
 }
 
-const DONE_PATH = /^\/notifications\/threads\/[0-9]+$/
-const SUBSCRIPTION_PATH = /^\/notifications\/threads\/[0-9]+\/subscription$/
-const IGNORED_BODY = '{"ignored":true}'
-/** A pull request's merge, with the owner's login */
-const MERGE_PATH = /^\/repos\/([A-Za-z0-9-]+)\/[A-Za-z0-9._-]+\/pulls\/[0-9]+\/merge$/
-const MergeBody = z.strictObject({ sha: CommitSha, merge_method: MergeMethod })
+/** Every request sema sends to GitHub */
+export interface GitHubClient extends GitHubReads, NotificationWrites, PullWrites {}
 
 /** The body parsed with `schema` when it is exactly what the client writes
  *  for it, or null */
@@ -181,19 +179,6 @@ function exactly<T>(schema: z.ZodType<T>, body: string | undefined): T | null {
   } catch {
     return null
   }
-}
-
-/** The owner whose fine-grained token a request needs: of the path for a
- *  GET under /repos/{owner}/ or for the merge PUT, or of the repository for
- *  the review-thread query. Undefined for any other request. */
-function ownerOf(method: string, url: string, body: string | undefined) {
-  const path = new URL(url).pathname
-  return match(method)
-    .with("GET", () => path.match(/^\/repos\/([^/]+)\//)?.[1])
-    .with("POST", () => reviewThreadsVariables(body)?.owner)
-    .with("PUT", () => MERGE_PATH.exec(path)?.[1])
-    .otherwise(() => undefined)
-    ?.toLowerCase()
 }
 
 /** The only GraphQL query sema sends: a page of a pull request's review
@@ -219,11 +204,6 @@ const ReviewThreadsBody = z.strictObject({
   }),
 })
 
-/** The variables of a body that is exactly a REVIEW_THREADS request as the
- *  client writes it, or null for any other body */
-const reviewThreadsVariables = (body: string | undefined) =>
-  exactly(ReviewThreadsBody, body)?.variables ?? null
-
 /** The only GraphQL mutations sema sends: enabling a pull request's
  *  auto-merge, while its head commit is still the one sema read, and
  *  disabling it. Their bodies have the pull request's node id and no owner,
@@ -242,21 +222,121 @@ const DISABLE_AUTO_MERGE = `mutation($pullRequestId: ID!) {
 }`
 
 const NodeId = z.string().regex(/^[A-Za-z0-9_=-]+$/)
-const AutoMergeBody = z.union([
-  z.strictObject({
-    query: z.literal(ENABLE_AUTO_MERGE),
-    variables: z.strictObject({
-      pullRequestId: NodeId,
-      mergeMethod: z.enum(["SQUASH", "MERGE", "REBASE"]),
-      expectedHeadOid: CommitSha,
+
+/** A request other than a GET that sema may send */
+interface AllowedRequest {
+  method: "DELETE" | "PATCH" | "POST" | "PUT"
+  /** Matches the whole path */
+  path: RegExp
+  /** What the body must be: this string, or JSON that this strict schema
+   *  parses and that is the same string when written again (see exactly).
+   *  Without it, the request must have no body. */
+  body?: string | z.ZodType
+  /** The token it needs: the notifications token, any fine-grained token, or
+   *  the fine-grained token of the owner that this finds in the path's match
+   *  or in the body */
+  token:
+    | "notifications"
+    | "fineGrained"
+    | ((path: RegExpExecArray, body: string | undefined) => string | undefined)
+}
+
+/** Every request other than a GET that sema may send. checkRequest and
+ *  checkToken check a request against this table, and gitHubFetch picks the
+ *  request's token from it or from an owner the client method passes (see
+ *  needOf), so a new request other than a GET needs one entry here and its
+ *  client method. Keep the entry and the method independent. A client method
+ *  builds its request without this table, and the checks see only the
+ *  method, URL, and body of the request at the wire. If a client method
+ *  built its request from an entry, a mistake in the entry would change what
+ *  is sent and what is allowed together, and no check would refuse it. */
+const ALLOWED: AllowedRequest[] = [
+  // Mark a notification done
+  {
+    method: "DELETE",
+    path: /^\/notifications\/threads\/[0-9]+$/,
+    token: "notifications",
+  },
+  // Unsubscribe from a notification
+  {
+    method: "PUT",
+    path: /^\/notifications\/threads\/[0-9]+\/subscription$/,
+    body: '{"ignored":true}',
+    token: "notifications",
+  },
+  // Read a page of a pull request's review threads
+  {
+    method: "POST",
+    path: /^\/graphql$/,
+    body: ReviewThreadsBody,
+    token: (_, body) => exactly(ReviewThreadsBody, body)?.variables.owner,
+  },
+  // Merge a pull request at its head commit
+  {
+    method: "PUT",
+    path: /^\/repos\/([A-Za-z0-9-]+)\/[A-Za-z0-9._-]+\/pulls\/[0-9]+\/merge$/,
+    body: z.strictObject({ sha: CommitSha, merge_method: MergeMethod }),
+    token: (path) => path[1],
+  },
+  // Enable a pull request's auto-merge
+  {
+    method: "POST",
+    path: /^\/graphql$/,
+    body: z.strictObject({
+      query: z.literal(ENABLE_AUTO_MERGE),
+      variables: z.strictObject({
+        pullRequestId: NodeId,
+        mergeMethod: z.enum(["SQUASH", "MERGE", "REBASE"]),
+        expectedHeadOid: CommitSha,
+      }),
     }),
-  }),
-  z.strictObject({
-    query: z.literal(DISABLE_AUTO_MERGE),
-    variables: z.strictObject({ pullRequestId: NodeId }),
-  }),
-])
-const isAutoMergeBody = (body: string | undefined) => !!exactly(AutoMergeBody, body)
+    token: "fineGrained",
+  },
+  // Disable a pull request's auto-merge
+  {
+    method: "POST",
+    path: /^\/graphql$/,
+    body: z.strictObject({
+      query: z.literal(DISABLE_AUTO_MERGE),
+      variables: z.strictObject({ pullRequestId: NodeId }),
+    }),
+    token: "fineGrained",
+  },
+]
+
+/** The token a request needs: any token, the notifications token, any
+ *  fine-grained token, or the fine-grained token of `owner`, which is in
+ *  lowercase. With `any`, `owner` is the owner whose fine-grained token the
+ *  request uses when there is one. */
+interface Need {
+  token: "any" | "notifications" | "fineGrained" | "owner"
+  owner?: string
+}
+
+/** What a request needs. For a GET, that is any token, with the owner of a
+ *  path under /repos/{owner}/. For any other request with no query or
+ *  fragment that fits an entry of ALLOWED, it is the token the entry has.
+ *  Null for the rest. */
+function needOf(method: string, url: string, body: string | undefined): Need | null {
+  const { pathname } = new URL(url)
+  if (method === "GET") {
+    return {
+      token: "any",
+      owner: pathname.match(/^\/repos\/([^/]+)\//)?.[1]?.toLowerCase(),
+    }
+  }
+  if (url !== `${API}${pathname}`) return null
+  for (const r of ALLOWED) {
+    const path = method === r.method ? r.path.exec(pathname) : null
+    const fits =
+      typeof r.body === "object" ? exactly(r.body, body) !== null : body === r.body
+    if (!path || !fits) continue
+    return typeof r.token === "string"
+      ? { token: r.token }
+      : { token: "owner", owner: r.token(path, body)?.toLowerCase() }
+  }
+  return null
+}
 
 /** A GraphQL response with data and no errors. GraphQL answers an error, a
  *  rate limit among them, with a 200 and `errors`. */
@@ -288,32 +368,21 @@ const ReviewThreadsResponse = z.object({
   }),
 })
 
-/** Throw unless the request is a GET to the API origin, one of the two
- *  notification-thread writes, the REVIEW_THREADS query or one of the
- *  auto-merge mutations POSTed to /graphql, or a pull request's merge with
- *  only its head commit and method, with no query, fragment, or other body. */
+/** Throw unless the request is to the API origin and is a GET with no body
+ *  or, with no query or fragment, one of ALLOWED */
 export function checkRequest(method: string, url: string, body: string | undefined) {
   const u = new URL(url)
   if (u.origin !== API || u.username || u.password) {
     throw new Error(`Refusing request outside ${API}`)
   }
-  if (method === "GET" && body === undefined) return
-  const exact = url === `${API}${u.pathname}`
-  const allowed =
-    exact &&
-    ((method === "DELETE" && DONE_PATH.test(u.pathname) && body === undefined) ||
-      (method === "PUT" && SUBSCRIPTION_PATH.test(u.pathname) && body === IGNORED_BODY) ||
-      (method === "POST" &&
-        u.pathname === "/graphql" &&
-        (!!reviewThreadsVariables(body) || isAutoMergeBody(body))) ||
-      (method === "PUT" && MERGE_PATH.test(u.pathname) && !!exactly(MergeBody, body)))
-  if (!allowed) throw new Error(`Refusing GitHub request ${method} ${u.pathname}`)
+  if (method === "GET" ? body !== undefined : !needOf(method, url, body)) {
+    throw new Error(`Refusing GitHub request ${method} ${u.pathname}`)
+  }
 }
 
-/** Throw unless the request (see checkRequest) may have the token: a GET
- *  any token, an auto-merge mutation only a fine-grained token, the
- *  review-thread query or a merge only its owner's fine-grained token, and
- *  anything else only the notifications token. A token that is both the
+/** Throw unless the request may have the token: the one needOf finds that it
+ *  needs, or the notifications token when needOf has null, which is for a
+ *  request that checkRequest refuses. A token that is both the
  *  notifications token and a fine-grained one counts only as the
  *  notifications token: it goes on a GET and on the notification writes, and
  *  never on a request that needs a fine-grained token. */
@@ -326,35 +395,35 @@ export function checkToken(
 ) {
   const fineGrained =
     token !== tokens.notifications && [...tokens.fineGrained.values()].includes(token)
-  const refused = () => {
-    if (method === "GET") return null
-    if (method === "POST" && isAutoMergeBody(body)) {
-      return fineGrained ? null : "a token other than a fine-grained token"
-    }
-    const owner = ownerOf(method, url, body)
-    if (method === "POST" || (method === "PUT" && owner !== undefined)) {
-      return fineGrained && owner !== undefined && token === tokens.fineGrained.get(owner)
+  const need: Need = needOf(method, url, body) ?? { token: "notifications" }
+  const why = match(need)
+    .with({ token: "any" }, () => null)
+    .with({ token: "notifications" }, () =>
+      token === tokens.notifications ? null : "a token other than the notifications token",
+    )
+    .with({ token: "fineGrained" }, () =>
+      fineGrained ? null : "a token other than a fine-grained token",
+    )
+    .with({ token: "owner" }, ({ owner }) =>
+      fineGrained && owner !== undefined && token === tokens.fineGrained.get(owner)
         ? null
-        : `a token other than ${owner ?? "the owner"}'s fine-grained token`
-    }
-    return token === tokens.notifications
-      ? null
-      : "a token other than the notifications token"
-  }
-  const why = refused()
+        : `a token other than ${owner ?? "the owner"}'s fine-grained token`,
+    )
+    .exhaustive()
   if (why) throw new Error(`Refusing ${why} on a ${method} request`)
 }
 
-/** Method, URL, and body for one notification-thread write */
-function writeRequest(op: ActionKind, threadId: string) {
-  if (!/^[0-9]+$/.test(threadId)) throw new Error("Refusing write: bad thread ID")
-  const thread = `${API}/notifications/threads/${threadId}`
+/** Method, URL, and body for one write to the notification with GitHub's id
+ *  `notificationId` */
+function writeRequest(op: ActionKind, notificationId: string) {
+  if (!/^[0-9]+$/.test(notificationId)) throw new Error("Refusing write: bad thread ID")
+  const url = `${API}/notifications/threads/${notificationId}`
   return match(op)
-    .with("done", () => ({ method: "DELETE", url: thread, body: undefined }))
+    .with("done", () => ({ method: "DELETE", url, body: undefined }))
     .with("unsubscribe", () => ({
       method: "PUT",
-      url: `${thread}/subscription`,
-      body: IGNORED_BODY,
+      url: `${url}/subscription`,
+      body: '{"ignored":true}',
     }))
     .exhaustive((op) => {
       throw new Error(`Refusing write: unknown operation ${String(op)}`)
@@ -628,7 +697,7 @@ async function checkScopes(tokens: Tokens, fetchImpl: typeof fetch) {
 
 /** Fetch with the token for each request, after checkRequest and checkToken:
  *  the fine-grained token of `owner`, or else of the request's owner (see
- *  ownerOf), when there is one, otherwise the notifications token, which
+ *  needOf), when there is one, otherwise the notifications token, which
  *  checkToken refuses for a request that needs a fine-grained token. Only the
  *  auto-merge mutations, whose bodies have no owner, need `owner`. */
 function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
@@ -638,7 +707,7 @@ function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
   ) => {
     const method = init.method ?? "GET"
     checkRequest(method, url, init.body)
-    const owner = given?.toLowerCase() ?? ownerOf(method, url, init.body)
+    const owner = given?.toLowerCase() ?? needOf(method, url, init.body)?.owner
     const token = (owner && tokens.fineGrained.get(owner)) || tokens.notifications
     checkToken(method, url, init.body, token, tokens)
     const headers = new Headers(init.headers)
@@ -708,7 +777,7 @@ async function writeFailure(res: Response, method: string, url: string, what = "
 
 /** The error for a failed read, with any throttle it asks for as its
  *  `rateLimit` (see RequestError) */
-async function readFailure(res: Response, url: string, what = "", method = "GET") {
+async function readFailure(res: Response, method: string, url: string, what = "") {
   const { error, throttle } = await failure(res, method, url, what)
   return throttle ? Object.assign(error, { rateLimit: throttle }) : error
 }
@@ -762,7 +831,7 @@ export function createGitHubClient(
         headers: { accept: "application/vnd.github.full+json" },
       })
       if (res.status === none) return null
-      if (!res.ok) throw await readFailure(res, url)
+      if (!res.ok) throw await readFailure(res, "GET", url)
       items.push(...z.array(schema).parse(await res.json()))
       // GitHub's link to the next page has the repo's id in place of its owner
       // and name, which gitHubFetch can't match to a fine-grained token. So the
@@ -777,8 +846,8 @@ export function createGitHubClient(
     return items
   }
 
-  async function write(op: ActionKind, threadId: string): Promise<void> {
-    const { method, url, body } = writeRequest(op, threadId)
+  async function write(op: ActionKind, notificationId: string): Promise<void> {
+    const { method, url, body } = writeRequest(op, notificationId)
     const res = await ghFetch(url, {
       method,
       headers: { accept: "application/vnd.github+json" },
@@ -787,30 +856,44 @@ export function createGitHubClient(
     if (!res.ok) throw await writeFailure(res, method, url)
   }
 
-  /** POST an auto-merge mutation for a pull request in `repo` with its
-   *  owner's fine-grained token, and throw GitHub's error, which may come as
-   *  a 200 with GraphQL errors */
-  async function mutate(repo: string, query: string, variables: object, what: string) {
+  /** POST a GraphQL query or mutation and return the response as `schema`
+   *  parses it. GitHub answers a GraphQL error, such as a rate limit, with a
+   *  200 and no data, so a response that doesn't parse is a failed request.
+   *  A mutation is given its `owner`, is sent with that owner's fine-grained
+   *  token, and fails as any other write does. */
+  async function graphql<T>(
+    schema: z.ZodType<T>,
+    query: string,
+    variables: object,
+    what: string,
+    owner?: string,
+  ): Promise<T> {
     const url = `${API}/graphql`
     const res = await ghFetch(url, {
       method: "POST",
       headers: { accept: "application/vnd.github+json" },
       body: JSON.stringify({ query, variables }),
-      owner: repo.split("/")[0],
+      ...(owner !== undefined && { owner }),
     })
     const json: unknown = await res
       .clone()
       .json()
       .catch(() => null)
-    if (!res.ok || !GraphqlData.safeParse(json).success) {
-      throw await writeFailure(res, "POST", url, what)
-    }
+    const answer = res.ok ? schema.safeParse(json) : null
+    if (answer?.success) return answer.data
+    const failed = owner === undefined ? readFailure : writeFailure
+    throw await failed(res, "POST", url, what)
   }
+
+  /** POST an auto-merge mutation for a pull request in `repo` with its
+   *  owner's fine-grained token */
+  const mutate = (repo: string, query: string, variables: object, what: string) =>
+    graphql(GraphqlData, query, variables, what, repo.split("/")[0])
 
   /** A GET of `url` as JSON, parsed with `schema`, or its failure */
   async function getJson<T>(url: string, schema: z.ZodType<T>, what = ""): Promise<T> {
     const res = await ghFetch(url, { headers: { accept: "application/vnd.github+json" } })
-    if (!res.ok) throw await readFailure(res, url, what)
+    if (!res.ok) throw await readFailure(res, "GET", url, what)
     return schema.parse(await res.json())
   }
 
@@ -833,7 +916,7 @@ export function createGitHubClient(
           },
         })
         if (res.status === 304) return null
-        if (!res.ok) throw await readFailure(res, url, "listing notifications")
+        if (!res.ok) throw await readFailure(res, "GET", url, "listing notifications")
         first ??= res
         threads.push(...z.array(Notification).parse(await res.json()))
         url = res.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null
@@ -857,7 +940,7 @@ export function createGitHubClient(
         const s = await this.getSubject(issue)
         return s && { ...s, merged: Boolean(s.pull_request?.merged_at) }
       }
-      if (!res.ok) throw await readFailure(res, url)
+      if (!res.ok) throw await readFailure(res, "GET", url)
       return Subject.parse(await res.json())
     },
 
@@ -924,23 +1007,15 @@ export function createGitHubClient(
     async getResolvedThreads(repo: string, number: number): Promise<number[] | null> {
       const [owner = "", name = ""] = repo.split("/")
       if (!tokens.fineGrained.has(owner.toLowerCase())) return null
-      const url = `${API}/graphql`
       const ids: number[] = []
       let after: string | null = null
       do {
-        const variables = { owner, name, number, after }
-        const res = await ghFetch(url, {
-          method: "POST",
-          headers: { accept: "application/vnd.github+json" },
-          body: JSON.stringify({ query: REVIEW_THREADS, variables }),
-        })
-        // GraphQL answers an error, a rate limit among them, with a 200 and no data
-        const json: unknown = await res
-          .clone()
-          .json()
-          .catch(() => null)
-        const page = res.ok && ReviewThreadsResponse.safeParse(json).data
-        if (!page) throw await readFailure(res, url, "reading review threads", "POST")
+        const page: z.infer<typeof ReviewThreadsResponse> = await graphql(
+          ReviewThreadsResponse,
+          REVIEW_THREADS,
+          { owner, name, number, after },
+          "reading review threads",
+        )
         const threads = page.data.repository.pullRequest.reviewThreads
         for (const t of threads.nodes) {
           const id = t.comments.nodes[0]?.databaseId
@@ -953,19 +1028,12 @@ export function createGitHubClient(
 
     async listRuns(repo: string): Promise<WorkflowRun[]> {
       const url = `${API}/repos/${repo}/actions/runs?status=completed&per_page=${RUNS}`
-      const res = await ghFetch(url, { headers: { accept: "application/vnd.github+json" } })
-      if (!res.ok) throw await readFailure(res, url, "listing workflow runs")
-      return WorkflowRuns(repo)
-        .parse(await res.json())
-        .workflow_runs.flat()
+      const runs = await getJson(url, WorkflowRuns(repo), "listing workflow runs")
+      return runs.workflow_runs.flat()
     },
 
     async viewer() {
-      const res = await ghFetch(`${API}/user`, {
-        headers: { accept: "application/vnd.github+json" },
-      })
-      if (!res.ok) throw await readFailure(res, `${API}/user`)
-      const user = User.parse(await res.json())
+      const user = await getJson(`${API}/user`, User)
       return { login: user.login, name: user.name ?? null }
     },
 
