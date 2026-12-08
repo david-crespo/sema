@@ -164,6 +164,7 @@ export type TimelineUnit =
   | { kind: "thread"; thread: ReviewThread }
 
 function entry(item: ThreadItem): TimelineEntry {
+  // Whether `item` has text to read, a copy of hasTextToRead in src/types.ts
   const card = MESSAGE_EVENTS.has(item.event) && hasText(item.bodyHtml, item.body)
   return {
     item,

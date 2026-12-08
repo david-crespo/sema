@@ -41,6 +41,7 @@ import {
   NEWS_EVENTS,
   UNNOTIFIED_EVENTS,
   errorMessage,
+  hasTextToRead,
   itemKey,
   latestCommentOf,
   newsOf,
@@ -299,6 +300,54 @@ function ownIn(events: readonly TimelineEvent[], me: Me): (e: TimelineEvent) => 
     !((e.event === "merged" || e.event === "closed") && e.at !== null && auto.has(e.at))
 }
 
+/** The kinds of the user's own items that show they were on the thread's page
+ *  on GitHub */
+const READ_EVENTS: ReadonlySet<string> = new Set([
+  "commented",
+  "reviewed",
+  "review_comment",
+  "closed",
+  "merged",
+])
+
+/** How long before the user's comment or other action on GitHub an item with
+ *  text to read isn't counted as read, since it may have arrived while the
+ *  user was writing (see readByOwn) */
+const READ_MARGIN_MS = 2 * 60_000
+
+/** When the user was last on the thread's page on GitHub, as far as its
+ *  timeline `events` show, and whether they read someone else's item `e`
+ *  there. `at` is the time of the user's newest comment, review, review
+ *  comment, close, or merge (see ownIn), or null. A push or a label change
+ *  can be made without the page. An item was read when it is dated before
+ *  `at`, or more than READ_MARGIN_MS before when it has text to read, since
+ *  it can have come while the user was writing. A comment in a pending
+ *  review isn't visible to others until the review is submitted, so a review
+ *  comment is dated by the later of its date and its review's. */
+export function readByOwn(
+  events: readonly TimelineEvent[],
+  me: Me,
+): { at: string | null; read: (e: TimelineEvent) => boolean } {
+  const own = ownIn(events, me)
+  const at =
+    events
+      .flatMap((e) => (READ_EVENTS.has(e.event) && e.at && own(e) ? [e.at] : []))
+      .sort()
+      .at(-1) ?? null
+  const reviews = new Map(
+    events.flatMap((e) => (e.event === "reviewed" ? [[e.id, e.at] as const] : [])),
+  )
+  const read = (e: TimelineEvent) => {
+    const review = e.reviewId === undefined ? null : reviews.get(e.reviewId)
+    const shown = review && e.at && review > e.at ? review : e.at
+    if (!at || !shown) return false
+    return hasTextToRead(e)
+      ? Date.parse(shown) + READ_MARGIN_MS < Date.parse(at)
+      : shown < at
+  }
+  return { at, read }
+}
+
 const LATEST_EVENTS: Record<string, string> = {
   "issues/comments": "commented",
   "pulls/comments": "review_comment",
@@ -346,7 +395,8 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
  *  On a first sighting (`previous` null), `me` must also have opened the
  *  thread. Other events by someone else, such as adding the thread to a
  *  project, don't count, since the thread page doesn't show them. Nor do
- *  label and milestone changes (see UNNOTIFIED_EVENTS). Any event
+ *  label and milestone changes (see UNNOTIFIED_EVENTS), or items other than
+ *  commits that the user read on GitHub (see readByOwn). Any event
  *  by `me` counts as acting. A commit is dated when it was written, not
  *  pushed, so a later sighting of a pull request needs both sightings' heads.
  *  With the same head, commits dated after the previous sighting was polled
@@ -372,10 +422,15 @@ export function onlyOwn(
       (!e.at || e.at > (previous?.updatedAt ?? "")) &&
       !(unpushed && e.event === "committed" && e.at && e.at > unpushed),
   )
+  const { read } = readByOwn(events, me)
   return (
     since.some((e) => e.at && e.at <= t.updatedAt && own(e)) &&
     since.every(
-      (e) => own(e) || !NEWS_EVENTS.has(e.event) || UNNOTIFIED_EVENTS.has(e.event),
+      (e) =>
+        own(e) ||
+        !NEWS_EVENTS.has(e.event) ||
+        UNNOTIFIED_EVENTS.has(e.event) ||
+        (e.event !== "committed" && read(e)),
     )
   )
 }
@@ -402,10 +457,17 @@ export function onlyOwn(
  *    or the opening post, differs, or an item is gone
  *  - `same`: nothing the page lists differs other than reactions
  *
+ *  Someone else's new item that the user read on GitHub (see readByOwn)
+ *  counts as a label or milestone change does, unless it is a commit, which
+ *  can be pushed after the user read the page. That holds with or without a
+ *  stored timeline (see onlyOwn).
+ *
  *  A first sighting, or a later one with no stored timeline to compare, is
  *  `own` when onlyOwn holds and `activity` otherwise. `added` has the keys of
  *  the new items that make it activity, by date when there is nothing to
- *  compare. */
+ *  compare. `readText` is whether someone else has a new item with text to
+ *  read that the user read, which keeps the own rule from acting (see
+ *  Store.record). */
 export function foundSince(
   events: TimelineEvent[],
   t: {
@@ -418,17 +480,23 @@ export function foundSince(
   previous: PreviousSighting | null,
   before: { events: TimelineEvent[] | null; body: string | null },
   me: Me,
-): { found: Found; added: string[] } {
+): { found: Found; added: string[]; readText: boolean } {
   const listed = (es: TimelineEvent[]) => newsOf(es, null, me.login)
   const own = ownIn(events, me)
   const byOthers = (es: TimelineEvent[]) =>
     listed(es).flatMap((e) =>
       own(e) || UNNOTIFIED_EVENTS.has(e.event) ? [] : [itemKey(e)],
     )
+  // A commit is dated when it was written, so it can be pushed after the
+  // user read the page
+  const { read } = readByOwn(events, me)
+  const unread = (e: TimelineEvent) => e.event === "committed" || !read(e)
+  const readTextIn = (es: TimelineEvent[]) =>
+    es.some((e) => !own(e) && hasTextToRead(e) && read(e))
   if (!previous || !before.events) {
     const dated = events.filter((e) => e.at && e.at > (previous?.updatedAt ?? ""))
     const found = onlyOwn(events, t, previous, me) ? "own" : "activity"
-    return { found, added: byOthers(dated) }
+    return { found, added: byOthers(dated.filter(unread)), readText: readTextIn(dated) }
   }
   const was = new Map(before.events.map((e) => [itemKey(e), e]))
   const fresh = events.filter(
@@ -436,9 +504,10 @@ export function foundSince(
       !was.has(itemKey(e)) ||
       (e.event !== "committed" && !!e.at && e.at > previous.polledAt),
   )
-  const added = byOthers(fresh)
-  if (added.length) return { found: "activity", added }
-  if (fresh.some(own)) return { found: "own", added }
+  const added = byOthers(fresh.filter(unread))
+  const readText = readTextIn(fresh)
+  if (added.length) return { found: "activity", added, readText }
+  if (fresh.some(own)) return { found: "own", added, readText }
   const items = listed(events)
   const keys = new Set(items.map(itemKey))
   // A review thread's resolved state is unknown when it couldn't be read,
@@ -449,13 +518,13 @@ export function foundSince(
     return !!w && (e.body !== w.body || (known && e.resolved !== w.resolved))
   })
   // With nothing new by the user or that is activity, a new listed item is
-  // someone else's label or milestone change
+  // someone else's label or milestone change, or an item the user read
   const changed =
     listed(fresh).length > 0 ||
     edited ||
     listed(before.events).some((w) => !keys.has(itemKey(w))) ||
     (before.body !== null && t.body !== null && t.body !== before.body)
-  return { found: changed ? "changed" : "same", added }
+  return { found: changed ? "changed" : "same", added, readText }
 }
 
 /** The news since the user last cleared the thread, without the user's own items */
@@ -658,8 +727,8 @@ export class Inbox {
   #listed: Map<string, string> | null = null
   #backfilling: Promise<void> | null = null
   #backfillTried = new Set<string>()
-  /** Whether each opened inbox thread's page shows an item the user hasn't
-   *  seen, for the inbox at #unseenVersion */
+  /** Whether each inbox thread has activity the user hasn't seen (see
+   *  #unseen), for the inbox at #unseenVersion */
   #unseenItems = new Map<number, boolean>()
   #unseenVersion = -1
 
@@ -702,6 +771,9 @@ export class Inbox {
     this.#undoMs = options.undoMs ?? UNDO_MS
     this.#waitMs = options.waitMs ?? WAIT_MS
     this.#idleSyncMs = options.idleSyncMs ?? 0
+    // Fetch the viewer now, since the rows' dots depend on it and a sync that
+    // finds nothing new doesn't fetch it
+    this.#who().catch(() => {})
     this.#scheduleSync()
   }
 
@@ -758,7 +830,7 @@ export class Inbox {
         .filter((r) => !hidden.has(r.id))
         .map(async ({ opened, ...r }) => ({
           ...r,
-          unseen: await this.#unseen(r.id, opened),
+          unseen: await this.#unseen(r.id, opened, r.updatedAt),
         })),
     )
     if (!this.#syncing) this.#backfillTimelines()
@@ -779,14 +851,18 @@ export class Inbox {
     }
   }
 
-  /** Whether an inbox thread has activity the user hasn't seen: it hasn't
-   *  been `opened` since the sighting its row shows, or its page shows
-   *  an item the user hasn't seen, other than a label or milestone change
-   *  (see UNNOTIFIED_EVENTS). When what is stored isn't enough for the
-   *  page, or the thread isn't an issue or pull request, opening it is
-   *  enough. */
-  async #unseen(id: number, opened: boolean): Promise<boolean> {
-    if (!opened) return true
+  /** Whether an inbox thread has activity the user hasn't seen. It has none
+   *  only when two things hold. Its page was `opened` at or after the
+   *  sighting it needs to be opened at, or the user was on its page on
+   *  GitHub more than READ_MARGIN_MS after `shownAt`, the time of the
+   *  sighting its row shows (see readByOwn). That sighting is the newest, in
+   *  time order, of those the opening is judged by. The margin keeps the dot
+   *  for a failed run or an edit that mentions the user, neither of which
+   *  adds an item to the page. And every item on its page is seen, other than a label or
+   *  milestone change (see UNNOTIFIED_EVENTS). When what is stored isn't
+   *  enough for the page, or the thread isn't an issue or pull request,
+   *  opening it is enough. */
+  async #unseen(id: number, opened: boolean, shownAt: string): Promise<boolean> {
     const version = this.#version
     if (this.#unseenVersion !== version) {
       this.#unseenItems.clear()
@@ -796,7 +872,11 @@ export class Inbox {
     if (unseen === undefined) {
       const t = this.#store.threadData(id)
       const activity = t && (await this.#activity(t, true))
-      unseen = !!activity?.items.some((e) => !e.seen && !UNNOTIFIED_EVENTS.has(e.event))
+      const readAt = activity?.readAt
+      const read =
+        opened || (!!readAt && Date.parse(shownAt) + READ_MARGIN_MS < Date.parse(readAt))
+      unseen =
+        !read || !!activity?.items.some((e) => !e.seen && !UNNOTIFIED_EVENTS.has(e.event))
       if (this.#unseenVersion === version) this.#unseenItems.set(id, unseen)
     }
     return unseen
@@ -853,10 +933,11 @@ export class Inbox {
     ])
     if (!activity || files === undefined) return null
     if (storedOnly && activity.preview && activity.preview.state !== "ready") return null
+    const { readAt: _readAt, ...shown } = activity
     const content = {
       ...d,
       bodyHtml,
-      ...activity,
+      ...shown,
       files,
       canMerge,
       mergeMethods: repoMerge?.methods ?? null,
@@ -928,8 +1009,9 @@ export class Inbox {
     return t && isIssueOrPr(t) ? this.#github.getReactors(t.repo, comment) : null
   }
 
-  /** Whether the user has cleared a thread, the items its page lists, and
-   *  its Vercel preview (see #preview).
+  /** Whether the user has cleared a thread, the items its page lists, its
+   *  Vercel preview (see #preview), and when the user was last on its page
+   *  on GitHub (see readByOwn).
    *  With `storedOnly`, they come from what is already known, and are null
    *  when that isn't enough. With `refresh`, the items have fresh HTML (see
    *  #freshHtml). */
@@ -942,6 +1024,7 @@ export class Inbox {
     items: ThreadItem[]
     preview: Preview | null
     autoMerge: boolean
+    readAt: string | null
   } | null> {
     const d = t.detail
     if (!isIssueOrPr(d))
@@ -950,6 +1033,7 @@ export class Inbox {
         items: [],
         preview: null,
         autoMerge: false,
+        readAt: null,
       }
     const [me, events] = await Promise.all(
       storedOnly
@@ -963,17 +1047,18 @@ export class Inbox {
     if (this.#closed) throw new Error("Inbox is closed")
     const { cleared, items: news } = newItems(events, d, t.clearedSince, t.clearedActor, me)
     const seen = this.#store.seenKeys(d.id)
-    // All the activity, with the user's own and what came before the last
-    // clear as seen
+    // All the activity, with the user's own, what came before the last clear,
+    // and what the user read on GitHub (see readByOwn) as seen
     const fresh = new Set(news.map(itemKey))
     const all = newsOf(events, null, me.login)
+    const { at: readAt, read } = readByOwn(events, me)
     const items = all.map((e) =>
-      toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e))),
+      toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e)) || read(e)),
     )
     const listed = threadViewItems(items, cleared, all)
     const preview = await this.#preview(d, events, !storedOnly)
     const { enabled: autoMerge } = autoMergesIn(events)
-    if (!refresh) return { cleared, items: listed, preview, autoMerge }
+    if (!refresh) return { cleared, items: listed, preview, autoMerge, readAt }
     const ids = new Map(all.map((e) => [itemKey(e), e.id]))
     const refreshed = listed.map(async (e) => {
       const id = ids.get(e.key)
@@ -983,7 +1068,13 @@ export class Inbox {
         bodyHtml: await this.#freshHtml(d, e.bodyHtml, { event: e.event, id }),
       }
     })
-    return { cleared, items: await Promise.all(refreshed), preview, autoMerge }
+    return {
+      cleared,
+      items: await Promise.all(refreshed),
+      preview,
+      autoMerge,
+      readAt,
+    }
   }
 
   /** A pull request's changed files for its page, each with its place in the
@@ -1704,7 +1795,12 @@ export class Inbox {
   #who() {
     return (this.#me ??= this.#github
       .viewer()
-      .then((user) => (this.#viewer = user))
+      .then((user) => {
+        // Refresh the rows' dots now that the viewer is known (see #unseen)
+        this.#viewer = user
+        this.#changed()
+        return user
+      })
       .catch((e: Error) => {
         this.#me = null
         throw e
@@ -1810,7 +1906,8 @@ export class Inbox {
    *  timeline can't be fetched or is behind the notification, `news`,
    *  `found`, and `closedOwn` are null, and `failure` has why. A thread with no timeline
    *  has the news of newsWithoutTimeline, and `found` and `closedOwn` are
-   *  null. A thread not stored yet (`id` null) has no previous sighting. */
+   *  null. A thread not stored yet (`id` null) has no previous sighting.
+   *  `readText` is foundSince's. */
   async #judge(t: {
     id: number | null
     repo: string
@@ -1827,6 +1924,7 @@ export class Inbox {
     news: NewsItem[] | null
     found: Found | null
     closedOwn: RuleMatch | null
+    readText?: boolean
     events?: TimelineEvent[] | null
     failure?: unknown
   }> {
@@ -1839,7 +1937,7 @@ export class Inbox {
         this.#who(),
         this.#fetchEvents({ ...t, number: t.number! }, t.latestCommentUrl),
       ])
-      const { found, added } = foundSince(
+      const { found, added, readText } = foundSince(
         events,
         t,
         previous,
@@ -1862,6 +1960,7 @@ export class Inbox {
         news: newsOf(events, previous?.updatedAt ?? null, me.login),
         found,
         closedOwn: closedByOwn(events, me),
+        readText,
         events,
       }
     } catch (e) {

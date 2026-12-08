@@ -148,6 +148,18 @@ export const UNNOTIFIED_EVENTS: ReadonlySet<string> = new Set<NewsEventKind>([
   "demilestoned",
 ])
 
+/** Whether an item has text to read (see Seen in AGENTS.md): a comment, a
+ *  review with a body, or a comment in a review thread. The page has its
+ *  own copy in web/timeline.ts, since importing a value from this file would
+ *  put Zod in the page's bundle. */
+export const hasTextToRead = (e: {
+  event: string
+  body?: string | null
+  bodyHtml?: string | null
+}) =>
+  ["commented", "review_comment", "reviewed"].includes(e.event) &&
+  Boolean(e.bodyHtml?.trim() || e.body?.trim())
+
 /** A notification as GitHub's listing has it, normalized at the GitHub
  *  boundary. GitHub lists notifications as threads of its own, so `id` is
  *  GitHub's id for one, and each listing of one at a new `updatedAt` is a

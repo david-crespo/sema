@@ -22,6 +22,7 @@ import {
   Inbox,
   foundSince,
   onlyOwn,
+  readByOwn,
 } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
@@ -958,6 +959,43 @@ describe("Inbox", () => {
       })
     })
 
+    describe("on a pull request that the user commented on at 10:15", () => {
+      /** A pull request with bob's comment at T0, synced and opened with it
+       *  seen, and the user's comment at 10:15 */
+      const setup = async () => {
+        const { state, client } = makeFakeGitHub()
+        state.timelines["o/r#7"] = [comment(1, "bob", T0)]
+        state.inbox = [prSighting("1", T0)]
+        const { inbox } = makeInbox(client)
+        await syncIdle(inbox)
+        inbox.markSeen(id("1"), arrivedAt(id("1"), T0), ["commented:1"])
+        state.timelines["o/r#7"]!.push(comment(2, "me", 15))
+        return { state, inbox }
+      }
+
+      test("one after it dots the row, though one before it arrives later", async () => {
+        const { state, inbox } = await setup()
+        state.runs["o/r"] = [run(30), run(8, { name: "Lint" })]
+        state.inbox = [prSighting("1", T0), checkSuite("c", 30)]
+        await syncIdle(inbox)
+        state.inbox = [...state.inbox, checkSuite("l", 8, { workflow: "Lint" })]
+        await syncIdle(inbox)
+        expect(await rowOf(inbox, "1")).toMatchObject({
+          updatedAt: checkSuite("c", 30).updatedAt,
+          unseen: true,
+        })
+      })
+
+      test("one less than 2 minutes before it dots the row", async () => {
+        const { state, inbox } = await setup()
+        state.timelines["o/r#7"]!.at(-1)!.at = at(14)
+        state.runs["o/r"] = [run(13)]
+        state.inbox = [prSighting("1", T0), checkSuite("c", 13)]
+        await syncIdle(inbox)
+        expect(await rowOf(inbox, "1")).toMatchObject({ unseen: true })
+      })
+    })
+
     test("a notification waits for a later sync to find its run, and after three syncs that don't, it is a thread of its own", async () => {
       const log = captureLog()
       const { state, client } = makeFakeGitHub()
@@ -1764,6 +1802,16 @@ describe("Inbox", () => {
         first([mine, { event: "committed", sha: "abc", who: "Alice Smith", at: at(6) }]),
       ]).toEqual([false, false, false])
     })
+
+    test("doesn't stop at someone else's item the user read before their comment, unless it is a commit", () => {
+      const mine = comment(1, "me", 5)
+      expect([
+        first([comment(2, "bob", 0), mine]),
+        first([comment(2, "bob", 4), mine]),
+        first([event("ready_for_review", "alice", 4), mine]),
+        first([{ event: "committed", sha: "abc", who: "Alice Smith", at: at(0) }, mine]),
+      ]).toEqual([true, false, true, false])
+    })
   })
 
   test("hasLatestComment finds a comment, review comment, or review by the kind and id in its address", () => {
@@ -1963,6 +2011,87 @@ describe("Inbox", () => {
     })
   })
 
+  describe("readByOwn", () => {
+    const me = { login: "me", name: "Me Myself" }
+    const by = (kind: string, who: string, minute: number): TimelineEvent => ({
+      ...event(kind, who, minute),
+      ...(kind === "reviewed" && { state: "APPROVED" }),
+    })
+
+    test("is the time of the user's newest comment, review, review comment, close, or merge", () => {
+      for (const kind of ["commented", "reviewed", "review_comment", "closed", "merged"])
+        expect(readByOwn([by(kind, "me", 10), by("commented", "bob", 20)], me).at).toBe(
+          at(10),
+        )
+      expect(readByOwn([by("commented", "me", 10), by("closed", "me", 20)], me).at).toBe(
+        at(20),
+      )
+    })
+
+    test("isn't set by the user's push, label change, or anything else, or by someone else", () => {
+      const pushed: TimelineEvent = {
+        event: "committed",
+        sha: "b",
+        who: "Me Myself",
+        at: at(10),
+      }
+      const labeled = { ...by("labeled", "me", 10), label: "bug" }
+      const events = [
+        pushed,
+        labeled,
+        by("ready_for_review", "me", 10),
+        by("commented", "bob", 10),
+      ]
+      expect(readByOwn(events, me).at).toBeNull()
+    })
+
+    test("isn't set by an auto-merge, which GitHub records as by whoever enabled it", () => {
+      const enabled = by("auto_squash_enabled", "me", 0)
+      expect(
+        readByOwn([enabled, by("merged", "me", 10), by("closed", "me", 10)], me).at,
+      ).toBeNull()
+    })
+
+    test("counts someone else's item as read when it is before the user's, or more than 2 minutes before when it has text to read", () => {
+      const mine = by("commented", "me", 20)
+      const read = (e: TimelineEvent) => readByOwn([e, mine], me).read(e)
+      const before = (minutes: number) =>
+        new Date(Date.parse(at(20)) - minutes * 60_000).toISOString()
+      const text: TimelineEvent = { ...by("commented", "bob", 0), body: "Hi" }
+      const ready = by("ready_for_review", "bob", 0)
+      expect([
+        read({ ...text, at: before(2) }),
+        read({ ...text, at: before(2.5) }),
+        read({ ...ready, at: at(20) }),
+        read({ ...ready, at: before(0.5) }),
+      ]).toEqual([false, true, false, true])
+      // A minute before, what has text to read
+      const review = { ...by("reviewed", "bob", 0), at: before(1) }
+      expect([
+        read({ ...review, body: "Looks good" }),
+        read(review),
+        read({ event: "review_comment", id: 7, who: "bob", at: before(1), body: "here" }),
+        read({ ...text, at: before(1), body: "", bodyHtml: "<p>Hi</p>" }),
+        read({ ...text, at: before(1), body: " " }),
+      ]).toEqual([false, true, false, false, true])
+    })
+
+    test("dates a comment in a review by when the review was submitted, since it is pending until then", () => {
+      const mine = by("commented", "me", 20)
+      const written: TimelineEvent = {
+        event: "review_comment",
+        id: 51,
+        who: "bob",
+        at: at(0),
+        body: "here",
+        reviewId: 50,
+      }
+      const review = (minute: number) => ({ ...by("reviewed", "bob", minute), id: 50 })
+      expect(readByOwn([written, review(25), mine], me).read(written)).toBe(false)
+      expect(readByOwn([written, review(10), mine], me).read(written)).toBe(true)
+    })
+  })
+
   describe("foundSince", () => {
     const me = { login: "me", name: "Me Myself" }
     const comment: TimelineEvent = {
@@ -2014,7 +2143,11 @@ describe("Inbox", () => {
       })
       const merge = [by("merged", 40), by("closed", 40)]
       const enabled = { ...by("auto_squash_enabled", 0), at: "2026-11-20T08:00:00.000Z" }
-      expect(judged([...stored, ...merge])).toEqual({ found: "own", added: [] })
+      expect(judged([...stored, ...merge])).toEqual({
+        found: "own",
+        added: [],
+        readText: false,
+      })
       expect(
         judged([...stored, enabled, ...merge], pr, {
           events: [...stored, enabled],
@@ -2023,6 +2156,7 @@ describe("Inbox", () => {
       ).toEqual({
         found: "activity",
         added: merge.map(itemKey),
+        readText: false,
       })
       // With no stored timeline, onlyOwn decides
       const unstored = { events: null, body: null }
@@ -2090,10 +2224,12 @@ describe("Inbox", () => {
 
     test("a new item by someone else is activity, whatever its date, with or without a change", () => {
       const edited = { ...comment, body: "Please rename it" }
-      const missed = { ...bobLater, at: comment.at }
+      // Before the previous sighting, though after the user's reply
+      const missed = { ...bobLater, at: "2026-11-20T09:45:00.000Z" }
       expect(judged([comment, review(true), reply, bobLater])).toEqual({
         found: "activity",
         added: ["commented:2"],
+        readText: false,
       })
       expect(since([edited, review(false), reply, bobLater])).toBe("activity")
       expect(since([...stored, missed])).toBe("activity")
@@ -2130,6 +2266,7 @@ describe("Inbox", () => {
       expect(judged([...stored, milestoned, reviewed, mine])).toEqual({
         found: "own",
         added: [],
+        readText: false,
       })
       const labeled = { ...milestoned, event: "labeled", label: "bug" }
       expect(since([...stored, milestoned, labeled])).toBe("changed")
@@ -2137,6 +2274,88 @@ describe("Inbox", () => {
       // With no stored timeline, onlyOwn agrees
       const none = { events: null, body: "Opening" }
       expect(since([...stored, milestoned, reviewed, mine], pr, none)).toBe("own")
+    })
+
+    describe("someone else's new item before the user's own comment, review, close, or merge", () => {
+      // Alice marks the pull request ready at 10:30, and the user comments at 10:50
+      const ready: TimelineEvent = { ...event("ready_for_review", "alice", 30), id: 8 }
+      const mine = { ...bobLater, id: 3, who: "me", at: at(50) }
+      const bob = (minute: number) => ({ ...bobLater, id: 4, at: at(minute) })
+
+      test("is reported when it has text to read, with or without a stored timeline", () => {
+        const none = { events: null, body: "Opening" }
+        for (const before of [undefined, none]) {
+          expect(judged([...stored, bob(40), mine], pr, before)).toEqual({
+            found: "own",
+            added: [],
+            readText: true,
+          })
+          expect(judged([...stored, ready, mine], pr, before)).toEqual({
+            found: "own",
+            added: [],
+            readText: false,
+          })
+        }
+      })
+
+      test("isn't activity with no stored timeline to compare either", () => {
+        const none = { events: null, body: "Opening" }
+        expect(judged([...stored, bob(40), ready, mine], pr, none)).toEqual({
+          found: "own",
+          added: [],
+          readText: true,
+        })
+        expect(judged([...stored, bob(49), mine], pr, none)).toEqual({
+          found: "activity",
+          added: ["commented:4"],
+          readText: false,
+        })
+      })
+
+      test("isn't activity when it has no text, or is a comment from more than 2 minutes before", () => {
+        expect(judged([...stored, ready, mine])).toEqual({
+          found: "own",
+          added: [],
+          readText: false,
+        })
+        expect(since([...stored, bob(40), mine])).toBe("own")
+        // Before the user's reply in the stored timeline, with nothing new of
+        // the user's, it is only a change
+        expect(since([...stored, { ...ready, at: "2026-11-20T09:20:00.000Z" }])).toBe(
+          "changed",
+        )
+      })
+
+      test("is activity when it is a comment from 2 minutes before or less, or comes after", () => {
+        expect(judged([...stored, bob(49), mine])).toEqual({
+          found: "activity",
+          added: ["commented:4"],
+          readText: false,
+        })
+        expect(since([...stored, mine, { ...ready, at: at(55) }])).toBe("activity")
+      })
+
+      test("is activity when it is a commit, which can be pushed after it was written", () => {
+        const commit: TimelineEvent = {
+          event: "committed",
+          sha: "b",
+          who: "Alice",
+          at: at(30),
+        }
+        expect(since([...stored, commit, mine], { ...pr, headSha: "b" })).toBe("activity")
+      })
+
+      test("is activity when the user's only new item is a push or a label change", () => {
+        const pushed: TimelineEvent = {
+          event: "committed",
+          sha: "b",
+          who: "Me Myself",
+          at: at(50),
+        }
+        expect(since([...stored, ready, pushed], { ...pr, headSha: "b" })).toBe("activity")
+        const labeled = { ...event("labeled", "me", 50), label: "bug" }
+        expect(since([...stored, ready, labeled])).toBe("activity")
+      })
     })
 
     test("someone else's new event that the page doesn't list is no change", () => {
@@ -2165,6 +2384,7 @@ describe("Inbox", () => {
       expect(judged([...stored, bobLater], pr, none)).toEqual({
         found: "activity",
         added: ["commented:2"],
+        readText: false,
       })
       expect(since([...stored, { ...bobLater, who: "me" }], pr, none)).toBe("own")
       expect(since(stored, pr, none)).toBe("activity")
@@ -2382,6 +2602,145 @@ describe("Inbox", () => {
           /^nothing new on o\/r#7 at .*:30\.000Z, and no change found$/,
         ),
       )
+    })
+  })
+
+  describe("someone else's item before the user's own comment", () => {
+    /** A pull request in the inbox with bob's comment at its first sighting
+     *  at T0 (10:00), opened with the comment seen */
+    const setup = async () => {
+      const { state, client } = makeFakeGitHub()
+      state.timelines["o/r#7"] = [comment(1, "bob", T0)]
+      state.inbox = [prSighting("1", T0)]
+      const { inbox, store } = makeInbox(client)
+      await syncIdle(inbox)
+      inbox.markSeen(id("1"), arrivedAt(id("1"), T0), ["commented:1"])
+      /** Sync with the notification listed at `listed` */
+      const relist = async (listed: string) => {
+        state.inbox = [prSighting("1", listed)]
+        await syncIdle(inbox)
+      }
+      const rows = async () => (await inbox.view()).rows.map((r) => [r.updatedAt, r.unseen])
+      const seen = async () =>
+        (await inbox.thread(id("1")))?.items.map((e) => [e.key, e.seen])
+      return { state, inbox, store, relist, rows, seen }
+    }
+    /** Alice marks the pull request ready for review at 10:10, which GitHub
+     *  sends no notification for */
+    const ready = event("ready_for_review", "alice", 10)
+
+    test("makes the user's comment their own, and is seen, with no dot on the row", async () => {
+      const log = captureLog()
+      const { state, relist, rows, seen } = await setup()
+      state.timelines["o/r#7"]!.push(ready, comment(2, "me", 20))
+      await relist(at(20))
+      expect(log).not.toContainEqual(expect.stringContaining("activity on"))
+      expect(await rows()).toEqual([[T0, false]])
+      expect(await seen()).toEqual([
+        ["commented:1", true],
+        [itemKey(ready), true],
+        ["commented:2", true],
+      ])
+    })
+
+    test("leaves a thread in the inbox, without the dot its own notification gave it", async () => {
+      const { state, relist, rows, seen } = await setup()
+      state.timelines["o/r#7"]!.push(comment(2, "bob", 10))
+      await relist(at(10))
+      expect(await rows()).toEqual([[at(10), true]])
+      // The user replies on GitHub, and sema never opened the thread's page
+      state.timelines["o/r#7"]!.push(comment(3, "me", 20))
+      await relist(at(20))
+      expect(await rows()).toEqual([[at(10), false]])
+      expect(await seen()).toEqual([
+        ["commented:1", true],
+        ["commented:2", true],
+        ["commented:3", true],
+      ])
+    })
+
+    test("brings a done thread back without a dot when it is a comment, since the user may reply again", async () => {
+      const { state, inbox, store, relist, rows, seen } = await setup()
+      inbox.act(shown(id("1")), "done")
+      await pastDeadline(inbox)
+      // Bob comments and the user replies, both before the next sync
+      state.timelines["o/r#7"]!.push(comment(2, "bob", 10), comment(3, "me", 20))
+      await relist(at(20))
+      expect(await rows()).toEqual([[at(20), false]])
+      expect((await seen())?.find(([key]) => key === "commented:2")).toEqual([
+        "commented:2",
+        true,
+      ])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
+    })
+
+    test("leaves a done thread done when it has no text, as the own rule marks the user's comment done", async () => {
+      const { state, inbox, store, relist, rows } = await setup()
+      inbox.act(shown(id("1")), "done")
+      await pastDeadline(inbox)
+      state.timelines["o/r#7"]!.push(ready, comment(2, "me", 20))
+      await relist(at(20))
+      expect(await rows()).toEqual([])
+      expect(kinds(store, id("1"))).toEqual([
+        ["user", "done"],
+        ["own", "done"],
+      ])
+    })
+
+    test("doesn't keep the user's own activity from dotting a done thread's row when the notification newly addresses the user", async () => {
+      const { state, inbox, store, rows } = await setup()
+      inbox.act(shown(id("1")), "done")
+      await pastDeadline(inbox)
+      state.timelines["o/r#7"]!.push(comment(2, "me", 20))
+      state.inbox = [prSighting("1", at(20), "mention")]
+      await syncIdle(inbox)
+      expect(await rows()).toEqual([[at(20), true]])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
+    })
+
+    test("after a restart, leaves no dot on a row the user's reply cleared, once the viewer is known", async () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const { state, client } = makeFakeGitHub()
+      state.timelines["o/r#7"] = [comment(1, "bob", 10)]
+      state.inbox = [prSighting("1", at(10))]
+      const first = makeInbox(client, { dbPath }).inbox
+      await syncIdle(first)
+      state.timelines["o/r#7"].push(comment(2, "me", 20))
+      state.inbox = [prSighting("1", at(20))]
+      await syncIdle(first)
+      const rows = async (inbox: Inbox) =>
+        (await inbox.view()).rows.map((r) => [r.updatedAt, r.unseen])
+      expect(await rows(first)).toEqual([[at(10), false]])
+      await first.close()
+      // GitHub has nothing new, and answers who the user is only later
+      state.unchanged = true
+      const viewer = Promise.withResolvers<{ login: string; name: string }>()
+      vi.spyOn(client, "viewer").mockReturnValue(viewer.promise)
+      const restarted = makeInbox(client, { dbPath }).inbox
+      expect(await rows(restarted)).toEqual([[at(10), true]])
+      viewer.resolve({ login: "me", name: "Me Myself" })
+      await vi.waitFor(async () => expect(await rows(restarted)).toEqual([[at(10), false]]))
+    })
+
+    test("doesn't keep a push after the user's comment from dotting the row, though its commit is dated before", async () => {
+      const { state, relist, rows, seen } = await setup()
+      state.timelines["o/r#7"]!.push(ready, comment(2, "me", 20))
+      await relist(at(20))
+      // Alice pushes at 10:30 a commit she wrote at 10:05
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "b" } }
+      state.timelines["o/r#7"]!.push({
+        event: "committed",
+        sha: "b",
+        who: "Alice",
+        at: at(5),
+      })
+      await relist(at(30))
+      expect(await rows()).toEqual([[at(30), true]])
+      expect((await seen())?.find(([key]) => key === "committed:b")).toEqual([
+        "committed:b",
+        true,
+      ])
     })
   })
 
@@ -3193,24 +3552,24 @@ describe("Inbox", () => {
     test("isn't set by someone else's unseen label or milestone change, which the page still lists as unseen", async () => {
       const { state, inbox, unseen } = await setup()
       inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])
-      // The user comments, after alice set a milestone, which GitHub sent no
-      // notification for
+      // The user comments, and then alice sets a milestone, which GitHub
+      // sends no notification for, before the notification of the comment
       const milestoned: TimelineEvent = {
         event: "milestoned",
         id: 3,
         who: "alice",
-        at: "2026-11-20T10:30:00.000Z",
+        at: "2026-11-20T10:45:00.000Z",
         milestone: "15",
       }
-      state.timelines["o/r#7"]!.push(milestoned, comment(2, "me", T1))
+      state.timelines["o/r#7"]!.push(comment(2, "me", 30), milestoned)
       state.inbox = state.inbox.map((n) => (n.id === "p" ? { ...n, updatedAt: T1 } : n))
       await inbox.sync()
       expect(await unseen()).toEqual({ p: false, r: true })
       const items = (await inbox.thread(id("p")))?.items
       expect(items?.map((e) => [e.event, e.seen])).toEqual([
         ["commented", true],
-        ["milestoned", false],
         ["commented", true],
+        ["milestoned", false],
       ])
     })
 

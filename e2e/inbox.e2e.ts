@@ -643,7 +643,9 @@ test("a comment's reactions show under it when open and after its verb when coll
   const sema = await start()
   await page.goto(sema.url)
   await openThread(page, "Add caching")
-  await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(3)
+  // Bob's review came before the user's reply, so it is seen without a report
+  await expect(item(page, "Pushed a fix").getByRole("button")).toBeVisible()
+  expect(sema.store.seenKeys(sema.id("pr")).size).toBe(0)
   await page.getByRole("button", { name: /inbox/i }).click()
 
   const [moved, movedReview] = reply(store!, "carol", "Moved it", 3)

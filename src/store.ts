@@ -435,6 +435,10 @@ export interface FetchedSighting {
   /** What the merged rule records, when the user closed the thread and nobody
    *  else acted since */
   closedOwn?: RuleMatch | null
+  /** Whether someone else has a new item with text to read that the user
+   *  read on GitHub (see foundSince). The own rule doesn't act then, since
+   *  the user may reply again. */
+  readText?: boolean
   /** The first filter rule that matches */
   filter?: RuleMatch | null
   events?: TimelineEvent[] | null
@@ -1062,7 +1066,7 @@ export class Store {
           ? ["merged", fetched.closedOwn]
           : sole && state.unsubscribed && quiet
             ? ["unsubscribed", UNSUBSCRIBED]
-            : sole && fetched.found === "own" && !addressed
+            : sole && fetched.found === "own" && !fetched.readText && !addressed
               ? ["own", OWN]
               : sole && filter
                 ? ["filter", filter]
@@ -1176,12 +1180,14 @@ export class Store {
 
   /** Current inbox threads, newest activity first, each with whether its
    *  page has been opened since the activity it shows arrived (see
-   *  thread_state) */
+   *  thread_state). Its page also counts as opened when the sighting the row
+   *  shows found `own` and doesn't newly address the user. */
   inboxRows(): (ThreadRow & { opened: boolean })[] {
     return this.#db
       .prepare(
         `SELECT ${ROW_COLUMNS}, EXISTS (SELECT 1 FROM thread_opens o
-             WHERE o.thread_id = t.id AND o.sighting_id >= ts.activity_sighting_id) AS opened
+             WHERE o.thread_id = t.id AND o.sighting_id >= ts.activity_sighting_id)
+           OR (s.found IS 'own' AND NOT ${addressed("s")}) AS opened
          FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
          WHERE ts.inbox = 1
          ORDER BY ts.shown_at DESC, t.id`,
