@@ -4,7 +4,7 @@
 
 import { match } from "ts-pattern"
 import type { Context } from "./context.ts"
-import type { RepoMerge } from "./github.ts"
+import type { PullWrites, RepoMerge } from "./github.ts"
 import { log, logError } from "./log.ts"
 import {
   errorMessage,
@@ -26,6 +26,8 @@ type RepoMergeEntry = {
 
 export class Pulls {
   #ctx: Context
+  /** The only writes to pull requests that sema sends */
+  #github: PullWrites
   /** The lowercase owners with a fine-grained token */
   #fineGrainedOwners: Set<string>
   /** Wakes the sync once GitHub accepts a request (see Inbox.wake) */
@@ -36,8 +38,14 @@ export class Pulls {
    *  change. */
   #repoMerge = new Map<string, RepoMergeEntry>()
 
-  constructor(ctx: Context, fineGrainedOwners: Iterable<string>, wake: () => void) {
+  constructor(
+    ctx: Context,
+    github: PullWrites,
+    fineGrainedOwners: Iterable<string>,
+    wake: () => void,
+  ) {
     this.#ctx = ctx
+    this.#github = github
     this.#fineGrainedOwners = new Set([...fineGrainedOwners].map((o) => o.toLowerCase()))
     this.#wake = wake
   }
@@ -128,7 +136,7 @@ export class Pulls {
     if (!m || "refused" in m) return m
     const { repo, number } = m
     await this.#sendAtOnce(`merge ${nameOf(m)}`, `by ${method} at ${sha}`, () =>
-      this.#ctx.github.merge(repo, number, sha, method),
+      this.#github.merge(repo, number, sha, method),
     )
     return { ok: true }
   }
@@ -155,7 +163,7 @@ export class Pulls {
       const { nodeId, autoMerge } = await this.#ctx.github.getAutoMerge(repo, number)
       if (autoMerge) {
         await this.#sendAtOnce(`disable auto-merge ${nameOf(m)}`, "", () =>
-          this.#ctx.github.disableAutoMerge(repo, nodeId),
+          this.#github.disableAutoMerge(repo, nodeId),
         )
       }
       return { method: null }
@@ -183,7 +191,7 @@ export class Pulls {
     await this.#sendAtOnce(
       `enable auto-merge ${nameOf(m)}`,
       `by ${method} at ${info.headSha}`,
-      () => this.#ctx.github.enableAutoMerge(repo, info.nodeId, info.headSha, method),
+      () => this.#github.enableAutoMerge(repo, info.nodeId, info.headSha, method),
     )
     return { method }
   }

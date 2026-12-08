@@ -1,8 +1,8 @@
-// What the parts of the inbox share: the store, the GitHub client, the
-// repos to skip, the viewer, the throttle that holds every request back until
+// What the parts of the inbox share: the store, GitHub's reads, the repos
+// to skip, the viewer, the throttle that holds every request back until
 // GitHub's retry time, and the count of changes that the pages wait on.
 
-import { RequestError, type GitHubClient } from "./github.ts"
+import { RequestError, type GitHubReads } from "./github.ts"
 import type { Me } from "./judge.ts"
 import type { Store } from "./store.ts"
 import type { Mode } from "./types.ts"
@@ -27,10 +27,12 @@ export class Context {
   readonly store: Store
   /** The store's mode, which is the inbox's */
   readonly mode: Mode
-  /** The client, with the throttle of any call that fails noted (see
+  /** GitHub's reads, with the throttle of any that fails noted (see
    *  throttle), so that a throttled read holds back every later request, as
-   *  a throttled write does */
-  readonly github: GitHubClient
+   *  a throttled write does. Whoever sends a write is given it apart from
+   *  the context (see Inbox and Pulls), so the code that only reads can't
+   *  send one. */
+  readonly github: GitHubReads
   /** Whether the inbox is closed, after which nothing is requested or stored */
   closed = false
   /** How many times what the pages show has changed */
@@ -43,7 +45,7 @@ export class Context {
   /** What who() resolved to */
   viewer: Me | null = null
 
-  constructor(store: Store, github: GitHubClient, skipRepos: readonly string[] = []) {
+  constructor(store: Store, github: GitHubReads, skipRepos: readonly string[] = []) {
     this.store = store
     this.mode = store.mode
     this.github = new Proxy(github, {

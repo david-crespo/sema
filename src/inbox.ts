@@ -19,7 +19,7 @@ import {
   type FilterInput,
   type LoadedFilters,
 } from "./filters.ts"
-import type { GitHubClient, Subject } from "./github.ts"
+import type { GitHubClient, GitHubReads, NotificationWrites, Subject } from "./github.ts"
 import {
   NOBODY,
   closedByOwn,
@@ -249,7 +249,9 @@ export class Inbox {
   readonly pulls: Pulls
   #ctx: Context
   #store: Store
-  #github: GitHubClient
+  #github: GitHubReads
+  /** The writes to notifications, which only #request sends */
+  #writes: NotificationWrites
   #timelines: Timelines
   #filtersPath: string | null
   #filters: LoadedFilters = { rules: [], error: null }
@@ -311,8 +313,11 @@ export class Inbox {
     this.mode = ctx.mode
     this.#store = ctx.store
     this.#github = ctx.github
+    this.#writes = options.github
     this.#timelines = new Timelines(ctx)
-    this.pulls = new Pulls(ctx, options.fineGrainedOwners ?? [], () => this.wake())
+    this.pulls = new Pulls(ctx, options.github, options.fineGrainedOwners ?? [], () =>
+      this.wake(),
+    )
     this.pages = new Pages(ctx, this.#timelines, this.pulls)
     this.#filtersPath = options.filtersPath ?? null
     this.#undoMs = options.undoMs ?? UNDO_MS
@@ -647,16 +652,14 @@ export class Inbox {
 
   /** Mark done what the rules decided, and the unfinished dones of earlier
    *  syncs, one thread at a time: send each done on whose thread nothing has
-   *  arrived since it was decided (see #unchanged), and write it once
-   *  GitHub accepts it, or at once in simulate. Nothing arrives while it is
-   *  sent, since syncs and sends take turns, so each accepted request is
-   *  written. A done that a held action, a failed request, or a throttle
-   *  keeps from being sent in full is sent at the next sync, while nothing
-   *  arrives on its thread. A throttle stops the rest. A thread that
-   *  something arrived on is judged again by the next sync. Nothing is sent
-   *  in a sync that got no `listed` inbox, since only a listing shows which
-   *  notifications were marked done elsewhere: its dones wait for the next
-   *  sync, which lists in full (see #pull). Returns the dones sent in full. */
+   *  arrived since it was decided (see #unchanged and #deliver). A done that
+   *  a held action, a failed request, or a throttle keeps from being sent in
+   *  full is sent at the next sync, while nothing arrives on its thread. A
+   *  throttle stops the rest. A thread that something arrived on is judged
+   *  again by the next sync. Nothing is sent in a sync that got no `listed`
+   *  inbox, since only a listing shows which notifications were marked done
+   *  elsewhere: its dones wait for the next sync, which lists in full (see
+   *  #pull). Returns the dones sent in full. */
   async #markDone(decided: RuleDone[], listed: boolean): Promise<RuleDone[]> {
     if (!listed) {
       for (const d of decided) this.#unfinished.set(d.id, d)
@@ -673,21 +676,10 @@ export class Inbox {
       if (!this.#unchanged(d.id, { arrived: d.arrived, listed: true })) continue
       const t = this.#store.threadData(d.id)!.detail
       const held = this.#heldThreads().some((h) => h.id === d.id)
-      const pending = held ? [] : this.#store.pending(d.id, ["done"])
       // Another done, such as the user's, covered it
-      if (!held && !pending.length) continue
-      const accepted: string[] = []
-      for (const { notification } of pending) {
-        if (this.#ctx.closed || this.#ctx.throttled) break
-        if (
-          this.#ctx.mode === "live" &&
-          (await this.#request("done", notification, t)) !== null
-        )
-          break
-        accepted.push(notification)
-      }
-      if (accepted.length) this.#store.write(d, accepted)
-      if (held || accepted.length < pending.length) this.#unfinished.set(d.id, d)
+      if (!held && !this.#store.pending(d.id, ["done"]).length) continue
+      if (held || (await this.#deliver(d, ["done"], t)) !== null)
+        this.#unfinished.set(d.id, d)
       else {
         log(`action ${d.actor} done ${nameOf(t)}`)
         marked.push(d)
@@ -1100,17 +1092,13 @@ export class Inbox {
 
   /** Send a held action's requests after a sync that started at or after
    *  its deadline, thread by thread. A thread's requests are sent only while
-   *  nothing has arrived on it since the page showed it (see #unchanged),
-   *  one for each request
-   *  Store.pending returns (for Unsubscribe, a notification's `unsubscribe`
-   *  before its `done`). Each request GitHub accepts is written as an action
-   *  at once. A thread whose requests GitHub only partly accepted stays in
-   *  the inbox, so the user's next action on it sends only the rest. A failed
-   *  request or write stops the thread's remaining requests and gives the
-   *  thread the error. So does dropping a thread for a failed sync or a
-   *  skipped repo. A throttle holds the threads not yet sent until GitHub's
-   *  time. In simulate, nothing is synced or sent, and the actions are
-   *  written. */
+   *  nothing has arrived on it since the page showed it (see #unchanged and
+   *  #deliver; for Unsubscribe, a notification's `unsubscribe` goes before
+   *  its `done`). A thread whose requests GitHub only partly accepted stays
+   *  in the inbox, so the user's next action on it sends only the rest. A
+   *  failed request or write gives the thread the error. So does dropping a
+   *  thread for a failed sync or a skipped repo. A throttle holds the threads
+   *  not yet sent until GitHub's time. In simulate, nothing is synced. */
   async #send(batch: string, held: Held) {
     if (this.#ctx.closed) return
     if (this.#ctx.throttled) return this.#due(batch, held)
@@ -1142,31 +1130,12 @@ export class Inbox {
       if (drop) log(`dropped ${name}: ${drop}`)
       if (!synced) fail(kinds[0]!, this.#error ?? "the sync failed")
       else if (skipped) fail(kinds[0]!, `${detail.repo} is in skipRepos, nothing was sent`)
-      for (const { notification, kind } of drop
-        ? []
-        : this.#store.pending(next.id, kinds)) {
-        if (this.#ctx.closed) break
-        const error = live ? await this.#request(kind, notification, detail) : null
-        if (error !== null) {
-          fail(kind, error)
-          break
-        }
-        try {
-          const action = {
-            actor: "user" as const,
-            id: next.id,
-            arrived: next.arrived,
-            kind,
-          }
-          if (this.#store.write(action, [notification]))
-            log(`action user ${kind} ${nameOf(detail)}`)
-        } catch (e) {
-          const accepted = live ? "GitHub accepted the request, but " : ""
-          fail(kind, `${accepted}sema couldn't record it: ${errorMessage(e)}`)
-          logError(`couldn't write ${name} ${kind}: ${errorMessage(e)}`)
-          break
-        }
-      }
+      const stopped = drop
+        ? null
+        : await this.#deliver({ actor: "user", ...next }, kinds, detail)
+      if (stopped?.error !== undefined) fail(stopped.kind, stopped.error)
+      // A throttle that began between a thread's requests holds the rest
+      else if (stopped && !this.#ctx.closed) return this.#due(batch, held)
       held.threads.shift()
       this.#ctx.changed()
     }
@@ -1174,17 +1143,54 @@ export class Inbox {
     this.#ctx.changed()
   }
 
+  /** Send the requests that an action on the thread `t` still needs, and
+   *  record each as an action once GitHub accepts it: one request for each
+   *  notification with no action of that kind at its newest sighting (see
+   *  Store.pending), in the order of `kinds`. This is the only code that
+   *  sends or records a done or an unsubscribe, for a rule and for the user.
+   *  The caller has checked that nothing arrived on the thread since the rule
+   *  decided or the page showed the thread (see #unchanged). Nothing arrives
+   *  while the requests are sent, since a sync and a send never overlap. A
+   *  failed request, a failed write to the store, a throttle, or the inbox
+   *  closing stops the rest. A later call sends only what is left. Returns
+   *  null when nothing is left to send, and otherwise the kind it stopped at,
+   *  with the error when one stopped it. */
+  async #deliver(
+    a: { actor: "user"; id: number; arrived: number } | RuleDone,
+    kinds: readonly ActionKind[],
+    t: ThreadRef,
+  ): Promise<{ kind: ActionKind; error?: string } | null> {
+    for (const { notification, kind } of this.#store.pending(a.id, kinds)) {
+      if (this.#ctx.closed || this.#ctx.throttled) return { kind }
+      const refused = await this.#request(kind, notification, t)
+      if (refused !== null) return { kind, error: refused }
+      try {
+        const action = a.actor === "user" ? { ...a, kind } : a
+        if (this.#store.write(action, [notification]) && a.actor === "user")
+          log(`action user ${kind} ${nameOf(t)}`)
+      } catch (e) {
+        const accepted =
+          this.#ctx.mode === "live" ? "GitHub accepted the request, but " : ""
+        logError(`couldn't write ${a.actor} ${kind} ${nameOf(t)}: ${errorMessage(e)}`)
+        return { kind, error: `${accepted}sema couldn't record it: ${errorMessage(e)}` }
+      }
+    }
+    return null
+  }
+
   /** Send one request for a notification of `thread`, log how it ended, and
    *  hold back every later sync and send for a throttle. Returns its error,
-   *  or null when GitHub accepted it. */
+   *  or null when GitHub accepted it. In simulate, nothing is sent, and it
+   *  returns null. */
   async #request(
     kind: ActionKind,
     notification: string,
     thread: ThreadRef,
   ): Promise<string | null> {
+    if (this.#ctx.mode !== "live") return null
     const line = `request ${kind} ${nameOf(thread)}`
     try {
-      await this.#github.write(kind, notification)
+      await this.#writes.write(kind, notification)
       log(`${line} accepted`)
       return null
     } catch (e) {
