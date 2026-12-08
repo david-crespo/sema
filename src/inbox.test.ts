@@ -2900,9 +2900,13 @@ describe("Inbox", () => {
       },
     ]
 
-    const start = (kind: "Issue" | "PullRequest") => {
-      const { state, client } = makeFakeGitHub()
-      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
+    const start = (
+      kind: "Issue" | "PullRequest",
+      fake = makeFakeGitHub(),
+      dbPath?: string,
+    ) => {
+      const { state, client } = fake
+      const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5, dbPath })
       const url = kind === "Issue" ? ISSUE_URL : PR_URL
       const list = (minute: number, reason = "subscribed") => {
         state.inbox = [prSighting("c", minute, reason, { subject: { kind, url } })]
@@ -3004,8 +3008,64 @@ describe("Inbox", () => {
       t.state.timelineError = null
       t.state.unchanged = true
       await t.sync()
+      // Sent only after a listing shows that GitHub still has the notification
+      expect(t.state.writes).toEqual([])
+      await t.sync()
+      expect(t.state.listedSince.at(-1)).toBeNull()
       expect(t.conditions()).toEqual(["closedByYou"])
       expect(t.state.writes).toEqual(["done c"])
+    })
+
+    test("a close judged without a listing isn't marked done once it was marked done elsewhere", async () => {
+      const t = start("Issue")
+      t.subject("open")
+      t.list(0)
+      await t.sync()
+      t.subject("closed")
+      t.state.timelines["o/r#7"] = [closed]
+      t.list(10)
+      t.state.timelineError = new Error("GitHub 502")
+      await t.sync()
+      t.state.timelineError = null
+      // Marked done elsewhere, which GitHub's listing doesn't show as modified
+      t.state.inbox = []
+      t.state.unchanged = true
+      await t.sync()
+      expect(t.state.listedSince.at(-1)).not.toBeNull()
+      expect(t.state.writes).toEqual([])
+      // The next sync lists in full, and GitHub no longer has the notification
+      await t.sync()
+      expect(t.state.listedSince.at(-1)).toBeNull()
+      expect(t.state.writes).toEqual([])
+      expect(t.store.actionsFor(id("c"))).toEqual([])
+    })
+
+    test("after a restart, a close judged without a listing isn't marked done once it was marked done elsewhere", async () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const dbPath = join(tmp, "sema.db")
+      const fake = makeFakeGitHub()
+      const first = start("Issue", fake, dbPath)
+      first.subject("open")
+      first.list(0)
+      await first.sync()
+      first.subject("closed")
+      first.state.timelines["o/r#7"] = [closed]
+      first.list(10)
+      first.state.timelineError = new Error("GitHub 502")
+      await first.sync()
+      await first.inbox.close()
+
+      fake.state.timelineError = null
+      fake.state.inbox = []
+      fake.state.unchanged = true
+      const t = start("Issue", fake, dbPath)
+      t.state.timelines["o/r#7"] = [closed]
+      await t.sync()
+      expect(t.state.listedSince.at(-1)).not.toBeNull()
+      expect(t.state.writes).toEqual([])
+      await t.sync()
+      expect(t.state.writes).toEqual([])
+      expect(t.store.actionsFor(id("c"))).toEqual([])
     })
 
     test("a close whose timeline fails three times is left to the user until its next sighting", async () => {
@@ -3020,14 +3080,12 @@ describe("Inbox", () => {
       // On arrival, then in the sweeps of the next two syncs
       t.state.timelineError = new Error("GitHub 502")
       for (let i = 0; i < 3; i++) await t.sync()
-      expect(t.state.listedSince.slice(1)).toEqual(["etag-1", null, null])
       expect(log.filter((l) => l.includes("gave up"))).toEqual([
-        "stderr: merged rule gave up on o/r#7 after 3 failed timeline fetches: GitHub 502",
+        "stderr: rules gave up on o/r#7 after 3 failed timeline fetches: GitHub 502",
       ])
 
       const fetches = t.state.timelineFetches
       await t.sync()
-      expect(t.state.listedSince.at(-1)).toBe("etag-1")
       expect(t.state.timelineFetches).toBe(fetches)
       expect(await t.rows()).toEqual([id("c")])
 
@@ -3297,6 +3355,60 @@ describe("Inbox", () => {
       writeRules(filtersPath, [{ id: "all", name: "all", title: ["thread"] }])
       expect(await settle()).toEqual([id("t")])
       expect(actors()).toEqual(["user done"])
+    })
+
+    test("a sweep stores the timeline it fetches when a later sighting that added nothing stored one, and doesn't fetch it again", async () => {
+      const { sight, settle, filtersPath, state, store, timeline } = setup(null)
+      expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
+      // Bob's label adds nothing, and its sighting stores the timeline
+      expect(await sight(5, [event("labeled", "bob", 5)])).toEqual([id("t")])
+      // Carol replies, and GitHub hasn't listed it yet
+      timeline.push(comment(2, "carol", 7))
+      writeRules(filtersPath, [{ ...BOTS, itemActors: ["ci[bot]", "bob"] }])
+      expect(await settle()).toEqual([id("t")])
+      expect(store.timeline(id("t"), at(5))?.map((e) => e.id)).toEqual([1, 905, 2])
+      const fetches = state.timelineFetches
+      expect(await settle()).toEqual([id("t")])
+      expect(state.timelineFetches).toBe(fetches)
+    })
+
+    test("a sweep stores the timeline it fetches for a sighting older than the thread's newest", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.timelines["o/r#7"] = [comment(1, "bob", 0)]
+      state.timelineError = new Error("GitHub 502")
+      state.inbox = [prSighting("a", 0), prSighting("b", 20)]
+      const { inbox, store } = makeInbox(client)
+      await syncIdle(inbox)
+      inbox.act([{ id: id("a"), arrived: arrivedAt(id("a"), at(20)) }], "done")
+      await pastDeadline(inbox)
+      // GitHub lists a sighting of a that is older than b's
+      state.inbox = [prSighting("a", 10), prSighting("b", 20)]
+      await syncIdle(inbox)
+      expect(store.inboxRows().map((r) => r.updatedAt)).toEqual([at(10)])
+      state.timelineError = null
+      state.timelines["o/r#7"].push(comment(2, "carol", 10))
+      await syncIdle(inbox)
+      expect(store.timeline(id("a"), at(20))?.map((e) => e.id)).toEqual([1, 2])
+    })
+
+    test("a sweep's timeline fetch that succeeds resets the count of failed ones", async () => {
+      const log = captureLog()
+      const { sight, settle, filtersPath, state } = setup([BOTS])
+      // On arrival, then in the sweep of the next sync
+      state.timelineError = new Error("GitHub 502")
+      expect(await sight(0, [comment(1, "ci[bot]", 0), comment(2, "carol", 0)])).toEqual([
+        id("t"),
+      ])
+      expect(await settle()).toEqual([id("t")])
+      state.timelineError = null
+      expect(await settle()).toEqual([id("t")])
+      // A rule that matches the stored timeline, which then fails to fetch
+      writeRules(filtersPath, [{ ...BOTS, itemActors: ["ci[bot]", "carol"] }])
+      state.timelineError = new Error("GitHub 502")
+      const fetches = state.timelineFetches
+      expect(await settle()).toEqual([id("t")])
+      expect(state.timelineFetches).toBe(fetches + 1)
+      expect(log.filter((l) => l.includes("gave up"))).toEqual([])
     })
 
     test("a rule that looks at text or items keeps a thread whose items or opening body are unknown", async () => {
@@ -4518,6 +4630,35 @@ describe("Inbox", () => {
       expect(state.writes.toSorted()).toEqual(["done filter", "done merged", "done own"])
       expect((await inbox.view()).rows).toEqual([])
       expect(kinds(store, id("own"))).toEqual([["own", "done"]])
+    })
+
+    test("that failed doesn't keep a rule from judging a new sighting in the sync that stores it", async () => {
+      const { state, client } = makeFakeGitHub()
+      const filtersPath = setup(state)
+      let failing = true
+      const github: GitHubClient = {
+        ...client,
+        async write(op, id) {
+          state.writes.push(`${op} ${id}`)
+          if (failing) throw new Error("GitHub 422: nope")
+        },
+      }
+      const { inbox, store } = makeInbox(github, { mode: "live", filtersPath })
+      await inbox.sync()
+      failing = false
+      state.writes = []
+      // Bob labels the filter's thread, which adds nothing to it, so the
+      // filter still judges the first sighting
+      state.timelines["o/r#3"]!.push(event("labeled", "bob", 10))
+      state.inbox = state.inbox.map((n) =>
+        n.id === "filter" ? { ...n, updatedAt: T1 } : n,
+      )
+      await inbox.sync()
+      expect(state.writes.toSorted()).toEqual(["done filter", "done merged", "done own"])
+      expect(kinds(store, id("filter"))).toEqual([["filter", "done"]])
+      expect(store.actionsFor(id("filter"))[0]?.sightingId).toBe(
+        arrivedAt(id("filter"), T1),
+      )
     })
 
     test("that failed isn't sent again while GitHub lists a newer notification that sema couldn't fetch, or once its repo is skipped", async () => {

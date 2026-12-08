@@ -45,7 +45,7 @@ In `simulate` mode, the default, `sema` reads from GitHub and records what you a
 
 ## Automatic rules
 
-During a sync, `sema` checks each new notification against four rules, in this order, and marks the thread done when one matches:
+At each sync, `sema` checks each thread in the inbox against four rules, in this order, and marks the thread done when one matches:
 
 - merged: you merged or closed the pull request or issue, and nobody reopened it or acted on it at or after the close. A merge by auto-merge isn't yours, though GitHub records it under the name of whoever enabled auto-merge. It doesn't count as your own activity for this rule, the own rule, or a filter's `itemActors`, so the thread comes to the inbox when the pull request merges.
 - unsubscribed: you unsubscribed from the thread, the notification's reason is `subscribed` or `state_change`, and nothing new mentions you.
@@ -53,6 +53,8 @@ During a sync, `sema` checks each new notification against four rules, in this o
 - filter: a rule in `filters.json` matches (see below).
 
 The merged, unsubscribed, and own rules never mark a thread done when the notification newly mentions you, mentions your team, requests your review, assigns you, or is about a failed workflow run of yours. A filter rule has this exception only when its `skipIfAddressed` is `true`. The unsubscribed, own, and filter rules act only when the thread has no earlier notification since it was last marked done. A thread that a rule marked done comes back with its next notification that no rule marks done. It then shows everything since you last marked it done yourself. When a rule marks a thread done and GitHub refuses the request, or a throttle or a pending action of yours delays it, `sema` sends it again at the next sync if no new notification for the thread has arrived.
+
+`sema` checks a notification against the own rule only in the sync where the notification arrives. It checks every thread in the inbox against the other rules at every sync, so a thread whose activity couldn't be fetched at first is checked once a later sync fetches it. A rule that depends on a thread's activity uses only activity fetched in that sync. When `sema` already has the activity stored, it fetches the activity again before marking the thread done, so that a reply GitHub hasn't sent a notification for yet keeps the thread in the inbox.
 
 Some notifications have nothing new on the thread page. Either nothing it shows changed, as when someone links a pull request or adds the thread to a project, or only something it already had changed: someone resolved a review thread, or edited a comment, review, review comment, or the opening post. A notification whose only new items are someone else's label or milestone changes counts the same way. GitHub sends no notification for those changes, so `sema` finds them only with a notification for something else. Such a notification leaves the thread as it was. The thread stays in or out of the inbox, its row's blue dot stays on or off, and no rule judges the notification. By itself, someone else's unseen label or milestone change never turns on the row's blue dot. GitHub's timeline can lag the notification, so when nothing changed at all, `sema` looks again at a later sync, at least 30 seconds later. A comment that shows up by then counts as new activity. A notification also counts as new activity when it newly mentions or otherwise addresses you, or when `sema` doesn't have the thread as it was at the previous notification.
 

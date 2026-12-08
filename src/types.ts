@@ -659,7 +659,9 @@ export type ThreadRef = Pick<ThreadRow, "repo" | "number"> & { id: number | null
 export const nameOf = (t: ThreadRef) =>
   t.number !== null ? `${t.repo}#${t.number}` : t.id !== null ? `thread ${t.id}` : t.repo
 
-export const isIssueOrPr = (t: { kind: string; number: number | null }): boolean =>
+export const isIssueOrPr = <T extends { kind: string; number: number | null }>(
+  t: T,
+): t is T & { number: number } =>
   t.number !== null && (t.kind === "Issue" || t.kind === "PullRequest")
 
 export const isPull = <T extends { kind: string; number: number | null }>(

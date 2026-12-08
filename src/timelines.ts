@@ -1,8 +1,7 @@
 // Threads' timelines: fetched from GitHub with a pull request's review
-// comments, stored for the sighting they are fresh for, and fetched ahead for
-// the inbox threads that lack one.
+// comments, and stored for the sighting they are fresh for.
 
-import { pool, type Context } from "./context.ts"
+import type { Context } from "./context.ts"
 import { hasLatestComment } from "./judge.ts"
 import { logError } from "./log.ts"
 import type { TimelineTarget } from "./store.ts"
@@ -12,43 +11,8 @@ export class Timelines {
   #ctx: Context
   /** Timeline fetches for display in flight, by `id@updatedAt` */
   #fetching = new Map<string, Promise<TimelineEvent[]>>()
-  /** The backfill in flight, if any */
-  backfilling: Promise<void> | null = null
-  #backfillTried = new Set<string>()
-
   constructor(ctx: Context) {
     this.#ctx = ctx
-  }
-
-  /** Let the next backfill try again the threads an earlier one tried */
-  retry() {
-    this.#backfillTried.clear()
-  }
-
-  /** Fetch the timeline of each inbox issue and pull request whose stored
-   *  one is missing or stale, each tried once until retry(), unless a
-   *  backfill is running */
-  backfill() {
-    if (this.#ctx.closed || this.backfilling || this.#ctx.throttled) return
-    const candidates = this.#ctx.store
-      .missingTimelines()
-      .filter(
-        (c) =>
-          !this.#ctx.skips(c.repo) && !this.#backfillTried.has(`${c.id}@${c.updatedAt}`),
-      )
-    if (!candidates.length) return
-    for (const c of candidates) this.#backfillTried.add(`${c.id}@${c.updatedAt}`)
-    this.backfilling = pool(candidates, 4, async (c) => {
-      if (this.#ctx.closed) return
-      // A later backfill tries again a thread a throttle held back
-      if (this.#ctx.throttled) {
-        this.#backfillTried.delete(`${c.id}@${c.updatedAt}`)
-        return
-      }
-      await this.events(c).catch(() => null)
-    }).finally(() => {
-      this.backfilling = null
-    })
   }
 
   /** Fetch a thread's timeline and PR review comments from GitHub. With a

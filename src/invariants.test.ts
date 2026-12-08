@@ -1,6 +1,6 @@
 // Drives the inbox through failed requests, closes mid-sync, and random
-// interleavings of sightings and actions, and checks the store's invariants
-// (see Store.check) and what the user sees after each step.
+// interleavings of sightings, actions, and restarts, and checks the store's
+// invariants (see Store.check) and what the user sees after each step.
 
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -84,9 +84,6 @@ function counted(client: GitHubClient, before: (n: number, name: string) => void
 
 /** A thread as the page shows it, to act on */
 const shownOf = (row: ThreadRow) => ({ id: row.id, arrived: row.arrived })
-
-/** Open a thread's page as the page shows its row */
-const open = (inbox: Inbox, row: ThreadRow) => inbox.markSeen(row.id, row.arrived, [])
 
 interface Sighting {
   id: number
@@ -323,32 +320,57 @@ describe("interleavings", () => {
     const publish = () => void (state.inbox = [...truth.values()])
     const fail = { subject: false, writes: false }
     const violations: string[] = []
-    let store: Store | null = null
+    let store = new Store(path, "live")
     // When each held act is due to be sent, and whether a refresh is running:
     // the listings that may come sooner than GitHub's poll interval, since
     // sema lists the inbox before it sends an act, and when the user asks
     let sends: { batch: string; at: number }[] = []
     let refreshing = false
+    // Whether the inbox restarted since the last listing, which it then
+    // lists at once, as it doesn't keep GitHub's poll interval
+    let restarted = false
     // Sends due with the last listing's that may list again, after an
     // incomplete sync, which a failed subject fetch makes
     let owed = 0
     let incomplete = false
+    // How many times a notification has arrived, which is GitHub's
+    // Last-Modified for the listing, and whether GitHub answers a listing
+    // with If-Modified-Since at that as not modified, even when a
+    // notification was marked done since
+    let version = 0
+    let notModified = rand() < 0.5
     // Notifications marked done on GitHub from elsewhere, which only the
     // user's own Done may send a request for
     const elsewhere = new Set<string>()
     // For each request GitHub accepted, in order, the newest sighting sema
     // had stored
     const accepted: number[] = []
+    // The newest sighting sema had stored when the last sync that fetched a
+    // timeline ended, or Infinity while it runs, and what that was at each
+    // accepted request
+    let fetchedThrough = -1
+    let fetching = false
+    const fresh: number[] = []
     const github: GitHubClient = {
       ...client,
+      async getTimeline(repo, number) {
+        fetching = true
+        fetchedThrough = Infinity
+        return client.getTimeline(repo, number)
+      },
       async listInbox(since) {
+        if (fetching) fetchedThrough = db.sightings().at(-1)?.id ?? 0
+        fetching = false
         const due = sends.filter((s) => s.at <= Date.now())
         sends = sends.filter((s) => s.at > Date.now())
         const retry = owed > 0 && incomplete
-        state.pollExempt = refreshing || due.length > 0 || retry
+        state.pollExempt = refreshing || restarted || due.length > 0 || retry
+        restarted = false
         owed = due.length ? due.length - 1 : retry ? owed - 1 : 0
         incomplete = false
-        return client.listInbox(since)
+        state.unchanged = notModified && since === `${version}`
+        const listing = await client.listInbox(since)
+        return listing && { ...listing, lastModified: `${version}` }
       },
       async getSubject(url) {
         if (fail.subject) {
@@ -361,7 +383,7 @@ describe("interleavings", () => {
         if (fail.writes && rand() < 0.5) throw new Error("GitHub 502 on a write")
         // A request covers what GitHub has, so sema must have it all
         const listed = truth.get(id)?.updatedAt
-        const stored = store!.notificationsAt().get(id)
+        const stored = store.notificationsAt().get(id)
         if (listed && (!stored || listed > stored))
           violations.push(`${op} ${id}, stored at ${stored}, while GitHub lists ${listed}`)
         const thread = db.sightings().find((s) => s.notification_id === id)?.thread_id
@@ -369,15 +391,17 @@ describe("interleavings", () => {
           violations.push(`${op} ${id}, which was marked done elsewhere, by a rule`)
         await client.write(op, id)
         accepted.push(db.sightings().at(-1)?.id ?? 0)
+        fresh.push(fetchedThrough)
         if (op === "done") {
           truth.delete(id)
           publish()
         }
       },
     }
-    store = new Store(path, "live")
     // With a fine-grained token for o, so that sema could merge o/r#7
-    const inbox = new Inbox({ store, github, undoMs: UNDO_MS, fineGrainedOwners: ["o"] })
+    const start = () =>
+      new Inbox({ store, github, undoMs: UNDO_MS, fineGrainedOwners: ["o"] })
+    let inbox = start()
     const db = reader(path)
     const reasons: Record<string, string> = { p: "subscribed", q: "mention" }
     let eventId = 1
@@ -392,6 +416,7 @@ describe("interleavings", () => {
       ticks.set(id, k)
       truth.set(id, notificationOf(id, k))
       elsewhere.delete(id)
+      version++
       publish()
       if (who)
         timeline.push({
@@ -468,13 +493,16 @@ describe("interleavings", () => {
           return `${id} done elsewhere`
         },
         async () => {
-          const which = pick(["subject", "writes", "timeline", "runs"] as const)
-          if (which === "timeline")
+          const which = pick(["subject", "writes", "timeline", "runs", "listing"] as const)
+          if (which === "listing") notModified = !notModified
+          else if (which === "timeline")
             state.timelineError = state.timelineError ? null : new Error("GitHub 502")
           else if (which === "runs")
             state.runsError = state.runsError ? null : new Error("GitHub 403")
           else fail[which] = !fail[which]
-          return `toggle ${which} failures`
+          return which === "listing"
+            ? "toggle listings not modified"
+            : `toggle ${which} failures`
         },
         async () => {
           const ms = Math.floor(rand() * 2 * POLL_MS)
@@ -544,6 +572,16 @@ describe("interleavings", () => {
           return "deadline"
         },
         async () => {
+          await inbox.close()
+          store = new Store(path, "live")
+          inbox = start()
+          // A restart drops the held acts
+          acts.length = 0
+          sends = []
+          restarted = true
+          return "restart"
+        },
+        async () => {
           if (!page.rows.length) return "open: nothing to open"
           const row = pick(page.rows)
           inbox.markSeen(row.id, row.arrived, [])
@@ -604,6 +642,16 @@ describe("interleavings", () => {
             !thread.some((s) => s.id > accepted[actions.indexOf(b)]! && s.id <= bound),
         )
         if (resent) continue
+        // A rule decides from a timeline fetched in the same sync, and its
+        // done is sent then, or later with nothing arrived since but the
+        // user's own activity
+        const since = thread.filter(
+          (s) => s.id > fresh[i]! && s.id <= bound && s.found !== "own",
+        )
+        if (since.length)
+          throw new Error(
+            `${a.actor} marked thread ${a.thread_id} done with no timeline fetched since sighting ${since[0]!.id} arrived`,
+          )
         const doneAt = new Map<string, string>()
         for (const b of earlier)
           if (b.kind === "done" && b.updated_at > (doneAt.get(b.notification_id) ?? ""))

@@ -2,11 +2,10 @@
 // request's changed files and the workflow runs of each repo with a new
 // workflow run notification or a failed run on an inbox pull request. It puts
 // each failed run's notification in its pull request's thread or a thread for
-// its workflow and branch, judges the notifications for the automatic rules (a
-// thread the user merged or closed, unsubscribed non-addressed,
-// own-activity-only, and filters.json, which may need the changed files),
-// sweeps the inbox with the filter rules at each sync, and holds each user
-// action in memory until its undo window ends. One queue runs the syncs and
+// its workflow and branch, stores what it found at each sighting, then at each
+// sync judges every inbox thread by the automatic rules (see rules.ts) and
+// marks done what they decide, and holds each user action in memory until its
+// undo window ends. One queue runs the syncs and
 // the sends of held actions one at a time, and in live mode a request is
 // written as an action only once GitHub accepts it. A thread's page is in
 // page.ts, and what the user asks of a pull request is in pulls.ts.
@@ -32,6 +31,7 @@ import {
 import { log, logError } from "./log.ts"
 import { Pages } from "./page.ts"
 import { Pulls } from "./pulls.ts"
+import { decide } from "./rules.ts"
 import {
   SCHEMA_VERSION,
   Store,
@@ -145,7 +145,7 @@ export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
   stored: ThreadDetail | null = null,
-): Promise<Omit<FetchedSighting, "news" | "found" | "closedOwn" | "filter" | "events">> {
+): Promise<Omit<FetchedSighting, "found" | "events">> {
   const { subject, repo } = n
   const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
   const s = subject.url ? await github.getSubject(subject.url) : null
@@ -217,6 +217,18 @@ export interface InboxOptions {
   fineGrainedOwners?: Iterable<string>
 }
 
+/** What a sync fetched for a thread at the last of its notifications to
+ *  arrive in it: the id of the sighting it stored, if it stored one, the
+ *  timeline (null when it couldn't be fetched or the thread has none), what
+ *  sema found, and a pull request's changed files (see #changedFiles) */
+interface Arrival {
+  sighting: number | null
+  events: TimelineEvent[] | null
+  found: Found | null
+  readText: boolean
+  files: ChangedFile[] | null | undefined
+}
+
 /** A user action held in memory until its requests are sent: the threads not
  *  yet sent, each with the sighting it was made for (its newest when the user
  *  acted), and its timer */
@@ -273,10 +285,8 @@ export class Inbox {
    *  the user dismisses the error, or the thread leaves the inbox */
   #errors = new Map<number, SendError>()
   #boot = `${Date.now()}`
-  /** Sightings, by id, that the merged rule has judged or gave up on */
-  #checkedClosed = new Set<number>()
-  /** Failed timeline fetches for the merged rule, by sighting */
-  #closedFailures = new Map<number, number>()
+  /** Failed timeline fetches, by sighting */
+  #timelineFailures = new Map<number, number>()
   /** Failed fetches of pull requests' changed files, by `owner/repo#number@headSha` */
   #fileFailures = new Map<string, number>()
   /** How many syncs have found no run for a workflow run notification, by
@@ -289,8 +299,8 @@ export class Inbox {
   /** The sighting at which each notification was last logged as kept */
   #keptAt = new Map<string, string>()
   /** Rules' dones that GitHub accepted only some requests of, or that a held
-   *  action or a throttle kept from being sent, by thread, to send at the
-   *  next sync */
+   *  action, a throttle, or a sync without a listing kept from being sent, by
+   *  thread, to send at the next sync that lists the inbox */
   #unfinished = new Map<number, RuleDone>()
   /** The time of each notification in GitHub's latest listing, by GitHub's
    *  id, including those in skipped repos */
@@ -357,7 +367,6 @@ export class Inbox {
           unseen: await this.pages.unseen(r.id, opened, r.updatedAt),
         })),
     )
-    if (!this.#syncing) this.#timelines.backfill()
 
     return {
       boot: this.#boot,
@@ -420,7 +429,7 @@ export class Inbox {
    *  Resolves to whether the sync fetched everything. */
   sync(force = false): Promise<boolean> {
     if (this.#ctx.closed) return Promise.resolve(false)
-    if (force) this.#timelines.retry()
+    if (force) this.#timelineFailures.clear()
     clearTimeout(this.#syncTimer)
     this.#nextForce ||= force
     this.#asked ||= force
@@ -485,8 +494,8 @@ export class Inbox {
     else this.#syncTimer = setTimeout(() => this.#scheduleSync(), at - Date.now())
   }
 
-  /** List and record the inbox, mark done what the rules decide (see
-   *  #markDone), and log what the sync did: how many notifications GitHub
+  /** List and record the inbox, mark done what the rules decide (see #decide
+   *  and #markDone), and log what the sync did: how many notifications GitHub
    *  listed and how many were new sightings, what the rules marked done, and
    *  how long it took since `started` */
   async #pull(force: boolean, started: number): Promise<boolean> {
@@ -494,24 +503,9 @@ export class Inbox {
     await this.#loadFilters()
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: string[] = []
-    const fetchedIds = new Set<number>()
     let newSightings = 0
-    const decided: RuleDone[] = []
+    const arrivals = new Map<number, Arrival>()
     const threads = (listing?.threads ?? []).filter((n) => !this.#ctx.skips(n.repo))
-    const listed = new Map(threads.map((n) => [n.id, n]))
-    // Closed inbox issues and PRs that the merged rule hasn't judged at the
-    // sighting it judges (see Store.inboxClosed), while sema has all of the
-    // thread and this listing has the notifications a done would be for (see
-    // #unchanged): one whose timeline couldn't be fetched, or one whose
-    // decision a later arrival voided
-    const unjudged = () =>
-      db
-        .inboxClosed()
-        .filter(
-          (c) =>
-            this.#unchanged(c.id, { listed: true }) && !this.#checkedClosed.has(c.sighting),
-        )
-
     if (listing) {
       this.#pollMs = listing.pollSeconds * 1000
       this.#listed = new Map(listing.threads.map((n) => [n.id, n.updatedAt]))
@@ -555,7 +549,6 @@ export class Inbox {
         for (const { n, run } of group) {
           if (this.#ctx.closed) return
           const storedId = db.threadOf(n.id, key)
-          if (storedId !== null) fetchedIds.add(storedId)
           if (this.#ctx.throttled) {
             failed.push("held until GitHub's retry time")
             continue
@@ -583,30 +576,14 @@ export class Inbox {
               continue
             }
             this.#sameAt.delete(n.id)
-            const filter = await this.#filter(
-              {
-                ...t,
-                notification: n.id,
-                reason: n.reason,
-                cleared: !!stored?.clearedSince,
-                events: judged.events ?? null,
-                items: judged.news,
-              },
-              async () => files,
-            )
             if (this.#ctx.closed) return
-            const fetched = { ...subject, ...judged, found, filter, files }
-            const { id, sighting, rule } = db.record(n, fetched, key)
-            fetchedIds.add(id)
+            const { failure, readText, events = null } = judged
+            const { id, sighting } = db.record(n, { ...subject, found, events, files }, key)
+            arrivals.set(id, { sighting, events, found, readText, files })
             if (sighting !== null) {
               newSightings++
-              // The closed-thread sweep retries only a sighting that couldn't
-              // be judged here
-              if (judged.events) this.#checkedClosed.add(sighting)
-              else if (judged.failure)
-                this.#closedFailed({ ...t, id }, sighting, judged.failure)
+              if (failure) this.#timelineFailed({ ...t, id }, sighting, failure)
             }
-            if (rule) decided.push(rule)
           } catch (e) {
             failed.push(errorMessage(e))
           }
@@ -615,41 +592,13 @@ export class Inbox {
     }
 
     if (this.#ctx.closed) return false
-    if (listing) {
-      // Judge again with a freshly fetched timeline, except a sighting this
-      // sync just tried
-      const candidates = unjudged().filter((c) => !fetchedIds.has(c.id))
-      const me = candidates.length ? await this.#ctx.who().catch(() => null) : null
-      if (me && !this.#ctx.closed) {
-        await pool(candidates, 4, async (c) => {
-          if (this.#ctx.throttled) return
-          const n = listed.get(c.notification)!
-          const events = await this.#timelines
-            .fetch(c, latestCommentOf(n))
-            .catch((e: unknown) => this.#closedFailed(c, c.sighting, e))
-          if (!events) return
-          this.#checkedClosed.add(c.sighting)
-          const closed = closedByOwn(events, me)
-          if (!closed) return
-          const news = newsOf(events, db.previousSeen(c.id, c.updatedAt), me.login)
-          const why = whyOf(closed, { reason: n.reason, title: n.subject.title }, news)
-          const done = db.ruleDone({ actor: "merged", id: c.id, sighting: c.sighting, why })
-          if (done) decided.push(done)
-        })
-      }
-    }
-
-    if (!this.#ctx.closed) decided.push(...(await this.#sweepFilters(fetchedIds)))
-    const marked = await this.#markDone(decided)
+    const marked = await this.#markDone(await this.#decide(arrivals), !!listing)
 
     if (this.#ctx.closed) return false
-    // A full listing at the next sync while the merged rule has a thread to
-    // judge again, a notification has no run yet, or a sighting is to be
-    // judged again
-    if (listing && !failed.length) {
-      const again = unjudged().length || waiting || judgeAgain
-      db.setMeta("last_modified", again ? null : listing.lastModified)
-    }
+    // A full listing at the next sync while a notification has no run yet, a
+    // sighting is to be judged again, or a rule's done is left to send
+    if (waiting || judgeAgain || this.#unfinished.size) db.setMeta("last_modified", null)
+    else if (listing && !failed.length) db.setMeta("last_modified", listing.lastModified)
     db.setMeta("synced_at", new Date().toISOString())
     // A failed listing of runs is shown, but the sync still counts as
     // complete, since it has every notification it could have
@@ -672,7 +621,6 @@ export class Inbox {
     const line = `sync ${Math.round(performance.now() - started)}ms: ${parts.join(", ")}`
     if (this.#error) logError(line)
     else log(line)
-    this.#timelines.backfill()
     return !failed.length
   }
 
@@ -704,10 +652,16 @@ export class Inbox {
    *  sent, since syncs and sends take turns, so each accepted request is
    *  written. A done that a held action, a failed request, or a throttle
    *  keeps from being sent in full is sent at the next sync, while nothing
-   *  arrives on its thread. A throttle stops the rest. A merged rule's done
-   *  that something arrived after is judged again by a later sync. Returns
-   *  the dones sent in full. */
-  async #markDone(decided: RuleDone[]): Promise<RuleDone[]> {
+   *  arrives on its thread. A throttle stops the rest. A thread that
+   *  something arrived on is judged again by the next sync. Nothing is sent
+   *  in a sync that got no `listed` inbox, since only a listing shows which
+   *  notifications were marked done elsewhere: its dones wait for the next
+   *  sync, which lists in full (see #pull). Returns the dones sent in full. */
+  async #markDone(decided: RuleDone[], listed: boolean): Promise<RuleDone[]> {
+    if (!listed) {
+      for (const d of decided) this.#unfinished.set(d.id, d)
+      return []
+    }
     const marked: RuleDone[] = []
     const tried = new Set<number>()
     const dones = [...decided, ...this.#unfinished.values()]
@@ -716,10 +670,7 @@ export class Inbox {
       if (this.#ctx.closed) break
       if (tried.has(d.id)) continue
       tried.add(d.id)
-      if (!this.#unchanged(d.id, { arrived: d.arrived, listed: true })) {
-        if (d.actor === "merged") this.#checkedClosed.delete(d.sighting)
-        continue
-      }
+      if (!this.#unchanged(d.id, { arrived: d.arrived, listed: true })) continue
       const t = this.#store.threadData(d.id)!.detail
       const held = this.#heldThreads().some((h) => h.id === d.id)
       const pending = held ? [] : this.#store.pending(d.id, ["done"])
@@ -745,38 +696,113 @@ export class Inbox {
     return marked
   }
 
-  /** Judge the sighting that the rules judge on each inbox thread (see
-   *  Store.ruleDone) against the filter rules, as on arrival, when sema has
-   *  all of the thread (see #unchanged), except the threads in `judged`,
-   *  which this sync judged on arrival. The items an issue or pull request is
-   *  judged on come from a timeline stored fresh for that sighting, with its
-   *  latest comment; a thread without one is left as it is. Returns the
-   *  dones the rules decide. */
-  async #sweepFilters(judged: ReadonlySet<number>): Promise<RuleDone[]> {
-    if (!this.#filters.rules.length) return []
+  /** The dones the rules decide (see decide), one for each inbox thread that
+   *  a rule marks done. A thread is judged at the sighting Store.judged has
+   *  for it, and only when sema has stored everything GitHub lists for it
+   *  (see #unchanged) and it has no done waiting to be sent that still
+   *  stands: nothing arrived on the thread since that done was decided (see
+   *  Store.unchanged). A done that no longer stands is dropped, so that the
+   *  thread is judged at what arrived, in the sync that stored it.
+   *
+   *  A rule that depends on an issue's or pull request's timeline decides
+   *  only from one fetched in this sync that has the sighting's latest
+   *  comment, so that a reply whose notification GitHub hasn't listed yet
+   *  keeps the thread in the inbox. For a thread with a notification in this
+   *  sync's `arrivals`, that is the timeline fetched for the arrival. When
+   *  that fetch failed, the news and the user's close are unknown, so only a
+   *  filter rule that needs neither can act. For any other thread, the stored
+   *  timeline is used only to tell whether to fetch. Sema fetches and stores
+   *  the timeline when none is stored for the sighting, or when a rule would
+   *  mark the thread done going by the stored one, as after a change to
+   *  filters.json. It then decides from the fetched one. When that fetch
+   *  fails, no rule acts. */
+  async #decide(arrivals: ReadonlyMap<number, Arrival>): Promise<RuleDone[]> {
     const me = await this.#ctx.who().catch(() => null)
     if (!me || this.#ctx.closed) return []
     const decided: RuleDone[] = []
-    await pool(this.#store.filterTargets(), 4, async (t) => {
-      if (judged.has(t.id) || !this.#unchanged(t.id, { listed: true })) return
-      const complete =
-        !!t.events &&
-        (!t.latestCommentUrl || hasLatestComment(t.events, t.latestCommentUrl))
-      if (isIssueOrPr(t) && !complete) return
-      const previous = this.#store.previousSeen(t.id, t.updatedAt)
-      const news = t.events
-        ? newsOf(t.events, previous, me.login)
-        : newsWithoutTimeline(t.kind)
-      const match = await this.#filter({ ...t, items: news }, async () =>
-        isPull(t) ? this.#changedFiles(t) : null,
-      )
-      const why = match && whyOf(match, t, news)
-      const done =
-        why &&
-        this.#store.ruleDone({ actor: "filter", id: t.id, sighting: t.sighting, why })
-      if (done) decided.push(done)
+    await pool(this.#store.judged(), 4, async (t) => {
+      const unfinished = this.#unfinished.get(t.id)
+      if (unfinished && this.#store.unchanged(t.id, unfinished.arrived)) return
+      this.#unfinished.delete(t.id)
+      if (!this.#unchanged(t.id, { listed: true })) return
+      const arrival = arrivals.get(t.id)
+      const has = (events: TimelineEvent[] | null) =>
+        !!events && (!t.latestCommentUrl || hasLatestComment(events, t.latestCommentUrl))
+      const previous = this.#store.previousSighting(t.id, t.updatedAt)
+      const rule = async (events: TimelineEvent[] | null): Promise<RuleDone | null> => {
+        const news = events
+          ? newsOf(events, previous?.updatedAt ?? null, me.login)
+          : newsWithoutTimeline(t.kind)
+        const filter = await this.#filter({ ...t, events, items: news }, async () =>
+          !isPull(t) ? null : arrival ? arrival.files : this.#changedFiles(t),
+        )
+        const now = arrival?.sighting === t.sighting ? arrival : null
+        const found = now?.found ?? null
+        const readText = !!now?.readText
+        const closedOwn = events && closedByOwn(events, me)
+        const done = decide({ ...t, found, readText, closedOwn, news, filter })
+        return (
+          done && {
+            actor: done.actor,
+            id: t.id,
+            arrived: t.arrived,
+            why: whyOf(done.match, t, news),
+          }
+        )
+      }
+      let events: TimelineEvent[] | null = null
+      if (arrival) events = has(arrival.events) ? arrival.events : null
+      else if (isIssueOrPr(t)) {
+        if (!has(t.events) || (await rule(t.events))) events = await this.#refetch(t)
+        if (!events) return
+      }
+      const done = await rule(events)
+      if (done && !this.#ctx.closed) decided.push(done)
     })
     return decided
+  }
+
+  /** Fetch the timeline of an inbox issue or pull request for the sighting
+   *  the rules judge, and store it as fresh for the thread's newest sighting,
+   *  since it was fetched after every stored sighting arrived. Null
+   *  during a throttle, when the fetch fails, and once three fetches for the
+   *  sighting have failed in a row (see #timelineFailed). */
+  async #refetch(
+    t: ThreadRef & {
+      id: number
+      kind: string
+      number: number
+      sighting: number
+      newestAt: string
+      latestCommentUrl: string | null
+    },
+  ): Promise<TimelineEvent[] | null> {
+    if ((this.#timelineFailures.get(t.sighting) ?? 0) >= 3 || this.#ctx.throttled)
+      return null
+    try {
+      const events = await this.#timelines.fetch(t, t.latestCommentUrl)
+      this.#timelineFailures.delete(t.sighting)
+      if (this.#ctx.closed) return null
+      this.#store.saveTimeline(t.id, t.newestAt, events)
+      this.#ctx.changed()
+      return events
+    } catch (e) {
+      return this.#timelineFailed(t, t.sighting, e)
+    }
+  }
+
+  /** Count a failed timeline fetch for the `sighting` of `t`. After the
+   *  third in a row, no sync fetches the timeline for that sighting again until a
+   *  Refresh. The thread stays in the inbox unless a later sighting is
+   *  judged. Returns null. */
+  #timelineFailed(t: ThreadRef, sighting: number, error: unknown): null {
+    const failures = (this.#timelineFailures.get(sighting) ?? 0) + 1
+    this.#timelineFailures.set(sighting, failures)
+    if (failures === 3)
+      logError(
+        `rules gave up on ${nameOf(t)} after 3 failed timeline fetches: ${errorMessage(error)}`,
+      )
+    return null
   }
 
   /** The filter rules' done for a sighting, or null. When the rules need a
@@ -924,16 +950,14 @@ export class Inbox {
     return pull === null ? { n, run } : asPull(pull)
   }
 
-  /** Judge a new sighting for the automatic rules from a freshly fetched
-   *  timeline, and find what happened since the previous sighting (see
-   *  foundSince, which compares with the stored timeline and `previousBody`,
-   *  the opening post at the previous sighting). What sema found at a later
-   *  sighting is logged, with the new items when it is `activity`. When the
-   *  timeline can't be fetched or is behind the notification, `news`,
-   *  `found`, and `closedOwn` are null, and `failure` has why. A thread with no timeline
-   *  has the news of newsWithoutTimeline, and `found` and `closedOwn` are
-   *  null. A thread not stored yet (`id` null) has no previous sighting.
-   *  `readText` is foundSince's. */
+  /** What sema found at a new sighting of an issue or pull request, from a
+   *  freshly fetched timeline (see foundSince, which compares it with the
+   *  stored timeline and `previousBody`, the opening post at the previous
+   *  sighting). What sema found at a later sighting is logged, with the new
+   *  items when it is `activity`. When the timeline can't be fetched or is
+   *  behind the notification, `found` is null and `failure` has why. A
+   *  thread with no timeline has `found` null too. A thread not stored yet
+   *  (`id` null) has no previous sighting. `readText` is foundSince's. */
   async #judge(t: {
     id: number | null
     repo: string
@@ -947,21 +971,18 @@ export class Inbox {
     body: string | null
     previousBody: string | null
   }): Promise<{
-    news: NewsItem[] | null
     found: Found | null
-    closedOwn: RuleMatch | null
-    readText?: boolean
-    events?: TimelineEvent[] | null
+    readText: boolean
+    events?: TimelineEvent[]
     failure?: unknown
   }> {
-    if (!isIssueOrPr(t))
-      return { news: newsWithoutTimeline(t.kind), found: null, closedOwn: null }
+    if (!isIssueOrPr(t)) return { found: null, readText: false }
     const previous = this.#store.previousSighting(t.id, t.updatedAt)
     const before = previous && this.#store.timeline(t.id!, previous.updatedAt)
     try {
       const [me, events] = await Promise.all([
         this.#ctx.who(),
-        this.#timelines.fetch({ ...t, number: t.number! }, t.latestCommentUrl),
+        this.#timelines.fetch(t, t.latestCommentUrl),
       ])
       const { found, added, readText } = foundSince(
         events,
@@ -982,15 +1003,9 @@ export class Inbox {
           .with("same", () => log(`nothing new on ${on}, and no change found`))
           .with("own", () => {})
           .exhaustive()
-      return {
-        news: newsOf(events, previous?.updatedAt ?? null, me.login),
-        found,
-        closedOwn: closedByOwn(events, me),
-        readText,
-        events,
-      }
+      return { found, readText, events }
     } catch (e) {
-      return { news: null, found: null, closedOwn: null, failure: e }
+      return { found: null, readText: false, failure: e }
     }
   }
 
@@ -1007,21 +1022,6 @@ export class Inbox {
     if (first?.updatedAt === n.updatedAt) return Date.now() - first.at >= SAME_AGAIN_MS
     this.#sameAt.set(n.id, { updatedAt: n.updatedAt, at: Date.now() })
     return false
-  }
-
-  /** Count a failed timeline fetch for the merged rule at the `sighting` of
-   *  `t`, and give up on it after the third, leaving the thread in the
-   *  inbox. Returns null. */
-  #closedFailed(t: ThreadRef, sighting: number, error: unknown): null {
-    const failures = (this.#closedFailures.get(sighting) ?? 0) + 1
-    this.#closedFailures.set(sighting, failures)
-    if (failures === 3) {
-      this.#checkedClosed.add(sighting)
-      logError(
-        `merged rule gave up on ${nameOf(t)} after 3 failed timeline fetches: ${errorMessage(error)}`,
-      )
-    }
-    return null
   }
 
   /** Hold a user action on threads as the page showed them, to be sent at
@@ -1194,11 +1194,11 @@ export class Inbox {
     }
   }
 
-  /** Wait until the queue is empty and no backfill is running */
+  /** Wait until the queue is empty */
   async idle(): Promise<void> {
-    for (let tail; tail !== this.#queue || this.#timelines.backfilling;) {
+    for (let tail; tail !== this.#queue;) {
       tail = this.#queue
-      await Promise.allSettled([tail, this.#timelines.backfilling])
+      await tail.catch(() => {})
     }
   }
 

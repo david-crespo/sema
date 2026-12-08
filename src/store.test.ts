@@ -3,15 +3,16 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, test } from "vitest"
+import { decide, type Facts } from "./rules.ts"
 import { SCHEMA_VERSION, Store, subjectKey, type FetchedSighting } from "./store.ts"
 import {
   CLOSED,
   MERGED,
+  OWN,
   whyOf,
   type ActionKind,
   type ChangedFile,
   type Mode,
-  type NewsItem,
   type ThreadNotification,
   type WorkflowRun,
 } from "./types.ts"
@@ -59,7 +60,6 @@ const makeSighting = (
   bodyHtml: "<p>Opening body</p>",
   comment: null,
   headSha: null,
-  news: [],
   found: "activity",
   ...overrides,
 })
@@ -75,11 +75,36 @@ let lastStore: Store | null = null
  *  `notification`, in the last store made, or 0 when there is none */
 const id = (notification: string) => lastStore?.threadOf(notification) ?? 0
 
-/** Record a sighting, and write the done a rule decides on it, as a
- *  simulate inbox does */
-const record = (store: Store, n: ThreadNotification, s: FetchedSighting) => {
-  const { rule } = store.record(n, s)
-  if (rule) store.write(rule)
+/** What the rules judge on the thread of the notification with GitHub's id
+ *  `notification` (see Store.judged), in the last store made, or undefined
+ *  when the thread isn't in the inbox */
+const judged = (notification: string) =>
+  lastStore?.judged().find((t) => t.id === id(notification))
+
+/** The facts the rules decide by that an inbox gets from a thread's timeline
+ *  and from filters.json, which the store doesn't have */
+type Supplied = Partial<Pick<Facts, "closedOwn" | "news" | "filter" | "readText">>
+
+/** Record a sighting, then judge its thread by the rules and write the done
+ *  they decide, as a simulate inbox does at each sync. The rules decide by
+ *  the store's facts (see Store.judged), the `supplied` ones, and what the
+ *  sighting found when it is the one they judge. Returns the actor of the
+ *  rule that wrote a done, or null when none did. */
+const record = (
+  store: Store,
+  n: ThreadNotification,
+  s: FetchedSighting,
+  supplied: Supplied = {},
+) => {
+  const { id, sighting } = store.record(n, s)
+  const t = store.judged().find((t) => t.id === id)
+  if (!t) return null
+  const found = t.sighting === sighting ? s.found : null
+  const facts = { readText: false, closedOwn: null, news: [], filter: null, ...supplied }
+  const done = decide({ ...t, found, ...facts })
+  if (!done) return null
+  const why = whyOf(done.match, t, facts.news)
+  return store.write({ actor: done.actor, id, arrived: t.arrived, why }) ? done.actor : null
 }
 
 /** Write the user's actions on a thread as the page showed it at its
@@ -89,19 +114,29 @@ const write = (store: Store, id: number, kinds: ActionKind[], updatedAt = T0) =>
     store.write({ actor: "user", id, arrived: store.sightingAt(id, updatedAt) ?? 0, kind }),
   )
 
-/** Record thread `id`'s sighting at hour `h` with `reason` and write the done
- *  a rule decides on it. Returns that rule's actor, or null when none wrote one. */
-const sight = (
-  store: Store,
+/** The notification with GitHub's id `id` at hour `h` with `reason`, and what
+ *  sema fetched for it, as Store.record takes them */
+const sightingOf = (
   id: string,
   h: number,
   reason = "subscribed",
   overrides: Partial<FetchedSighting> = {},
 ) => {
   const n = makeNotification({ id, updatedAt: at(h), reason })
-  const { rule } = store.record(n, makeSighting(n, overrides))
-  return rule && store.write(rule) ? rule.actor : null
+  return [n, makeSighting(n, overrides)] as const
 }
+
+/** Record thread `id`'s sighting at hour `h` with `reason`, and judge the
+ *  thread as `record` does. Returns the actor of the rule that wrote a done,
+ *  or null when none did. */
+const sight = (
+  store: Store,
+  id: string,
+  h: number,
+  reason = "subscribed",
+  overrides: Partial<FetchedSighting> = {},
+  supplied: Supplied = {},
+) => record(store, ...sightingOf(id, h, reason, overrides), supplied)
 
 describe("Store", () => {
   let tmp: string | null = null
@@ -243,51 +278,70 @@ describe("Store", () => {
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("1")])
   })
 
-  test("a rule's done is written only while what the rule needed still holds", () => {
+  test("a rule's done is written only while nothing has arrived on its thread since the rules judged it", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "own" })
-    const { rule } = store.record(n1, makeSighting(n1, { found: "own" }))
-    expect(rule).toMatchObject({
-      actor: "own",
+    const { sighting } = store.record(n1, makeSighting(n1, { found: "own" }))
+    const t = judged("own")!
+    expect(t).toMatchObject({
       id: id("own"),
-      sighting: store.sightingAt(id("own"), T0),
+      sighting,
+      arrived: sighting,
+      sole: true,
+      addressed: false,
+      closeHandled: false,
+      unsubscribed: false,
     })
-    // The rule decides without writing
+    const done = {
+      actor: "own",
+      id: t.id,
+      arrived: t.arrived,
+      why: whyOf(OWN, t, []),
+    } as const
+    // Judging writes nothing
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("own")])
-    expect(store.unchanged(rule!.id, rule!.arrived)).toBe(true)
+    expect(store.unchanged(done.id, done.arrived)).toBe(true)
 
     // A newer sighting arrives before the done is written
     const n2 = makeNotification({ id: "own", updatedAt: "2026-11-20T11:00:00.000Z" })
     store.record(n2, makeSighting(n2))
-    expect(store.unchanged(rule!.id, rule!.arrived)).toBe(false)
-    expect(store.write(rule!)).toBe(false)
+    expect(store.unchanged(done.id, done.arrived)).toBe(false)
+    expect(store.write(done)).toBe(false)
     expect(store.actionsFor(id("own"))).toEqual([])
 
-    // The own rule acts only on a sole unresolved sighting
+    // The rules judge the newest sighting, which isn't the thread's sole
+    // unresolved one
     const n3 = makeNotification({ id: "own", updatedAt: "2026-11-20T12:00:00.000Z" })
-    const later = store.record(n3, makeSighting(n3, { found: "own" })).rule
-    expect(later).toBeNull()
+    const later = store.record(n3, makeSighting(n3, { found: "own" })).sighting
+    expect(judged("own")).toMatchObject({ sighting: later, arrived: later, sole: false })
   })
 
   test("a sighting with only changes adds nothing, unless it newly addresses the user", () => {
     const store = makeStore()
     const T1 = "2026-11-20T11:00:00.000Z"
     const T2 = "2026-11-20T12:00:00.000Z"
-    const filter = { rule: "filter", name: "everything", condition: "repo" }
     const shown = () => [store.inboxRows().map((r) => [r.id, r.updatedAt]), kinds()]
     const kinds = () => store.actionsFor(id("1")).map((a) => [a.actor, a.kind])
+    const sightingId = (updatedAt: string) => store.sightingAt(id("1"), updatedAt)
     const n0 = makeNotification({ id: "1" })
     record(store, n0, makeSighting(n0))
     const n1 = makeNotification({ id: "1", updatedAt: T1 })
-    record(store, n1, makeSighting(n1, { found: "changed", filter }))
+    record(store, n1, makeSighting(n1, { found: "changed" }))
     expect(shown()).toEqual([[[id("1"), T0]], []])
     expect(store.threadData(id("1"))?.newestUpdatedAt).toBe(T1)
+    // The rules still judge the earlier sighting, as the only unresolved one
+    expect(judged("1")).toMatchObject({
+      sighting: sightingId(T0),
+      arrived: sightingId(T1),
+      sole: true,
+    })
 
     // Done, it stays done, and no rule judges it
     write(store, id("1"), ["done"], T1)
     const n2 = makeNotification({ id: "1", updatedAt: T2 })
-    record(store, n2, makeSighting(n2, { found: "changed", filter }))
+    record(store, n2, makeSighting(n2, { found: "changed" }))
     expect(shown()).toEqual([[], [["user", "done"]]])
+    expect(store.judged()).toEqual([])
     expect(store.doneRows(null, 50).rows.map((r) => [r.id, r.updatedAt])).toEqual([
       [id("1"), T0],
     ])
@@ -300,9 +354,13 @@ describe("Store", () => {
     })
     record(store, n3, makeSighting(n3, { found: "changed" }))
     expect(shown()).toEqual([[[id("1"), n3.updatedAt]], [["user", "done"]]])
+    expect(judged("1")).toMatchObject({
+      sighting: sightingId(n3.updatedAt),
+      addressed: true,
+    })
 
     // A later edit with the same reason doesn't address the user again, so the
-    // row keeps the mention's sighting
+    // row keeps the mention's sighting, and the rules still judge it
     const n4 = makeNotification({
       id: "1",
       updatedAt: "2026-11-20T14:00:00.000Z",
@@ -310,163 +368,134 @@ describe("Store", () => {
     })
     record(store, n4, makeSighting(n4, { found: "changed" }))
     expect(shown()).toEqual([[[id("1"), n3.updatedAt]], [["user", "done"]]])
+    expect(judged("1")).toMatchObject({
+      sighting: sightingId(n3.updatedAt),
+      arrived: sightingId(n4.updatedAt),
+      addressed: true,
+      sole: true,
+    })
   })
 
   test("the merged rule's close stays handled through changes that add nothing, and not through changes that newly address the user", () => {
     const store = makeStore()
-    const merged = (h: number, reason: string, overrides: Partial<FetchedSighting>) =>
-      sight(store, "m", h, reason, { state: "merged", ...overrides })
-    const unhandled = () => store.inboxClosed().map((t) => t.id)
-    merged(10, "author", { closedOwn: MERGED })
-    expect(store.actionsFor(id("m")).map((a) => a.actor)).toEqual(["merged"])
+    const merged = (h: number, reason: string, overrides: Partial<FetchedSighting> = {}) =>
+      sight(store, "m", h, reason, { state: "merged", ...overrides }, { closedOwn: MERGED })
+    expect(merged(10, "author")).toBe("merged")
+    expect(judged("m")).toBeUndefined()
     // Only the user's activity, at a new mention, brings the thread back, and
     // the close is still handled
-    merged(11, "mention", { found: "own" })
+    expect(merged(11, "mention", { found: "own" })).toBeNull()
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("m")])
-    expect(unhandled()).toEqual([])
+    expect(judged("m")?.closeHandled).toBe(true)
     // An edit at the same reason, and then one that requests the user's review
     merged(12, "mention", { found: "changed" })
-    expect(unhandled()).toEqual([])
+    expect(judged("m")?.closeHandled).toBe(true)
     merged(13, "review_requested", { found: "changed" })
-    expect(unhandled()).toEqual([id("m")])
+    expect(judged("m")?.closeHandled).toBe(false)
+    expect(store.actionsFor(id("m")).map((a) => a.actor)).toEqual(["merged"])
   })
 
-  test("the merged rule passes over a sighting that newly addresses the user, on arrival and in the sweep", () => {
+  test("a sighting newly addresses the user when its reason is a direct one that its notification's previous sighting didn't have", () => {
     const store = makeStore()
-    /** Whether the merged rule marks done a pull request the user merged,
-     *  seen at 11 with `reason` after a sighting at 10 with `before` unless
-     *  that is null: on arrival, and in the sweep after its timeline couldn't
-     *  be fetched on arrival */
-    const marks = (before: string | null, reason: string) => {
-      const [arrival, swept] = [`a ${before} ${reason}`, `s ${before} ${reason}`]
-      if (before) for (const id of [arrival, swept]) sight(store, id, 10, before)
-      const merged = { state: "merged", closedOwn: MERGED } as const
-      const unjudged = { state: "merged", found: null, news: null } as const
-      sight(store, swept, 11, reason, unjudged)
-      const why = whyOf(MERGED, { reason, title: "Fix widget" }, null)
-      return [
-        sight(store, arrival, 11, reason, merged) === "merged",
-        store.ruleDone({
-          actor: "merged",
-          id: id(swept),
-          sighting: store.sightingAt(id(swept), at(11))!,
-          why,
-        }) !== null,
-      ]
-    }
-    expect(marks("author", "review_requested")).toEqual([false, false])
-    expect(marks("author", "mention")).toEqual([false, false])
-    expect(marks(null, "review_requested")).toEqual([false, false])
-    // GitHub repeats a direct reason, which doesn't address the user again
-    expect(marks("review_requested", "review_requested")).toEqual([true, true])
+    const rows: [before: string | null, reason: string, addressed: boolean][] = [
+      [null, "review_requested", true],
+      [null, "team_mention", true],
+      ["author", "review_requested", true],
+      ["author", "mention", true],
+      ["author", "team_mention", true],
+      // GitHub repeats a direct reason, which doesn't address the user again
+      ["review_requested", "review_requested", false],
+      ["mention", "mention", false],
+      [null, "author", false],
+      ["mention", "author", false],
+    ]
+    // Whatever sema found at the sighting, including when it couldn't judge it
+    for (const found of ["activity", "own", null] as const)
+      for (const [before, reason, addressed] of rows) {
+        const name = `${before} ${reason} ${found}`
+        if (before) store.record(...sightingOf(name, 10, before))
+        const { sighting: recorded } = store.record(
+          ...sightingOf(name, 11, reason, { found }),
+        )
+        expect(judged(name), name).toMatchObject({ sighting: recorded, addressed })
+      }
   })
 
-  test("the merged rule acts only on a closed thread, on arrival and in the sweep", () => {
+  test("the rules judge a closed thread at a sighting that sema couldn't judge on arrival", () => {
     const store = makeStore()
-    // GitHub has the thread open again before its timeline has the reopen
-    expect(
-      sight(store, "open", 10, "subscribed", { state: "open", closedOwn: CLOSED }),
-    ).toBeNull()
-    for (const state of ["closed", "completed"] as const) {
-      const closed = { state, closedOwn: CLOSED }
-      expect(sight(store, state, 10, "subscribed", closed), state).toBe("merged")
-    }
-    // The sweep judges a closed thread whose timeline couldn't be fetched on arrival
-    sight(store, "unjudged", 10, "subscribed", {
+    const { sighting: recorded } = store.record(
+      ...sightingOf("unjudged", 10, "subscribed", { state: "completed", found: null }),
+    )
+    expect(judged("unjudged")).toMatchObject({
+      sighting: recorded,
       state: "completed",
-      found: null,
-      news: null,
+      sole: true,
+      closeHandled: false,
+      events: null,
     })
-    expect(store.inboxClosed().map((t) => t.id)).toEqual([id("unjudged")])
   })
 
   test("the merged rule marks done the user's close again after someone else acted", () => {
     const store = makeStore()
-    const closed = { state: "completed", closedOwn: CLOSED } as const
-    expect(sight(store, "c", 10, "subscribed", closed)).toBe("merged")
+    const closed = { state: "completed" } as const
+    const byUser = { closedOwn: CLOSED }
+    expect(sight(store, "c", 10, "subscribed", closed, byUser)).toBe("merged")
     // Someone else reopens the thread, and the user closes it again
     expect(sight(store, "c", 11, "subscribed", { state: "open" })).toBeNull()
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("c")])
-    expect(sight(store, "c", 12, "subscribed", { ...closed, found: "own" })).toBe("merged")
+    expect(judged("c")).toMatchObject({ state: "open", closeHandled: false })
+    const again = { ...closed, found: "own" } as const
+    expect(sight(store, "c", 12, "subscribed", again, byUser)).toBe("merged")
+    // The done covers the reopen's sighting too
+    expect(store.inboxRows()).toEqual([])
+    // The merged rule has acted on that close, so the own rule marks done the
+    // user's later activity
+    expect(sight(store, "c", 13, "subscribed", again, byUser)).toBe("own")
   })
 
-  test("the unsubscribed rule marks done only quiet news on a thread's sole unresolved sighting", () => {
+  test("the rules judge a thread's newest unresolved sighting in time order, which is its sole one only when it has no other", () => {
     const store = makeStore()
-    const bob = (body: string, mentionsYou = false): NewsItem => ({
-      event: "commented",
-      who: "bob",
-      at: at(11),
-      body,
-      mentionsYou,
-    })
-    const quiet = { news: [bob("looks good")] }
-    /** The rule's actor at a sighting of thread `id` at `h` with `reason`,
-     *  after the user unsubscribed from it at 10 */
-    const unsubscribed = (
-      name: string,
-      h: number,
-      reason: string,
-      overrides: Partial<FetchedSighting> = quiet,
-    ) => {
-      if (!id(name)) {
-        sight(store, name, 10)
-        write(store, id(name), ["unsubscribe", "done"])
-      }
-      return sight(store, name, h, reason, overrides)
-    }
-    expect(unsubscribed("quiet", 11, "subscribed")).toBe("unsubscribed")
-    // A reason the rule doesn't know, a team mention, a comment that mentions
-    // the user, and news sema couldn't get
-    expect([
-      unsubscribed("new", 11, "new_reason"),
-      unsubscribed("team", 11, "team_mention"),
-      unsubscribed("ping", 11, "subscribed", { news: [bob("@me look", true)] }),
-      unsubscribed("unknown", 11, "subscribed", { news: null }),
-    ]).toEqual([null, null, null, null])
-    // Quiet news after a mention still in the inbox, and at a sighting older
-    // than such a mention
-    unsubscribed("after", 11, "mention")
-    expect(unsubscribed("after", 12, "subscribed")).toBeNull()
-    unsubscribed("older", 12, "mention")
-    expect(unsubscribed("older", 11, "subscribed")).toBeNull()
-  })
-
-  test("the own rule passes over a sighting that newly addresses the user", () => {
-    const store = makeStore()
-    const own = { found: "own" } as const
-    expect(sight(store, "first", 10, "team_mention", own)).toBeNull()
-    for (const reason of ["team_mention", "mention"]) {
-      expect(sight(store, reason, 10, "author", own)).toBe("own")
-      expect(sight(store, reason, 11, reason, own), reason).toBeNull()
-    }
-    // A repeated mention isn't a new one, but the earlier sighting is still
-    // in the inbox
-    expect(sight(store, "mention", 12, "mention", own)).toBeNull()
-  })
-
-  test("the rules come in order: merged, unsubscribed, own, and then filters", () => {
-    const store = makeStore()
-    const filter = { rule: "filter", name: "everything", condition: "repo" }
-    for (const name of ["merged", "unsubscribed"]) {
+    const sightingId = (name: string, h: number) => store.sightingAt(id(name), at(h))
+    // Two threads the user unsubscribed from and marked done
+    for (const name of ["after", "older"]) {
       sight(store, name, 10)
       write(store, id(name), ["unsubscribe", "done"])
+      expect(judged(name)).toBeUndefined()
     }
-    const merged = { state: "merged", closedOwn: MERGED } as const
-    expect([
-      sight(store, "merged", 11, "subscribed", { ...merged, found: "own", filter }),
-      sight(store, "unsubscribed", 11, "subscribed", { found: "own", filter }),
-      sight(store, "own", 10, "subscribed", { found: "own", filter }),
-      sight(store, "filter", 10, "subscribed", { filter }),
-    ]).toEqual(["merged", "unsubscribed", "own", "filter"])
+    // A mention, and then quiet news while the mention is still in the inbox
+    expect(sight(store, "after", 11, "mention")).toBeNull()
+    expect(judged("after")).toMatchObject({
+      sighting: sightingId("after", 11),
+      reason: "mention",
+      sole: true,
+      unsubscribed: true,
+    })
+    expect(sight(store, "after", 12)).toBeNull()
+    expect(judged("after")).toMatchObject({
+      sighting: sightingId("after", 12),
+      arrived: sightingId("after", 12),
+      reason: "subscribed",
+      sole: false,
+      unsubscribed: true,
+    })
+    // Quiet news that arrives after a mention newer than it
+    sight(store, "older", 12, "mention")
+    expect(sight(store, "older", 11)).toBeNull()
+    expect(judged("older")).toMatchObject({
+      sighting: sightingId("older", 12),
+      arrived: sightingId("older", 11),
+      reason: "mention",
+      sole: false,
+    })
   })
 
   test("a filter marks done only a thread's sole unresolved sighting", () => {
     const store = makeStore()
     const filter = { rule: "filter", name: "everything", condition: "repo" }
     sight(store, "1", 10)
-    expect(sight(store, "1", 11, "subscribed", { filter })).toBeNull()
+    expect(sight(store, "1", 11, "subscribed", {}, { filter })).toBeNull()
     write(store, id("1"), ["done"], at(11))
-    expect(sight(store, "1", 12, "subscribed", { filter })).toBe("filter")
+    expect(sight(store, "1", 12, "subscribed", {}, { filter })).toBe("filter")
   })
 
   test("current tells a thread's shown sighting from a stale or unknown one", () => {
@@ -501,7 +530,7 @@ describe("Store", () => {
 
     // 2. Merged PR by user records merged:done
     const m1 = makeNotification({ id: "m-1", updatedAt: T0 })
-    record(store, m1, makeSighting(m1, { state: "merged", closedOwn: MERGED }))
+    record(store, m1, makeSighting(m1, { state: "merged" }), { closedOwn: MERGED })
     expect(store.inboxRows()).toEqual([])
     expect(store.actionsFor(id("m-1")).map((a) => [a.actor, a.kind])).toEqual([
       ["merged", "done"],
@@ -542,7 +571,7 @@ describe("Store", () => {
     expect(cleared()).toEqual([at(10), "user"])
     sight(store, "c", 11, "subscribed", { found: "own" })
     expect(cleared()).toEqual([at(11), "own"])
-    sight(store, "c", 12, "subscribed", { state: "merged", closedOwn: MERGED })
+    sight(store, "c", 12, "subscribed", { state: "merged" }, { closedOwn: MERGED })
     expect(cleared()).toEqual([at(12), "merged"])
   })
 
@@ -664,13 +693,17 @@ describe("Store", () => {
     ).toBe(false)
     expect(store.seenKeys(id("t-1"))).toEqual(new Set(["commented:1", "commented:2"]))
 
-    expect(store.missingTimelines().map((t) => t.id)).toEqual([id("t-1")])
+    // The rules have the timeline once it is stored for the sighting they judge
+    expect(judged("t-1")?.events).toBeNull()
     store.saveTimeline(id("t-1"), "2026-11-20T10:00:00.000Z", [
       { event: "commented", id: 1, who: "bob", at: "2026-11-20T10:00:00.000Z", body: "hi" },
     ])
-    expect(store.missingTimelines()).toEqual([])
+    expect(judged("t-1")?.events).toHaveLength(1)
     expect(store.timeline(id("t-1"), "2026-11-20T10:00:00.000Z")).toHaveLength(1)
     expect(store.timeline(id("t-1"), "2026-11-20T11:00:00.000Z")).toBeNull()
+    const later = makeNotification({ id: "t-1", updatedAt: "2026-11-20T11:00:00.000Z" })
+    record(store, later, makeSighting(later))
+    expect(judged("t-1")?.events).toBeNull()
   })
 
   test("keeps a pull request's changed files for one head commit at a time", () => {

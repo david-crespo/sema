@@ -28,30 +28,23 @@ import {
   Actor,
   ChangedFile,
   ClearActor,
-  ClosedState,
   DIRECT_REASONS,
   FailedRun,
   Found,
-  OWN,
   ThreadComment,
   ThreadSize,
   ThreadState,
   TimelineEvent,
-  UNADDRESSED_REASONS,
-  UNSUBSCRIBED,
   Why,
   WhyJson,
   errorMessage,
   latestCommentOf,
-  whyOf,
   type Done,
   type DoneRow,
   FAILED_CONCLUSIONS,
   type Mode,
-  type NewsItem,
   type PreviousSighting,
   type RuleActor,
-  type RuleMatch,
   type ShownThread,
   type ThreadContent,
   type ThreadKind,
@@ -313,21 +306,10 @@ export interface FetchedSighting {
   /** A pull request's head commit, or null for anything else and when the
    *  subject couldn't be fetched */
   headSha: string | null
-  /** New items since the previous sighting, or null when the timeline was
-   *  unavailable or behind the notification */
-  news: NewsItem[] | null
   /** What sema found since the previous sighting (see TABLES), or null when it
    *  couldn't judge the sighting */
   found: Found | null
-  /** What the merged rule records, when the user closed the thread and nobody
-   *  else acted since */
-  closedOwn?: RuleMatch | null
-  /** Whether someone else has a new item with text to read that the user
-   *  read on GitHub (see foundSince). The own rule doesn't act then, since
-   *  the user may reply again. */
-  readText?: boolean
-  /** The first filter rule that matches */
-  filter?: RuleMatch | null
+  /** The timeline fetched for the sighting, when it could be */
   events?: TimelineEvent[] | null
   /** A pull request's changed files at `headSha` (see Store.files), when
    *  fetched */
@@ -361,8 +343,9 @@ export interface StoredThread {
   clearedActor: ClearActor | null
 }
 
-/** The sighting of an inbox thread that the rules judge, for a filter sweep */
-export interface FilterTarget {
+/** The sighting of an inbox thread that the rules judge, the newest
+ *  unresolved one, with what the rules decide by */
+export interface Judged {
   id: number
   sighting: number
   /** GitHub's id for the sighting's notification */
@@ -372,6 +355,7 @@ export interface FilterTarget {
   number: number | null
   title: string
   author: string | null
+  state: ThreadState | null
   /** The opening body, or null when its subject was never fetched */
   body: string | null
   /** Whether the user has cleared the thread before */
@@ -381,7 +365,20 @@ export interface FilterTarget {
   latestCommentUrl: string | null
   /** The sighting's head commit, for a pull request */
   headSha: string | null
-  /** The stored timeline, when fresh for this sighting */
+  /** Whether it is the thread's only unresolved sighting */
+  sole: boolean
+  /** Whether it newly addresses the user (see addressed) */
+  addressed: boolean
+  /** Whether the merged rule has handled the thread's close (see closeHandled) */
+  closeHandled: boolean
+  /** Whether the user has unsubscribed from the thread */
+  unsubscribed: boolean
+  /** The thread's sighting that arrived last */
+  arrived: number
+  /** The time of the thread's newest sighting, which a timeline fetched now
+   *  is fresh for */
+  newestAt: string
+  /** The stored timeline, when it is for this sighting or a later one */
   events: TimelineEvent[] | null
 }
 
@@ -393,16 +390,11 @@ export interface TimelineTarget {
   updatedAt: string
 }
 
-/** A thread's id, or null for one not stored yet, and its repo and number
- *  when it has one */
-export type ThreadRef = Pick<ThreadRow, "repo" | "number"> & { id: number | null }
-
-/** A rule's done of the thread `id` that judged its `sighting`, decided
- *  when `arrived` was the thread's last sighting to arrive */
+/** A rule's done of the thread `id`, decided when `arrived` was the thread's
+ *  last sighting to arrive */
 export interface RuleDone {
   actor: RuleActor
   id: number
-  sighting: number
   arrived: number
   why: Why
 }
@@ -750,22 +742,6 @@ export class Store {
     return newer?.known === 1 && newer.newer === 0
   }
 
-  /** A rule's done, as it stands now: its sighting is the one the rules judge
-   *  (see thread_state), and for the merged rule, that rule hasn't handled
-   *  the close (see closeHandled) and the sighting doesn't newly address the
-   *  user, and for the other rules, it is the thread's sole unresolved
-   *  sighting. Null when it doesn't stand. */
-  ruleDone(d: Omit<RuleDone, "arrived">): RuleDone | null {
-    const { state, unresolved } = this.#derive(d.id)
-    const stands =
-      state.judged_sighting_id === d.sighting &&
-      match(d.actor)
-        .with("merged", () => !this.#closeHandled(d.id) && !this.#addressed(d.sighting))
-        .with("own", "unsubscribed", "filter", () => unresolved.length === 1)
-        .exhaustive()
-    return stands ? { ...d, arrived: state.arrived_sighting_id } : null
-  }
-
   meta(key: string): string | null {
     const row = this.#db.prepare("SELECT value FROM meta WHERE key = ?").get(key)
     return str(row?.value)
@@ -793,11 +769,6 @@ export class Store {
           headSha: str(row.head_sha),
         }
       : null
-  }
-
-  /** Previous sighting timestamp strictly before `updatedAt`, or null for first sighting */
-  previousSeen(threadId: number, updatedAt: string): string | null {
-    return this.previousSighting(threadId, updatedAt)?.updatedAt ?? null
   }
 
   /** The latest comment URL of a thread's sightings at `updatedAt`, or null
@@ -841,17 +812,14 @@ export class Store {
   /** Record a fetched notification sighting in the thread of the
    *  notification `n` (see threadOf), new when there is none, with the
    *  thread's data from `fetched` unless the thread has a sighting newer
-   *  than `n`'s. Persist any timeline and files, and judge the sighting for
-   *  the automatic rules (a thread the user merged or closed, non-addressed
-   *  activity on an unsubscribed thread, own-activity-only notification).
-   *  Returns the thread's id, the sighting's id when it is new, and the done
-   *  a rule decided, which is written only once GitHub accepts it (see
-   *  write). */
+   *  than `n`'s, and persist any timeline and files. Returns the thread's id
+   *  and the sighting's id when it is new. No rule is judged here (see
+   *  judged). */
   record(
     n: ThreadNotification,
     fetched: FetchedSighting,
     key = subjectKey(n),
-  ): { id: number; sighting: number | null; rule: RuleDone | null } {
+  ): { id: number; sighting: number | null } {
     const { updatedAt } = n
     return this.#tx(() => {
       // A new thread's columns are set below
@@ -923,76 +891,9 @@ export class Store {
           fetched.headSha,
         )
 
-      const { state, unresolved } = this.#refresh(id)
-      const sighting = changes > 0 ? Number(lastInsertRowid) : null
-      // Rules judge only a new sighting that is the one the rules judge (see
-      // thread_state), so their done covers what they judged.
-      if (sighting === null || state.judged_sighting_id !== sighting)
-        return { id, sighting, rule: null }
-      // The unsubscribed, own, and filter rules clear a sighting only when it
-      // is the thread's sole unresolved one, so they never clear an earlier
-      // sighting.
-      const sole = unresolved.length === 1
-      const addressed = this.#addressed(sighting)
-      const { news, filter } = fetched
-      const quiet =
-        UNADDRESSED_REASONS.has(n.reason) && !!news && news.every((e) => !e.mentionsYou)
-      const [actor, ruleMatch]: [RuleActor, RuleMatch] | [null, null] =
-        fetched.closedOwn &&
-        ClosedState.safeParse(fetched.state).success &&
-        !addressed &&
-        !this.#closeHandled(id)
-          ? ["merged", fetched.closedOwn]
-          : sole && state.unsubscribed && quiet
-            ? ["unsubscribed", UNSUBSCRIBED]
-            : sole && fetched.found === "own" && !fetched.readText && !addressed
-              ? ["own", OWN]
-              : sole && filter
-                ? ["filter", filter]
-                : [null, null]
-      if (!actor) return { id, sighting, rule: null }
-      const why = whyOf(ruleMatch, { reason: n.reason, title: fetched.title }, news)
-      const arrived = state.arrived_sighting_id
-      return { id, sighting, rule: { actor, id, sighting, arrived, why } }
+      this.#refresh(id)
+      return { id, sighting: changes > 0 ? Number(lastInsertRowid) : null }
     })
-  }
-
-  /** Whether a sighting newly addresses the user (see addressed) */
-  #addressed(sighting: number): boolean {
-    const row = this.#db
-      .prepare(`SELECT ${addressed("s")} AS a FROM sightings s WHERE id = ?`)
-      .get(sighting)
-    return !!row?.a
-  }
-
-  #closeHandled(threadId: number): boolean {
-    return !!this.#db.prepare(`SELECT ${closeHandled("?1")} AS h`).get(threadId)!.h
-  }
-
-  /** Inbox issues and PRs in a closed state that the merged rule has not
-   *  handled (see closeHandled), each with the sighting the rules judge */
-  inboxClosed(): (TimelineTarget & { notification: string; sighting: number })[] {
-    return this.#db
-      .prepare(
-        `SELECT t.id, t.repo, t.kind, t.number, s.id AS sighting, s.updated_at,
-           s.notification_id
-         FROM ${THREADS} JOIN sightings s ON s.id = ts.judged_sighting_id
-         WHERE t.kind IN ('Issue', 'PullRequest')
-           AND t.number IS NOT NULL
-           AND t.state IN (${list(ClosedState.options)})
-           AND NOT ${closeHandled("t.id")}
-         ORDER BY ts.shown_at`,
-      )
-      .all()
-      .map((r) => ({
-        id: Number(r.id),
-        repo: text(r.repo),
-        kind: text(r.kind),
-        number: Number(r.number),
-        updatedAt: text(r.updated_at),
-        notification: text(r.notification_id),
-        sighting: Number(r.sighting),
-      }))
   }
 
   /** The requests not yet sent for a thread's action of each of `kinds`,
@@ -1256,40 +1157,17 @@ export class Store {
     return num(r?.number)
   }
 
-  /** Inbox issues and PRs whose persisted timeline is missing or stale */
-  missingTimelines(): TimelineTarget[] {
+  /** The sighting that the rules judge on each inbox thread, with the
+   *  thread's stored timeline when it is for that sighting or a later one */
+  judged(): Judged[] {
     return this.#db
       .prepare(
-        `SELECT t.id, t.repo, t.kind, t.number,
-           ts.newest_at
-         FROM ${THREADS}
-           LEFT JOIN timelines tl ON tl.thread_id = t.id
-         WHERE ts.inbox = 1
-           AND t.number IS NOT NULL
-           AND t.kind IN ('Issue', 'PullRequest')
-           AND (tl.updated_at IS NULL
-             OR tl.updated_at < ts.newest_at)
-         ORDER BY ts.shown_at DESC, t.id`,
-      )
-      .all()
-      .map((r) => ({
-        id: Number(r.id),
-        repo: text(r.repo),
-        kind: text(r.kind),
-        number: Number(r.number),
-        updatedAt: text(r.newest_at),
-      }))
-  }
-
-  /** Each inbox thread's sighting that the rules judge (see thread_state),
-   *  with what the filter rules look at and the thread's stored timeline when
-   *  it is fresh for that sighting */
-  filterTargets(): FilterTarget[] {
-    return this.#db
-      .prepare(
-        `SELECT t.id, t.repo, t.kind, t.number, t.title, t.author, t.body,
-           ts.cleared_through, s.id AS sighting, s.notification_id, s.reason, s.updated_at,
-           s.latest_comment_url, s.head_sha, tl.events_json
+        `SELECT t.id, t.repo, t.kind, t.number, t.title, t.author, t.state, t.body,
+           ts.cleared_through, ts.unsubscribed, ts.arrived_sighting_id, ts.newest_at,
+           s.id AS sighting, s.notification_id, s.reason, s.updated_at,
+           s.latest_comment_url, s.head_sha,
+           ${addressed("s")} AS addressed, ${closeHandled("t.id")} AS close_handled,
+           tl.events_json
          FROM ${THREADS}
            JOIN sightings s ON s.id = ts.judged_sighting_id
            LEFT JOIN timelines tl ON tl.thread_id = t.id AND tl.updated_at >= s.updated_at
@@ -1305,12 +1183,19 @@ export class Store {
         number: num(r.number),
         title: text(r.title),
         author: str(r.author),
+        state: ThreadState.nullable().parse(r.state),
         body: str(r.body),
         cleared: r.cleared_through !== null,
         reason: text(r.reason),
         updatedAt: text(r.updated_at),
         latestCommentUrl: str(r.latest_comment_url),
         headSha: str(r.head_sha),
+        sole: this.#derive(Number(r.id)).unresolved.length === 1,
+        addressed: r.addressed === 1,
+        closeHandled: r.close_handled === 1,
+        unsubscribed: r.unsubscribed === 1,
+        arrived: Number(r.arrived_sighting_id),
+        newestAt: text(r.newest_at),
         events: r.events_json === null ? null : json(Events, r.events_json),
       }))
   }
