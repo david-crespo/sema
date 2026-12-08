@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest"
 import { NEWS_FIRST, NEWS_MAX, threadViewItems, toThreadItem } from "./page.ts"
-import type { NewsItem, ThreadItem } from "./types.ts"
+import { NewsEventKind, hasTextToRead, type NewsItem, type ThreadItem } from "./types.ts"
+import { timeline } from "../web/timeline.ts"
 
 /** A news item `minutes` after a fixed start */
 const at = (minutes: number) =>
@@ -88,4 +89,32 @@ describe("threadViewItems", () => {
     expect(items).toHaveLength(NEWS_MAX + 1)
     expect(items[0]).toMatchObject({ key: "review_comment:1", seen: true })
   })
+})
+
+test("the page shows as a card each item that has text to read, and no other", () => {
+  const bodies = [
+    { body: null, bodyHtml: null },
+    { body: "  ", bodyHtml: " " },
+    { body: "text", bodyHtml: null },
+    { body: null, bodyHtml: "<p>text</p>" },
+  ]
+  for (const event of NewsEventKind.options)
+    for (const body of bodies) {
+      const item: ThreadItem = {
+        event,
+        key: `${event}:1`,
+        who: "bob",
+        at: at(0),
+        url: null,
+        mentionsYou: false,
+        seen: false,
+        ...body,
+      }
+      // A review, so that the page lists it even with no body
+      const shown = { ...item, state: "approved" }
+      const cards = timeline([shown]).flatMap((u) =>
+        u.kind === "item" ? [u.entry.card] : u.thread.comments.map((c) => c.card),
+      )
+      expect(cards, `${event} ${JSON.stringify(body)}`).toEqual([hasTextToRead(item)])
+    }
 })

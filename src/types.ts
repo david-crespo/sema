@@ -164,7 +164,8 @@ export const UNNOTIFIED_EVENTS: ReadonlySet<string> = new Set<NewsEventKind>([
 /** Whether an item has text to read (see Seen in AGENTS.md): a comment, a
  *  review with a body, or a comment in a review thread. The page has its
  *  own copy in web/timeline.ts, since importing a value from this file would
- *  put Zod in the page's bundle. */
+ *  put Zod in the page's bundle. A test in src/page.test.ts fails when the
+ *  two differ. */
 export const hasTextToRead = (e: {
   event: string
   body?: string | null
