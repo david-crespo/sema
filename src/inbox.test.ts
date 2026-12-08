@@ -4241,6 +4241,44 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([id("2")])
     })
 
+    test("an action that GitHub partly refuses drops a rule's done that waited for it, so the thread keeps its error", async () => {
+      const { state, errors, inbox, store, rows, failures } = await start({
+        wrap: (client, state) => {
+          // A merged pull request with an earlier mention, whose timeline
+          // can't be fetched, so no rule judges it yet
+          state.inbox = [prSighting("1", T1), prSighting("3", T0, "mention")]
+          state.subjects[PR_URL] = {
+            ...state.subjects[PR_URL],
+            state: "closed",
+            merged: true,
+          }
+          state.timelines["o/r#7"] = [event("merged", "me", 5)]
+          state.timelineError = new Error("GitHub 502")
+          return client
+        },
+      })
+      expect(id("3")).toBe(id("1"))
+      state.timelineError = null
+      // The sync before the send has the merged rule decide while the
+      // Unsubscribe is held. GitHub then refuses the mention's done.
+      errors.set("done 3", new Error("GitHub 502"))
+      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), T0) }], "unsubscribe")
+      await pastDeadline(inbox)
+      const sent = ["unsubscribe 1", "done 1", "unsubscribe 3", "done 3"]
+      expect(state.writes).toEqual(sent)
+      // The rule judged the sighting that the user's done resolved, and the
+      // one left addresses the user
+      await inbox.sync()
+      expect(state.writes).toEqual(sent)
+      expect(kinds(store, id("1")).map(([actor]) => actor)).toEqual([
+        "user",
+        "user",
+        "user",
+      ])
+      expect(await failures()).toMatchObject([{ threadId: id("1"), kind: "done" }])
+      expect(await rows()).toContain(id("1"))
+    })
+
     test("Done on a pull request with two failed runs sends three dones, Unsubscribe sends its subscription only for the pull request, and Undo cancels all", async () => {
       const { state, inbox, store } = await start()
       const failed = (id: string, minute: number) => ({

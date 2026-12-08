@@ -322,7 +322,9 @@ export class Inbox {
   #keptAt = new Map<string, string>()
   /** Rules' dones that GitHub accepted only some requests of, or that a held
    *  action, a throttle, or a sync without a listing kept from being sent, by
-   *  thread, to send at the next sync that lists the inbox */
+   *  thread, to send at the next sync that lists the inbox. A done that
+   *  waited for a held action is dropped once that action's requests are
+   *  sent, in full or in part (see #send). */
   #unfinished = new Map<number, RuleDone>()
   /** The time of each notification in GitHub's latest listing, by GitHub's
    *  id, including those in skipped repos */
@@ -1110,7 +1112,9 @@ export class Inbox {
    *  #deliver; for Unsubscribe, a notification's `unsubscribe` goes before
    *  its `done`). A thread whose requests GitHub only partly accepted stays
    *  in the inbox, so the user's next action on it sends only the rest. A
-   *  failed request or write gives the thread the error. So does dropping a
+   *  rule's done that waited for the action is dropped once the action's
+   *  requests are sent (see #unfinished), since the rule judged a sighting
+   *  that the action may have resolved. A failed request or write gives the thread the error. So does dropping a
    *  thread for a failed sync or a skipped repo. A throttle holds the threads
    *  not yet sent until GitHub's time. In simulate, nothing is synced. */
   async #send(batch: string, held: Held) {
@@ -1150,6 +1154,9 @@ export class Inbox {
       if (stopped?.error !== undefined) fail(stopped.kind, stopped.error)
       // A throttle that began between a thread's requests holds the rest
       else if (stopped && !this.#ctx.closed) return this.#due(batch, held)
+      // A rule's done that was decided while this action was held is from
+      // before these requests. The next sync judges the thread as they left it.
+      if (!drop) this.#unfinished.delete(next.id)
       held.threads.shift()
       this.#ctx.changed()
     }
