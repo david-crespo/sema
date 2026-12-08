@@ -34,9 +34,32 @@ export function itemKey(e: TimelineEvent): string {
   return `${e.event}:${e.at ?? ""}:${e.who ?? ""}:${extra}`
 }
 
+/** The longest a close may be dated after a merge, in milliseconds, and
+ *  still count as the close that came with it */
+const MERGE_CLOSE_MS = 5_000
+
+/** A lookup of the `merged` event in `events` that a `closed` event came
+ *  with, if any. GitHub records a pull request's merge as a `merged` and a
+ *  `closed` event by the same person, and dates the `closed` at the same time
+ *  or a second later. */
+export function mergeOf(
+  events: readonly TimelineEvent[],
+): (e: TimelineEvent) => TimelineEvent | undefined {
+  const merges = events.filter((e) => e.event === "merged" && e.at !== null)
+  return (e) => {
+    if (e.event !== "closed" || e.at === null) return undefined
+    const at = Date.parse(e.at)
+    return merges.find((m) => {
+      const after = at - Date.parse(m.at!)
+      return m.who === e.who && after >= 0 && after <= MERGE_CLOSE_MS
+    })
+  }
+}
+
 /** Extract all newsworthy events after `since`, sorted oldest first, each
  *  marked when it mentions `login`. A team mention is told by the
- *  notification's reason instead. */
+ *  notification's reason instead. The close that comes with a merge isn't
+ *  news (see mergeOf). */
 export function newsOf(
   events: TimelineEvent[],
   since: string | null,
@@ -45,10 +68,11 @@ export function newsOf(
   const mention = login
     ? new RegExp(`(^|[^\\w/])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w/-])`, "i")
     : null
+  const merge = mergeOf(events)
   return events
     .filter(
       (e): e is TimelineEvent & { event: NewsEventKind; at: string } =>
-        NEWS_EVENTS.has(e.event) && e.at !== null && e.at > (since ?? ""),
+        NEWS_EVENTS.has(e.event) && e.at !== null && e.at > (since ?? "") && !merge(e),
     )
     .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
     .map((e) => ({
@@ -120,9 +144,11 @@ export function ownIn(
   me: Me,
 ): (e: TimelineEvent) => boolean {
   const auto = autoMergesIn(events).merges
-  return (e) =>
-    byMe(e, me) &&
-    !((e.event === "merged" || e.event === "closed") && e.at !== null && auto.has(e.at))
+  const merge = mergeOf(events)
+  return (e) => {
+    const m = merge(e) ?? e
+    return byMe(e, me) && !(m.event === "merged" && m.at !== null && auto.has(m.at))
+  }
 }
 
 /** The kinds of the user's own items that show they were on the thread's page
@@ -196,8 +222,7 @@ export function hasLatestComment(events: readonly TimelineEvent[], url: string):
 
 /** When `me` closed the thread and nobody else acted at or after that close,
  *  what the merged rule records: MERGED when the close came with the user's
- *  merge, which GitHub records as a merge and a close at the same time, and
- *  CLOSED otherwise. The close is the user's last close or merge, unless any
+ *  merge (see mergeOf), and CLOSED otherwise. The close is the user's last close or merge, unless any
  *  reopen follows it. An undated event by someone else may be later, so it
  *  also counts. Commits don't count: GitHub adds no commits to a closed pull
  *  request, so a commit after the close comes with a reopen, which already
@@ -217,7 +242,10 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
     )
   )
     return null
-  const merged = ends.some((e) => e.event === "merged" && own(e) && e.at === closedAt)
+  const merge = mergeOf(events)
+  const merged = ends.some(
+    (e) => own(e) && e.at === closedAt && (merge(e) ?? e).event === "merged",
+  )
   return merged ? MERGED : CLOSED
 }
 

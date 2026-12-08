@@ -21,6 +21,7 @@ import {
   foundSince,
   hasLatestComment,
   itemKey,
+  newsOf,
   onlyOwn,
   readByOwn,
 } from "./judge.ts"
@@ -527,7 +528,6 @@ describe("Inbox", () => {
       expect(c.items.map((i) => [i.event, i.who])).toEqual([
         ["commented", "bob"],
         ["merged", "me"],
-        ["closed", "me"],
       ])
     })
 
@@ -737,7 +737,6 @@ describe("Inbox", () => {
       // The merge is recorded as by the user, who enabled auto-merge
       expect(c.items.filter((i) => !i.seen).map((i) => [i.event, i.who])).toEqual([
         ["merged", "me"],
-        ["closed", "me"],
       ])
       expect(t.state.writes).toEqual(["done 1"])
     })
@@ -1916,6 +1915,36 @@ describe("Inbox", () => {
       ]).toEqual([null, null, null, MERGED])
     })
 
+    test("takes a close dated up to 5 seconds after a merge as that merge's", () => {
+      const merge = event("merged", "me", 10)
+      const closedAfter = (seconds: number): TimelineEvent => ({
+        ...event("closed", "me", 10),
+        at: new Date(Date.parse(at(10)) + seconds * 1000).toISOString(),
+      })
+      const enabled = event("auto_squash_enabled", "me", 1)
+      expect([
+        closedByOwn([merge, closedAfter(1)], me),
+        closedByOwn([enabled, merge, closedAfter(1)], me),
+        closedByOwn([merge, closedAfter(6)], me),
+        closedByOwn([enabled, merge, closedAfter(6)], me),
+      ]).toEqual([MERGED, null, CLOSED, CLOSED])
+      const news = (...events: TimelineEvent[]) =>
+        newsOf(events, null, "me").map((e) => e.event)
+      expect([
+        news(merge, closedAfter(0)),
+        news(merge, closedAfter(1)),
+        news(merge, closedAfter(6)),
+        news(merge, { ...closedAfter(1), who: "bob" }),
+        news(event("closed", "me", 5), merge),
+      ]).toEqual([
+        ["merged"],
+        ["merged"],
+        ["merged", "closed"],
+        ["merged", "closed"],
+        ["closed", "merged"],
+      ])
+    })
+
     test("is the user's close after someone else reopened the thread", () => {
       const reopened = [comment(1, "bob", 0), closed, event("reopened", "bob", 20)]
       expect(closedByOwn([...reopened, event("closed", "me", 30)], me)).toEqual(CLOSED)
@@ -2229,7 +2258,7 @@ describe("Inbox", () => {
         }),
       ).toEqual({
         found: "activity",
-        added: merge.map(itemKey),
+        added: [itemKey(merge[0]!)],
         readText: false,
       })
       // With no stored timeline, onlyOwn decides

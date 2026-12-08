@@ -188,8 +188,7 @@ const bareReview = (e: ThreadItem) =>
  *  verdict and no thread under it is left out when some of its comments are in
  *  the list, since their threads show them elsewhere. Adjacent
  *  reviews with no body or verdict by one person are one unit at the newest
- *  review, with their threads oldest first. The close that comes with a
- *  merge is left out too. */
+ *  review, with their threads oldest first. */
 export function timeline(items: ThreadItem[]): TimelineUnit[] {
   const index = new Map(items.map((e, i) => [e.key, i]))
   const threads = new Map<number, number[]>()
@@ -232,12 +231,6 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
     const shownElsewhere =
       bareReview(e) && !own.length && items.some((c) => c.review === e.key)
     if (shownElsewhere) continue
-    // GitHub records a merge as a merge and a close by the same person at the
-    // same time
-    const withMerge =
-      e.event === "closed" &&
-      items.some((m) => m.event === "merged" && m.who === e.who && m.at === e.at)
-    if (withMerge) continue
     const last = Math.max(i, ...own.map((t) => t.at(-1)!))
     units.push([last, { kind: "item", entry: entry(e), threads: own.map(thread) }])
   }
@@ -263,8 +256,8 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
 }
 
 /** The keys of the unseen items that the page reports as seen when the
- *  thread opens: those the timeline leaves out, such as the close that comes
- *  with a merge, and those with nothing to read, such as a commit or an
+ *  thread opens: those the timeline leaves out, such as a review shown only
+ *  by its threads, and those with nothing to read, such as a commit or an
  *  approval with no body. A card is reported only once its end has been on
  *  screen for half a second. */
 export function seenOnOpen(items: ThreadItem[]): string[] {
