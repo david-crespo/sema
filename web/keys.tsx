@@ -17,6 +17,7 @@ import {
   successor,
   undo,
 } from "./state.ts"
+import { markRead } from "./thread.tsx"
 import { toast } from "./toast.tsx"
 import type { UserAct } from "../src/types.ts"
 
@@ -116,6 +117,7 @@ const KEYS: {
     only: ["inbox", ...THREADS],
     run: () => act("unsubscribe"),
   },
+  { key: "r", label: "Mark read", only: THREADS, run: markRead },
   { key: "a", label: "Show activity", only: ["pull"], run: () => showTab("activity") },
   { key: "f", label: "Show files", only: ["pull"], run: () => showTab("files") },
   {

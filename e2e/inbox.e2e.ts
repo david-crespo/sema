@@ -880,6 +880,32 @@ test.describe("seen and new activity", () => {
     await expect(dot("Merge the caches")).toHaveCount(0)
   })
 
+  test("r marks a comment below the fold seen", async ({ page, github, start }) => {
+    putThread(github, {
+      id: "m",
+      title: "Merge the caches",
+      events: [
+        comment("bob", "Should this wait for the release?", 120),
+        ...Array.from({ length: 19 }, (_, i) =>
+          event("committed", "alice", 100 - i, { sha: `c${i}`, body: `Step ${i + 1}.` }),
+        ),
+      ],
+    })
+    const sema = await start()
+    await page.setViewportSize({ width: 1280, height: 500 })
+    await page.goto(sema.url)
+    await openThread(page, "Merge the caches")
+    await expect(item(page, "Should this wait")).not.toBeInViewport()
+    await expect.poll(() => sema.store.seenKeys(sema.id("m")).size).toBe(19)
+    await page.keyboard.press("r")
+    await expect(page.getByText("Marked read")).toBeVisible()
+    await expect.poll(() => sema.store.seenKeys(sema.id("m")).size).toBe(20)
+    await page.getByRole("button", { name: /inbox/i }).click()
+    await expect(
+      row(page, "Merge the caches").getByRole("img", { name: "Unseen activity" }),
+    ).toHaveCount(0)
+  })
+
   test("after Done, new activity brings the thread back with what's new above the earlier activity, collapsed", async ({
     page,
     github,

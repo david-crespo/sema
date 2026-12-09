@@ -49,6 +49,11 @@ import type {
   ThreadSize,
 } from "../src/types.ts"
 
+/** Marks every item on the open thread's page seen, once its content is on
+ *  screen */
+let readAll: (() => void) | null = null
+export const markRead = () => readAll?.()
+
 export function ThreadView({ id }: { id: number }) {
   const row = view.value?.rows.find((r) => r.id === id) ?? null
   // Load the activity again whenever the thread changes
@@ -84,12 +89,20 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   useEffect(() => {
     const el = timelineRef.current
     if (!data) return
-    const opened = seenOnOpen(data.items)
-    seenQueue.add(data, opened)
-    seenNow.value = new Set([...seenNow.value, ...opened])
-    const onSeen = (key: string) => (seenNow.value = new Set([...seenNow.value, key]))
-    const stop = data.items.length && el ? watchSeen(el, data, seenQueue, onSeen) : null
+    const mark = (keys: string[]) => {
+      seenQueue.add(data, keys)
+      seenNow.value = new Set([...seenNow.value, ...keys])
+    }
+    mark(seenOnOpen(data.items))
+    const stop =
+      data.items.length && el ? watchSeen(el, data, seenQueue, (key) => mark([key])) : null
+    readAll = () => {
+      mark(data.items.flatMap((e) => (e.seen || !e.key ? [] : [e.key])))
+      seenQueue.flush(false)
+      showToast("Marked read")
+    }
     return () => {
+      readAll = null
       stop?.()
       seenQueue.flush(true)
     }

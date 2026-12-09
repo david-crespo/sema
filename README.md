@@ -164,6 +164,7 @@ In a thread, `j` brings up a card at the bottom of the window with the next thre
 | `g` `d`                | Goes to the Done list                                           |
 | `d`                    | Marks the thread done, or leaves a thread that is already done  |
 | `u`                    | Unsubscribes from the thread                                    |
+| `r`                    | Marks everything on the open thread's page as seen              |
 | `o`                    | Opens the thread on GitHub in a new tab                         |
 | `y`                    | Copies the open thread's GitHub link                            |
 | `p`                    | Opens the thread's Vercel preview in a new tab                  |
