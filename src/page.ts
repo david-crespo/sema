@@ -108,6 +108,8 @@ function previewOf(body: string | null | undefined): Preview | null {
   }
 }
 
+/** How many of the newest items a thread page lists: NEWS_FIRST until the
+ *  thread's first clear, and NEWS_MAX after it */
 export const NEWS_FIRST = 20
 export const NEWS_MAX = 50
 
@@ -249,8 +251,8 @@ export class Pages {
 
   /** `html` as it is, or when it has a signed upload address, as GitHub
    *  renders it now for the opening post of the issue or pull request `t`, or
-   *  for its `item`. It stays as it is during a throttle or when the fetch
-   *  fails. A failed fetch is logged. */
+   *  for its `item`. Nothing is stored. It stays as it is during a throttle
+   *  or when the fetch fails. A failed fetch is logged. */
   async #freshHtml(
     t: ThreadRef & { number: number },
     html: string | null,
@@ -271,8 +273,9 @@ export class Pages {
    *  has the newest deploy even when the stored comment is out of date.
    *  GitHub sends no notification when Vercel's bot edits its comment, so
    *  with `fetch`, a stored preview that isn't ready is replaced by the one
-   *  from the comment as GitHub has it now. The stored one stays during a
-   *  throttle or when the fetch fails. A failed fetch is logged. */
+   *  from the comment as GitHub has it now. Nothing is stored. The stored one
+   *  stays during a throttle or when the fetch fails. A failed fetch is
+   *  logged. */
   async #preview(
     t: ThreadRef,
     events: TimelineEvent[],
@@ -347,7 +350,8 @@ export class Pages {
     const { cleared, items: news } = newItems(events, d, t.clearedSince, t.clearedActor, me)
     const seen = this.#ctx.store.seenKeys(d.id)
     // All the activity, with the user's own, what came before the last clear,
-    // and what the user read on GitHub (see readByOwn) as seen
+    // and what the user read on GitHub (see readByOwn) treated as seen
+    // without being stored
     const fresh = new Set(news.map(itemKey))
     const all = newsOf(events, null, me.login)
     const { at: readAt, read } = readByOwn(events, me)

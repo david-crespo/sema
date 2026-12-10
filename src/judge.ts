@@ -173,11 +173,12 @@ export const READ_MARGIN_MS = 2 * 60_000
  *  comment, close, merge, or transfer to another repo (see ownIn), or null.
  *  A push or a label change can be made without the page. `readAt(posted)`
  *  is whether the user read text from that time, such as the opening post. An
- *  item was read when it is dated before
- *  `at`, or more than READ_MARGIN_MS before when it has text to read, since
- *  it can have come while the user was writing. A comment in a pending
- *  review isn't visible to others until the review is submitted, so a review
- *  comment is dated by the later of its date and its review's. */
+ *  item was read when it is dated before `at`, or more than READ_MARGIN_MS
+ *  before when it has text to read, since it can have come while the user was
+ *  writing. A commit is dated when it was written, not when it was pushed. A
+ *  comment in a pending review isn't visible to others until the review is
+ *  submitted, so a review comment is dated by the later of its date and its
+ *  review's. */
 export function readByOwn(
   events: readonly TimelineEvent[],
   me: Me,
@@ -335,7 +336,8 @@ export function onlyOwn(
  *  the new items that make it activity, by date when there is nothing to
  *  compare. `readText` is whether someone else has a new item with text to
  *  read that the user read, which keeps the own rule from acting (see
- *  Store.record). */
+ *  decide). `readText` is in memory only, since the own rule checks a
+ *  sighting only in the sync that stores it. */
 export function foundSince(
   events: TimelineEvent[],
   t: {

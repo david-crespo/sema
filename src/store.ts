@@ -15,7 +15,8 @@
 // when the activity happened on GitHub, and decides what a done covers and
 // what a row shows. Their arrival order, by id, is when sema stored them, and
 // decides whether anything is new since the page showed a thread or a rule
-// decided on it.
+// decided on it. The two differ when a sighting arrives with an earlier
+// updated_at than a stored sighting of another notification.
 
 import { mkdirSync, rmSync } from "node:fs"
 import { dirname } from "node:path"
