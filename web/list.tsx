@@ -4,7 +4,7 @@
 
 import { signal } from "@preact/signals"
 import type { ComponentChildren } from "preact"
-import { useEffect, useRef } from "preact/hooks"
+import { useEffect, useLayoutEffect, useRef } from "preact/hooks"
 import {
   drag,
   isFlick,
@@ -33,7 +33,7 @@ import {
   view,
 } from "./state.ts"
 import { fetchAhead } from "./content.ts"
-import { LIST_PATHS, list, threadPath, type List } from "./route.ts"
+import { applyScroll, LIST_PATHS, list, threadPath, type List } from "./route.ts"
 import { Icon, ModePill, RowSummary, Status } from "./parts.tsx"
 import type { DoneRow, InboxRow, ThreadRow, UserAct } from "../src/types.ts"
 
@@ -148,6 +148,9 @@ function DoneList() {
   const d = doneList.value
   const version = view.value?.version
   useEffect(() => void freshDone(), [version])
+  useLayoutEffect(() => {
+    if (d) applyScroll()
+  }, [d])
   const error = doneError.value
   if (!d) {
     return error ? (

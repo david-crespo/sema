@@ -207,9 +207,10 @@ test.describe("a pull request's tabs", () => {
     })
     const sema = await start()
     await page.setViewportSize({ width: 1280, height: 500 })
-    // The page opens on Files, since going back from Files to Activity has the
-    // browser restore Activity's scroll position, which undoes the jump
-    await page.goto(`${sema.url}thread/${sema.id("pr")}/files`)
+    // Files is reached from Activity, so the badge goes back in history
+    await page.goto(sema.url)
+    await openThread(page, "Back off when rate limited")
+    await tab(page, "Files").click()
     const seen = () => sema.store.seenKeys(sema.id("pr"))
     const tallKey = `commented:${tall.id}`
     await page

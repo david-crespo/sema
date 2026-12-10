@@ -1,6 +1,6 @@
 // The page's route: which list or thread is on screen, and which tab of a
 // pull request's thread, kept in step with the address bar and history, and
-// the scroll position a list returns to.
+// the scroll position a list or a reload returns to.
 
 import { batch, signal } from "@preact/signals"
 import { z } from "zod"
@@ -45,17 +45,39 @@ export const tabbed = signal(false)
 /** The list on screen, or the one the open thread was opened from */
 export const list = signal(listAt(location.pathname))
 
-/** The list's scroll position when the user last left it */
-let listScrollY = 0
-/** The scroll position to give the view after a route change, until
- *  takeScroll takes it */
-let pendingScroll: number | null = null
+/** Where the page was when it was last in view: its path, its scroll
+ *  position, and its list's */
+const Left = z.object({ path: z.string(), y: z.number(), listY: z.number() })
+const LEFT_KEY = "left"
 
-/** The scroll position to give the view after a route change, once */
-export function takeScroll() {
-  const y = pendingScroll
+/** Keep where the page is for the tab's next load, which may be a reload */
+export function saveScroll() {
+  const listY = threadId.value === null ? scrollY : listScrollY
+  const left: z.infer<typeof Left> = { path: location.pathname, y: scrollY, listY }
+  sessionStorage.setItem(LEFT_KEY, JSON.stringify(left))
+}
+
+/** Where the page was, when this load is a reload of it or a return to it
+ *  through history, or else null */
+function savedScroll() {
+  const [load] = performance.getEntriesByType("navigation")
+  if (!load || !("type" in load) || load.type === "navigate") return null
+  const left = Left.nullable().parse(JSON.parse(sessionStorage.getItem(LEFT_KEY) ?? "null"))
+  return left?.path === location.pathname ? left : null
+}
+
+const saved = savedScroll()
+/** The list's scroll position when the user last left it */
+let listScrollY = saved?.listY ?? 0
+/** The scroll position to give the view after a load or a route change, until
+ *  applyScroll does */
+let pendingScroll = saved?.y ?? null
+
+/** Scroll to where the view starts after a load or a route change, once. The
+ *  view calls it when its content is on the page. */
+export function applyScroll() {
+  if (pendingScroll !== null) scrollTo(0, pendingScroll)
   pendingScroll = null
-  return y
 }
 
 /** While toSibling goes back one entry without showing it, a promise that

@@ -11,6 +11,7 @@ import {
   file,
   holdLiveUpdates,
   inboxCount,
+  minutesAgo,
   openThread,
   pauseLiveUpdates,
   putThread,
@@ -1340,6 +1341,55 @@ test.describe("sema's own rules and state", () => {
     await sema.settle()
     await reloaded
     expect(await page.evaluate(() => "before" in window)).toBe(false)
+  })
+
+  test("a reload keeps the scroll position of the inbox, a thread, and Done, and the inbox keeps its own behind a thread", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const plan = Array.from({ length: 60 }, (_, i) => `Step ${i + 1}.`).join("\n\n")
+    for (let i = 0; i < 40; i++)
+      putThread(github, {
+        id: `t${i}`,
+        title: `${i % 2 ? "Bump" : "Fix"} widget ${i}`,
+        updatedAt: minutesAgo(i + 1),
+        events: i === 20 ? [comment("bob", plan, 21)] : [],
+      })
+    const sema = await start({
+      filters: { rules: [{ id: "bumps", name: "Dependency bumps", title: ["bump"] }] },
+    })
+    await page.setViewportSize({ width: 1280, height: 400 })
+    const y = () => page.evaluate(() => scrollY)
+    const scroll = (to: number) => page.evaluate((to) => scrollTo(0, to), to)
+
+    await page.goto(sema.url)
+    await expect(row(page, "Fix widget 20")).toBeVisible()
+    await scroll(300)
+    await page.reload()
+    await expect(row(page, "Fix widget 20")).toBeVisible()
+    expect(await y()).toBe(300)
+
+    // Before the click, which would scroll a row partly in view the rest of the way
+    await row(page, "Fix widget 20").scrollIntoViewIfNeeded()
+    const listY = await y()
+    await openThread(page, "Fix widget 20")
+    expect(await y()).toBe(0)
+    await scroll(500)
+    await page.reload()
+    await expect(page.getByText("Step 60.")).toBeVisible()
+    expect(await y()).toBe(500)
+    await page.goBack()
+    await expect(row(page, "Fix widget 20")).toBeVisible()
+    expect(await y()).toBe(listY)
+
+    await page.goto(sema.url + "done")
+    await expect(row(page, "Bump widget 21")).toBeVisible()
+    expect(await y()).toBe(0)
+    await scroll(200)
+    await page.reload()
+    await expect(row(page, "Bump widget 21")).toBeVisible()
+    expect(await y()).toBe(200)
   })
 
   test("a failed Done brings the thread back with its error, and a failed sync is listed too", async ({
