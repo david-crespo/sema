@@ -7,6 +7,7 @@ import {
   labelTint,
   oneLineDesc,
   reactionChips,
+  seenAsShown,
   seenOnOpen,
   timeline,
   type ReviewThread,
@@ -321,6 +322,29 @@ describe("timeline", () => {
       "commit",
       "reviewed:30",
     ])
+  })
+
+  test("an item keeps the seen it first showed with, so a comment read on the visit doesn't fold when the content is fetched again", () => {
+    const shown = new Map<string, boolean>()
+    const first = [rc(1, 10, undefined, { seen: true }), rc(2, null, 1)]
+    expect(seenAsShown(first, shown)).toEqual(first)
+    const folded = (items: ThreadItem[]) => {
+      const [u] = timeline(items)
+      return u?.kind === "thread" ? u.thread.folded : null
+    }
+    expect(folded(seenAsShown(first, shown))).toBe(1)
+
+    // Comment 2 was read, and comment 3 arrived seen, as the user's own is
+    const again = [
+      rc(1, 10, undefined, { seen: true }),
+      rc(2, null, 1, { seen: true }),
+      rc(3, null, 2, { seen: true }),
+      item({ key: "", event: "committed", seen: true }),
+    ]
+    const laid = seenAsShown(again, shown)
+    expect(laid.map((e) => e.seen)).toEqual([true, false, true, true])
+    expect(folded(laid)).toBe(1)
+    expect(shown.has("")).toBe(false)
   })
 
   test("hunk lines drop the header and the common indent", () => {

@@ -255,6 +255,22 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
   return merged
 }
 
+/** The items, each with `seen` as `shown` has it: as it was when the item
+ *  first showed on this visit to the page. Items new to `shown` are added
+ *  with the server's value. The page lays items out from this, so an item read
+ *  during the visit doesn't fold or lose its marker when the content is
+ *  fetched again. */
+export function seenAsShown(
+  items: ThreadItem[],
+  shown: Map<string, boolean>,
+): ThreadItem[] {
+  return items.map((e) => {
+    const seen = shown.get(e.key)
+    if (seen === undefined && e.key) shown.set(e.key, e.seen)
+    return seen === undefined || seen === e.seen ? e : { ...e, seen }
+  })
+}
+
 /** The keys of the unseen items that the page reports as seen when the
  *  thread opens: those the timeline leaves out, such as a review shown only
  *  by its threads, and those with nothing to read, such as a commit or an

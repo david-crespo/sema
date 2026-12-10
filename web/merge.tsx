@@ -250,9 +250,10 @@ export function MergeMenu(props: {
   const { thread, autoMerge, repo } = props
   const [merging, setMerging] = useState(false)
   const sending = sendingFor.value.has(thread.id)
-  // Disabled on this visit, until the stored timeline's autoMerge changes
+  // Disabled on this visit, until new activity comes with a newer timeline,
+  // where someone else may have enabled it again
   const [disabledHere, setDisabledHere] = useState(false)
-  useEffect(() => setDisabledHere(false), [autoMerge])
+  useEffect(() => setDisabledHere(false), [autoMerge, thread.arrived])
   const enabled = autoMerge && !disabledHere
   const setAutoMerge = (enable: boolean) =>
     sendForMerge(thread, `${enable ? "enable" : "disable"} auto-merge`, async () => {

@@ -9,6 +9,8 @@ import type { Page } from "@playwright/test"
 import type { TimelineEvent } from "../src/types.ts"
 import {
   actions,
+  addEvents,
+  comment,
   event,
   expect,
   file,
@@ -514,6 +516,29 @@ test("Disable auto-merge, a sync, and a reload leave the pill without the bolt",
   await expect(autoMergeButton(page)).toHaveCount(1)
   expect(github.state.autoMerges).toEqual(["disable o/r#7"])
   expect(await actions(sema, "a")).toEqual([])
+})
+
+test("auto-merge that someone enables again after Disable shows once its activity arrives", async ({
+  page,
+  github,
+  start,
+}) => {
+  putPulls(github, [event("auto_squash_enabled", "me", 20)])
+  github.state.mergeable["o/r#7"] = "blocked"
+  const sema = await start({ mode: "live" })
+  await page.goto(sema.url)
+  await openThread(page, "Fix the widget")
+  await page.keyboard.press("Shift+M")
+  await expect(toast(page)).toContainText("Auto-merge disabled")
+  await expect(autoMergePill(page)).toHaveCount(0)
+  // Dated after the disable, which the fake GitHub adds when it happens
+  addEvents(github, "a", [
+    event("auto_squash_enabled", "bob", -0.1),
+    comment("bob", "On again", -0.2),
+  ])
+  await sema.sync()
+  await expect(page.getByText("On again")).toBeVisible()
+  await expect(autoMergePill(page)).toBeVisible()
 })
 
 test("GitHub's refusal of a merge after the pull request changed since the dialog opened shows in the dialog: a push, or a merge elsewhere", async ({

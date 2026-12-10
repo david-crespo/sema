@@ -29,7 +29,15 @@ export function Rows({ items }: { items: ThreadItem[] }) {
   return (
     <>
       {rows.map((r, i) => (
-        <Fragment key={("comments" in r ? r.comments[0]! : r).item.key || i}>
+        // A review thread is a new row when a comment joins or leaves it, so it
+        // lays out again with the new reply showing
+        <Fragment
+          key={
+            "comments" in r
+              ? `${r.comments[0]!.item.key}:${r.comments.length}`
+              : r.item.key || i
+          }
+        >
           {days[i] && days[i] !== days[i - 1] && (
             <p class="timeline-day row muted">{days[i]}</p>
           )}

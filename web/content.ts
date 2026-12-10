@@ -1,5 +1,6 @@
 // A thread's content for its view: from the page the server sent, from a fetch
-// made ahead of the view, or fetched when the view opens. A fetch is made
+// made ahead of the view, or fetched when the view opens, and fetched again
+// while the view is open when something new arrives. A fetch is made
 // ahead for a row that is hovered, pressed, focused, or highlighted, so that
 // the view opens with its activity in place. A pull request's files are
 // fetched again on their own after they fail to load.
@@ -75,8 +76,11 @@ export function fetchAhead(row: { id: number; arrived: number }): Promise<void> 
 /** The content of the thread `id` for its view, as `[content, reload]`.
  *  `content` is the thread's content, an error message, or null while it
  *  loads. `arrived` is where the inbox lists the thread, or null when it
- *  doesn't. With `wait` set when the view mounts, nothing is fetched, and the
- *  view has to mount again to load. */
+ *  doesn't. Nothing is fetched while `wait` is set. Once loaded, the content
+ *  is fetched again when something newer arrives or the thread enters or
+ *  leaves the inbox, and the old content stays until the new one loads. A
+ *  failed first load gives an error message, and a failed later one only
+ *  logs it. */
 export function useThreadContent(id: number, arrived: number | null, wait: boolean) {
   // A fetch made ahead that is still loading
   const pending = useRef<Promise<ThreadContent> | null>(null)
@@ -92,21 +96,33 @@ export function useThreadContent(id: number, arrived: number | null, wait: boole
     pending.current = a.loaded ? null : a.content
     return a.loaded
   })
+  const loaded = typeof content === "string" ? null : content
+  const stale =
+    !wait &&
+    (content === null ||
+      (loaded !== null &&
+        (arrived === null ? loaded.inbox : !loaded.inbox || arrived > loaded.arrived)))
 
+  // Only the fetch started last can set the content, so a slow response
+  // never replaces a newer one
   useEffect(() => {
-    if (wait || content !== null) return
-    let current = true
+    if (!stale) return
+    let live = true
     // A fetch made ahead is used once. A retry fetches again.
     const loading = pending.current?.catch(() => fetchThread(id)) ?? fetchThread(id)
     pending.current = null
     loading.then(
-      (d) => current && setContent(d),
-      (e: unknown) => current && setContent(errorText(e)),
+      (d) => live && setContent(d),
+      (e: unknown) => {
+        if (!live) return
+        if (loaded) console.error(`Couldn't refresh thread ${id}:`, e)
+        else setContent(errorText(e))
+      },
     )
     return () => {
-      current = false
+      live = false
     }
-  }, [content])
+  }, [stale, arrived])
 
   return [content, () => setContent(null)] as const
 }

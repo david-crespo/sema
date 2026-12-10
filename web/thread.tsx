@@ -1,13 +1,15 @@
 // The thread view: the header, the thread's kind, title, and actions, a pull
 // request's failed workflow runs, who marked the thread done when it isn't in
 // the inbox, the opening post, and the thread's activity, with seen tracking
-// over the timeline. A pull request's page has its activity and its changed
-// files under two tabs. The timeline, the files, and the threads before and
-// after this one are in activity.tsx, files.tsx, and neighbors.tsx.
+// over the timeline. New activity that arrives while the page is open is
+// added in place, and the rows on screen stay where they are. A pull
+// request's page has its activity and its changed files under two tabs. The
+// timeline, the files, and the threads before and after this one are in
+// activity.tsx, files.tsx, and neighbors.tsx.
 
 import { useSignal, type Signal } from "@preact/signals"
 import { Fragment, type ComponentChildren, type Ref } from "preact"
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { Avatar, BodyPreview, LatestComment, Rows } from "./activity.tsx"
 import { useThreadContent } from "./content.ts"
 import { Files, Lines } from "./files.tsx"
@@ -37,7 +39,7 @@ import {
 import { watchSeen } from "./seen.ts"
 import { commitAction, gone, load, loadError, seenQueue, view } from "./state.ts"
 import { showToast } from "./toast.tsx"
-import { hasText, seenOnOpen } from "./timeline.ts"
+import { hasText, seenAsShown, seenOnOpen } from "./timeline.ts"
 import type {
   Done,
   FailedRun,
@@ -56,11 +58,9 @@ export const markRead = () => readAll?.()
 
 export function ThreadView({ id }: { id: number }) {
   const row = view.value?.rows.find((r) => r.id === id) ?? null
-  // Load the activity again whenever the thread changes
-  const key = !view.value ? "waiting" : row ? `${row.id}@${row.arrived}` : `direct:${id}`
   return (
     <>
-      <Thread key={key} id={id} row={row} />
+      <Thread key={id} id={id} row={row} />
       {/* Outside Thread, so that they stay put while j and k move between threads */}
       <Peek />
       <Strip />
@@ -68,48 +68,62 @@ export function ThreadView({ id }: { id: number }) {
   )
 }
 
+/** One visit to a thread's page. It stays mounted while new activity
+ *  arrives, and the content fetched again replaces the old in place. */
 function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
-  // Nothing is fetched before the inbox view arrives, since ThreadView then
-  // mounts Thread again under a new key
+  // Nothing is fetched before the inbox view arrives, which says whether the
+  // inbox lists the thread
   const [content, reload] = useThreadContent(id, row?.arrived ?? null, !view.value)
-  const timelineRef = useRef<HTMLElement>(null)
+  /** The Activity section, once it is on the page */
+  const [timeline, setTimeline] = useState<HTMLElement | null>(null)
   const tabsRef = useRef<HTMLElement>(null)
   /** A file whose first review thread to show once Activity is on screen */
   const jumpTo = useRef<string | null>(null)
-  /** What `watchSeen` returned, while the content is on screen */
+  /** What `watchSeen` returned, once the content is on screen */
   const seenWatch = useRef<ReturnType<typeof watchSeen> | null>(null)
   const data = typeof content === "string" ? null : content
+  /** Each item's `seen` when it first showed on this visit, which decides how
+   *  it is laid out: folded, collapsed, or marked new (see `seenAsShown`) */
+  const shownSeen = useRef(new Map<string, boolean>())
+  const items = useMemo(
+    () => (data ? seenAsShown(data.items, shownSeen.current) : []),
+    [data],
+  )
   /** The keys of the items seen on this visit, which clear the Activity tab's
    *  dot and the files' badges. Which items are folded stays as it was when
-   *  the content loaded. */
+   *  the item first showed. */
   const seenNow = useSignal<ReadonlySet<string>>(new Set())
+  const see = (keys: string[]) => (seenNow.value = new Set([...seenNow.value, ...keys]))
+  useKeepPosition(timeline, data)
 
-  // Once the content is on screen, report the thread open along with the
-  // items that count as seen on open, then report each card as it is seen.
-  // On leaving, send any pending reports at once, so the inbox is current
-  // when it shows.
+  // Each time the content on screen changes, report the thread open with it,
+  // along with the items that count as seen on open, and watch its cards to
+  // report each as it is seen
   useEffect(() => {
-    const el = timelineRef.current
-    if (!data) return
+    if (!data || !timeline) return
     const mark = (keys: string[]) => {
       seenQueue.add(data, keys)
-      seenNow.value = new Set([...seenNow.value, ...keys])
+      see(keys)
     }
-    mark(seenOnOpen(data.items))
-    seenWatch.current =
-      data.items.length && el ? watchSeen(el, data, seenQueue, (key) => mark([key])) : null
+    mark(seenOnOpen(items))
+    seenWatch.current ??= watchSeen(seenQueue, (key) => see([key]))
+    seenWatch.current.scan(timeline, data)
     readAll = () => {
-      mark(data.items.flatMap((e) => (e.seen || !e.key ? [] : [e.key])))
+      mark(items.flatMap((e) => (e.seen || !e.key ? [] : [e.key])))
       seenQueue.flush(false)
       showToast("Marked read")
     }
-    return () => {
+  }, [data, timeline])
+  // On leaving, send any pending reports at once, so the inbox is current
+  // when it shows
+  useEffect(
+    () => () => {
       readAll = null
       seenWatch.current?.stop()
-      seenWatch.current = null
       seenQueue.flush(true)
-    }
-  }, [data])
+    },
+    [],
+  )
 
   // The content once it loads, and the row until then
   const thread = data ?? row
@@ -130,8 +144,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
     const path = jumpTo.current
     jumpTo.current = null
     const target =
-      path &&
-      timelineRef.current?.querySelector(`.review-thread[data-path="${CSS.escape(path)}"]`)
+      path && timeline?.querySelector(`.review-thread[data-path="${CSS.escape(path)}"]`)
     const tabs = tabsRef.current
     if (target) {
       target.scrollIntoView({ block: "center" })
@@ -168,7 +181,6 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
     )
   }
 
-  const items = data?.items ?? []
   const unseen = items.some((e) => !e.seen)
   const c = data?.comment
   const comment = !items.length && c && hasText(c.bodyHtml, c.body) ? c : null
@@ -203,7 +215,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
         <>
           <section
             class={pull ? "timeline is-tabbed" : "timeline"}
-            ref={timelineRef}
+            ref={setTimeline}
             hidden={tab !== "activity"}
           >
             {!data ? (
@@ -244,6 +256,37 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
       )}
     </>
   )
+}
+
+/** Keep the rows on screen where they are when `content` changes, by
+ *  scrolling as much as the row nearest the top of the window moved. When
+ *  that row is a review thread that moved to the top for a new reply, the
+ *  page follows it. A reader with the start of `timeline` in the window stays
+ *  put, and new rows show at the top as they would on opening the thread. */
+function useKeepPosition(timeline: HTMLElement | null, content: unknown) {
+  const shown = useRef(content)
+  /** The rows on screen before the content changed, top first, with the top
+   *  of each */
+  const before = useRef<{ row: Element; top: number }[]>([])
+  // While rendering, the page still has the old rows
+  if (content !== shown.current) {
+    shown.current = content
+    before.current =
+      timeline && timeline.getBoundingClientRect().top < 0
+        ? [...timeline.querySelectorAll(":scope > article, :scope > div")].flatMap(
+            (row) => {
+              const { top, bottom } = row.getBoundingClientRect()
+              return bottom > 0 && top < innerHeight ? [{ row, top }] : []
+            },
+          )
+        : []
+  }
+  useLayoutEffect(() => {
+    // A row that left the page has no position to keep
+    const anchor = before.current.find((a) => a.row.isConnected)
+    before.current = []
+    if (anchor) scrollBy(0, anchor.row.getBoundingClientRect().top - anchor.top)
+  }, [content])
 }
 
 /** The Activity and Files tabs of a pull request's page, each a link to its

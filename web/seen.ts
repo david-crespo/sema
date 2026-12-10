@@ -1,8 +1,11 @@
 // Seen tracking: a thread's page reports that it is open with the content for
 // its sightings up to one that arrived on screen. An item counts as seen once
 // its end has been in or above the window for SEEN_DWELL_MS while the page is
-// visible, so an item scrolled past counts, at any speed. Reports are sent in
-// batches and kept until the server acknowledges them.
+// visible, so an item scrolled past counts, at any speed. An item whose end
+// was above the window when the page jumped or its content changed, such as
+// an item added above the reader, counts only once its end has been in the
+// window. Reports are sent in batches and kept until the server acknowledges
+// them.
 
 import type { ShownThread } from "../src/types.ts"
 
@@ -71,24 +74,29 @@ export class SeenQueue {
  *  action bar */
 const covered = () => (window.innerWidth >= 700 ? 0 : 66)
 
-/** Watch the `.item-end[data-seen-key]` markers under `root` and queue each
- *  key as seen on the `thread` page after its dwell time, and tell `onSeen`.
- *  Returns `stop`, which stops watching, and `jumped`, to call after the page
- *  jumps past items without showing them. */
+/** Watch the `.item-end[data-seen-key]` markers on a thread's page for the
+ *  whole visit and queue each key as seen after its dwell time, and tell
+ *  `onSeen`. Returns `scan`, to call each time the content changes with the
+ *  element the markers are under and the thread the page shows, `jumped`, to
+ *  call after the page jumps past items without showing them, and `stop`,
+ *  which stops watching. */
 export function watchSeen(
-  root: Element,
-  thread: ShownThread,
   queue: SeenQueue,
   onSeen: (key: string) => void,
-): { stop: () => void; jumped: () => void } {
-  const markers = [...root.querySelectorAll<HTMLElement>(".item-end[data-seen-key]")]
-  if (!markers.length || typeof IntersectionObserver === "undefined")
-    return { stop: () => {}, jumped: () => {} }
+): {
+  scan: (root: Element, thread: ShownThread) => void
+  jumped: () => void
+  stop: () => void
+} {
+  if (typeof IntersectionObserver === "undefined")
+    return { scan: () => {}, jumped: () => {}, stop: () => {} }
+  let thread: ShownThread | null = null
   const elements = new Map<string, HTMLElement>()
   const intersecting = new Set<string>()
   const dwell = new Map<string, ReturnType<typeof setTimeout>>()
   const marked = new Set<string>()
-  /** The keys of the markers that a jump left above the window */
+  /** The keys of the markers that were above the window, and not yet
+   *  counted, when the page jumped or its content changed */
   const skipped = new Set<string>()
   let stopped = false
   const visible = () => document.visibilityState === "visible"
@@ -102,7 +110,7 @@ export function watchSeen(
       intersecting.delete(key)
       passed.unobserve(el)
       onScreen.unobserve(el)
-      queue.add(thread, [key])
+      queue.add(thread!, [key])
       onSeen(key)
     }, SEEN_DWELL_MS)
     dwell.set(key, timer)
@@ -116,9 +124,8 @@ export function watchSeen(
   const onEntries: IntersectionObserverCallback = (entries, observer) => {
     for (const entry of entries) {
       const key = entry.target instanceof HTMLElement ? entry.target.dataset.seenKey : null
-      if (stopped || !key || marked.has(key)) continue
-      // An entry that `passed` queued before `jumped` moved the marker to
-      // `onScreen`
+      if (stopped || !key || marked.has(key) || elements.get(key) !== entry.target) continue
+      // An entry that `passed` queued before the marker moved to `onScreen`
       if (observer === passed && skipped.has(key)) continue
       if (entry.isIntersecting) {
         intersecting.add(key)
@@ -135,6 +142,19 @@ export function watchSeen(
   /** Has a marker intersect only while it is in the window */
   const onScreen = new IntersectionObserver(onEntries, { rootMargin: `0px 0px ${bottom}` })
 
+  // The reader didn't scroll past the items above the window, so for the
+  // rest of the visit the end of each must be in the window to count
+  const skipAbove = () => {
+    for (const [key, el] of elements) {
+      if (marked.has(key) || skipped.has(key) || el.getBoundingClientRect().bottom >= 0)
+        continue
+      skipped.add(key)
+      cancel(key)
+      passed.unobserve(el)
+      onScreen.observe(el)
+    }
+  }
+
   const onVisibility = () => {
     if (!visible()) {
       for (const timer of dwell.values()) clearTimeout(timer)
@@ -148,32 +168,35 @@ export function watchSeen(
     }
   }
   document.addEventListener("visibilitychange", onVisibility)
-  for (const el of markers) {
-    const key = el.dataset.seenKey
-    if (!key) continue
-    elements.set(key, el)
-    passed.observe(el)
-  }
 
   return {
+    scan: (root, shown) => {
+      thread = shown
+      const found = new Map<string, HTMLElement>()
+      for (const el of root.querySelectorAll<HTMLElement>(".item-end[data-seen-key]"))
+        if (el.dataset.seenKey) found.set(el.dataset.seenKey, el)
+      for (const [key, el] of elements) {
+        if (found.get(key) === el) continue
+        cancel(key)
+        passed.unobserve(el)
+        onScreen.unobserve(el)
+        elements.delete(key)
+      }
+      for (const [key, el] of found) {
+        if (marked.has(key) || elements.has(key)) continue
+        elements.set(key, el)
+        const observer = skipped.has(key) ? onScreen : passed
+        observer.observe(el)
+      }
+      skipAbove()
+    },
+    jumped: skipAbove,
     stop: () => {
       stopped = true
       for (const timer of dwell.values()) clearTimeout(timer)
       passed.disconnect()
       onScreen.disconnect()
       document.removeEventListener("visibilitychange", onVisibility)
-    },
-    // The items above the window were never shown, so for the rest of the
-    // visit the end of each must be in the window, not above it, to count
-    jumped: () => {
-      for (const [key, el] of elements) {
-        if (marked.has(key) || skipped.has(key) || el.getBoundingClientRect().bottom >= 0)
-          continue
-        skipped.add(key)
-        cancel(key)
-        passed.unobserve(el)
-        onScreen.observe(el)
-      }
     },
   }
 }
