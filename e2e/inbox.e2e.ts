@@ -906,6 +906,38 @@ test.describe("seen and new activity", () => {
     ).toHaveCount(0)
   })
 
+  test("scrolling to the bottom in one step marks every comment passed on the way seen", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const plan = Array.from({ length: 40 }, (_, i) => `Step ${i + 1} of the plan.`)
+    putThread(github, {
+      id: "m",
+      title: "Merge the caches",
+      events: [
+        comment("carol", plan.join("\n\n"), 130),
+        comment("bob", "Should this wait for the release?", 120),
+        ...Array.from({ length: 17 }, (_, i) =>
+          event("committed", "alice", 100 - i, { sha: `c${i}`, body: `Step ${i + 1}.` }),
+        ),
+      ],
+    })
+    const sema = await start()
+    await page.setViewportSize({ width: 1280, height: 500 })
+    await page.goto(sema.url)
+    await openThread(page, "Merge the caches")
+    await expect(item(page, "Should this wait")).not.toBeInViewport()
+    await expect.poll(() => sema.store.seenKeys(sema.id("m")).size).toBe(17)
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
+    await expect(item(page, "Should this wait")).not.toBeInViewport()
+    await expect.poll(() => sema.store.seenKeys(sema.id("m")).size).toBe(19)
+    await page.getByRole("button", { name: /inbox/i }).click()
+    await expect(
+      row(page, "Merge the caches").getByRole("img", { name: "Unseen activity" }),
+    ).toHaveCount(0)
+  })
+
   test("after Done, new activity brings the thread back with what's new above the earlier activity, collapsed", async ({
     page,
     github,

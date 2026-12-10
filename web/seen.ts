@@ -1,6 +1,7 @@
 // Seen tracking: a thread's page reports that it is open with the content for
-// its sightings up to one that arrived on screen, and an item counts as seen once its end has been on
-// screen for SEEN_DWELL_MS while the page is visible. Reports are sent in
+// its sightings up to one that arrived on screen. An item counts as seen once
+// its end has been in or above the window for SEEN_DWELL_MS while the page is
+// visible, so an item scrolled past counts, at any speed. Reports are sent in
 // batches and kept until the server acknowledges them.
 
 import type { ShownThread } from "../src/types.ts"
@@ -72,19 +73,23 @@ const covered = () => (window.innerWidth >= 700 ? 0 : 66)
 
 /** Watch the `.item-end[data-seen-key]` markers under `root` and queue each
  *  key as seen on the `thread` page after its dwell time, and tell `onSeen`.
- *  Returns a function that stops watching. */
+ *  Returns `stop`, which stops watching, and `jumped`, to call after the page
+ *  jumps past items without showing them. */
 export function watchSeen(
   root: Element,
   thread: ShownThread,
   queue: SeenQueue,
   onSeen: (key: string) => void,
-): () => void {
+): { stop: () => void; jumped: () => void } {
   const markers = [...root.querySelectorAll<HTMLElement>(".item-end[data-seen-key]")]
-  if (!markers.length || typeof IntersectionObserver === "undefined") return () => {}
+  if (!markers.length || typeof IntersectionObserver === "undefined")
+    return { stop: () => {}, jumped: () => {} }
   const elements = new Map<string, HTMLElement>()
   const intersecting = new Set<string>()
   const dwell = new Map<string, ReturnType<typeof setTimeout>>()
   const marked = new Set<string>()
+  /** The keys of the markers that a jump left above the window */
+  const skipped = new Set<string>()
   let stopped = false
   const visible = () => document.visibilityState === "visible"
 
@@ -95,31 +100,40 @@ export function watchSeen(
       if (stopped || !visible() || !intersecting.has(key)) return
       marked.add(key)
       intersecting.delete(key)
-      observer.unobserve(el)
+      passed.unobserve(el)
+      onScreen.unobserve(el)
       queue.add(thread, [key])
       onSeen(key)
     }, SEEN_DWELL_MS)
     dwell.set(key, timer)
   }
+  const cancel = (key: string) => {
+    intersecting.delete(key)
+    clearTimeout(dwell.get(key))
+    dwell.delete(key)
+  }
 
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        const key =
-          entry.target instanceof HTMLElement ? entry.target.dataset.seenKey : null
-        if (stopped || !key || marked.has(key)) continue
-        if (entry.isIntersecting) {
-          intersecting.add(key)
-          schedule(key, entry.target)
-        } else {
-          intersecting.delete(key)
-          clearTimeout(dwell.get(key))
-          dwell.delete(key)
-        }
-      }
-    },
-    { rootMargin: `0px 0px -${covered()}px 0px`, threshold: 0 },
-  )
+  const onEntries: IntersectionObserverCallback = (entries, observer) => {
+    for (const entry of entries) {
+      const key = entry.target instanceof HTMLElement ? entry.target.dataset.seenKey : null
+      if (stopped || !key || marked.has(key)) continue
+      // An entry that `passed` queued before `jumped` moved the marker to
+      // `onScreen`
+      if (observer === passed && skipped.has(key)) continue
+      if (entry.isIntersecting) {
+        intersecting.add(key)
+        schedule(key, entry.target)
+      } else cancel(key)
+    }
+  }
+  const bottom = `-${covered()}px 0px`
+  /** Has a marker intersect while it is in or above the window. A hidden
+   *  marker has no box, so it never intersects. */
+  const passed = new IntersectionObserver(onEntries, {
+    rootMargin: `1000000px 0px ${bottom}`,
+  })
+  /** Has a marker intersect only while it is in the window */
+  const onScreen = new IntersectionObserver(onEntries, { rootMargin: `0px 0px ${bottom}` })
 
   const onVisibility = () => {
     if (!visible()) {
@@ -138,13 +152,28 @@ export function watchSeen(
     const key = el.dataset.seenKey
     if (!key) continue
     elements.set(key, el)
-    observer.observe(el)
+    passed.observe(el)
   }
 
-  return () => {
-    stopped = true
-    for (const timer of dwell.values()) clearTimeout(timer)
-    observer.disconnect()
-    document.removeEventListener("visibilitychange", onVisibility)
+  return {
+    stop: () => {
+      stopped = true
+      for (const timer of dwell.values()) clearTimeout(timer)
+      passed.disconnect()
+      onScreen.disconnect()
+      document.removeEventListener("visibilitychange", onVisibility)
+    },
+    // The items above the window were never shown, so for the rest of the
+    // visit the end of each must be in the window, not above it, to count
+    jumped: () => {
+      for (const [key, el] of elements) {
+        if (marked.has(key) || skipped.has(key) || el.getBoundingClientRect().bottom >= 0)
+          continue
+        skipped.add(key)
+        cancel(key)
+        passed.unobserve(el)
+        onScreen.observe(el)
+      }
+    },
   }
 }

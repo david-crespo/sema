@@ -141,8 +141,8 @@ export interface TimelineEntry {
   card: boolean
   collapsed: boolean
   /** Whether the item is an unseen card, which the page reports as seen once
-   *  its end has been on screen for half a second. The page reports the other
-   *  unseen items when the thread opens. */
+   *  its end has been in or above the window for half a second. The page
+   *  reports the other unseen items when the thread opens. */
   tracked: boolean
 }
 
@@ -258,8 +258,8 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
 /** The keys of the unseen items that the page reports as seen when the
  *  thread opens: those the timeline leaves out, such as a review shown only
  *  by its threads, and those with nothing to read, such as a commit or an
- *  approval with no body. A card is reported only once its end has been on
- *  screen for half a second. */
+ *  approval with no body. A card is reported only after its end has been in
+ *  or above the window for half a second. */
 export function seenOnOpen(items: ThreadItem[]): string[] {
   const tracked = new Set(
     timeline(items)

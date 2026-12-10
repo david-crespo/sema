@@ -5,6 +5,7 @@ import { createHash } from "node:crypto"
 import type { Page } from "@playwright/test"
 import {
   comment,
+  event,
   expect,
   file,
   openThread,
@@ -180,6 +181,52 @@ test.describe("a pull request's tabs", () => {
     await page.keyboard.press("f")
     await expect(badge("docs/sync.md")).not.toHaveClass(/is-unseen/)
     await expect(badge("src/sync/backoff.ts")).toHaveClass(/is-unseen/)
+  })
+
+  test("a badge's jump leaves the newer comments it passes over unseen until their end is on screen", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const plan = Array.from({ length: 40 }, (_, i) => `Step ${i + 1} of the plan.`)
+    const inline = review("carol", 300, {
+      comments: [{ path: "src/sync/backoff.ts", line: 3, body: "Why three?", code: "x" }],
+    })
+    const tall = comment("bob", plan.join("\n\n"), 100)
+    putThread(github, {
+      id: "pr",
+      title: "Back off when rate limited",
+      files: FILES,
+      events: [
+        ...inline,
+        ...Array.from({ length: 16 }, (_, i) =>
+          event("committed", "alice", 200 - i, { sha: `c${i}`, body: `Step ${i + 1}.` }),
+        ),
+        tall,
+      ],
+    })
+    const sema = await start()
+    await page.setViewportSize({ width: 1280, height: 500 })
+    // The page opens on Files, since going back from Files to Activity has the
+    // browser restore Activity's scroll position, which undoes the jump
+    await page.goto(`${sema.url}thread/${sema.id("pr")}/files`)
+    const seen = () => sema.store.seenKeys(sema.id("pr"))
+    const tallKey = `commented:${tall.id}`
+    await page
+      .locator(".file-row", { hasText: "src/sync/backoff.ts" })
+      .getByRole("button")
+      .click()
+    await expect(page.getByText("Why three?")).toBeInViewport()
+    await expect(page.getByText("Step 40 of the plan.")).not.toBeInViewport()
+    await expect.poll(() => seen().has(`review_comment:${inline[0]!.id}`)).toBe(true)
+    // After the dwell time and the batch's send, the comment above the jump is
+    // still unseen
+    await page.waitForTimeout(2500)
+    expect(seen().has(tallKey)).toBe(false)
+    await expect(tab(page, "Activity").locator(".tab-dot")).toBeVisible()
+
+    await page.getByText("Step 40 of the plan.").scrollIntoViewIfNeeded()
+    await expect.poll(() => seen().has(tallKey)).toBe(true)
   })
 
   test("a long list shows its first 30 files until Show all, and a pull request with no list links to GitHub", async ({

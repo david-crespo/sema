@@ -76,6 +76,8 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   const tabsRef = useRef<HTMLElement>(null)
   /** A file whose first review thread to show once Activity is on screen */
   const jumpTo = useRef<string | null>(null)
+  /** What `watchSeen` returned, while the content is on screen */
+  const seenWatch = useRef<ReturnType<typeof watchSeen> | null>(null)
   const data = typeof content === "string" ? null : content
   /** The keys of the items seen on this visit, which clear the Activity tab's
    *  dot and the files' badges. Which items are folded stays as it was when
@@ -94,7 +96,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
       seenNow.value = new Set([...seenNow.value, ...keys])
     }
     mark(seenOnOpen(data.items))
-    const stop =
+    seenWatch.current =
       data.items.length && el ? watchSeen(el, data, seenQueue, (key) => mark([key])) : null
     readAll = () => {
       mark(data.items.flatMap((e) => (e.seen || !e.key ? [] : [e.key])))
@@ -103,7 +105,8 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
     }
     return () => {
       readAll = null
-      stop?.()
+      seenWatch.current?.stop()
+      seenWatch.current = null
       seenQueue.flush(true)
     }
   }, [data])
@@ -132,6 +135,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
     const tabs = tabsRef.current
     if (target) {
       target.scrollIntoView({ block: "center" })
+      seenWatch.current?.jumped()
       target.classList.remove("is-target")
       void target.getBoundingClientRect()
       target.classList.add("is-target")
