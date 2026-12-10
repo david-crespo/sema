@@ -241,7 +241,9 @@ export class Inbox {
    *  action, a throttle, or a sync without a listing kept from being sent, by
    *  thread, to send at the next sync that lists the inbox. A done that
    *  waited for a held action is dropped once that action's requests are
-   *  sent, in full or in part (see #send). */
+   *  sent, in full or in part (see #send). One for a pull request is also
+   *  dropped once RunOnlyPulls stores a change to it, since no sighting
+   *  records that change. */
   #unfinished = new Map<number, RuleDone>()
   /** The time of each notification in GitHub's latest listing, by GitHub's
    *  id, including those in skipped repos */
@@ -537,8 +539,10 @@ export class Inbox {
     }
 
     if (this.#ctx.closed) return false
-    const checkErrors = await this.#runOnlyPulls.check(new Set(arrivals.keys()))
+    const checked = await this.#runOnlyPulls.check(new Set(arrivals.keys()))
     if (this.#ctx.closed) return false
+    // Drop a waiting rule done whose pull request changed since
+    for (const id of checked.updated) this.#unfinished.delete(id)
     const marked = await this.#markDone(await this.#decide(arrivals), !!listing)
 
     if (this.#ctx.closed) return false
@@ -554,7 +558,7 @@ export class Inbox {
       failed.length &&
       `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
     this.#error =
-      [fetchError || [], ...runs.errors, ...checkErrors].flat().join("; ") || null
+      [fetchError || [], ...runs.errors, ...checked.errors].flat().join("; ") || null
     const rules = Object.entries(Object.groupBy(marked, (r) => r.actor)).map(
       ([actor, dones]) => `${actor} ${dones?.length}`,
     )

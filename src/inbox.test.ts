@@ -1298,9 +1298,14 @@ describe("Inbox", () => {
         state.timelines["o/r#9"] = [event("merged", who, 5), event("closed", who, 5)]
       }
 
-      test("leave the inbox by the merged rule once a sync finds that the user merged it", async () => {
+      test("leave the inbox by the merged rule once a sync finds that the user merged it, also after a failed fetch of its timeline", async () => {
         const { state, inbox, store } = await setup()
         merge(state, "me")
+        state.timelineError = new Error("GitHub 502")
+        await syncIdle(inbox)
+        // Nothing is stored until the whole check succeeds
+        expect(store.threadData(id("c"))!.detail.state).toBe("open")
+        state.timelineError = null
         await syncIdle(inbox)
         // The done waits for a sync that lists the inbox
         await syncIdle(inbox)
@@ -1308,6 +1313,19 @@ describe("Inbox", () => {
         expect(state.writes).toEqual(["done c"])
         expect(kinds(store, id("c"))).toEqual([["merged", "done"]])
         expect(await rowIds(inbox)).toEqual([])
+      })
+
+      test("stay in the inbox when reopened before the merged rule's done is sent", async () => {
+        const { state, inbox } = await setup()
+        state.subjects[pr9] = { ...state.subjects[pr9], state: "closed" }
+        state.timelines["o/r#9"] = [event("closed", "me", 5)]
+        // The done waits for a sync that lists the inbox
+        await syncIdle(inbox)
+        state.subjects[pr9] = { ...state.subjects[pr9], state: "open" }
+        state.timelines["o/r#9"].push(event("reopened", "bob", 6))
+        await syncIdle(inbox)
+        expect(state.writes).toEqual([])
+        expect(await rowIds(inbox)).toEqual([id("c")])
       })
 
       test("show someone else's merge and stay in the inbox", async () => {
@@ -4402,16 +4420,15 @@ describe("Inbox", () => {
     test("an action that GitHub partly refuses drops a rule's done that waited for it, so the thread keeps its error", async () => {
       const { state, errors, inbox, store, rows, failures } = await start({
         wrap: (client, state) => {
-          // A merged pull request with a later mention, whose timeline can't
-          // be fetched, so no rule judges it yet
+          // A merged pull request with an earlier mention, whose timeline
+          // can't be fetched, so no rule judges it yet
           state.inbox = [prSighting("1", T1), prSighting("3", T0, "mention")]
           state.subjects[PR_URL] = {
             ...state.subjects[PR_URL],
             state: "closed",
             merged: true,
           }
-          const merged = { ...event("merged", "me", 0), at: "2026-11-20T09:55:00.000Z" }
-          state.timelines["o/r#7"] = [merged]
+          state.timelines["o/r#7"] = [event("merged", "me", 5)]
           state.timelineError = new Error("GitHub 502")
           return client
         },

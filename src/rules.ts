@@ -52,8 +52,9 @@ export interface Facts {
  *
  *  - `merged`: the user merged or closed the thread and nobody has acted
  *    since. It acts once per close, and never on a sighting that newly
- *    addresses the user at or after the close. It clears earlier unresolved
- *    sightings too, since the user was on the page at the close.
+ *    addresses the user, except one for a failed run from before the close,
+ *    since the user was on the page at the close. For the same reason it
+ *    clears earlier unresolved sightings too.
  *  - `unsubscribed`: the user unsubscribed, the sighting's reason doesn't
  *    address the user, and no news mentions the user.
  *  - `own`: the sighting found only the user's own activity, with no text by
@@ -68,7 +69,7 @@ export function decide(f: Facts): { actor: RuleActor; match: RuleMatch } | null 
   if (
     close &&
     ClosedState.safeParse(f.state).success &&
-    !(f.addressed && f.updatedAt >= close.at) &&
+    (!f.addressed || (f.reason === "ci_activity" && f.updatedAt < close.at)) &&
     !f.closeHandled
   )
     return { actor: "merged", match: close.match }

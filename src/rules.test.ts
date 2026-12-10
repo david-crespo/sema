@@ -98,19 +98,15 @@ describe("decide", () => {
     expect(actor({ state: "merged" })).toBeNull()
   })
 
-  test("the merged rule passes over a sighting that newly addresses the user at or after the close", () => {
-    const later = "2026-11-20T10:06:00.000Z"
-    expect(actor({ ...merged, addressed: true, updatedAt: CLOSED_AT })).toBeNull()
-    expect(
-      actor({ ...merged, reason: "review_requested", addressed: true, updatedAt: later }),
-    ).toBeNull()
-    // The user was on the page at the close, after an earlier address, such as
-    // a failed run
-    expect(actor({ ...merged, reason: "ci_activity", addressed: true })).toBe("merged")
+  test("the merged rule passes over a sighting that newly addresses the user, unless it is a failed run before the close", () => {
+    const failed = { ...merged, reason: "ci_activity", addressed: true }
+    expect(actor({ ...merged, reason: "mention", addressed: true })).toBeNull()
+    expect(actor({ ...merged, reason: "review_requested", addressed: true })).toBeNull()
+    expect(actor({ ...failed, updatedAt: CLOSED_AT })).toBeNull()
+    // The user saw the failure on the page at the close
+    expect(actor(failed)).toBe("merged")
     // A direct reason alone doesn't keep the thread, as when GitHub repeats it
-    expect(actor({ ...merged, reason: "review_requested", updatedAt: later })).toBe(
-      "merged",
-    )
+    expect(actor({ ...merged, reason: "review_requested" })).toBe("merged")
   })
 
   test("the merged rule acts once per close, and the other rules judge the thread after that", () => {

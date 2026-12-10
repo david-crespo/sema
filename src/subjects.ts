@@ -116,16 +116,18 @@ export class RunOnlyPulls {
 
   /** Check each such pull request, except those in `skip`, with the ETag of
    *  its last check. When it changed, store its subject. When its state or
-   *  head commit changed too, fetch its timeline and store it as fresh for
-   *  the thread's newest sighting. The rules then judge it from that
+   *  head commit changed too, fetch its timeline first and store it as fresh
+   *  for the thread's newest sighting. The rules then judge it from that
    *  timeline (see Inbox.#decide), so the merged rule marks it done when the
    *  user merged or closed it. Nothing is checked during a throttle or in a
-   *  skipped repo. Returns an error for each failed check, which the next
-   *  sync makes again. */
-  async check(skip: ReadonlySet<number>): Promise<string[]> {
+   *  skipped repo. Nothing is stored from a failed check, so the next sync
+   *  repeats it in full. Returns the threads whose stored subject or
+   *  timeline changed, and an error for each failed check. */
+  async check(skip: ReadonlySet<number>): Promise<{ updated: number[]; errors: string[] }> {
     const { store } = this.#ctx
     const ids = store.runOnlyPulls()
     for (const id of this.#checked.keys()) if (!ids.includes(id)) this.#checked.delete(id)
+    const updated: number[] = []
     const errors: string[] = []
     await pool(
       ids.filter((id) => !skip.has(id)),
@@ -150,11 +152,14 @@ export class RunOnlyPulls {
             ...detailOf(s, pull.repo, pull.kind),
           }
           const headSha = s.head?.sha ?? null
-          if (store.saveSubject(id, subject)) this.#ctx.changed()
-          if (subject.state !== last.state || headSha !== last.headSha) {
-            const events = await this.#timelines.fetch(pull)
-            if (this.#ctx.closed) return
-            store.saveTimeline(id, t.newestUpdatedAt, events)
+          const events =
+            subject.state !== last.state || headSha !== last.headSha
+              ? await this.#timelines.fetch(pull)
+              : null
+          if (this.#ctx.closed) return
+          if (events) store.saveTimeline(id, t.newestUpdatedAt, events)
+          if (store.saveSubject(id, subject) || events) {
+            updated.push(id)
             this.#ctx.changed()
           }
           this.#checked.set(id, { etag: got.etag, state: subject.state, headSha })
@@ -163,6 +168,6 @@ export class RunOnlyPulls {
         }
       },
     )
-    return errors
+    return { updated, errors }
   }
 }

@@ -663,11 +663,11 @@ describe("interleavings", () => {
         (s) => s.updated_at > (done.get(s.notification_id) ?? "") && !addsNothing(s, all),
       )
       // The merged, own, and unsubscribed rules never act on a sighting that
-      // newly addresses the user, except that the merged rule acts on one
-      // from before the user's close: the newest unresolved one of the thread
-      // when they decide, which is what sema had stored when it sent the
-      // request, since nothing on the thread arrived after. A done is sent
-      // when they decide, or resent with nothing arrived since.
+      // newly addresses the user, except that the merged rule acts on a
+      // failed run's from before the user's close: the newest unresolved one
+      // of the thread when they decide, which is what sema had stored when it
+      // sent the request, since nothing on the thread arrived after. A done is
+      // sent when they decide, or resent with nothing arrived since.
       const actions = db.actions()
       expect(actions.length, "an action for each accepted request").toBe(accepted.length)
       for (const [i, a] of actions.entries()) {
@@ -704,8 +704,11 @@ describe("interleavings", () => {
           )
           .sort((x, y) => x.updated_at.localeCompare(y.updated_at) || x.id - y.id)
           .at(-1)
-        const beforeClose = a.actor === "merged" && judged && judged.updated_at < closes[i]!
-        if (judged && addressed(judged, all) && !beforeClose)
+        const seenRun =
+          a.actor === "merged" &&
+          judged?.reason === "ci_activity" &&
+          judged.updated_at < closes[i]!
+        if (judged && addressed(judged, all) && !seenRun)
           throw new Error(
             `${a.actor} marked thread ${a.thread_id} done at ${judged.notification_id}'s ${judged.updated_at}, which addresses the user`,
           )
