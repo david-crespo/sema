@@ -108,6 +108,37 @@ test.describe("new activity on an open thread", () => {
     await expect(page.getByRole("button", { name: /1 earlier comment/i })).toBeVisible()
   })
 
+  test("keeps the rows below in place when a review thread filling the window gets a reply and moves to the top", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const plan = Array.from({ length: 40 }, (_, i) => `Step ${i + 1} of the plan.`)
+    const [root, verdict] = review("bob", 60, {
+      comments: [{ path: "src/cache.ts", line: 12, code: "x", body: plan.join("\n\n") }],
+    })
+    putThread(github, {
+      id: "pr",
+      title: "Add caching",
+      events: [comment("carol", "Before the review", 120), root!, verdict!],
+    })
+    const sema = await start()
+    await page.setViewportSize({ width: 1280, height: 500 })
+    await page.goto(sema.url)
+    await openThread(page, "Add caching")
+    await page.getByText("Step 20 of the plan.").evaluate((e) => e.scrollIntoView())
+    const top = async () => (await item(page, "Before the review").boundingBox())!.y
+    const before = await top()
+
+    addEvents(github, "pr", [
+      comment("erin", "Looks good", 2),
+      ...reply(root!, "alice", "Renamed it", 1),
+    ])
+    await sema.sync()
+    await expect(page.getByText("Renamed it")).toBeAttached()
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(1)
+  })
+
   test("shows at the top for a reader at the top, without scrolling", async ({
     page,
     github,

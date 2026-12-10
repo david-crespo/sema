@@ -32,14 +32,22 @@ export function Files(props: {
   onJump: (path: string) => void
 }) {
   const [all, setAll] = useState(false)
-  // Null while a retry loads
-  const [loaded, setLoaded] = useState(props.files)
+  /** A retry after `props.files` failed to load: the `props.files` it was
+   *  for, and its result, null while it loads. It no longer applies once the
+   *  page has fetched the content again. */
+  const [retried, setRetried] = useState<{
+    of: PullFiles | null
+    files: PullFiles | null
+  }>()
+  const loaded = retried?.of === props.files ? retried.files : props.files
   if (!loaded) return <Status text="Loading files…" />
   if ("error" in loaded) {
     const retry = () => {
-      setLoaded(null)
-      fetchFiles(props.id).then(setLoaded, (e: unknown) =>
-        setLoaded({ error: errorText(e) }),
+      const of = props.files
+      setRetried({ of, files: null })
+      fetchFiles(props.id).then(
+        (files) => setRetried({ of, files }),
+        (e: unknown) => setRetried({ of, files: { error: errorText(e) } }),
       )
     }
     return <Status error text={`Couldn't load the files: ${loaded.error}`} retry={retry} />

@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto"
 import type { Page } from "@playwright/test"
 import {
+  addEvents,
   comment,
   event,
   expect,
@@ -312,6 +313,30 @@ test.describe("a pull request's tabs", () => {
 
     await tab(page, "Activity").click()
     await expect(page.getByText("Looks right to me")).toBeVisible()
+  })
+
+  test("the list follows a push that arrives while Files is open, also after the files failed to load", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const spec = { id: "pr", title: "Back off when rate limited" }
+    const { number } = putThread(github, { ...spec, files: FILES.slice(0, 1) })
+    github.state.filesError = new Error("GitHub 502")
+    const sema = await start()
+    await page.goto(`${sema.url}thread/${sema.id("pr")}/files`)
+    await expect(page.getByText("Couldn't load the files: GitHub 502")).toBeVisible()
+    github.state.filesError = null
+    const push = async (sha: string, files: number) => {
+      putThread(github, { ...spec, number, head: sha, files: FILES.slice(0, files) })
+      addEvents(github, "pr", [event("committed", "alice", 0, { sha })])
+      await sema.sync()
+    }
+
+    await push("b1", 2)
+    await expect(fileLink(page, "rate-limit.ts")).toBeVisible()
+    await push("b2", 3)
+    await expect(fileLink(page, "backoff.ts")).toBeVisible()
   })
 })
 

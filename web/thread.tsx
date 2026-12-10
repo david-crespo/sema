@@ -259,30 +259,31 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
 }
 
 /** Keep the rows on screen where they are when `content` changes, by
- *  scrolling as much as the row nearest the top of the window moved. When
- *  that row is a review thread that moved to the top for a new reply, the
- *  page follows it. A reader with the start of `timeline` in the window stays
- *  put, and new rows show at the top as they would on opening the thread. */
+ *  scrolling as much as the row nearest the top of the window moved. A row
+ *  that was replaced, such as a review thread that got a reply and is a new
+ *  row at the top, has no position to keep, so the nearest row that stayed
+ *  is kept instead.
+ *  A reader with the start of `timeline` in the window stays put, and new
+ *  rows show at the top as they would on opening the thread. */
 function useKeepPosition(timeline: HTMLElement | null, content: unknown) {
   const shown = useRef(content)
-  /** The rows on screen before the content changed, top first, with the top
-   *  of each */
+  /** The rows before the content changed, with the top of each: from the top
+   *  of the window down, then those above it, nearest first */
   const before = useRef<{ row: Element; top: number }[]>([])
   // While rendering, the page still has the old rows
   if (content !== shown.current) {
     shown.current = content
-    before.current =
+    const rows =
       timeline && timeline.getBoundingClientRect().top < 0
-        ? [...timeline.querySelectorAll(":scope > article, :scope > div")].flatMap(
-            (row) => {
-              const { top, bottom } = row.getBoundingClientRect()
-              return bottom > 0 && top < innerHeight ? [{ row, top }] : []
-            },
-          )
+        ? [...timeline.querySelectorAll(":scope > article, :scope > div")].map((row) => {
+            const { top, bottom } = row.getBoundingClientRect()
+            return { row, top, bottom }
+          })
         : []
+    const first = rows.findIndex((r) => r.bottom > 0)
+    before.current = [...rows.slice(first), ...rows.slice(0, first).reverse()]
   }
   useLayoutEffect(() => {
-    // A row that left the page has no position to keep
     const anchor = before.current.find((a) => a.row.isConnected)
     before.current = []
     if (anchor) scrollBy(0, anchor.row.getBoundingClientRect().top - anchor.top)
