@@ -1272,6 +1272,111 @@ describe("Inbox", () => {
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual([id("1")])
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
+
+    describe("on a pull request with no notification of its own", () => {
+      const pr9 = prUrl(9)
+      /** A live inbox with the user's pull request 9, whose only notification
+       *  is a failed run's, after which GitHub lists nothing new */
+      const setup = async () => {
+        const { state, client } = makeFakeGitHub()
+        state.subjects[pr9] = {
+          html_url: "https://github.com/o/r/pull/9",
+          title: "Speed up the widget",
+          user: { login: "me" },
+          state: "open",
+          head: { sha: "f00d" },
+        }
+        state.inbox = [checkSuite("c", 1)]
+        state.runs["o/r"] = [run(1, { pull: 9, headSha: "f00d" })]
+        const { inbox, store } = makeInbox(client, { mode: "live" })
+        await syncIdle(inbox)
+        state.unchanged = true
+        return { state, inbox, store }
+      }
+      const merge = (state: ReturnType<typeof makeFakeGitHub>["state"], who: string) => {
+        state.subjects[pr9] = { ...state.subjects[pr9], state: "closed", merged: true }
+        state.timelines["o/r#9"] = [event("merged", who, 5), event("closed", who, 5)]
+      }
+
+      test("leave the inbox by the merged rule once a sync finds that the user merged it", async () => {
+        const { state, inbox, store } = await setup()
+        merge(state, "me")
+        await syncIdle(inbox)
+        // The done waits for a sync that lists the inbox
+        await syncIdle(inbox)
+        expect(store.threadData(id("c"))!.detail.state).toBe("merged")
+        expect(state.writes).toEqual(["done c"])
+        expect(kinds(store, id("c"))).toEqual([["merged", "done"]])
+        expect(await rowIds(inbox)).toEqual([])
+      })
+
+      test("show someone else's merge and stay in the inbox", async () => {
+        const { state, inbox } = await setup()
+        merge(state, "bob")
+        await syncIdle(inbox)
+        await syncIdle(inbox)
+        expect(await rowOf(inbox, "c")).toMatchObject({ state: "merged" })
+        expect(state.writes).toEqual([])
+      })
+
+      test("have it checked at each sync with the ETag of the last check, and its timeline fetched only when its state or head commit changed", async () => {
+        const { state, inbox, store } = await setup()
+        const fetches = state.timelineFetches
+        await syncIdle(inbox)
+        await syncIdle(inbox)
+        expect(state.pullChecks).toEqual(["o/r#9 200", "o/r#9 304"])
+        state.subjects[pr9] = { ...state.subjects[pr9], labels: [{ name: "perf" }] }
+        await syncIdle(inbox)
+        expect(await rowOf(inbox, "c")).toMatchObject({ labels: ["perf"] })
+        expect(state.timelineFetches).toBe(fetches)
+
+        // The user pushes a commit
+        const commit: TimelineEvent = {
+          event: "committed",
+          sha: "beef",
+          who: "Me Myself",
+          at: at(10),
+        }
+        state.subjects[pr9] = { ...state.subjects[pr9], head: { sha: "beef" } }
+        state.timelines["o/r#9"] = [commit]
+        await syncIdle(inbox)
+        expect(store.timeline(id("c"), checkSuite("c", 1).updatedAt)).toEqual([commit])
+      })
+
+      test("come back for someone else's push that a check found before its notification, when done in between", async () => {
+        const { state, inbox } = await setup()
+        const commit = (sha: string, minute: number): TimelineEvent => ({
+          event: "committed",
+          sha,
+          who: "Bob",
+          at: at(minute),
+        })
+        state.subjects[pr9] = { ...state.subjects[pr9], head: { sha: "beef" } }
+        state.timelines["o/r#9"] = [commit("f00d", 0), commit("beef", 5)]
+        await syncIdle(inbox)
+        const { arrived } = (await rowOf(inbox, "c"))!
+        inbox.act([{ id: id("c"), arrived }], "done")
+        await pastDeadline(inbox)
+        expect(await rowIds(inbox)).toEqual([])
+
+        state.unchanged = false
+        state.inbox = [prSighting("p", 6, "author", { subject: { url: pr9 } })]
+        await syncIdle(inbox)
+        expect(id("p")).toBe(id("c"))
+        expect(await rowIds(inbox)).toEqual([id("c")])
+      })
+
+      test("aren't checked when the pull request has a notification of its own", async () => {
+        const { state, client } = makeFakeGitHub()
+        state.inbox = [prSighting("1"), checkSuite("c1", 1)]
+        state.runs["o/r"] = [run(1)]
+        const { inbox } = makeInbox(client)
+        await syncIdle(inbox)
+        await syncIdle(inbox)
+        expect(id("c1")).toBe(id("1"))
+        expect(state.pullChecks).toEqual([])
+      })
+    })
   })
 
   describe("resolved review threads", () => {
@@ -1889,22 +1994,22 @@ describe("Inbox", () => {
   describe("closedByOwn", () => {
     const me = { login: "me", name: "Me Myself" }
     const closed = event("closed", "me", 5)
+    /** What the merged rule records for the user's close in `events`, or null */
+    const closedOwn = (events: TimelineEvent[]) => closedByOwn(events, me)?.match ?? null
 
     test("is the user's close or merge, with someone else's activity before it", () => {
-      expect(closedByOwn([closed], me)).toEqual(CLOSED)
-      expect(closedByOwn([event("merged", "me", 5), closed], me)).toEqual(MERGED)
-      expect(closedByOwn([comment(1, "alice", 1), event("merged", "me", 10)], me)).toEqual(
-        MERGED,
-      )
+      expect(closedByOwn([closed], me)).toEqual({ match: CLOSED, at: at(5) })
+      expect(closedOwn([event("merged", "me", 5), closed])).toEqual(MERGED)
+      expect(closedOwn([comment(1, "alice", 1), event("merged", "me", 10)])).toEqual(MERGED)
     })
 
     test("is null after someone else acted at or after the close, after a reopen, and for someone else's close", () => {
       expect([
-        closedByOwn([closed, comment(2, "bob", 6)], me),
-        closedByOwn([event("merged", "me", 10), comment(2, "bob", 10)], me),
-        closedByOwn([closed, event("reopened", "bob", 6)], me),
-        closedByOwn([closed, event("reopened", "me", 6)], me),
-        closedByOwn([event("closed", "bob", 5)], me),
+        closedOwn([closed, comment(2, "bob", 6)]),
+        closedOwn([event("merged", "me", 10), comment(2, "bob", 10)]),
+        closedOwn([closed, event("reopened", "bob", 6)]),
+        closedOwn([closed, event("reopened", "me", 6)]),
+        closedOwn([event("closed", "bob", 5)]),
       ]).toEqual([null, null, null, null, null])
     })
 
@@ -1913,13 +2018,10 @@ describe("Inbox", () => {
       const enabled = event("auto_squash_enabled", "me", 1)
       const disabled = event("auto_merge_disabled", "me", 2)
       expect([
-        closedByOwn([enabled, ...merge], me),
-        closedByOwn([event("auto_merge_enabled", "bob", 1), ...merge], me),
-        closedByOwn(
-          [enabled, disabled, event("auto_rebase_enabled", "me", 3), ...merge],
-          me,
-        ),
-        closedByOwn([enabled, disabled, ...merge], me),
+        closedOwn([enabled, ...merge]),
+        closedOwn([event("auto_merge_enabled", "bob", 1), ...merge]),
+        closedOwn([enabled, disabled, event("auto_rebase_enabled", "me", 3), ...merge]),
+        closedOwn([enabled, disabled, ...merge]),
       ]).toEqual([null, null, null, MERGED])
     })
 
@@ -1931,10 +2033,10 @@ describe("Inbox", () => {
       })
       const enabled = event("auto_squash_enabled", "me", 1)
       expect([
-        closedByOwn([merge, closedAfter(1)], me),
-        closedByOwn([enabled, merge, closedAfter(1)], me),
-        closedByOwn([merge, closedAfter(6)], me),
-        closedByOwn([enabled, merge, closedAfter(6)], me),
+        closedOwn([merge, closedAfter(1)]),
+        closedOwn([enabled, merge, closedAfter(1)]),
+        closedOwn([merge, closedAfter(6)]),
+        closedOwn([enabled, merge, closedAfter(6)]),
       ]).toEqual([MERGED, null, CLOSED, CLOSED])
       const news = (...events: TimelineEvent[]) =>
         newsOf(events, null, "me").map((e) => e.event)
@@ -1955,7 +2057,7 @@ describe("Inbox", () => {
 
     test("is the user's close after someone else reopened the thread", () => {
       const reopened = [comment(1, "bob", 0), closed, event("reopened", "bob", 20)]
-      expect(closedByOwn([...reopened, event("closed", "me", 30)], me)).toEqual(CLOSED)
+      expect(closedOwn([...reopened, event("closed", "me", 30)])).toEqual(CLOSED)
     })
   })
 
@@ -2105,7 +2207,7 @@ describe("Inbox", () => {
 
     test("doesn't stop the merged rule, whatever its date", () => {
       const after = "2026-11-20T11:00:00.000Z"
-      const closedOwn = (c: TimelineEvent) => closedByOwn([closed, c], me)
+      const closedOwn = (c: TimelineEvent) => closedByOwn([closed, c], me)?.match
       expect([
         closedOwn(commit("Alice Smith", before)),
         closedOwn(commit("Alice Smith", after)),
@@ -2488,6 +2590,25 @@ describe("Inbox", () => {
       const commit: TimelineEvent = { event: "committed", sha: "a", who: "Alice", at: T1 }
       const pushed = [...stored, commit]
       expect(since(pushed, pr, { events: pushed, body: "Opening" })).toBe("same")
+    })
+
+    test("a stored commit listed after the previous sighting's head is new once the head has changed", () => {
+      const commit = (sha: string, who = "Alice"): TimelineEvent => ({
+        event: "committed",
+        sha,
+        who,
+        at: "2026-11-20T08:00:00.000Z",
+      })
+      const pushed = [commit("0"), commit("a"), ...stored, commit("b")]
+      const before = { events: pushed, body: "Opening" }
+      expect(judged(pushed, { ...pr, headSha: "b" }, before)).toEqual({
+        found: "activity",
+        added: ["committed:b"],
+        readText: false,
+      })
+      expect(since(pushed, pr, before)).toBe("same")
+      const mine = [commit("a"), ...stored, commit("b", "Me Myself")]
+      expect(since(mine, { ...pr, headSha: "b" }, { ...before, events: mine })).toBe("own")
     })
 
     test("with no stored timeline or no previous sighting, onlyOwn decides, and the new items are those dated after the previous sighting", () => {
@@ -4281,15 +4402,16 @@ describe("Inbox", () => {
     test("an action that GitHub partly refuses drops a rule's done that waited for it, so the thread keeps its error", async () => {
       const { state, errors, inbox, store, rows, failures } = await start({
         wrap: (client, state) => {
-          // A merged pull request with an earlier mention, whose timeline
-          // can't be fetched, so no rule judges it yet
+          // A merged pull request with a later mention, whose timeline can't
+          // be fetched, so no rule judges it yet
           state.inbox = [prSighting("1", T1), prSighting("3", T0, "mention")]
           state.subjects[PR_URL] = {
             ...state.subjects[PR_URL],
             state: "closed",
             merged: true,
           }
-          state.timelines["o/r#7"] = [event("merged", "me", 5)]
+          const merged = { ...event("merged", "me", 0), at: "2026-11-20T09:55:00.000Z" }
+          state.timelines["o/r#7"] = [merged]
           state.timelineError = new Error("GitHub 502")
           return client
         },

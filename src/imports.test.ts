@@ -17,6 +17,7 @@ const IMPORTS: Record<string, string[]> = {
   github: ["log", "types"],
   context: ["github", "judge", "store", "types"],
   timelines: ["context", "judge", "log", "store", "types"],
+  subjects: ["context", "github", "store", "timelines", "types"],
   pulls: ["context", "github", "log", "types"],
   page: ["context", "judge", "log", "pulls", "store", "timelines", "types"],
   inbox: [
@@ -29,6 +30,7 @@ const IMPORTS: Record<string, string[]> = {
     "pulls",
     "rules",
     "store",
+    "subjects",
     "timelines",
     "types",
   ],

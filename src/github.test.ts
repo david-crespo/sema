@@ -280,6 +280,40 @@ describe("github client", () => {
     expect(calls).toBe(3)
   })
 
+  test("asks for a pull request with If-None-Match, and has GitHub's ETag, or null at a 304, also through the issue of a pull request too large for GitHub to return", async () => {
+    const asked: [string, string | null][] = []
+    const client = createGitHubClient(ONE_TOKEN, async (input, init) => {
+      const { pathname } = new URL(String(input))
+      const etag = new Headers(init?.headers).get("if-none-match")
+      asked.push([pathname, etag])
+      if (pathname.endsWith("/pulls/9")) return new Response("{}", { status: 422 })
+      const issue = pathname.endsWith("/issues/9")
+      const tag = issue ? '"i"' : '"p"'
+      if (etag === tag) return new Response(null, { status: 304 })
+      const merged = issue && { pull_request: { merged_at: "2026-11-20T10:00:00Z" } }
+      const body = JSON.stringify({ state: "closed", ...merged })
+      return new Response(body, { headers: { etag: tag } })
+    })
+    expect(await client.getPull("o/r", 7, null)).toEqual({
+      subject: { state: "closed" },
+      etag: '"p"',
+    })
+    expect(await client.getPull("o/r", 7, '"p"')).toBeNull()
+    expect(await client.getPull("o/r", 9, null)).toMatchObject({
+      subject: { state: "closed", merged: true },
+      etag: '"i"',
+    })
+    expect(await client.getPull("o/r", 9, '"i"')).toBeNull()
+    expect(asked).toEqual([
+      ["/repos/o/r/pulls/7", null],
+      ["/repos/o/r/pulls/7", '"p"'],
+      ["/repos/o/r/pulls/9", null],
+      ["/repos/o/r/issues/9", null],
+      ["/repos/o/r/pulls/9", '"i"'],
+      ["/repos/o/r/issues/9", '"i"'],
+    ])
+  })
+
   test("attaches rateLimit metadata on 429, and no error or log line has a token", async () => {
     const secret = "ghp_super_secret_token_value"
     const log = captureLog()

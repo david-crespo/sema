@@ -465,6 +465,43 @@ test.describe("reading a thread", () => {
     await expect(page.getByRole("button", { name: "Unsubscribe" })).toHaveCount(0)
   })
 
+  test("a pull request whose only notifications are failed runs shows a merge that GitHub sends no notification for, and leaves the inbox when the user merged it", async ({
+    page,
+    github,
+    start,
+  }) => {
+    /** A pull request of the user's whose only notification is a failed run's */
+    const pull = (id: string, title: string) => {
+      const { repo, number } = putThread(github, { id, title, author: "me" })
+      github.state.inbox = github.state.inbox.filter((n) => n.id !== id)
+      failRun(github, "CI", { pull: number, branch: id })
+      return {
+        url: `https://api.github.com/repos/${repo}/pulls/${number}`,
+        key: `${repo}#${number}`,
+      }
+    }
+    const merge = (p: { url: string; key: string }, who: string) => {
+      github.state.subjects[p.url] = {
+        ...github.state.subjects[p.url],
+        state: "closed",
+        merged: true,
+      }
+      github.state.timelines[p.key] = [event("merged", who, 0), event("closed", who, 0)]
+    }
+    const speed = pull("speed", "Speed up the widget")
+    const fix = pull("fix", "Fix the widget")
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(row(page, "Speed up the widget")).toContainText("open")
+    await expect(row(page, "Fix the widget")).toBeVisible()
+
+    merge(speed, "carol")
+    merge(fix, "me")
+    await sema.sync()
+    await expect(row(page, "Speed up the widget")).toContainText("merged")
+    await expect(row(page, "Fix the widget")).toHaveCount(0)
+  })
+
   test("a long opening post is cut off until Show more; one that nearly fits, or one with no activity, is shown whole", async ({
     page,
     github,

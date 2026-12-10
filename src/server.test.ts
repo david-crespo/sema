@@ -103,6 +103,9 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     async getSubject() {
       return subject
     },
+    async getPull() {
+      return { subject, etag: null }
+    },
     async getTimeline() {
       return events
     },

@@ -20,6 +20,8 @@ import {
 export interface Facts {
   state: ThreadState | null
   reason: string
+  /** The sighting's time */
+  updatedAt: string
   /** What sema found at the sighting and whether the user read someone
    *  else's new text on GitHub then (see foundSince), when this sync stored
    *  the sighting. Otherwise `found` is null: what an earlier sync found may
@@ -35,9 +37,10 @@ export interface Facts {
   closeHandled: boolean
   /** Whether the user has unsubscribed from the thread */
   unsubscribed: boolean
-  /** The user's close of the thread that nobody has acted after (see
-   *  closedByOwn), or null when there is none or the thread has no timeline */
-  closedOwn: RuleMatch | null
+  /** The user's close of the thread that nobody has acted after, with its
+   *  time (see closedByOwn), or null when there is none or the thread has no
+   *  timeline */
+  closedOwn: { match: RuleMatch; at: string } | null
   /** The news since the previous sighting, or null when unknown */
   news: readonly NewsItem[] | null
   /** The filter rules' match */
@@ -49,8 +52,8 @@ export interface Facts {
  *
  *  - `merged`: the user merged or closed the thread and nobody has acted
  *    since. It acts once per close, and never on a sighting that newly
- *    addresses the user. It clears earlier unresolved sightings too, since
- *    the user was on the page at the close.
+ *    addresses the user at or after the close. It clears earlier unresolved
+ *    sightings too, since the user was on the page at the close.
  *  - `unsubscribed`: the user unsubscribed, the sighting's reason doesn't
  *    address the user, and no news mentions the user.
  *  - `own`: the sighting found only the user's own activity, with no text by
@@ -61,13 +64,14 @@ export interface Facts {
  *  The last three act only on a thread's sole unresolved sighting, so they
  *  never clear an earlier one. */
 export function decide(f: Facts): { actor: RuleActor; match: RuleMatch } | null {
+  const close = f.closedOwn
   if (
-    f.closedOwn &&
+    close &&
     ClosedState.safeParse(f.state).success &&
-    !f.addressed &&
+    !(f.addressed && f.updatedAt >= close.at) &&
     !f.closeHandled
   )
-    return { actor: "merged", match: f.closedOwn }
+    return { actor: "merged", match: close.match }
   if (!f.sole) return null
   const quiet =
     UNADDRESSED_REASONS.has(f.reason) && !!f.news && f.news.every((e) => !e.mentionsYou)

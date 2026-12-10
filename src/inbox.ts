@@ -2,11 +2,12 @@
 // request's changed files and the workflow runs of each repo with a new
 // workflow run notification or a failed run on an inbox pull request. It puts
 // each failed run's notification in its pull request's thread or a thread for
-// its workflow and branch, stores what it found at each sighting, then at each
-// sync judges every inbox thread by the automatic rules (see rules.ts) and
-// marks done what they decide, and holds each user action in memory until its
-// undo window ends. One queue runs the syncs and
-// the sends of held actions one at a time, and in live mode a request is
+// its workflow and branch, stores what it found at each sighting, and checks
+// the inbox pull requests with only failed-run notifications for changes (see
+// RunOnlyPulls). Then at each sync it judges every inbox thread by the
+// automatic rules (see rules.ts), marks done what they decide, and holds each
+// user action in memory until its undo window ends. One queue runs the syncs
+// and the sends of held actions one at a time, and in live mode a request is
 // written as an action only once GitHub accepts it. A thread's page is in
 // page.ts, and what the user asks of a pull request is in pulls.ts.
 
@@ -19,7 +20,7 @@ import {
   type FilterInput,
   type LoadedFilters,
 } from "./filters.ts"
-import type { GitHubClient, GitHubReads, NotificationWrites, Subject } from "./github.ts"
+import type { GitHubClient, GitHubReads, NotificationWrites } from "./github.ts"
 import {
   NOBODY,
   closedByOwn,
@@ -32,13 +33,8 @@ import { log, logError } from "./log.ts"
 import { Pages } from "./page.ts"
 import { Pulls } from "./pulls.ts"
 import { decide } from "./rules.ts"
-import {
-  SCHEMA_VERSION,
-  Store,
-  subjectKey,
-  type FetchedSighting,
-  type RuleDone,
-} from "./store.ts"
+import { SCHEMA_VERSION, Store, subjectKey, type RuleDone } from "./store.ts"
+import { fetchThreadSubject, RunOnlyPulls } from "./subjects.ts"
 import { Timelines } from "./timelines.ts"
 import {
   errorMessage,
@@ -58,15 +54,11 @@ import {
   type RuleMatch,
   type SendError,
   type ShownThread,
-  type ThreadComment,
   type ThreadNotification,
   type ThreadRef,
-  type ThreadSize,
-  type ThreadState,
   type TimelineEvent,
   type UserAct,
   type WorkflowRun,
-  type ThreadDetail,
 } from "./types.ts"
 
 /** How long after a user action its requests are sent */
@@ -144,82 +136,6 @@ type FilesTarget = ThreadRef & { number: number; headSha: string | null }
 const newsWithoutTimeline = (kind: string): NewsItem[] | null =>
   kind === "Release" ? [] : null
 
-const subjectLogin = (s: Subject | null): string | null =>
-  s?.user?.login ?? s?.author?.login ?? null
-
-function normalizeState(s: Subject | null, kind: string): ThreadState | null {
-  if (!s?.state) return null
-  if (s.merged) return "merged"
-  if (s.draft && s.state === "open") return "draft"
-  if (s.state === "closed" && kind === "Issue") {
-    return s.state_reason === "not_planned" ? "not planned" : "completed"
-  }
-  if (s.state === "open" || s.state === "closed") return s.state
-  return null
-}
-
-/** Fetch a notification's subject and optional latest comment from GitHub.
- *  When either is gone (404 or 410), its detail is the `stored` thread's.
- *  The body of a subject never fetched is null, unlike an empty one (""). */
-export async function fetchThreadSubject(
-  github: Pick<GitHubClient, "getSubject">,
-  n: ThreadNotification,
-  stored: ThreadDetail | null = null,
-): Promise<Omit<FetchedSighting, "found" | "events">> {
-  const { subject, repo } = n
-  const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
-  const s = subject.url ? await github.getSubject(subject.url) : null
-  const commentUrl = latestCommentOf(n)
-  const c = commentUrl ? await github.getSubject(commentUrl) : null
-
-  const size: ThreadSize | null =
-    s?.additions !== undefined
-      ? { additions: s.additions, deletions: s.deletions ?? 0, files: s.changed_files ?? 0 }
-      : null
-
-  const comment: ThreadComment | null = c
-    ? {
-        author: subjectLogin(c),
-        url: c.html_url ?? null,
-        body: c.body ?? null,
-        bodyHtml: c.body_html ?? null,
-      }
-    : null
-
-  const detail =
-    s || !stored
-      ? {
-          url: s?.html_url ?? `https://github.com/${repo}`,
-          state: normalizeState(s, subject.kind),
-          author: subjectLogin(s),
-          createdAt: s?.published_at ?? s?.created_at ?? null,
-          labels: s?.labels?.map((l) => l.name) ?? [],
-          size,
-          body: s ? (s.body ?? "") : null,
-          bodyHtml: s?.body_html ?? null,
-        }
-      : {
-          url: stored.url,
-          state: stored.state,
-          author: stored.author,
-          createdAt: stored.createdAt,
-          labels: stored.labels,
-          size: stored.size,
-          body: stored.body,
-          bodyHtml: stored.bodyHtml,
-        }
-
-  return {
-    repo,
-    kind: subject.kind,
-    number,
-    title: s?.title ?? stored?.title ?? subject.title,
-    ...detail,
-    comment: c || !commentUrl || !stored ? comment : stored.comment,
-    headSha: s?.head?.sha ?? null,
-  }
-}
-
 export interface InboxOptions {
   /** The store, whose mode is the inbox's */
   store: Store
@@ -273,6 +189,7 @@ export class Inbox {
   /** The writes to notifications, which only #request sends */
   #writes: NotificationWrites
   #timelines: Timelines
+  #runOnlyPulls: RunOnlyPulls
   #filtersPath: string | null
   #filters: LoadedFilters = { rules: [], error: null }
   /** filters.json's modification time when it was loaded, null when it was
@@ -337,6 +254,7 @@ export class Inbox {
     this.#github = ctx.github
     this.#writes = options.github
     this.#timelines = new Timelines(ctx)
+    this.#runOnlyPulls = new RunOnlyPulls(ctx, this.#timelines)
     this.pulls = new Pulls(ctx, options.github, options.fineGrainedOwners ?? [], () =>
       this.wake(),
     )
@@ -619,6 +537,8 @@ export class Inbox {
     }
 
     if (this.#ctx.closed) return false
+    const checkErrors = await this.#runOnlyPulls.check(new Set(arrivals.keys()))
+    if (this.#ctx.closed) return false
     const marked = await this.#markDone(await this.#decide(arrivals), !!listing)
 
     if (this.#ctx.closed) return false
@@ -627,12 +547,14 @@ export class Inbox {
     if (waiting || judgeAgain || this.#unfinished.size) db.setMeta("last_modified", null)
     else if (listing && !failed.length) db.setMeta("last_modified", listing.lastModified)
     db.setMeta("synced_at", new Date().toISOString())
-    // A failed listing of runs is shown, but the sync still counts as
-    // complete, since it has every notification it could have
+    // A failed listing of runs or check of a pull request is shown, but the
+    // sync still counts as complete, since it has every notification it could
+    // have
     const fetchError =
       failed.length &&
       `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
-    this.#error = [fetchError || [], ...runs.errors].flat().join("; ") || null
+    this.#error =
+      [fetchError || [], ...runs.errors, ...checkErrors].flat().join("; ") || null
     const rules = Object.entries(Object.groupBy(marked, (r) => r.actor)).map(
       ([actor, dones]) => `${actor} ${dones?.length}`,
     )

@@ -2,7 +2,8 @@
 // listing, subjects, timelines, PR review comments, resolved review threads,
 // PR files, bodies' fresh HTML, who reacted to comments, failed workflow
 // runs, and each pull request's mergeability and repo's merge settings, and
-// records listing requests, writes, merges, and auto-merge requests.
+// records listing requests, pull request checks, writes, merges, and
+// auto-merge requests.
 //
 // A merge and the auto-merge mutations update that state as GitHub does: they
 // refuse what GitHub refuses, throwing the same error as the real client, and
@@ -10,6 +11,7 @@
 // notifications again. `autoMerge` merges a pull request with auto-merge
 // enabled, as GitHub does once its requirements are met.
 
+import { createHash } from "node:crypto"
 import { gitHubError, type GitHubClient, type Listing, type Subject } from "./github.ts"
 import type {
   ChangedFile,
@@ -71,6 +73,8 @@ export function makeFakeGitHub() {
     pollExempt: false,
     /** The If-Modified-Since of each listing request */
     listedSince: [] as (string | null)[],
+    /** Each getPull, as "repo#number status" */
+    pullChecks: [] as string[],
     subjects: {
       [PR_URL]: {
         html_url: "https://github.com/o/r/pull/7",
@@ -262,6 +266,15 @@ export function makeFakeGitHub() {
     },
     async getSubject(url: string) {
       return state.subjects[url] ?? null
+    },
+    async getPull(repo, number, etag) {
+      const p = pullOf(repo, number)
+      // Like GitHub's, the ETag changes with any change to the pull request
+      const hash = createHash("sha1").update(JSON.stringify([p.subject, p.events]))
+      const tag = p.subject ? `"${hash.digest("hex")}"` : null
+      const status = !tag ? 404 : tag === etag ? 304 : 200
+      state.pullChecks.push(`${p.key} ${status}`)
+      return status === 304 ? null : { subject: p.subject ?? null, etag: tag }
     },
     async getBodyHtml(repo, number, item) {
       const key = `${repo}#${number}${item ? ` ${item.event}:${item.id}` : ""}`

@@ -387,7 +387,14 @@ describe("Store", () => {
   test("the merged rule's close stays handled through changes that add nothing, and not through changes that newly address the user", () => {
     const store = makeStore()
     const merged = (h: number, reason: string, overrides: Partial<FetchedSighting> = {}) =>
-      sight(store, "m", h, reason, { state: "merged", ...overrides }, { closedOwn: MERGED })
+      sight(
+        store,
+        "m",
+        h,
+        reason,
+        { state: "merged", ...overrides },
+        { closedOwn: { match: MERGED, at: at(10) } },
+      )
     expect(merged(10, "author")).toBe("merged")
     expect(judged("m")).toBeUndefined()
     // Only the user's activity, at a new mention, brings the thread back, and
@@ -446,7 +453,7 @@ describe("Store", () => {
   test("the merged rule marks done the user's close again after someone else acted", () => {
     const store = makeStore()
     const closed = { state: "completed" } as const
-    const byUser = { closedOwn: CLOSED }
+    const byUser = { closedOwn: { match: CLOSED, at: at(10) } }
     expect(sight(store, "c", 10, "subscribed", closed, byUser)).toBe("merged")
     // Someone else reopens the thread, and the user closes it again
     expect(sight(store, "c", 11, "subscribed", { state: "open" })).toBeNull()
@@ -538,7 +545,9 @@ describe("Store", () => {
 
     // 2. Merged PR by user records merged:done
     const m1 = makeNotification({ id: "m-1", updatedAt: T0 })
-    record(store, m1, makeSighting(m1, { state: "merged" }), { closedOwn: MERGED })
+    record(store, m1, makeSighting(m1, { state: "merged" }), {
+      closedOwn: { match: MERGED, at: at(10) },
+    })
     expect(store.inboxRows()).toEqual([])
     expect(store.actionsFor(id("m-1")).map((a) => [a.actor, a.kind])).toEqual([
       ["merged", "done"],
@@ -579,7 +588,14 @@ describe("Store", () => {
     expect(cleared()).toEqual([at(10), "user"])
     sight(store, "c", 11, "subscribed", { found: "own" })
     expect(cleared()).toEqual([at(11), "own"])
-    sight(store, "c", 12, "subscribed", { state: "merged" }, { closedOwn: MERGED })
+    sight(
+      store,
+      "c",
+      12,
+      "subscribed",
+      { state: "merged" },
+      { closedOwn: { match: MERGED, at: at(10) } },
+    )
     expect(cleared()).toEqual([at(12), "merged"])
   })
 

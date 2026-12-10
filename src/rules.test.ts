@@ -16,6 +16,7 @@ import {
 const facts = (overrides: Partial<Facts> = {}): Facts => ({
   state: "open",
   reason: "subscribed",
+  updatedAt: "2026-11-20T10:00:00.000Z",
   found: "activity",
   readText: false,
   sole: true,
@@ -43,9 +44,12 @@ const comment = (body: string, mentionsYou = false): NewsItem => ({
 /** A filter rule's match */
 const filter = { rule: "filter", name: "everything", condition: "repo" }
 
+/** When the user closed the thread, after the sighting's time */
+const CLOSED_AT = "2026-11-20T10:05:00.000Z"
+
 /** The facts that the merged, unsubscribed, and own rules each act on, over
  *  the defaults */
-const merged = { state: "merged", closedOwn: MERGED } as const
+const merged = { state: "merged", closedOwn: { match: MERGED, at: CLOSED_AT } } as const
 const unsubscribed = { unsubscribed: true, news: [comment("looks good")] }
 const own = { found: "own" } as const
 
@@ -81,17 +85,32 @@ describe("decide", () => {
       ["not planned", "merged"],
     ]
     for (const [state, expected] of rows)
-      expect(actor({ state, closedOwn: CLOSED }), `${state}`).toBe(expected)
-    expect(decide(facts({ state: "completed", closedOwn: CLOSED }))?.match).toBe(CLOSED)
+      expect(
+        actor({ state, closedOwn: { match: CLOSED, at: CLOSED_AT } }),
+        `${state}`,
+      ).toBe(expected)
+    const closed = {
+      state: "completed",
+      closedOwn: { match: CLOSED, at: CLOSED_AT },
+    } as const
+    expect(decide(facts(closed))?.match).toBe(CLOSED)
     // A closed thread that the user didn't close, or that someone acted on since
     expect(actor({ state: "merged" })).toBeNull()
   })
 
-  test("the merged rule passes over a sighting that newly addresses the user", () => {
-    expect(actor({ ...merged, addressed: true })).toBeNull()
-    expect(actor({ ...merged, reason: "review_requested", addressed: true })).toBeNull()
+  test("the merged rule passes over a sighting that newly addresses the user at or after the close", () => {
+    const later = "2026-11-20T10:06:00.000Z"
+    expect(actor({ ...merged, addressed: true, updatedAt: CLOSED_AT })).toBeNull()
+    expect(
+      actor({ ...merged, reason: "review_requested", addressed: true, updatedAt: later }),
+    ).toBeNull()
+    // The user was on the page at the close, after an earlier address, such as
+    // a failed run
+    expect(actor({ ...merged, reason: "ci_activity", addressed: true })).toBe("merged")
     // A direct reason alone doesn't keep the thread, as when GitHub repeats it
-    expect(actor({ ...merged, reason: "review_requested" })).toBe("merged")
+    expect(actor({ ...merged, reason: "review_requested", updatedAt: later })).toBe(
+      "merged",
+    )
   })
 
   test("the merged rule acts once per close, and the other rules judge the thread after that", () => {

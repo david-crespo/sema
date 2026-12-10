@@ -816,44 +816,7 @@ export class Store {
             )
             .get(key)!.id,
         )
-      this.#db
-        .prepare(
-          `UPDATE threads SET
-             repo = ?2,
-             private_repo = ?3,
-             kind = ?4,
-             number = coalesce(number, ?5),
-             url = ?6,
-             title = ?7,
-             state = ?8,
-             author = coalesce(?9, author),
-             labels_json = ?10,
-             size_json = ?11,
-             body = ?12,
-             body_html = ?13,
-             comment_json = ?14,
-             created_at = coalesce(?16, created_at)
-           WHERE id = ?1
-             AND NOT EXISTS (SELECT 1 FROM sightings WHERE thread_id = ?1 AND updated_at > ?15)`,
-        )
-        .run(
-          id,
-          fetched.repo,
-          Number(n.privateRepo),
-          fetched.kind,
-          fetched.number,
-          fetched.url,
-          fetched.title,
-          fetched.state,
-          fetched.author,
-          JSON.stringify(fetched.labels),
-          fetched.size ? JSON.stringify(fetched.size) : null,
-          fetched.body,
-          fetched.bodyHtml,
-          fetched.comment ? JSON.stringify(fetched.comment) : null,
-          updatedAt,
-          fetched.createdAt,
-        )
+      this.#writeSubject(id, fetched, n.privateRepo, updatedAt)
       if (fetched.events) this.saveTimeline(id, updatedAt, fetched.events)
       if (fetched.files !== undefined) this.saveFiles(id, fetched.headSha, fetched.files)
 
@@ -877,6 +840,67 @@ export class Store {
       this.#refresh(id)
       return { id, sighting: changes > 0 ? Number(lastInsertRowid) : null }
     })
+  }
+
+  /** Store a thread's subject as fetched now, with no sighting, as when
+   *  GitHub lists nothing new for a pull request that changed (see record).
+   *  Returns whether that changed the thread. */
+  saveSubject(threadId: number, s: ThreadSubject): boolean {
+    const row = this.#db.prepare("SELECT * FROM threads WHERE id = ?")
+    return this.#tx(() => {
+      const before = JSON.stringify(row.get(threadId))
+      this.#writeSubject(threadId, s, null)
+      return JSON.stringify(row.get(threadId)) !== before
+    })
+  }
+
+  /** Write a fetched subject to the thread's row, and whether its repo is
+   *  `privateRepo` when known. With `at`, a sighting's time, it is written
+   *  only while the thread has no newer sighting. */
+  #writeSubject(
+    id: number,
+    s: ThreadSubject,
+    privateRepo: boolean | null,
+    at: string | null = null,
+  ) {
+    this.#db
+      .prepare(
+        `UPDATE threads SET
+           repo = ?2,
+           private_repo = coalesce(?3, private_repo),
+           kind = ?4,
+           number = coalesce(number, ?5),
+           url = ?6,
+           title = ?7,
+           state = ?8,
+           author = coalesce(?9, author),
+           labels_json = ?10,
+           size_json = ?11,
+           body = ?12,
+           body_html = ?13,
+           comment_json = ?14,
+           created_at = coalesce(?16, created_at)
+         WHERE id = ?1 AND (?15 IS NULL
+           OR NOT EXISTS (SELECT 1 FROM sightings WHERE thread_id = ?1 AND updated_at > ?15))`,
+      )
+      .run(
+        id,
+        s.repo,
+        privateRepo === null ? null : Number(privateRepo),
+        s.kind,
+        s.number,
+        s.url,
+        s.title,
+        s.state,
+        s.author,
+        JSON.stringify(s.labels),
+        s.size ? JSON.stringify(s.size) : null,
+        s.body,
+        s.bodyHtml,
+        s.comment ? JSON.stringify(s.comment) : null,
+        at,
+        s.createdAt,
+      )
   }
 
   /** The requests not yet sent for a thread's action of each of `kinds`,
@@ -957,6 +981,22 @@ export class Store {
       )
       .all()
       .map((r) => ({ ...rowOf(r), opened: r.opened === 1 }))
+  }
+
+  /** The inbox pull requests whose every sighting is of a failed run
+   *  (`ci_activity`). GitHub lists no notification when one of them
+   *  changes, such as when the user merges it. */
+  runOnlyPulls(): number[] {
+    return this.#db
+      .prepare(
+        `SELECT t.id FROM ${THREADS}
+         WHERE ts.inbox = 1 AND t.kind = 'PullRequest' AND t.number IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM sightings s
+             WHERE s.thread_id = t.id AND s.reason IS NOT 'ci_activity')
+         ORDER BY t.id`,
+      )
+      .all()
+      .map((r) => Number(r.id))
   }
 
   /** Threads that aren't in the inbox, latest done first, at most `limit` of

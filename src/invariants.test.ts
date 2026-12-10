@@ -8,7 +8,7 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { makeFakeGitHub, makeNotification } from "./fake-github.ts"
-import type { GitHubClient } from "./github.ts"
+import type { GitHubClient, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
@@ -295,7 +295,9 @@ describe("interleavings", () => {
 
   /** Run `steps` random steps for `seed` on pull request 7, with two of its
    *  notifications, a failed run's notification on its branch, and one on
-   *  main, checking the invariants after each. Then check that quiet syncs
+   *  main, and on pull request 9, whose only notification is a failed run's,
+   *  so that GitHub lists nothing when it is merged or reopened, checking the
+   *  invariants after each. Then check that quiet syncs
    *  store what GitHub lists. */
   async function interleave(seed: number, steps: number, lines: string[]) {
     const rand = random(seed)
@@ -311,6 +313,19 @@ describe("interleavings", () => {
     pr.user = { login: "me" }
     const timeline: TimelineEvent[] = []
     state.timelines["o/r#7"] = timeline
+    const pr9: Subject = { user: { login: "me" }, state: "open", head: { sha: "feed" } }
+    state.subjects["https://api.github.com/repos/o/r/pulls/9"] = pr9
+    const timeline9: TimelineEvent[] = []
+    state.timelines["o/r#9"] = timeline9
+    /** The time of the user's last close or merge of the pull request that
+     *  the notification `id` is about, or "" */
+    const lastClose = (id: string) =>
+      (id === "f" ? timeline9 : timeline)
+        .flatMap((e) =>
+          ["closed", "merged"].includes(e.event) && e.who === "me" ? [e.at!] : [],
+        )
+        .sort()
+        .at(-1) ?? ""
     state.runs["o/r"] = []
 
     // What GitHub lists now: each notification at its latest time, until it
@@ -351,6 +366,8 @@ describe("interleavings", () => {
     let fetchedThrough = -1
     let fetching = false
     const fresh: number[] = []
+    // The user's last close of the pull request at each accepted request
+    const closes: string[] = []
     const github: GitHubClient = {
       ...client,
       async getTimeline(repo, number) {
@@ -379,6 +396,10 @@ describe("interleavings", () => {
         }
         return client.getSubject(url)
       },
+      async getPull(repo, number, etag) {
+        if (fail.subject) throw new Error("GitHub 502 on a pull request")
+        return client.getPull(repo, number, etag)
+      },
       async write(op, id) {
         if (fail.writes && rand() < 0.5) throw new Error("GitHub 502 on a write")
         // A request covers what GitHub has, so sema must have it all
@@ -392,6 +413,7 @@ describe("interleavings", () => {
         await client.write(op, id)
         accepted.push(db.sightings().at(-1)?.id ?? 0)
         fresh.push(fetchedThrough)
+        closes.push(lastClose(id))
         if (op === "done") {
           truth.delete(id)
           publish()
@@ -406,9 +428,11 @@ describe("interleavings", () => {
     const reasons: Record<string, string> = { p: "subscribed", q: "mention" }
     let eventId = 1
     let runId = 100
+    /** The branch of each failed run's notification */
+    const branches: Record<string, string> = { c: "fix", e: "main", f: "feat" }
     const notificationOf = (id: string, k: number) =>
-      id === "c" || id === "e"
-        ? checkSuite(id, tick(k), id === "c" ? "fix" : "main")
+      branches[id]
+        ? checkSuite(id, tick(k), branches[id])
         : pull(id, tick(k), 7, reasons[id])
     /** A later listing of notification `id`, with a comment by `who` */
     const arrive = (id: string, who: string | null) => {
@@ -427,13 +451,13 @@ describe("interleavings", () => {
           body: `Comment ${eventId}`,
         })
       // A failed run ends just before its notification, unless GitHub hasn't
-      // listed it yet. On the branch, it is for the pull request by its
-      // number or only by its head commit.
-      if ((id === "c" || id === "e") && rand() < 0.8) {
+      // listed it yet. On pull request 7's branch, it is for the pull request
+      // by its number or only by its head commit.
+      const branch = branches[id]
+      if (branch && rand() < 0.8) {
         const ended = new Date(Date.parse(tick(k)) - 5000).toISOString()
-        const branch = id === "c" ? "fix" : "main"
-        const pull = id === "c" && rand() < 0.5 ? 7 : null
-        const head = id === "c" ? "c0ffee" : "deadbeef"
+        const pull = id === "f" ? 9 : id === "c" && rand() < 0.5 ? 7 : null
+        const head = id === "f" ? "feed" : id === "c" ? "c0ffee" : "deadbeef"
         state.runs["o/r"] = [
           failedRun(runId++, ended, branch, head, pull),
           ...state.runs["o/r"]!,
@@ -457,8 +481,8 @@ describe("interleavings", () => {
     const step = async () =>
       pick([
         async () => {
-          const id = pick(["p", "q", "c", "e"])
-          const who = id === "c" || id === "e" ? null : pick(["me", "bob"])
+          const id = pick(["p", "q", "c", "e", "f"])
+          const who = branches[id] ? null : pick(["me", "bob"])
           const k = arrive(id, who)
           return `${id} at ${k} by ${who}`
         },
@@ -484,6 +508,20 @@ describe("interleavings", () => {
           pr.state = merging ? "closed" : "open"
           pr.merged = merging
           return `${merging ? "merged" : "reopened"} at ${k}`
+        },
+        async () => {
+          // Pull request 9 changes after every notification so far, and
+          // GitHub lists nothing for it
+          const merging = pr9.state === "open"
+          const who = merging ? pick(["me", "bob"]) : "bob"
+          const when = tick(Math.max(0, ...ticks.values()) + 1)
+          const events = merging ? ["merged", "closed"] : ["reopened"]
+          timeline9.push(
+            ...events.map((event) => ({ event, id: eventId++, who, at: when })),
+          )
+          pr9.state = merging ? "closed" : "open"
+          pr9.merged = merging
+          return `9 ${events[0]} by ${who} at ${when}`
         },
         async () => {
           const id = pick([...truth.keys(), "none"])
@@ -625,7 +663,8 @@ describe("interleavings", () => {
         (s) => s.updated_at > (done.get(s.notification_id) ?? "") && !addsNothing(s, all),
       )
       // The merged, own, and unsubscribed rules never act on a sighting that
-      // newly addresses the user: the newest unresolved one of the thread
+      // newly addresses the user, except that the merged rule acts on one
+      // from before the user's close: the newest unresolved one of the thread
       // when they decide, which is what sema had stored when it sent the
       // request, since nothing on the thread arrived after. A done is sent
       // when they decide, or resent with nothing arrived since.
@@ -665,7 +704,8 @@ describe("interleavings", () => {
           )
           .sort((x, y) => x.updated_at.localeCompare(y.updated_at) || x.id - y.id)
           .at(-1)
-        if (judged && addressed(judged, all))
+        const beforeClose = a.actor === "merged" && judged && judged.updated_at < closes[i]!
+        if (judged && addressed(judged, all) && !beforeClose)
           throw new Error(
             `${a.actor} marked thread ${a.thread_id} done at ${judged.notification_id}'s ${judged.updated_at}, which addresses the user`,
           )

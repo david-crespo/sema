@@ -96,6 +96,13 @@ export interface PullMergeInfo extends MergeInfo, RepoMerge {
 export interface GitHubReads {
   listInbox(since: string | null): Promise<Listing | null>
   getSubject(url: string): Promise<Subject | null>
+  /** A pull request as getSubject has it, with the ETag of GitHub's answer,
+   *  or null when it is unchanged since the answer with `etag` (a 304) */
+  getPull(
+    repo: string,
+    number: number,
+    etag: string | null,
+  ): Promise<{ subject: Subject | null; etag: string | null } | null>
   /** The HTML GitHub renders now for the opening post of an issue or pull
    *  request, or with `item`, for one of its comments, review comments, or
    *  reviews. Null when it is gone (404 or 410), or when `item` is a kind of
@@ -891,6 +898,38 @@ export function createGitHubClient(
     return schema.parse(await res.json())
   }
 
+  /** The subject at `url` (see getSubject) with the ETag of GitHub's
+   *  answer, asked for with If-None-Match `etag` when given, or null when
+   *  GitHub answers 304 */
+  async function fetchSubject(
+    url: string,
+    etag: string | null = null,
+  ): Promise<{ subject: Subject | null; etag: string | null } | null> {
+    const res = await ghFetch(url, {
+      headers: {
+        accept: "application/vnd.github.full+json",
+        ...(etag && { "if-none-match": etag }),
+      },
+    })
+    if (res.status === 304) return null
+    if (res.status === 404 || res.status === 410) return { subject: null, etag: null }
+    // GitHub answers 422 for a pull request that changes too many files.
+    // Its issue has everything but the head commit and the size of the diff.
+    const issue = res.status === 422 && url.replace(/\/pulls\/(\d+)$/, "/issues/$1")
+    if (issue && issue !== url) {
+      const got = await fetchSubject(issue, etag)
+      const s = got?.subject ?? null
+      return (
+        got && {
+          ...got,
+          subject: s && { ...s, merged: Boolean(s.pull_request?.merged_at) },
+        }
+      )
+    }
+    if (!res.ok) throw await readFailure(res, "GET", url)
+    return { subject: Subject.parse(await res.json()), etag: res.headers.get("etag") }
+  }
+
   /** A repo's merge settings (see RepoMerge) */
   async function getRepoMerge(repo: string, what: string): Promise<RepoMerge> {
     const r = await getJson(`${API}/repos/${repo}`, MergeRepo, what)
@@ -923,20 +962,11 @@ export function createGitHubClient(
     },
 
     async getSubject(url: string): Promise<Subject | null> {
-      const res = await ghFetch(url, {
-        headers: { accept: "application/vnd.github.full+json" },
-      })
-      if (res.status === 404 || res.status === 410) return null
-      // GitHub answers 422 for a pull request that changes too many files.
-      // Its issue has everything but the head commit and the size of the diff.
-      const issue = res.status === 422 && url.replace(/\/pulls\/(\d+)$/, "/issues/$1")
-      if (issue && issue !== url) {
-        const s = await this.getSubject(issue)
-        return s && { ...s, merged: Boolean(s.pull_request?.merged_at) }
-      }
-      if (!res.ok) throw await readFailure(res, "GET", url)
-      return Subject.parse(await res.json())
+      return (await fetchSubject(url))?.subject ?? null
     },
+
+    getPull: (repo, number, etag) =>
+      fetchSubject(`${API}/repos/${repo}/pulls/${number}`, etag),
 
     async getBodyHtml(repo, number, item) {
       // The issue of a pull request has its opening post too

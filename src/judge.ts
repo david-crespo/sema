@@ -222,13 +222,17 @@ export function hasLatestComment(events: readonly TimelineEvent[], url: string):
 }
 
 /** When `me` closed the thread and nobody else acted at or after that close,
- *  what the merged rule records: MERGED when the close came with the user's
- *  merge (see mergeOf), and CLOSED otherwise. The close is the user's last close or merge, unless any
- *  reopen follows it. An undated event by someone else may be later, so it
- *  also counts. Commits don't count: GitHub adds no commits to a closed pull
- *  request, so a commit after the close comes with a reopen, which already
- *  rules out the close. An auto-merge isn't the user's merge (see ownIn). */
-export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch | null {
+ *  the close's time and what the merged rule records: MERGED when the close
+ *  came with the user's merge (see mergeOf), and CLOSED otherwise. The close
+ *  is the user's last close or merge, unless any reopen follows it. An
+ *  undated event by someone else may be later, so it also counts. Commits
+ *  don't count: GitHub adds no commits to a closed pull request, so a commit
+ *  after the close comes with a reopen, which already rules out the close. An
+ *  auto-merge isn't the user's merge (see ownIn). */
+export function closedByOwn(
+  events: readonly TimelineEvent[],
+  me: Me,
+): { match: RuleMatch; at: string } | null {
   const own = ownIn(events, me)
   const ends = events.filter((e) => ["closed", "merged", "reopened"].includes(e.event))
   const closedAt = ends
@@ -247,7 +251,7 @@ export function closedByOwn(events: readonly TimelineEvent[], me: Me): RuleMatch
   const merged = ends.some(
     (e) => own(e) && e.at === closedAt && (merge(e) ?? e).event === "merged",
   )
-  return merged ? MERGED : CLOSED
+  return { match: merged ? MERGED : CLOSED, at: closedAt }
 }
 
 /** True when the timeline shows `me` acting between the `previous` sighting
@@ -313,8 +317,9 @@ export function onlyOwn(
  *  An event is new when its key (see itemKey) isn't in the stored timeline.
  *  When the fetch at `previous` failed, the stored timeline was fetched later
  *  and can already have what came since, so an event dated after `previous`
- *  was polled is new too. A commit is dated when it was written, so only its
- *  key counts.
+ *  was polled is new too. So can a timeline that RunOnlyPulls stored on
+ *  finding a push. A commit is dated when it was written, so when the head
+ *  has changed, a commit listed after the head at `previous` is new instead.
  *
  *  - `activity`: a new item by someone else, other than a label or
  *    milestone change, which GitHub sends no notification for (see
@@ -370,10 +375,16 @@ export function foundSince(
     return { found, added: byOthers(dated.filter(unread)), readText: readTextIn(dated) }
   }
   const was = new Map(before.events.map((e) => [itemKey(e), e]))
+  const oldHead =
+    t.headSha === previous.headSha
+      ? -1
+      : events.findIndex((e) => e.event === "committed" && e.sha === previous.headSha)
   const fresh = events.filter(
-    (e) =>
+    (e, i) =>
       !was.has(itemKey(e)) ||
-      (e.event !== "committed" && !!e.at && e.at > previous.polledAt),
+      (e.event === "committed"
+        ? oldHead >= 0 && i > oldHead
+        : !!e.at && e.at > previous.polledAt),
   )
   const added = byOthers(fresh.filter(unread))
   const readText = readTextIn(fresh)
