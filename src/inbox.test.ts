@@ -1323,6 +1323,10 @@ describe("Inbox", () => {
         await syncIdle(inbox)
         state.subjects[pr9] = { ...state.subjects[pr9], state: "open" }
         state.timelines["o/r#9"].push(event("reopened", "bob", 6))
+        state.timelineError = new Error("GitHub 502")
+        await syncIdle(inbox)
+        expect(state.writes).toEqual([])
+        state.timelineError = null
         await syncIdle(inbox)
         expect(state.writes).toEqual([])
         expect(await rowIds(inbox)).toEqual([id("c")])

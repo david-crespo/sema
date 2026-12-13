@@ -543,7 +543,11 @@ export class Inbox {
     if (this.#ctx.closed) return false
     // Drop a waiting rule done whose pull request changed since
     for (const id of checked.updated) this.#unfinished.delete(id)
-    const marked = await this.#markDone(await this.#decide(arrivals), !!listing)
+    const marked = await this.#markDone(
+      await this.#decide(arrivals, checked.errors),
+      !!listing,
+      checked.errors,
+    )
 
     if (this.#ctx.closed) return false
     // A full listing at the next sync while a notification has no run yet, a
@@ -558,7 +562,8 @@ export class Inbox {
       failed.length &&
       `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
     this.#error =
-      [fetchError || [], ...runs.errors, ...checked.errors].flat().join("; ") || null
+      [fetchError || [], ...runs.errors, ...checked.errors.values()].flat().join("; ") ||
+      null
     const rules = Object.entries(Object.groupBy(marked, (r) => r.actor)).map(
       ([actor, dones]) => `${actor} ${dones?.length}`,
     )
@@ -608,7 +613,11 @@ export class Inbox {
    *  inbox, since only a listing shows which notifications were marked done
    *  elsewhere: its dones wait for the next sync, which lists in full (see
    *  #pull). Returns the dones sent in full. */
-  async #markDone(decided: RuleDone[], listed: boolean): Promise<RuleDone[]> {
+  async #markDone(
+    decided: RuleDone[],
+    listed: boolean,
+    failedChecks: ReadonlyMap<number, string>,
+  ): Promise<RuleDone[]> {
     if (!listed) {
       for (const d of decided) this.#unfinished.set(d.id, d)
       return []
@@ -626,7 +635,7 @@ export class Inbox {
       const held = this.#heldThreads().some((h) => h.id === d.id)
       // Another done, such as the user's, covered it
       if (!held && !this.#store.pending(d.id, ["done"]).length) continue
-      if (held || (await this.#deliver(d, ["done"], t)) !== null)
+      if (failedChecks.has(d.id) || held || (await this.#deliver(d, ["done"], t)) !== null)
         this.#unfinished.set(d.id, d)
       else {
         log(`action ${d.actor} done ${nameOf(t)}`)
@@ -656,11 +665,15 @@ export class Inbox {
    *  mark the thread done going by the stored one, as after a change to
    *  filters.json. It then decides from the fetched one. When that fetch
    *  fails, no rule acts. */
-  async #decide(arrivals: ReadonlyMap<number, Arrival>): Promise<RuleDone[]> {
+  async #decide(
+    arrivals: ReadonlyMap<number, Arrival>,
+    failedChecks: ReadonlyMap<number, string>,
+  ): Promise<RuleDone[]> {
     const me = await this.#ctx.who().catch(() => null)
     if (!me || this.#ctx.closed) return []
     const decided: RuleDone[] = []
     await pool(this.#store.judged(), 4, async (t) => {
+      if (failedChecks.has(t.id)) return
       const unfinished = this.#unfinished.get(t.id)
       if (unfinished && this.#store.unchanged(t.id, unfinished.arrived)) return
       this.#unfinished.delete(t.id)

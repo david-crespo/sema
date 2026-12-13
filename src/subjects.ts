@@ -123,12 +123,12 @@ export class RunOnlyPulls {
    *  skipped repo. Nothing is stored from a failed check, so the next sync
    *  repeats it in full. Returns the threads whose stored subject or
    *  timeline changed, and an error for each failed check. */
-  async check(skip: ReadonlySet<number>): Promise<{ updated: number[]; errors: string[] }> {
+  async check(skip: ReadonlySet<number>) {
     const { store } = this.#ctx
     const ids = store.runOnlyPulls()
     for (const id of this.#checked.keys()) if (!ids.includes(id)) this.#checked.delete(id)
     const updated: number[] = []
-    const errors: string[] = []
+    const errors = new Map<number, string>()
     await pool(
       ids.filter((id) => !skip.has(id)),
       4,
@@ -164,7 +164,7 @@ export class RunOnlyPulls {
           }
           this.#checked.set(id, { etag: got.etag, state: subject.state, headSha })
         } catch (e) {
-          errors.push(`Couldn't check ${nameOf(pull)} for changes: ${errorMessage(e)}`)
+          errors.set(id, `Couldn't check ${nameOf(pull)} for changes: ${errorMessage(e)}`)
         }
       },
     )
