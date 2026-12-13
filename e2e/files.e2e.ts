@@ -8,6 +8,7 @@ import {
   comment,
   event,
   expect,
+  failRun,
   file,
   openThread,
   putThread,
@@ -37,6 +38,25 @@ const FILES = [
 ]
 
 test.describe("a pull request's tabs", () => {
+  test("a push updates the open Files tab with only a failed run notification", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const spec = { id: "pr", title: "Fix widget", number: 9 }
+    putThread(github, { ...spec, files: [file("old.ts")] })
+    github.state.inbox = []
+    const run = failRun(github, "Build", { pull: 9 })
+    const sema = await start()
+    await page.goto(`${sema.url}thread/${sema.id(`run-${run.id}`)}/files`)
+    await expect(fileLink(page, "old.ts")).toBeVisible()
+    putThread(github, { ...spec, files: [file("new.ts")], head: "b".repeat(40) })
+    github.state.inbox = github.state.inbox.filter((n) => n.id !== "pr")
+    await sema.sync()
+    await expect(fileLink(page, "new.ts")).toBeVisible()
+    await expect(fileLink(page, "old.ts")).toHaveCount(0)
+  })
+
   test("Activity and Files each have an address, and back goes from Files to Activity to the list", async ({
     page,
     github,

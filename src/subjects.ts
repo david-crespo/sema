@@ -101,14 +101,7 @@ export async function fetchThreadSubject(
 export class RunOnlyPulls {
   #ctx: Context
   #timelines: Timelines
-  /** For each pull request's thread, GitHub's ETag at the last check that
-   *  stored everything, and the state and head commit it stored the timeline
-   *  for. They are kept in memory only, so after a restart each first check
-   *  asks for the whole pull request and compares it with the stored thread. */
-  #checked = new Map<
-    number,
-    { etag: string | null; state: ThreadState | null; headSha: string | null }
-  >()
+  #etags = new Map<number, string>()
   constructor(ctx: Context, timelines: Timelines) {
     this.#ctx = ctx
     this.#timelines = timelines
@@ -126,7 +119,8 @@ export class RunOnlyPulls {
   async check(skip: ReadonlySet<number>) {
     const { store } = this.#ctx
     const ids = store.runOnlyPulls()
-    for (const id of this.#checked.keys()) if (!ids.includes(id)) this.#checked.delete(id)
+    for (const id of this.#etags.keys())
+      if (!ids.includes(id) || skip.has(id)) this.#etags.delete(id)
     const updated: number[] = []
     const errors = new Map<number, string>()
     await pool(
@@ -137,23 +131,22 @@ export class RunOnlyPulls {
         if (!t?.detail.number || this.#ctx.closed || this.#ctx.throttled) return
         const pull = { ...t.detail, number: t.detail.number }
         if (this.#ctx.skips(pull.repo)) return
-        const last = this.#checked.get(id) ?? {
-          etag: null,
-          state: pull.state,
-          headSha: t.headSha,
-        }
         try {
-          const got = await this.#ctx.github.getPull(pull.repo, pull.number, last.etag)
+          const got = await this.#ctx.github.getPull(
+            pull.repo,
+            pull.number,
+            this.#etags.get(id) ?? null,
+          )
           if (!got?.subject || this.#ctx.closed) return
           const s = got.subject
           const subject = {
             ...pull,
+            headSha: s.head?.sha ?? null,
             title: s.title ?? pull.title,
             ...detailOf(s, pull.repo, pull.kind),
           }
-          const headSha = s.head?.sha ?? null
           const events =
-            subject.state !== last.state || headSha !== last.headSha
+            subject.state !== pull.state || subject.headSha !== pull.headSha
               ? await this.#timelines.fetch(pull)
               : null
           if (this.#ctx.closed) return
@@ -162,7 +155,8 @@ export class RunOnlyPulls {
             updated.push(id)
             this.#ctx.changed()
           }
-          this.#checked.set(id, { etag: got.etag, state: subject.state, headSha })
+          if (got.etag) this.#etags.set(id, got.etag)
+          else this.#etags.delete(id)
         } catch (e) {
           errors.set(id, `Couldn't check ${nameOf(pull)} for changes: ${errorMessage(e)}`)
         }

@@ -414,6 +414,7 @@ export const ThreadRow = z.object({
   /** Sema's id for the thread's sighting that arrived last, which is higher
    *  whenever something new arrives */
   arrived: z.number(),
+  headSha: z.string().nullable(),
   state: ThreadState.nullable(),
   author: z.string().nullable(),
   /** When the subject was opened, or published for a release. Null for a

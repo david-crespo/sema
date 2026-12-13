@@ -742,7 +742,7 @@ describe("Store", () => {
       { path: "b.ts", previousPath: "a.ts", status: "renamed", additions: 1, deletions: 0 },
     ]
     record(store, n, makeSighting(n, { headSha: "c0ffee", files }))
-    expect(store.threadData(id("1"))?.headSha).toBe("c0ffee")
+    expect(store.threadData(id("1"))?.detail.headSha).toBe("c0ffee")
     expect(store.files(id("1"), "c0ffee")).toEqual(files)
     expect(store.files(id("1"), "beef")).toBeUndefined()
     expect(store.files(id("1"), null)).toBeUndefined()
@@ -844,6 +844,14 @@ describe("Store", () => {
     expect(store.pullAt("acme/core", "c0ffee")).toBe(42)
     expect(store.pullAt("acme/core", "beef")).toBeNull()
     expect(store.pullAt("acme/other", "c0ffee")).toBeNull()
+    // A head from before a push still finds it, unless it is another's head now
+    const pushed = makeNotification({ id: "1", updatedAt: at(11) })
+    record(store, pushed, makeSighting(pushed, { headSha: "beef" }))
+    expect(store.pullAt("acme/core", "c0ffee")).toBe(42)
+    expect(store.pullAt("acme/core", "beef")).toBe(42)
+    const stacked = makeNotification({ id: "3", updatedAt: T0 })
+    record(store, stacked, makeSighting(stacked, { headSha: "c0ffee" }))
+    expect(store.pullAt("acme/core", "c0ffee")).toBe(pulls.get("3"))
     // A pull request that isn't open has no new runs
     const merged = makeNotification({ id: "2" })
     record(store, merged, makeSighting(merged, { headSha: "dead", state: "merged" }))
@@ -975,12 +983,14 @@ describe("Store", () => {
         'https://github.com/acme/core/pull/42', 'Fix widget', '[]');
       INSERT INTO sightings (id, thread_id, notification_id, updated_at, polled_at, reason, found)
       VALUES (1, 1, '900', '${T0}', '${T0}', 'subscribed', 'activity');
+      UPDATE sightings SET head_sha = 'c0ffee' WHERE id = 1;
       INSERT INTO actions (thread_id, sighting_id, at, actor, kind)
       VALUES (1, 1, '${T0}', 'user', 'done');
       PRAGMA user_version = ${oldest}`)
     old.close()
     const newPath = join(tmp, "new.db")
     const store = makeStore(oldPath)
+    expect(store.threadData(1)?.detail.headSha).toBe("c0ffee")
     makeStore(newPath)
     // Each table, index, and trigger, without comments or layout
     const schema = (path: string) => {

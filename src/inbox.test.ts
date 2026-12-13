@@ -1363,6 +1363,9 @@ describe("Inbox", () => {
         state.timelines["o/r#9"] = [commit]
         await syncIdle(inbox)
         expect(store.timeline(id("c"), checkSuite("c", 1).updatedAt)).toEqual([commit])
+        expect(store.threadData(id("c"))?.detail.headSha).toBe("beef")
+        expect(store.pullAt("o/r", "beef")).toBe(9)
+        expect(store.judged()[0]?.headSha).toBe("beef")
       })
 
       test("come back for someone else's push that a check found before its notification, when done in between", async () => {

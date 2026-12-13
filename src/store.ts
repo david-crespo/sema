@@ -54,7 +54,7 @@ import {
   type ThreadDetail,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 18
+export const SCHEMA_VERSION = 19
 
 /** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
@@ -85,7 +85,8 @@ const TABLES = `
     comment_json TEXT,
     -- When the subject was opened, or published for a release. Null for a
     -- subject with no such time, such as a failed run.
-    created_at TEXT
+    created_at TEXT,
+    head_sha TEXT
   ) STRICT;
   -- Each listing of a notification at a new updated_at. A thread's sightings
   -- are those of its notifications. Their ids are in the order they arrived.
@@ -232,6 +233,9 @@ const TABLES = `
  *  rolling it back, can have. src/schema-17.sql has the oldest schema, which
  *  a test migrates and compares with TABLES. */
 const MIGRATIONS: Record<number, string> = {
+  18: `ALTER TABLE threads ADD COLUMN head_sha TEXT;
+       UPDATE threads SET head_sha = (SELECT head_sha FROM sightings
+         WHERE thread_id = threads.id ORDER BY updated_at DESC, id DESC LIMIT 1);`,
   17: "CREATE UNIQUE INDEX actions_once ON actions (sighting_id, kind);",
 }
 
@@ -327,8 +331,6 @@ export interface StoredThread {
   privateRepo: boolean | null
   /** The newest sighting, which may be newer than the one the row shows */
   newestUpdatedAt: string
-  /** The newest sighting's head commit, for a pull request */
-  headSha: string | null
   /** Where the user last cleared the thread */
   clearedSince: string | null
   clearedActor: ClearActor | null
@@ -354,7 +356,7 @@ export interface Judged {
   reason: string
   updatedAt: string
   latestCommentUrl: string | null
-  /** The sighting's head commit, for a pull request */
+  /** The current head commit, for a pull request */
   headSha: string | null
   /** Whether it is the thread's only unresolved sighting */
   sole: boolean
@@ -406,6 +408,7 @@ export type ThreadSubject = Pick<
   | "body"
   | "bodyHtml"
   | "comment"
+  | "headSha"
 >
 
 /** An action to write: a user's request, or a rule's done */
@@ -431,11 +434,11 @@ const Runs = z.array(FailedRun)
 
 /** Whether the run `r` (an SQL alias) is for the pull request of the thread
  *  `t`: GitHub lists it for the pull request, or for no pull request and it
- *  ran at the head commit of the thread's newest sighting, as a run for a
+ *  ran at the current head commit, as a run for a
  *  fork's pull request does */
 const runOfPull = (r: string) => `(${r}.repo = t.repo AND (${r}.pull_number = t.number
   OR ${r}.pull_number IS NULL
-    AND ${r}.head_sha = (SELECT head_sha FROM sightings WHERE id = ts.newest_sighting_id)))`
+    AND ${r}.head_sha = t.head_sha))`
 
 /** A thread row's failed runs: for a pull request, each workflow's newest
  *  completed run for it that failed, by name */
@@ -461,7 +464,7 @@ const unsubscribable = (n: string) =>
 /** A thread row's columns: the thread, the reason of the sighting it shows,
  *  and its failed runs */
 const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, s.reason, ts.shown_at,
-  ts.arrived_sighting_id, t.state, t.author, t.created_at, t.labels_json, t.size_json, ts.unsubscribed,
+  ts.arrived_sighting_id, t.head_sha, t.state, t.author, t.created_at, t.labels_json, t.size_json, ts.unsubscribed,
   ${FAILED_RUNS_JSON}, EXISTS (SELECT 1 FROM sightings n WHERE n.thread_id = t.id
     AND ${newestOf("n")} AND ${unsubscribable("n")}) AS unsubscribable`
 
@@ -500,6 +503,7 @@ function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
     reason: text(r.reason),
     updatedAt: text(r.shown_at),
     arrived: Number(r.arrived_sighting_id),
+    headSha: str(r.head_sha),
     state: ThreadState.nullable().parse(r.state),
     author: str(r.author),
     createdAt: str(r.created_at),
@@ -879,7 +883,7 @@ export class Store {
            body = ?12,
            body_html = ?13,
            comment_json = ?14,
-           created_at = coalesce(?16, created_at)
+           created_at = coalesce(?16, created_at), head_sha = ?17
          WHERE id = ?1 AND (?15 IS NULL
            OR NOT EXISTS (SELECT 1 FROM sightings WHERE thread_id = ?1 AND updated_at > ?15))`,
       )
@@ -900,6 +904,7 @@ export class Store {
         s.comment ? JSON.stringify(s.comment) : null,
         at,
         s.createdAt,
+        s.headSha,
       )
   }
 
@@ -1019,9 +1024,8 @@ export class Store {
     const r = this.#db
       .prepare(
         `SELECT ${ROW_COLUMNS}, ts.inbox, t.body, t.body_html, t.comment_json,
-           t.private_repo, ts.newest_at, ns.head_sha, ts.cleared_through, ts.cleared_by, ${DONE_COLUMNS}
+           t.private_repo, ts.newest_at, ts.cleared_through, ts.cleared_by, ${DONE_COLUMNS}
          FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
-           JOIN sightings ns ON ns.id = ts.newest_sighting_id
            LEFT JOIN ${LATEST_DONE}
          WHERE t.id = ?`,
       )
@@ -1038,7 +1042,6 @@ export class Store {
       },
       privateRepo: r.private_repo === null ? null : r.private_repo === 1,
       newestUpdatedAt: text(r.newest_at),
-      headSha: str(r.head_sha),
       clearedSince: str(r.cleared_through),
       clearedActor: ClearActor.nullable().parse(r.cleared_by),
     }
@@ -1166,15 +1169,18 @@ export class Store {
       : null
   }
 
-  /** The number of the stored open or draft pull request in `repo` with the
-   *  newest sighting at the head commit `sha`, or null */
+  /** The number of the stored open or draft pull request in `repo` whose head
+   *  commit is `sha`, or else was at one of its sightings, since a run can
+   *  fail after a newer push. The one with the newest sighting when several
+   *  match, or null when none does. */
   pullAt(repo: string, sha: string): number | null {
     const r = this.#db
       .prepare(
-        `SELECT t.number FROM threads t JOIN sightings s ON s.thread_id = t.id
-         WHERE t.repo = ? AND t.kind = 'PullRequest' AND t.number IS NOT NULL
-           AND t.state IN ('open', 'draft') AND s.head_sha = ?
-         ORDER BY s.updated_at DESC LIMIT 1`,
+        `SELECT t.number FROM ${THREADS}
+         WHERE t.repo = ?1 AND t.kind = 'PullRequest' AND t.number IS NOT NULL
+           AND t.state IN ('open', 'draft') AND (t.head_sha = ?2 OR EXISTS (
+             SELECT 1 FROM sightings s WHERE s.thread_id = t.id AND s.head_sha = ?2))
+         ORDER BY t.head_sha IS ?2 DESC, ts.newest_at DESC LIMIT 1`,
       )
       .get(repo, sha)
     return num(r?.number)
@@ -1188,7 +1194,7 @@ export class Store {
         `SELECT t.id, t.repo, t.kind, t.number, t.title, t.author, t.state, t.body,
            ts.cleared_through, ts.unsubscribed, ts.arrived_sighting_id, ts.newest_at,
            s.id AS sighting, s.notification_id, s.reason, s.updated_at,
-           s.latest_comment_url, s.head_sha,
+           s.latest_comment_url, t.head_sha,
            ${addressed("s")} AS addressed, ${closeHandled("t.id")} AS close_handled,
            tl.events_json
          FROM ${THREADS}

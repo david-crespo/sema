@@ -381,7 +381,7 @@ export class Pages {
   }
 
   /** A pull request's changed files for its page, each with its place in the
-   *  diff on GitHub: stored for the head commit of its newest sighting, or
+   *  diff on GitHub: stored for the current head commit, or
    *  else fetched and stored, or the error from fetching them. Null for
    *  anything but a pull request. With `storedOnly`, undefined when none are
    *  stored. */
@@ -391,7 +391,7 @@ export class Pages {
   ): Promise<PullFiles | null | undefined> {
     const d = t.detail
     if (!isPull(d)) return null
-    let files = this.#ctx.store.files(d.id, t.headSha)
+    let files = this.#ctx.store.files(d.id, d.headSha)
     if (files === undefined) {
       if (storedOnly) return undefined
       try {
@@ -399,7 +399,7 @@ export class Pages {
       } catch (e) {
         return { error: errorMessage(e) }
       }
-      if (!this.#ctx.closed) this.#ctx.store.saveFiles(d.id, t.headSha, files)
+      if (!this.#ctx.closed) this.#ctx.store.saveFiles(d.id, d.headSha, files)
     }
     return { list: files && files.map((f) => ({ ...f, url: diffUrl(d.url, f.path) })) }
   }

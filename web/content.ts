@@ -7,7 +7,7 @@
 
 import { useEffect, useRef, useState } from "preact/hooks"
 import { api, checked, errorText, httpError, pageData } from "./api.ts"
-import type { PullFiles, ThreadContent } from "../src/types.ts"
+import type { PullFiles, ThreadContent, ThreadRow } from "../src/types.ts"
 
 async function fetchThread(id: number) {
   const res = await api.thread.$get(
@@ -33,9 +33,10 @@ export async function fetchFiles(id: number) {
  *  what the user has seen since, so it is fetched again. */
 const AHEAD_MS = 30_000
 
+const version = (row: ThreadRow) => `${row.arrived}/${row.state}/${row.headSha}`
+
 interface Ahead {
-  /** The `arrived` of the row the content was fetched for */
-  arrived: number
+  version: string
   at: number
   content: Promise<ThreadContent>
   /** The content once it has loaded */
@@ -44,18 +45,18 @@ interface Ahead {
 
 const ahead = new Map<number, Ahead>()
 
-const current = (a: Ahead | undefined, arrived: number): a is Ahead =>
-  a !== undefined && a.arrived === arrived && Date.now() - a.at < AHEAD_MS
+const current = (a: Ahead | undefined, key: string | null): a is Ahead =>
+  a !== undefined && (key === null || a.version === key) && Date.now() - a.at < AHEAD_MS
 
 /** Fetch a row's thread ahead of opening it, unless a fetch for the row at its
- *  `arrived`, made in the last AHEAD_MS, is in flight or has loaded.
+ *  version, made in the last AHEAD_MS, is in flight or has loaded.
  *  Resolves when the fetch settles. */
-export function fetchAhead(row: { id: number; arrived: number }): Promise<void> {
-  for (const [id, a] of ahead) if (!current(a, a.arrived)) ahead.delete(id)
+export function fetchAhead(row: ThreadRow): Promise<void> {
+  for (const [id, a] of ahead) if (!current(a, null)) ahead.delete(id)
   let a = ahead.get(row.id)
-  if (!current(a, row.arrived)) {
+  if (!current(a, version(row))) {
     const entry: Ahead = {
-      arrived: row.arrived,
+      version: version(row),
       at: Date.now(),
       content: fetchThread(row.id),
       loaded: null,
@@ -75,13 +76,14 @@ export function fetchAhead(row: { id: number; arrived: number }): Promise<void> 
 
 /** The content of the thread `id` for its view, as `[content, reload]`.
  *  `content` is the thread's content, an error message, or null while it
- *  loads. `arrived` is where the inbox lists the thread, or null when it
- *  doesn't. Nothing is fetched while `wait` is set. Once loaded, the content
- *  is fetched again when something newer arrives or the thread enters or
+ *  loads. `row` is its inbox row, or null outside the inbox.
+ *  Nothing is fetched while `wait` is set. Once loaded, the content
+ *  is fetched again on a new sighting, state, or head commit, or when the thread enters or
  *  leaves the inbox, and the old content stays until the new one loads. A
  *  failed first load gives an error message, and a failed later one only
  *  logs it. */
-export function useThreadContent(id: number, arrived: number | null, wait: boolean) {
+export function useThreadContent(id: number, row: ThreadRow | null, wait: boolean) {
+  const key = row && version(row)
   // A fetch made ahead that is still loading
   const pending = useRef<Promise<ThreadContent> | null>(null)
   const [content, setContent] = useState<ThreadContent | string | null>(() => {
@@ -92,7 +94,7 @@ export function useThreadContent(id: number, arrived: number | null, wait: boole
     // `arrived` will do.
     const a = ahead.get(id)
     ahead.delete(id)
-    if (!current(a, arrived ?? a?.arrived ?? 0)) return null
+    if (!current(a, key)) return null
     pending.current = a.loaded ? null : a.content
     return a.loaded
   })
@@ -101,7 +103,9 @@ export function useThreadContent(id: number, arrived: number | null, wait: boole
     !wait &&
     (content === null ||
       (loaded !== null &&
-        (arrived === null ? loaded.inbox : !loaded.inbox || arrived > loaded.arrived)))
+        (row === null
+          ? loaded.inbox
+          : !loaded.inbox || (row.arrived >= loaded.arrived && key !== version(loaded)))))
 
   // Only the fetch started last can set the content, so a slow response
   // never replaces a newer one
@@ -122,7 +126,7 @@ export function useThreadContent(id: number, arrived: number | null, wait: boole
     return () => {
       live = false
     }
-  }, [stale, arrived])
+  }, [stale, key])
 
   return [content, () => setContent(null)] as const
 }

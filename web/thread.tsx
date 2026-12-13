@@ -73,7 +73,7 @@ export function ThreadView({ id }: { id: number }) {
 function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   // Nothing is fetched before the inbox view arrives, which says whether the
   // inbox lists the thread
-  const [content, reload] = useThreadContent(id, row?.arrived ?? null, !view.value)
+  const [content, reload] = useThreadContent(id, row, !view.value)
   /** The Activity section, once it is on the page */
   const [timeline, setTimeline] = useState<HTMLElement | null>(null)
   const tabsRef = useRef<HTMLElement>(null)
