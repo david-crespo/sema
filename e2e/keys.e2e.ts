@@ -104,6 +104,51 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "d")).toEqual([["done", "user"]])
   })
 
+  test("z undoes the newest held action, then the one before, also after the toast goes, but not while an act waits for its response", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThree(github)
+    const sema = await start({ undoMs: 15000 })
+    await page.goto(sema.url)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    await page.keyboard.press("j")
+    await page.keyboard.press("d")
+    await expect(toast(page).getByRole("button", { name: "Undo" })).toBeVisible()
+
+    // While the next act waits for its response, z means that act, so it
+    // doesn't undo the one before
+    let respond!: () => void
+    const responding = new Promise<void>((resolve) => (respond = resolve))
+    await page.route("**/api/act", async (route) => {
+      await responding
+      await route.continue()
+    })
+    await page.keyboard.press("u")
+    await expect(toast(page)).toContainText("Unsubscribed: Add caching")
+    await page.keyboard.press("z")
+    respond()
+    await expect(toast(page).getByRole("button", { name: "Undo" })).toBeVisible()
+    await expect(toast(page)).toContainText("Unsubscribed: Add caching")
+    await page.unroute("**/api/act")
+
+    // The toast lasts 4 s, and the actions stay held for 15
+    await expect(toast(page)).toBeHidden({ timeout: 7000 })
+    await page.keyboard.press("z")
+    await expect(toast(page)).toContainText("Undone · Unsubscribe · Add caching")
+    await expect(row(page, "Add caching")).toBeVisible()
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    await page.keyboard.press("z")
+    await expect(toast(page)).toContainText("Undone · Done · Crash on save")
+    await expect(row(page, "Crash on save")).toBeVisible()
+
+    await toast(page).getByRole("button", { name: "Redo" }).click()
+    await expect(toast(page)).toContainText("Marked done: Crash on save")
+    await expect(row(page, "Crash on save")).toHaveCount(0)
+    await expect(row(page, "Add caching")).toBeVisible()
+  })
+
   test("Cmd+Z undoes the last action while Undo is showing", async ({
     page,
     github,
@@ -123,7 +168,7 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "a")).toEqual([])
   })
 
-  test("Ctrl+Z, and Cmd+Z with Caps Lock, undo as Cmd+Z does, but not while a dialog is open; without Undo showing the browser has Cmd+Z", async ({
+  test("Ctrl+Z, and Cmd+Z with Caps Lock, undo as Cmd+Z does, but not while a dialog is open; with nothing to undo the browser has Cmd+Z", async ({
     page,
     github,
     start,
@@ -163,7 +208,7 @@ test.describe("keyboard", () => {
     await expect(toast(page)).toContainText(/undone/i)
     for (const id of ["a", "b", "c"]) expect(await actions(sema, id)).toEqual([])
 
-    // With no Undo showing, nothing takes Cmd+Z from the browser
+    // With nothing to undo, nothing takes Cmd+Z from the browser
     const prevented = await page.evaluate(() => {
       const e = new KeyboardEvent("keydown", { key: "z", metaKey: true, cancelable: true })
       document.dispatchEvent(e)

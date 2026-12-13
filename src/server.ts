@@ -4,7 +4,8 @@
 // with the current inbox view in it, under a Content-Security-Policy, and the
 // sync status at /api/health for monitoring. Responses are compressed when
 // the client accepts it. The chained app's type is the page's typed API client.
-// exitOnSignals closes the server and the inbox on SIGINT and SIGTERM.
+// exitOnSignals closes the server, sends the held actions, and closes the
+// inbox on SIGINT and SIGTERM.
 
 import type { ServerType } from "@hono/node-server"
 import { serveStatic } from "@hono/node-server/serve-static"
@@ -345,7 +346,8 @@ export function createApp(options: ServerOptions) {
 export type AppType = ReturnType<typeof createApp>
 
 /** On SIGINT or SIGTERM, stop accepting connections, close idle ones at once
- *  and the rest after a short grace period, and exit once the inbox is closed */
+ *  and the rest after a short grace period, send the held actions, and exit
+ *  once the inbox is closed */
 export function exitOnSignals(server: ServerType, inbox: Inbox) {
   let shuttingDown = false
   const shutdown = (signal: string) => {
@@ -358,11 +360,14 @@ export function exitOnSignals(server: ServerType, inbox: Inbox) {
     setTimeout(() => {
       if ("closeAllConnections" in server) server.closeAllConnections()
     }, SHUTDOWN_GRACE_MS).unref()
-    // Exit once a GitHub request in flight is written. If that takes too
+    // Exit once the held actions are sent and written. If that takes too
     // long, exit anyway: a request whose action isn't written is one sema
     // doesn't know about, and acting on the thread again repeats it.
     setTimeout(() => process.exit(0), 30_000).unref()
-    void inbox.close().finally(() => process.exit(0))
+    void inbox
+      .flush()
+      .finally(() => inbox.close())
+      .finally(() => process.exit(0))
   }
 
   process.on("SIGINT", () => shutdown("SIGINT"))

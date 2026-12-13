@@ -4790,6 +4790,44 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "unsubscribe"]])
     })
 
+    test("a shutdown sends a held action at once, and an undo while it sends is too late", async () => {
+      const { state, inbox, store } = await start()
+      const batch = batchOf(inbox.act(shown(id("1")), "done"))
+      const listed = state.listings.length
+      const flushing = inbox.flush()
+      expect(inbox.undo(batch)).toBeNull()
+      expect(() => inbox.act(shown(id("2")), "done")).toThrow("sema is shutting down")
+      await flushing
+      expect(state.listings.length).toBe(listed + 1)
+      expect(state.writes).toEqual(["done 1"])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
+    })
+
+    test("in simulate, a shutdown records a held action at once", async () => {
+      const { state, inbox, store } = await start({ mode: "simulate" })
+      inbox.act(shown(id("1")), "unsubscribe")
+      await inbox.flush()
+      expect(kinds(store, id("1"))).toEqual([
+        ["user", "unsubscribe"],
+        ["user", "done"],
+      ])
+      expect(state.writes).toEqual([])
+    })
+
+    test("a shutdown during a throttle drops a held action and logs it", async () => {
+      const log = captureLog()
+      const { state, inbox, store } = await start()
+      inbox.act(shown(id("1")), "done")
+      state.listingError = Object.assign(new Error("GitHub 429"), {
+        rateLimit: { retryAfterMs: 60_000 },
+      })
+      await inbox.sync(true)
+      await inbox.flush()
+      expect(state.writes).toEqual([])
+      expect(store.actionsFor(id("1"))).toEqual([])
+      expect(log).toContain("dropped user done o/r#7: GitHub is throttling requests")
+    })
+
     test("in simulate, nothing is sent, and the action is written at its deadline", async () => {
       const { state, inbox, store } = await start({ mode: "simulate" })
       inbox.act(shown(id("1")), "unsubscribe")

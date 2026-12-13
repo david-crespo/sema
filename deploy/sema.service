@@ -25,8 +25,8 @@ Environment=SEMA_MODE=simulate
 EnvironmentFile=/etc/sema/sema.env
 Restart=on-failure
 RestartSec=2
-# sema exits at most 30 seconds after SIGTERM, when a GitHub request in
-# flight hasn't finished
+# sema exits within 30 seconds of SIGTERM, even if sending the held
+# actions or a GitHub request in flight hasn't finished
 TimeoutStopSec=40
 
 # systemd creates /var/lib/sema owned by sema and makes it writable under

@@ -1,5 +1,4 @@
-// The toast at the bottom of the page: its text, the Undo button while the
-// server allows one, its timer, and the swipe that dismisses it.
+// The toast, its timer, and the swipe that dismisses it.
 
 import { effect, signal } from "@preact/signals"
 import {
@@ -15,8 +14,9 @@ interface Toast {
   text: string
   /** The batch that Undo undoes, or null when the toast has no Undo */
   batch: string | null
-  /** When the toast goes, which for an undo is when the server stops
-   *  accepting one for the batch */
+  redo?: () => void
+  /** When the toast goes. A toast that a finger holds then goes when the
+   *  finger lifts. */
   deadline: number
 }
 
@@ -34,11 +34,15 @@ let motion = 0
 /** Show a toast for `ms`, or with 0 until another replaces it */
 export function showToast(
   text: string,
-  { ms = 5000, batch = null }: { ms?: number; batch?: string | null } = {},
+  {
+    ms = 5000,
+    batch = null,
+    redo,
+  }: { ms?: number; batch?: string | null; redo?: () => void } = {},
 ) {
   clearTimeout(timer)
   gen++
-  toast.value = { text, batch, deadline: ms > 0 ? Date.now() + ms : Infinity }
+  toast.value = { text, batch, redo, deadline: ms > 0 ? Date.now() + ms : Infinity }
   still()
   if (ms > 0) timer = setTimeout(expire, ms)
 }
@@ -56,11 +60,10 @@ effect(() => {
   if (toast.peek()?.batch === null) hideToast()
 })
 
-/** At its deadline the toast goes, or while a finger holds it, its Undo */
+/** At its deadline the toast goes, unless a finger is holding it. If held,
+ *  it stays as it is until the finger lifts. */
 function expire() {
-  const t = toast.value
-  if (held && t) toast.value = { ...t, batch: null }
-  else hideToast()
+  if (!held) hideToast()
 }
 
 const bar = () => document.getElementById("undo-bar")
@@ -108,8 +111,15 @@ function grab(e: PointerEvent & { currentTarget: HTMLElement }) {
     },
     async end(d, cancelled) {
       held = false
-      // A toast whose time ran out while held goes on release
-      if (Date.now() >= (toast.value?.deadline ?? Infinity)) return hideToast()
+      // A toast whose time ran out while held goes on release. After a tap it
+      // goes a moment later, since the tap's click on Undo or Redo comes
+      // after the pointerup.
+      if (Date.now() >= (toast.value?.deadline ?? Infinity)) {
+        if (d.locked) return hideToast()
+        clearTimeout(timer)
+        timer = setTimeout(hideToast, 300)
+        return
+      }
       if (g !== gen || !d.locked) return
       el.classList.remove("swiping")
       const dismiss =
@@ -153,6 +163,11 @@ export function UndoBar({ onUndo }: { onUndo: () => void }) {
       onClickCapture={swallowSwipeClick}
     >
       {t && <span class="undo-text truncate">{t.text}</span>}
+      {t?.redo && (
+        <button type="button" class="undo-btn shrink-0" onClick={t.redo}>
+          Redo
+        </button>
+      )}
       {t && t.batch !== null && (
         <button type="button" class="undo-btn shrink-0" onClick={onUndo}>
           Undo

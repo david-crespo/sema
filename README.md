@@ -110,7 +110,9 @@ In `live` mode, `sema` sends five kinds of write request, all to `api.github.com
 
 At startup in `live` mode, `sema` checks the scopes GitHub returns for `SEMA_NOTIFICATIONS_TOKEN` and exits unless the only one is `notifications`, so that token can't write to a repository. A `SEMA_FG_TOKEN_<OWNER>` with Contents set to read and write can. Beyond merging the owner's pull requests, it can push commits to the owner's repositories and do anything else that Contents write allows. `sema` sends a fine-grained token only on `GET` requests, the GraphQL query for a pull request's review threads, pull request merges, and the two auto-merge mutations, each for that token's owner. Before each request, `checkRequest` in `src/github.ts` refuses every request but a `GET`, the two notification writes, that GraphQL query, a merge, and the two auto-merge mutations. `checkToken` refuses a fine-grained token on any other request. It also refuses the notifications token on a merge or a GraphQL request. The auto-merge mutations have the pull request's GraphQL id and no owner, so `checkToken` can only check that their token is a fine-grained one. `sema` sends the owner's token. GitHub refuses a token for another owner.
 
-After you choose Done or Unsubscribe, the page shows Undo for about four seconds. Then `sema` sends the action to GitHub in `live` mode, or records it in `simulate` mode, unless the thread has newer activity or its repository is in `skipRepos`. A notification with only your own activity, such as the one for a merge you just made, isn't newer activity unless it newly mentions or otherwise addresses you. The Done covers it.
+After you choose Done or Unsubscribe, a notice shows the thread title and an Undo button for four seconds. Click Undo or press `z` to undo the action. `z` keeps working after the notice disappears. Each press undoes the newest unsent action from this tab. A new notice then says what was undone and has a Redo button, which repeats the action if the thread hasn't changed. Without a keyboard, as on a phone, you can only undo the newest action while its four-second notice is showing.
+
+After 15 seconds, `sema` sends the action to GitHub in `live` mode, or records it in `simulate` mode, unless the thread has newer activity or its repository is in `skipRepos`. A notification with only your own activity, such as the one for a merge you just made, isn't newer activity unless it newly mentions or otherwise addresses you. The Done covers it. When `sema` stops, as for a restart, it sends or records every unsent action right away, so it can no longer be undone. An action blocked by GitHub's rate limit is dropped.
 
 ## Merge
 
@@ -173,7 +175,7 @@ In a thread, `j` brings up a card at the bottom of the window with the next thre
 | `m`                    | Opens the dialog to merge a pull request (see Merge)            |
 | `M`                    | Enables or disables a pull request's auto-merge (see Merge)     |
 | `a`, `f`               | Shows a pull request's Activity or Files                        |
-| `z`, `Cmd+Z`, `Ctrl+Z` | Undoes the last action while Undo is showing                    |
+| `z`, `Cmd+Z`, `Ctrl+Z` | Undoes the newest unsent action from this tab                   |
 | `?`                    | Shows these shortcuts                                           |
 
 ## Development

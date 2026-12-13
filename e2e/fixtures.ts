@@ -374,12 +374,12 @@ export async function actions(sema: Sema, id: string) {
   return sema.store.actionsFor(sema.id(id)).map((a) => [a.kind, a.actor])
 }
 
-/** Put a touch point down on `target`, away from the screen edges, and drag it
- *  by (dx, dy) through the browser's own touch input. Returns a function that
- *  lifts it. */
+/** Put a touch point down on `target`, at its center for a press (dx 0) and
+ *  otherwise away from the screen edges, and drag it by (dx, dy) through the
+ *  browser's own touch input. Returns a function that lifts it. */
 export async function startSwipe(page: Page, target: Locator, dx: number, dy = 0) {
   const box = (await target.boundingBox())!
-  const x = dx < 0 ? box.x + box.width - 60 : box.x + 60
+  const x = dx < 0 ? box.x + box.width - 60 : dx > 0 ? box.x + 60 : box.x + box.width / 2
   const y = box.y + box.height / 2
   const cdp = await page.context().newCDPSession(page)
   const touch = (

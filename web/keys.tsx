@@ -16,9 +16,9 @@ import {
   step,
   successor,
   undo,
+  undoable,
 } from "./state.ts"
 import { markRead } from "./thread.tsx"
-import { toast } from "./toast.tsx"
 import type { UserAct } from "../src/types.ts"
 
 /** The highlighted row */
@@ -163,9 +163,7 @@ const KEYS: {
     // Either works anywhere. The dialog lists the one the platform uses.
     chord: navigator.userAgent.includes("Mac") ? "⌘Z" : "Ctrl+Z",
     label: "Undo",
-    run: () => {
-      if (toast.value?.batch) void undo()
-    },
+    run: () => void undo(),
   },
   {
     key: "?",
@@ -201,10 +199,11 @@ export function onKey(e: KeyboardEvent) {
   // Caps Lock gives Z with no Shift.
   const undoChord =
     e.key.toLowerCase() === "z" && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey
-  if (undoChord && toast.value?.batch) {
+  if (undoChord && undoable()) {
     e.preventDefault()
     closePeek()
-    return void undo()
+    if (!e.repeat) void undo()
+    return
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return
   const popover = document.querySelector<HTMLElement>(":popover-open")

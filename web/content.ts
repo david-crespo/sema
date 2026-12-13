@@ -33,7 +33,8 @@ export async function fetchFiles(id: number) {
  *  what the user has seen since, so it is fetched again. */
 const AHEAD_MS = 30_000
 
-const version = (row: ThreadRow) => `${row.arrived}/${row.state}/${row.headSha}`
+export const threadVersion = (row: ThreadRow) =>
+  `${row.arrived}/${row.state}/${row.headSha}`
 
 interface Ahead {
   version: string
@@ -54,9 +55,9 @@ const current = (a: Ahead | undefined, key: string | null): a is Ahead =>
 export function fetchAhead(row: ThreadRow): Promise<void> {
   for (const [id, a] of ahead) if (!current(a, null)) ahead.delete(id)
   let a = ahead.get(row.id)
-  if (!current(a, version(row))) {
+  if (!current(a, threadVersion(row))) {
     const entry: Ahead = {
-      version: version(row),
+      version: threadVersion(row),
       at: Date.now(),
       content: fetchThread(row.id),
       loaded: null,
@@ -78,12 +79,12 @@ export function fetchAhead(row: ThreadRow): Promise<void> {
  *  `content` is the thread's content, an error message, or null while it
  *  loads. `row` is its inbox row, or null outside the inbox.
  *  Nothing is fetched while `wait` is set. Once loaded, the content
- *  is fetched again on a new sighting, state, or head commit, or when the thread enters or
- *  leaves the inbox, and the old content stays until the new one loads. A
+ *  is fetched again when the thread changes version or enters or leaves
+ *  the inbox. The old content stays until the new one loads. A
  *  failed first load gives an error message, and a failed later one only
  *  logs it. */
 export function useThreadContent(id: number, row: ThreadRow | null, wait: boolean) {
-  const key = row && version(row)
+  const key = row && threadVersion(row)
   // A fetch made ahead that is still loading
   const pending = useRef<Promise<ThreadContent> | null>(null)
   const [content, setContent] = useState<ThreadContent | string | null>(() => {
@@ -105,7 +106,8 @@ export function useThreadContent(id: number, row: ThreadRow | null, wait: boolea
       (loaded !== null &&
         (row === null
           ? loaded.inbox
-          : !loaded.inbox || (row.arrived >= loaded.arrived && key !== version(loaded)))))
+          : !loaded.inbox ||
+            (row.arrived >= loaded.arrived && key !== threadVersion(loaded)))))
 
   // Only the fetch started last can set the content, so a slow response
   // never replaces a newer one

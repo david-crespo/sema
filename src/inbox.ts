@@ -62,7 +62,7 @@ import {
 } from "./types.ts"
 
 /** How long after a user action its requests are sent */
-export const UNDO_MS = 5000
+export const UNDO_MS = 15_000
 /** How long before the send the page stops offering Undo, so that a tap on a
  *  visible Undo arrives in time */
 const UNDO_GRACE_MS = 1000
@@ -220,6 +220,8 @@ export class Inbox {
   #error: string | null = null
   /** Held actions, by a random id that the page has for Undo */
   #held = new Map<string, Held>()
+  /** Whether flush() has started, after which Undo and new actions are refused */
+  #flushing = false
   /** Each thread's last failed user request, until the user acts on it again,
    *  the user dismisses the error, or the thread leaves the inbox */
   #errors = new Map<number, SendError>()
@@ -977,6 +979,7 @@ export class Inbox {
    *  a held action on it has nothing newer. */
   act(shown: ShownThread[], act: UserAct) {
     this.#ctx.open()
+    if (this.#flushing) throw new Error("sema is shutting down")
     const { threads, stale, unknown } = this.#store.current(shown)
     if (unknown.length) return { unknown }
     const hidden = this.#hidden()
@@ -1029,11 +1032,20 @@ export class Inbox {
   }
 
   /** At a held action's deadline, queue its send, or wait until GitHub's
-   *  throttle ends */
+   *  throttle ends. During a flush, drop it instead if throttled. */
   #due(batch: string, held: Held) {
     if (held.undoable) held.dueAt = Date.now()
     held.undoable = false
+    held.timer = undefined
     const wait = this.#ctx.notBefore - Date.now()
+    if (wait > 0 && this.#flushing) {
+      for (const t of held.threads) {
+        const { detail } = this.#store.threadData(t.id)!
+        log(`dropped user ${held.act} ${nameOf(detail)}: GitHub is throttling requests`)
+      }
+      this.#held.delete(batch)
+      return
+    }
     if (wait > 0) {
       held.timer = setTimeout(() => this.#due(batch, held), wait)
       return
@@ -1168,8 +1180,24 @@ export class Inbox {
     }
   }
 
+  /** Send every held action now, as at its deadline, and resolve once the
+   *  queue is empty. From then on, Undo and new actions are refused. A held
+   *  action blocked by GitHub's throttle is dropped. */
+  async flush() {
+    if (this.#flushing || this.#ctx.closed) return
+    this.#flushing = true
+    // A held action with no timer is already queued to be sent
+    for (const [batch, held] of this.#held) {
+      if (held.timer === undefined) continue
+      clearTimeout(held.timer)
+      this.#due(batch, held)
+    }
+    await this.idle()
+  }
+
   /** Stop syncing and sending, drop the held actions, wait for a request in
-   *  flight to be written, and close the store */
+   *  flight to be written, and close the store. A shutdown calls flush() first
+   *  so that the held actions are sent. */
   async close() {
     if (this.#ctx.closed) return
     this.#ctx.close()

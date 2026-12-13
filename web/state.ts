@@ -4,7 +4,7 @@
 
 import { computed, effect, signal } from "@preact/signals"
 import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
-import { fetchAhead } from "./content.ts"
+import { fetchAhead, threadVersion } from "./content.ts"
 import {
   goToList,
   list,
@@ -16,7 +16,7 @@ import {
   type List,
 } from "./route.ts"
 import { SeenQueue } from "./seen.ts"
-import { hideToast, showToast, toast, toastGen } from "./toast.tsx"
+import { showToast, toast, toastGen } from "./toast.tsx"
 import type { DoneView, InboxView, ThreadRow, UserAct } from "../src/types.ts"
 
 export const view = signal<InboxView | null>(null)
@@ -188,9 +188,9 @@ export const showList = (name: List) => toList(name, fetchListAhead(name))
  *  content loads. */
 export const openThread = (row: ThreadRow) => toThread(row.id, fetchAhead(row))
 
-/** Reload onto a build of the page other than this one once no toast is up,
- *  such as one for an action that can still be undone. In development the
- *  page has no build, and never reloads. */
+/** Reload onto a build of the page other than this one once no toast is up
+ *  and no action can still be undone. In development the page has no build,
+ *  and never reloads. */
 let reloading = false
 function reloadOnNewBuild(build: string | null) {
   const own = document
@@ -199,7 +199,7 @@ function reloadOnNewBuild(build: string | null) {
   if (reloading || !build || !own || build === own) return
   reloading = true
   effect(() => {
-    if (!toast.value) location.reload()
+    if (!toast.value && !heldActions.value.length) location.reload()
   })
 }
 
@@ -322,10 +322,46 @@ export async function dismiss(thread: number) {
   }
 }
 
-export const ACT_LABELS: Record<UserAct, { past: string; verb: string }> = {
-  done: { past: "Marked done", verb: "mark done" },
-  unsubscribe: { past: "Unsubscribed", verb: "unsubscribe" },
+export const ACT_LABELS: Record<UserAct, { name: string; past: string; verb: string }> = {
+  done: { name: "Done", past: "Marked done", verb: "mark done" },
+  unsubscribe: { name: "Unsubscribe", past: "Unsubscribed", verb: "unsubscribe" },
 }
+
+/** An action the server holds until `deadline`, when the page stops offering
+ *  to undo it */
+interface HeldAction {
+  batch: string
+  deadline: number
+  shown: ThreadRow
+  act: UserAct
+}
+
+/** Held actions from this page, newest first */
+const heldActions = signal<HeldAction[]>([])
+
+/** Remove Undo for `batch`, even on a toast held up by a finger */
+function forget(batch: string) {
+  heldActions.value = heldActions.value.filter((a) => a.batch !== batch)
+  const t = toast.peek()
+  if (t?.batch === batch) toast.value = { ...t, batch: null }
+}
+
+/** Acts and undos from this page still waiting for a response */
+let inFlight = 0
+async function send<T>(request: () => Promise<T>) {
+  inFlight++
+  try {
+    return await serial(request)
+  } finally {
+    inFlight--
+  }
+}
+
+/** The action Undo and `z` undo: the newest held one, which is the toast's
+ *  while it offers Undo. None while a request is in flight, since `z` then
+ *  means the act just taken. */
+export const undoable = () =>
+  inFlight ? undefined : heldActions.value.find((a) => a.deadline > Date.now())
 
 /** Act on a thread as the page showed it. The server refuses the act when the
  *  thread has changed since `shown`. Each toast starts with `note` when there
@@ -346,16 +382,20 @@ export async function commitAction(
   const g = toastGen()
   const started = Date.now()
   try {
-    const res = await serial(() =>
-      api.act.$post({ json: { threads: [{ id, arrived }], act } }),
-    )
-    if (!res.ok) throw await httpError(res)
-    const { batch, undoMs } = checked((s) => s.Acted, await res.json())
-    if (toastGen() !== g) return
+    const { batch, undoMs } = await send(async () => {
+      const res = await api.act.$post({ json: { threads: [{ id, arrived }], act } })
+      if (!res.ok) throw await httpError(res)
+      return checked((s) => s.Acted, await res.json())
+    })
     // Offer Undo until the server's deadline, less the round trip and 300 ms
     // for an undo request to arrive
-    const ms = undoMs - (Date.now() - started) - 300
-    showToast(text, ms > 0 ? { ms, batch } : {})
+    const deadline = started + undoMs - 300
+    const ms = deadline - Date.now()
+    if (ms > 0) {
+      heldActions.value = [{ batch, deadline, shown, act }, ...heldActions.value]
+      setTimeout(() => forget(batch), ms)
+    }
+    if (toastGen() === g) showToast(text, ms > 0 ? { ms: Math.min(ms, 4000), batch } : {})
   } catch (e) {
     setGone(id, null)
     if (!(e instanceof HttpError && e.status === 409)) {
@@ -369,13 +409,16 @@ export async function commitAction(
   }
 }
 
+/** Undo the newest held action, if there is one */
 export async function undo() {
-  const t = toast.value
-  if (!t?.batch || Date.now() >= t.deadline) return hideToast()
-  const { batch } = t
+  const action = undoable()
+  if (!action) return
+  const { batch, shown, act } = action
   showToast("Undoing…", { ms: 0 })
+  const g = toastGen()
   try {
-    const res = await serial(() => api.undo.$post({ json: { batch } }))
+    const res = await send(() => api.undo.$post({ json: { batch } }))
+    if (res.ok || res.status === 409) forget(batch)
     if (res.status === 409) {
       const sent = view.value?.mode === "simulate" ? "recorded" : "sent to GitHub"
       return showToast(`Too late to undo: already ${sent}`, { ms: 4000 })
@@ -384,7 +427,14 @@ export async function undo() {
     const { threads } = checked((s) => s.Undone, await res.json())
     for (const id of threads) setGone(id, null)
     await load().catch(() => {})
-    showToast("Undone", { ms: 2500 })
+    if (toastGen() !== g) return
+    const redo = () => {
+      const row = listed.value.find((r) => r.id === shown.id)
+      if (!row || threadVersion(row) !== threadVersion(shown))
+        return showToast("Couldn't redo because the thread changed")
+      void commitAction(shown, act, false)
+    }
+    showToast(`Undone · ${ACT_LABELS[act].name} · ${shown.title}`, { redo })
   } catch (e) {
     showToast(`Couldn't undo: ${errorText(e)}`, { ms: 5000 })
   }

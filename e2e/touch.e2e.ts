@@ -46,23 +46,49 @@ test.describe("swiping @touch", () => {
     expect(await actions(sema, "c")).toEqual([])
   })
 
-  test("Undo goes away at the server's deadline while a finger is on the toast, and the toast goes when it lifts", async ({
+  // The toast shows for 4 seconds, and the page offers Undo until about 5.7
+  // seconds after the act
+  test("a finger on the toast keeps its Undo past the toast's time, and lifting it on Undo undoes", async ({
     page,
     github,
     start,
   }) => {
     putThread(github, { id: "a", title: "Crash on save" })
-    const sema = await start({ undoMs: 2000 })
+    const sema = await start({ undoMs: 7000 })
     await page.goto(sema.url)
     await swipe(page, row(page, "Crash on save"), 250)
     const undo = toast(page).getByRole("button", { name: /undo/i })
     await expect(undo).toBeVisible()
 
-    const lift = await startSwipe(page, toast(page), 0)
-    await expect(undo).toBeHidden()
+    const lift = await startSwipe(page, undo, 0)
+    await page.waitForTimeout(4300)
+    await expect(undo).toBeVisible()
+    await lift()
+    await expect(toast(page)).toContainText(/undone/i)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    expect(await actions(sema, "a")).toEqual([])
+  })
+
+  test("Undo goes away at the action's deadline while a finger is on the toast, and the toast goes when it lifts", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save" })
+    const sema = await start({ undoMs: 7000 })
+    await page.goto(sema.url)
+    await swipe(page, row(page, "Crash on save"), 250)
+    const undo = toast(page).getByRole("button", { name: /undo/i })
+    await expect(undo).toBeVisible()
+
+    const lift = await startSwipe(page, toast(page).locator(".undo-text"), 0)
+    await page.waitForTimeout(4300)
+    await expect(undo).toBeVisible()
+    await expect(undo).toBeHidden({ timeout: 3000 })
     await expect(toast(page)).toContainText(/done/i)
     await lift()
     await expect(toast(page)).toBeHidden()
+    expect(await actions(sema, "a")).toEqual([["done", "user"]])
   })
 
   test("a short swipe or a vertical drag on a row springs back and does nothing", async ({
