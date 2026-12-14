@@ -150,6 +150,8 @@ export interface FilterInput {
   cleared: boolean
   /** New items since the previous sighting, or null without a complete timeline */
   items: FilterItem[] | null
+  /** A numbered issue or PR whose current timeline could not be read */
+  timelineMissing?: boolean
   /** The paths a pull request changes, or null when unknown */
   files: readonly string[] | null
 }
@@ -263,7 +265,8 @@ function messageText(input: FilterInput): string {
  *  at the message text (`body` or `excludeBody`) only when the opening body
  *  is known or isn't part of it. A rule's `files`, checked last, match only a
  *  pull request. While its files are unknown, an ordinary rule that needs
- *  them doesn't match and a keep rule does. */
+ *  them doesn't match and a keep rule does. A possible keep also defers
+ *  filtering when its timeline could not be read. */
 export function evaluateFilters(
   rules: readonly CompiledRule[],
   input: FilterInput,
@@ -274,20 +277,21 @@ export function evaluateFilters(
   const textKnown = input.body !== null || input.cleared
   const { items, files } = input
 
-  /** The rule's match, null when it doesn't match, or "files" when only the
-   *  unknown files can tell */
-  const judge = (c: CompiledRule): RuleMatch | "files" | null => {
+  const judge = (c: CompiledRule): RuleMatch | "files" | "timeline" | null => {
     const { rule } = c
     const needsText = !!c.body.length || !!c.excludeBody.length
     const needsItems = needsText || !!c.itemActors || !!rule.skipIfAddressed
-    if ((needsItems && !items) || (needsText && !textKnown)) return null
     if (c.repos && !c.repos.has(repo)) return null
     if (c.authors && (!author || !c.authors.has(author))) return null
     const title = find(c.title, input.title)
     if (c.title.length && !title) return null
+    if (find(c.excludeTitle, input.title)) return null
+    if (rule.files?.length && input.kind !== "PullRequest") return null
+    if ((needsItems && !items) || (needsText && !textKnown))
+      return input.timelineMissing ? "timeline" : null
     const body = find(c.body, text)
     if (c.body.length && !body) return null
-    if (find(c.excludeTitle, input.title) || find(c.excludeBody, text)) return null
+    if (find(c.excludeBody, text)) return null
 
     // A direct address never matches. A repeated reason that addresses the
     // user matches only when every new item is a push.
@@ -309,7 +313,6 @@ export function evaluateFilters(
     const globs = rule.files ?? []
     let file: string | undefined
     if (globs.length) {
-      if (input.kind !== "PullRequest") return null
       if (!files) return "files"
       file = files.find((path) => globs.some((glob) => matchesGlob(path, glob)))
       if (!file) return null
@@ -328,6 +331,7 @@ export function evaluateFilters(
   let needsFiles = false
   for (const c of rules) {
     const m = c.rule.keep ? null : judge(c)
+    if (m === "timeline") continue
     if (m === "files") needsFiles = true
     else if (m) {
       done = m
@@ -340,6 +344,7 @@ export function evaluateFilters(
   let unsure: string | null = null
   for (const c of rules) {
     const m = c.rule.keep ? judge(c) : null
+    if (m === "timeline") return { done: null, kept: null, needsFiles: false }
     if (m === "files") unsure ??= c.rule.id
     else if (m) return { done: null, kept: done ? c.rule.id : null, needsFiles: false }
   }

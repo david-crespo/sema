@@ -179,6 +179,19 @@ describe("Inbox", () => {
     tmp = null
   })
 
+  test("a held action cannot change the version of a snapshot already being built", async () => {
+    const fake = makeFakeGitHub()
+    const { inbox } = makeInbox(fake.client)
+    await syncIdle(inbox)
+    const row = (await inbox.view()).rows[0]!
+    const before = inbox.view()
+    inbox.act([row], "done")
+    const after = await inbox.view()
+    expect((await before).rows).toContainEqual(row)
+    expect(after.rows).not.toContainEqual(row)
+    expect(after.version).toBeGreaterThan((await before).version)
+  })
+
   test("syncs inbox with If-Modified-Since, skips configured repos, and serves full thread content", async () => {
     const { state, client } = makeFakeGitHub()
     state.inbox = [
@@ -3421,6 +3434,78 @@ describe("Inbox", () => {
       const actors = () => store.actionsFor(id("t")).map((a) => `${a.actor} ${a.kind}`)
       return { ...fake, timeline, inbox, store, filtersPath, list, settle, sight, actors }
     }
+
+    const all = { id: "all", name: "all", repo: "o/r" }
+    const urgent = { id: "urgent", name: "urgent", keep: true, body: ["urgent"] }
+
+    describe.each(["304", "failed write"])("after a %s", (delay) => {
+      test.each(["remove", "keep", "invalid", "unchanged", "new text"])(
+        "rechecks filters on %s",
+        async (edit) => {
+          const { client, state, sight, settle, actors, filtersPath, timeline, store } =
+            setup(null)
+          await sight(0, [comment(1, "bob", 0)])
+          writeRules(filtersPath, [all, urgent])
+          state.unchanged = delay === "304"
+          const write = client.write
+          if (!state.unchanged)
+            client.write = async () => {
+              throw new Error("GitHub 502")
+            }
+          expect(await settle()).toEqual([id("t")])
+          client.write = write
+          expect(state.writes).toEqual([])
+          if (edit === "remove") writeRules(filtersPath, [])
+          if (edit === "keep")
+            writeRules(filtersPath, [all, { ...all, id: "keep", keep: true }])
+          if (edit === "invalid") writeRules(filtersPath, "{")
+          if (edit === "new text") timeline.push(comment(2, "bob", 1, "urgent"))
+          const sent = edit === "unchanged"
+          expect(await settle()).toEqual(sent ? [] : [id("t")])
+          expect(state.listedSince.at(-1)).toBeNull()
+          expect(state.writes).toEqual(sent ? ["done t"] : [])
+          expect(actors()).toEqual(sent ? ["filter done"] : [])
+          if (sent)
+            expect(storedWhy(store, id("t"))).toMatchObject({
+              rule: "all",
+              condition: "repo",
+            })
+        },
+      )
+    })
+
+    test.each(["urgent", "ordinary"])(
+      "waits for a failed timeline before checking a keep against %s text",
+      async (body) => {
+        const { state, sight, settle } = setup([all, urgent])
+        state.timelineError = new Error("GitHub 502")
+        expect(await sight(0, [comment(1, "bob", 0, body)])).toEqual([id("t")])
+        expect(state.writes).toEqual([])
+        state.timelineError = null
+        expect(await settle()).toEqual(body === "urgent" ? [id("t")] : [])
+        expect(state.writes).toEqual(body === "urgent" ? [] : ["done t"])
+      },
+    )
+
+    test("a keep with missing items only defers a possible match on a thread with a timeline", async () => {
+      const { state, sight } = setup([
+        all,
+        { ...urgent, repo: "o/other" },
+        { ...urgent, id: "title", title: ["other"] },
+      ])
+      state.timelineError = new Error("GitHub 502")
+      expect(await sight(0, [])).toEqual([])
+      const other = setup([all, urgent])
+      const n = makeNotification("discussion", at(0))
+      other.state.inbox = [
+        {
+          ...n,
+          subject: { ...n.subject, kind: "Discussion", url: null, latestCommentUrl: null },
+        },
+      ]
+      expect(await other.settle()).toEqual([])
+      expect(other.state.writes).toEqual(["done discussion"])
+    })
 
     test("a title rule matches with or without a timeline, and an item rule only with one", async () => {
       const title = setup([{ id: "bumps", name: "bumps", title: ["bump"] }])

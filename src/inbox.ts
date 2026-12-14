@@ -308,14 +308,12 @@ export class Inbox {
     // A thread that left the inbox some other way has nothing left to retry
     const present = new Set(inbox.map((r) => r.id))
     for (const id of this.#errors.keys()) if (!present.has(id)) this.#errors.delete(id)
-    const rows = await Promise.all(
-      inbox
-        .filter((r) => !hidden.has(r.id))
-        .map(async ({ opened, ...r }) => ({
-          ...r,
-          unseen: await this.pages.unseen(r.id, opened, r.updatedAt),
-        })),
-    )
+    const rows = inbox
+      .filter((r) => !hidden.has(r.id))
+      .map(({ opened, ...r }) => ({
+        ...r,
+        unseen: this.pages.unseen(r.id, opened, r.updatedAt),
+      }))
 
     return {
       boot: this.#boot,
@@ -556,6 +554,10 @@ export class Inbox {
     // sighting is to be judged again, or a rule's done is left to send
     if (waiting || judgeAgain || this.#unfinished.size) db.setMeta("last_modified", null)
     else if (listing && !failed.length) db.setMeta("last_modified", listing.lastModified)
+    // A delayed filter needs a full listing, but both the rules and the
+    // matching text may change before then. Judge it anew on the next sync.
+    for (const [id, d] of this.#unfinished)
+      if (d.actor === "filter") this.#unfinished.delete(id)
     db.setMeta("synced_at", new Date().toISOString())
     // A failed listing of runs or check of a pull request is shown, but the
     // sync still counts as complete, since it has every notification it could
@@ -688,8 +690,9 @@ export class Inbox {
         const news = events
           ? newsOf(events, previous?.updatedAt ?? null, me.login)
           : newsWithoutTimeline(t.kind)
-        const filter = await this.#filter({ ...t, events, items: news }, async () =>
-          !isPull(t) ? null : arrival ? arrival.files : this.#changedFiles(t),
+        const filter = await this.#filter(
+          { ...t, events, items: news, timelineMissing: !events && isIssueOrPr(t) },
+          async () => (!isPull(t) ? null : arrival ? arrival.files : this.#changedFiles(t)),
         )
         const now = arrival?.sighting === t.sighting ? arrival : null
         const found = now?.found ?? null

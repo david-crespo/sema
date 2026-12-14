@@ -14,6 +14,7 @@ import {
   newsOf,
   readByOwn,
   NOBODY,
+  type Me,
 } from "./judge.ts"
 import { logError } from "./log.ts"
 import type { Pulls } from "./pulls.ts"
@@ -170,6 +171,28 @@ export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
   }
 }
 
+/** Derive the same activity window for a stored inbox dot and a full page. */
+function activityOf(
+  t: StoredThread,
+  events: TimelineEvent[],
+  me: Me,
+  seen: ReadonlySet<string>,
+) {
+  const d = t.detail
+  const { cleared, items: news } = newItems(events, d, t.clearedSince, t.clearedActor, me)
+  // All the activity, with the user's own, what came before the last clear,
+  // and what the user read on GitHub (see readByOwn) treated as seen
+  // without being stored
+  const fresh = new Set(news.map(itemKey))
+  const all = newsOf(events, null, me.login)
+  const { at: readAt, read } = readByOwn(events, me)
+  const items = all.map((e) =>
+    toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e)) || read(e)),
+  )
+  const listed = threadViewItems(items, cleared, all)
+  return { cleared, listed, all, readAt }
+}
+
 export class Pages {
   #ctx: Context
   #timelines: Timelines
@@ -196,7 +219,7 @@ export class Pages {
    *  milestone change (see UNNOTIFIED_EVENTS). When what is stored isn't
    *  enough for the page, or the thread isn't an issue or pull request,
    *  opening it is enough. */
-  async unseen(id: number, opened: boolean, shownAt: string): Promise<boolean> {
+  unseen(id: number, opened: boolean, shownAt: string): boolean {
     const version = this.#ctx.version
     if (this.#unseenVersion !== version) {
       this.#unseenItems.clear()
@@ -205,13 +228,17 @@ export class Pages {
     let unseen = this.#unseenItems.get(id)
     if (unseen === undefined) {
       const t = this.#ctx.store.threadData(id)
-      const activity = t && (await this.activity(t, true))
+      const { store, viewer } = this.#ctx
+      const events =
+        t && viewer && isIssueOrPr(t.detail) && store.timeline(id, t.newestUpdatedAt)
+      const activity =
+        events && t && viewer ? activityOf(t, events, viewer, store.seenKeys(id)) : null
       const readAt = activity?.readAt
       const read =
         opened || (!!readAt && Date.parse(shownAt) + READ_MARGIN_MS < Date.parse(readAt))
       unseen =
-        !read || !!activity?.items.some((e) => !e.seen && !UNNOTIFIED_EVENTS.has(e.event))
-      if (this.#unseenVersion === version) this.#unseenItems.set(id, unseen)
+        !read || !!activity?.listed.some((e) => !e.seen && !UNNOTIFIED_EVENTS.has(e.event))
+      this.#unseenItems.set(id, unseen)
     }
     return unseen
   }
@@ -234,7 +261,7 @@ export class Pages {
     const refresh = refreshable && !storedOnly
     const canMerge = d.inbox && d.state === "open" && this.#pulls.refusal(d) === null
     const [activity, files, bodyHtml, repoMerge] = await Promise.all([
-      this.activity(t, storedOnly, refresh),
+      this.#activity(t, storedOnly),
       this.#pageFiles(t, storedOnly),
       refresh ? this.#freshHtml(d, d.bodyHtml) : d.bodyHtml,
       canMerge ? this.#pulls.settings(d.repo, storedOnly) : null,
@@ -315,12 +342,11 @@ export class Pages {
    *  Vercel preview (see #preview), and when the user was last on its page
    *  on GitHub (see readByOwn).
    *  With `storedOnly`, they come from what is already known, and are null
-   *  when that isn't enough. With `refresh`, the items have fresh HTML (see
+   *  when that isn't enough. Private uploads on a full fetch get fresh HTML (see
    *  #freshHtml). */
-  async activity(
+  async #activity(
     t: StoredThread,
     storedOnly: boolean,
-    refresh = false,
   ): Promise<{
     cleared: boolean
     items: ThreadItem[]
@@ -347,21 +373,16 @@ export class Pages {
     )
     if (!me || !events) return null
     this.#ctx.open()
-    const { cleared, items: news } = newItems(events, d, t.clearedSince, t.clearedActor, me)
-    const seen = this.#ctx.store.seenKeys(d.id)
-    // All the activity, with the user's own, what came before the last clear,
-    // and what the user read on GitHub (see readByOwn) treated as seen
-    // without being stored
-    const fresh = new Set(news.map(itemKey))
-    const all = newsOf(events, null, me.login)
-    const { at: readAt, read } = readByOwn(events, me)
-    const items = all.map((e) =>
-      toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e)) || read(e)),
+    const { cleared, listed, all, readAt } = activityOf(
+      t,
+      events,
+      me,
+      this.#ctx.store.seenKeys(d.id),
     )
-    const listed = threadViewItems(items, cleared, all)
     const preview = await this.#preview(d, events, !storedOnly)
     const { enabled: autoMerge } = autoMergesIn(events)
-    if (!refresh) return { cleared, items: listed, preview, autoMerge, readAt }
+    if (storedOnly || t.privateRepo === false)
+      return { cleared, items: listed, preview, autoMerge, readAt }
     const ids = new Map(all.map((e) => [itemKey(e), e.id]))
     const refreshed = listed.map(async (e) => {
       const id = ids.get(e.key)
