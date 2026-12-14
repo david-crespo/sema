@@ -145,7 +145,8 @@ export class Pulls {
   /** Enable the auto-merge of the pull request `id` with the first merge
    *  method its repo allows, or disable it, and wake the sync when GitHub
    *  accepts it (see Inbox.wake), or in simulate, only log that it would have been
-   *  sent. What GitHub has decides first: enabling refuses a pull request
+   *  sent. If the page had no head or GitHub reports a different one, return
+   *  that head for confirmation before enabling. Refuse a pull request
    *  that is a draft, is merged or closed, or has conflicts, or whose repo
    *  doesn't allow auto-merge, and sends nothing when auto-merge is already
    *  as asked. It also refuses one that can merge now, clean or unstable,
@@ -156,6 +157,7 @@ export class Pulls {
   async autoMerge(
     id: number,
     enable: boolean,
+    displayedSha: string | null = null,
   ): Promise<AutoMerge | { refused: string } | null> {
     const m = this.#mergeable(id)
     if (!m || "refused" in m) return m
@@ -171,6 +173,7 @@ export class Pulls {
     }
     const info = await this.#ctx.github.getMergeInfo(repo, number)
     this.#noteRepoMerge(repo, info)
+    if (displayedSha !== info.headSha) return { changed: info.headSha }
     if (info.autoMerge) return { method: info.autoMerge }
     const method = info.methods[0]
     const name = nameOf(m)

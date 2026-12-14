@@ -381,7 +381,7 @@ describe("Inbox", () => {
       const refused = { refused: "Can't merge o/r#7: o/r is in skipRepos" }
       expect(await inbox.pulls.mergeInfo(id("1"))).toEqual(refused)
       expect(await inbox.pulls.merge(id("1"), SHA, "squash")).toEqual(refused)
-      expect(await inbox.pulls.autoMerge(id("1"), true)).toEqual(refused)
+      expect(await inbox.pulls.autoMerge(id("1"), true, SHA)).toEqual(refused)
       expect(await inbox.pulls.autoMerge(id("1"), false)).toEqual(refused)
       expect([...state.merges, ...state.autoMerges]).toEqual([])
     })
@@ -425,7 +425,7 @@ describe("Inbox", () => {
       // As does enabling auto-merge
       state.repoMerge["o/r"] = { methods: ["merge"] }
       state.mergeable["o/r#7"] = "blocked"
-      await inbox.pulls.autoMerge(id("1"), true)
+      await inbox.pulls.autoMerge(id("1"), true, SHA)
       expect(await settings(id("1"))).toEqual([["merge"], true])
       expect(state.repoMergeReads).toEqual(["o/r", "o/r"])
     })
@@ -655,8 +655,8 @@ describe("Inbox", () => {
       const log = captureLog()
       const wake = vi.spyOn(inbox, "wake")
       state.repoMerge["o/r"] = { methods: ["merge", "rebase"] }
-      expect(await inbox.pulls.autoMerge(id("1"), true)).toEqual({ method: "merge" })
-      expect(await inbox.pulls.autoMerge(id("1"), true)).toEqual({ method: "merge" })
+      expect(await inbox.pulls.autoMerge(id("1"), true, SHA)).toEqual({ method: "merge" })
+      expect(await inbox.pulls.autoMerge(id("1"), true, SHA)).toEqual({ method: "merge" })
       // Disabling needs only the pull request's node id and auto-merge
       const reads = vi.spyOn(client, "getMergeInfo")
       expect(await inbox.pulls.autoMerge(id("1"), false)).toEqual({ method: null })
@@ -683,7 +683,7 @@ describe("Inbox", () => {
         state.subjects[PR_URL] = { ...pr7, ...subject }
         state.mergeable["o/r#7"] = mergeable
         state.timelines["o/r#7"] = []
-        return inbox.pulls.autoMerge(id("1"), true)
+        return inbox.pulls.autoMerge(id("1"), true, SHA)
       }
       state.repoMerge["o/r"] = { autoMergeAllowed: false }
       expect(await refusal({})).toEqual({ refused: "o/r doesn't allow auto-merge" })
@@ -711,7 +711,15 @@ describe("Inbox", () => {
       for (const s of ["blocked", "behind", "unknown"] as const) {
         expect(await refusal({}, s), s).toEqual({ method: "squash" })
       }
-      expect(await inbox.pulls.autoMerge(id("2"), true)).toEqual({ method: "squash" })
+      expect(
+        await inbox.pulls.autoMerge(
+          id("2"),
+          true,
+          (await inbox.pages.thread(id("2")))!.headSha,
+        ),
+      ).toEqual({
+        method: "squash",
+      })
       expect(await inbox.pulls.autoMerge(9999, true)).toBeNull()
       const other = makeInbox(makeFakeGitHub().client, { fineGrainedOwners: [] })
       await syncIdle(other.inbox)
@@ -727,7 +735,9 @@ describe("Inbox", () => {
       // With the latest comment, so that the timeline is stored
       t.state.timelines["o/r#7"] = [comment(99, "bob", 1)]
       await syncIdle(t.inbox, true)
-      expect(await t.inbox.pulls.autoMerge(id("1"), true)).toEqual({ method: "squash" })
+      expect(await t.inbox.pulls.autoMerge(id("1"), true, SHA)).toEqual({
+        method: "squash",
+      })
       t.inbox.act(shown(id("1")), "done")
       // Its own notification arrives with the listing before the Done is sent
       await pastDeadline(t.inbox)
@@ -777,7 +787,7 @@ describe("Inbox", () => {
     test("in simulate reads GitHub but sends nothing and only logs it", async () => {
       const { state, inbox } = await start("simulate")
       const log = captureLog()
-      expect(await inbox.pulls.autoMerge(id("1"), true)).toEqual({ method: "squash" })
+      expect(await inbox.pulls.autoMerge(id("1"), true, SHA)).toEqual({ method: "squash" })
       state.timelines["o/r#7"] = [event("auto_rebase_enabled", "me", 1)]
       expect(await inbox.pulls.autoMerge(id("1"), false)).toEqual({ method: null })
       expect(state.autoMerges).toEqual([])
@@ -794,7 +804,9 @@ describe("Inbox", () => {
       state.autoMergeError = new Error(
         "GitHub enabling auto-merge: Resource not accessible by personal access token",
       )
-      await expect(inbox.pulls.autoMerge(id("1"), true)).rejects.toThrow(/not accessible/)
+      await expect(inbox.pulls.autoMerge(id("1"), true, SHA)).rejects.toThrow(
+        /not accessible/,
+      )
       expect(log).toEqual([
         "stderr: request enable auto-merge o/r#7 failed: GitHub enabling auto-merge: Resource not accessible by personal access token",
       ])

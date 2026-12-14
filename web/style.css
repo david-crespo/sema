@@ -1894,6 +1894,7 @@ a.btn {
 }
 
 .dialog-actions {
+  flex-wrap: wrap;
   justify-content: flex-end;
   margin-top: 18px;
 }

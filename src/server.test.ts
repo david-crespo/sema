@@ -769,14 +769,27 @@ describe("HTTP server", () => {
     expect(thread.pull!.autoMerge).toBe(false)
     // Blocked by a required review, so that there is something to wait for
     info = { methods: ["merge", "rebase"], state: "blocked" }
-    expect(await autoMerge({ thread: 1, enable: true })).toEqual([200, { method: "merge" }])
+    for (const sha of [null, "a".repeat(40)]) {
+      expect(await autoMerge({ thread: 1, enable: true, sha })).toEqual([
+        200,
+        { changed: SHA },
+      ])
+    }
+    expect(sent).toEqual([])
+    expect(await autoMerge({ thread: 1, enable: true, sha: SHA })).toEqual([
+      200,
+      { method: "merge" },
+    ])
     info = { autoMerge: "merge" }
-    expect(await autoMerge({ thread: 1, enable: true })).toEqual([200, { method: "merge" }])
+    expect(await autoMerge({ thread: 1, enable: true, sha: SHA })).toEqual([
+      200,
+      { method: "merge" },
+    ])
     expect(await autoMerge({ thread: 1, enable: false })).toEqual([200, { method: null }])
     expect(sent).toEqual([`enable acme/core PR_1 ${SHA} merge`, "disable acme/core PR_1"])
 
     info = { state: "dirty" }
-    expect(await autoMerge({ thread: 1, enable: true })).toEqual([
+    expect(await autoMerge({ thread: 1, enable: true, sha: SHA })).toEqual([
       400,
       "acme/core#5 has conflicts with its base branch",
     ])
@@ -785,7 +798,7 @@ describe("HTTP server", () => {
     refusal = new Error(
       "GitHub enabling auto-merge: Resource not accessible by personal access token",
     )
-    expect(await autoMerge({ thread: 1, enable: true })).toEqual([
+    expect(await autoMerge({ thread: 1, enable: true, sha: SHA })).toEqual([
       502,
       "GitHub enabling auto-merge: Resource not accessible by personal access token",
     ])

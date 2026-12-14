@@ -555,7 +555,10 @@ export const Merged = z.object({ ok: z.literal(true) })
 
 /** Response to POST /api/auto-merge: the method of the pull request's
  *  auto-merge, or null once it is disabled */
-export const AutoMerge = z.object({ method: MergeMethod.nullable() })
+export const AutoMerge = z.union([
+  z.object({ method: MergeMethod.nullable() }),
+  z.object({ changed: CommitSha }),
+])
 export type AutoMerge = z.infer<typeof AutoMerge>
 
 /** A thread as the store has it for its page: its row, whether it is in the

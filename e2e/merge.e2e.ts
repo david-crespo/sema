@@ -567,6 +567,15 @@ test("GitHub's refusal of a merge after the pull request changed since the dialo
 
   await page.keyboard.press("m")
   await expect(d).toContainText("Ready to merge.")
+  await expect(d).toContainText("New commits")
+  await expect(squash).toHaveText("Squash and merge")
+  await expect(squash).not.toBeFocused()
+  await expect(d.getByRole("link", { name: /Review changes/ })).toHaveAttribute(
+    "href",
+    "https://github.com/o/r/pull/7/files",
+  )
+  await page.keyboard.press("Enter")
+  expect(github.state.merges).toHaveLength(1)
   // Someone merges it on GitHub
   github.state.subjects[PR] = {
     ...github.state.subjects[PR],
@@ -817,4 +826,89 @@ test("the pill opens its menu from the keyboard with the first item focused, and
   await expect(menu(page)).toBeHidden()
   await expect(pill(page)).toBeFocused()
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Fix the widget")
+})
+
+test("auto-merge needs confirmation for each new head and never marks done while waiting", async ({
+  page,
+  github,
+  start,
+}) => {
+  putPulls(github)
+  github.state.mergeable["o/r#7"] = "blocked"
+  const sema = await start({ mode: "live", undoMs: 20 })
+  await page.goto(sema.url)
+  await openThread(page, "Fix the widget")
+  const push = (sha: string) => {
+    github.state.subjects[PR] = { ...github.state.subjects[PR], head: { sha } }
+  }
+  push("a".repeat(40))
+  await page.keyboard.press("Shift+M")
+  const d = page.getByRole("dialog", { name: "Enable auto-merge" })
+  await expect(d).toContainText("New commits")
+  await page.keyboard.press("Escape")
+  await expect(d).toHaveCount(0)
+  await page.keyboard.press("Shift+M")
+  await expect(d).toBeVisible()
+  push("b".repeat(40))
+  const confirm = d.getByRole("button", { name: "Enable auto-merge", exact: true })
+  const checkedAgain = page.waitForResponse("**/api/auto-merge")
+  await confirm.click()
+  expect(await (await checkedAgain).json()).toEqual({ changed: "b".repeat(40) })
+  await expect(confirm).toBeVisible()
+  expect(github.state.autoMerges).toEqual([])
+  expect(await actions(sema, "a")).toEqual([])
+  await confirm.click()
+  await expect(page).toHaveURL(sema.url)
+  expect(github.state.autoMerges).toEqual([`enable o/r#7 ${"b".repeat(40)} squash`])
+})
+
+test("auto-merge that needs confirmation after the page moved on says it wasn't enabled", async ({
+  page,
+  github,
+  start,
+}) => {
+  putPulls(github)
+  github.state.mergeable["o/r#7"] = "blocked"
+  const sema = await start({ mode: "live" })
+  await page.goto(sema.url)
+  await openThread(page, "Fix the widget")
+  github.state.subjects[PR] = {
+    ...github.state.subjects[PR],
+    head: { sha: "a".repeat(40) },
+  }
+  const answer = Promise.withResolvers<void>()
+  await page.route("**/api/auto-merge", async (route) => {
+    await answer.promise
+    await route.continue()
+  })
+  await page.keyboard.press("Shift+M")
+  await expect(autoMergeButton(page)).toBeDisabled()
+  await page.goBack()
+  await expect(row(page, "Fix the widget")).toBeVisible()
+  answer.resolve()
+  await expect(toast(page)).toContainText(
+    "Couldn't enable auto-merge: o/r #7 has new commits",
+  )
+  expect(github.state.autoMerges).toEqual([])
+  expect(await actions(sema, "a")).toEqual([])
+})
+
+test("an unavailable displayed head requires a choice before auto-merge", async ({
+  page,
+  github,
+  start,
+}) => {
+  putThread(github, { id: "a", repo: "o/r", number: 7, title: "Large PR", files: null })
+  github.state.mergeable["o/r#7"] = "blocked"
+  const sema = await start({ mode: "live" })
+  await page.goto(sema.url)
+  await openThread(page, "Large PR")
+  await page.keyboard.press("Shift+M")
+  const d = page.getByRole("dialog", { name: "Enable auto-merge" })
+  await expect(d).toContainText("no commit to compare")
+  await page.keyboard.press("Enter")
+  await expect(d).toBeVisible()
+  expect(github.state.autoMerges).toEqual([])
+  await d.getByRole("button", { name: "Cancel" }).click()
+  await expect(page.getByRole("button", { name: "Done", exact: true })).toBeVisible()
 })

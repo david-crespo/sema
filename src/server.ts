@@ -168,6 +168,7 @@ const MergeBody = z.object({
 const AutoMergeBody = z.object({
   thread: z.number(THREAD_ERROR).int(THREAD_ERROR).min(1, THREAD_ERROR),
   enable: z.boolean("enable must be true or false"),
+  sha: CommitSha.nullish(),
 })
 
 /** Throw GitHub's error, or any other from asking it, as a 502 */
@@ -267,8 +268,8 @@ export function createApp(options: ServerOptions) {
       return c.json(merged, 200)
     })
     .post("/api/auto-merge", valid("json", AutoMergeBody), async (c) => {
-      const { thread, enable } = c.req.valid("json")
-      const result = await inbox.pulls.autoMerge(thread, enable).catch(upstream)
+      const { thread, enable, sha } = c.req.valid("json")
+      const result = await inbox.pulls.autoMerge(thread, enable, sha).catch(upstream)
       if (!result) return c.text("Thread not found", 404)
       if ("refused" in result) return c.text(result.refused, 400)
       return c.json(result, 200)

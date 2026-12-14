@@ -100,8 +100,11 @@ async function fetchInfo(id: number): Promise<MergeInfo> {
 /** The dialog for merging `thread`, open from when it mounts until it calls
  *  `onClose`. It fetches what the merge needs as it opens. Escape and Cancel
  *  close it, except while the merge is being sent. */
-function MergeDialog(props: { thread: ThreadRow; onClose: () => void }) {
-  const { thread } = props
+function MergeDialog(props: { thread: ThreadRow; onClose: () => void; auto?: () => void }) {
+  // Compare with the page as it was when the dialog opened, even if the
+  // page underneath it updates while GitHub is answering.
+  const thread = useRef(props.thread).current
+  const { auto } = props
   const dialog = useRef<HTMLDialogElement>(null)
   const mergeButton = useRef<HTMLButtonElement>(null)
   const [info, setInfo] = useState<MergeInfo | null>(null)
@@ -115,6 +118,7 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void }) {
     dialog.current?.showModal()
     // Nothing in it can be chosen until what the merge needs arrives
     dialog.current?.focus()
+    if (auto) return
     fetchInfo(thread.id).then(
       (i) => {
         if (!mounted.current) return
@@ -127,10 +131,12 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void }) {
     return () => void (mounted.current = false)
   }, [])
 
-  const ready = !!info && STATES[info.state].mergeable && method !== null && !sending
+  const changed = !!auto || (!!info && info.headSha !== thread.headSha)
+  const ready =
+    !sending && (!!auto || (!!info && STATES[info.state].mergeable && method !== null))
   useEffect(() => {
-    if (ready) mergeButton.current?.focus()
-  }, [ready])
+    if (ready && !changed) mergeButton.current?.focus()
+  }, [ready, changed])
 
   /** Close it at once, since the browser's close event comes a moment later,
    *  when another dialog may already be open */
@@ -177,10 +183,22 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void }) {
       onClick={(e) => e.target === e.currentTarget && !sending && close()}
     >
       <div class="dialog-body">
-        <h2 id="merge-title">Merge pull request</h2>
+        <h2 id="merge-title">{auto ? "Enable auto-merge" : "Merge pull request"}</h2>
         <p class="merge-ref muted">{`${thread.repo} #${thread.number}`}</p>
         <p class="merge-title">{thread.title}</p>
-        {!info && !error && <p class="merge-status muted">Checking with GitHub…</p>}
+        {changed && (
+          <p class="merge-status is-warning" role="status">
+            {thread.headSha
+              ? "New commits since you opened this PR."
+              : "This page has no commit to compare."}{" "}
+            <a class="nowrap" href={`${thread.url}/files`} target="_blank" rel="noreferrer">
+              Review changes ↗
+            </a>
+          </p>
+        )}
+        {!auto && !info && !error && (
+          <p class="merge-status muted">Checking with GitHub…</p>
+        )}
         {status && (
           <p class={`merge-status${status === STATES.clean ? " is-clean" : " is-warning"}`}>
             {status.text}
@@ -217,9 +235,13 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void }) {
             type="button"
             class="btn btn-primary"
             disabled={!ready}
-            onClick={() => void merge()}
+            onClick={auto ?? (() => void merge())}
           >
-            {sending ? "Merging…" : METHODS[method ?? "squash"]}
+            {sending
+              ? "Merging…"
+              : auto
+                ? "Enable auto-merge"
+                : METHODS[method ?? "squash"]}
           </button>
         </div>
       </div>
@@ -231,7 +253,7 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void }) {
  *  which are about the pull request where the bar's are about the
  *  notification. It opens a menu under it with Merge, which opens
  *  MergeDialog, and Enable auto-merge, or Disable auto-merge once auto-merge
- *  is enabled, which acts at once. Merge has the name of the repo's merge
+ *  is enabled. Enabling asks first if the head differs from the page. Merge has the name of the repo's merge
  *  method when it allows only one, and Enable auto-merge is left out when
  *  the repo doesn't allow auto-merge. While auto-merge is enabled, a hairline
  *  and a lightning bolt sit between the word and the caret. After a merge or
@@ -249,18 +271,32 @@ export function MergeMenu(props: {
 }) {
   const { thread, autoMerge, repo } = props
   const [merging, setMerging] = useState(false)
+  const [confirmSha, setConfirmSha] = useState<string | null>(null)
   const sending = sendingFor.value.has(thread.id)
+  // Whether it can still ask to confirm a head that differs, which it can't
+  // once the page has moved on
+  const mounted = useRef(true)
+  useLayoutEffect(() => () => void (mounted.current = false), [])
   // Disabled on this visit, until new activity comes with a newer timeline,
   // where someone else may have enabled it again
   const [disabledHere, setDisabledHere] = useState(false)
   useEffect(() => setDisabledHere(false), [autoMerge, thread.arrived])
   const enabled = autoMerge && !disabledHere
-  const setAutoMerge = (enable: boolean) =>
+  const setAutoMerge = (enable: boolean, sha = thread.headSha) =>
     sendForMerge(thread, `${enable ? "enable" : "disable"} auto-merge`, async () => {
-      const json = { thread: thread.id, enable }
+      const json = { thread: thread.id, enable, sha: enable ? sha : null }
       const res = await api["auto-merge"].$post({ json })
       if (!res.ok) throw await httpError(res)
-      const { method } = checked((s) => s.AutoMerge, await res.json())
+      const result = checked((s) => s.AutoMerge, await res.json())
+      if ("changed" in result) {
+        if (!mounted.current)
+          throw new Error(
+            `${thread.repo} #${thread.number} ${thread.headSha ? "has new commits" : "has no commit to compare"}`,
+          )
+        setConfirmSha(result.changed)
+        return null
+      }
+      const { method } = result
       if (method) return `Auto-merge enabled (${method})`
       setDisabledHere(true)
       showToast("Auto-merge disabled", { ms: 3000 })
@@ -335,6 +371,16 @@ export function MergeMenu(props: {
         )}
       </div>
       {merging && <MergeDialog thread={thread} onClose={() => setMerging(false)} />}
+      {confirmSha && (
+        <MergeDialog
+          thread={thread}
+          auto={() => {
+            setConfirmSha(null)
+            void setAutoMerge(true, confirmSha)
+          }}
+          onClose={() => setConfirmSha(null)}
+        />
+      )}
     </>
   )
 }
