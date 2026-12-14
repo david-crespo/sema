@@ -22,6 +22,7 @@ import {
   toast,
   type FakeGitHub,
 } from "./fixtures.ts"
+import type { InboxView } from "../src/types.ts"
 import type { Page } from "@playwright/test"
 
 const timeline = (page: Page) => page.locator(".timeline")
@@ -45,11 +46,11 @@ async function expectOrder(page: Page, texts: string[]) {
 }
 
 /** A promise for the page hearing that thread `id` left the inbox */
-const heardGone = (page: Page, id: string) =>
+const heardGone = (page: Page, id: number) =>
   page.waitForResponse(
     async (r) =>
       new URL(r.url()).pathname === "/api/inbox" &&
-      !(await r.json()).rows.some((t: { id: string }) => t.id === id),
+      !((await r.json()) as InboxView).rows.some((t) => t.id === id),
   )
 
 test.describe("the list", () => {
@@ -990,7 +991,7 @@ test.describe("seen and new activity", () => {
     const sema = await start()
     await page.goto(sema.url)
     await openThread(page, "Crash on save")
-    const gone = heardGone(page, "x")
+    const gone = heardGone(page, sema.id("x"))
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(row(page, "Crash on save")).toHaveCount(0)
     await gone
@@ -1592,4 +1593,190 @@ test.describe("the Done list", () => {
     await page.keyboard.press("d")
     await expect(page).toHaveURL(/\/done$/)
   })
+})
+
+test("a body edit without a sighting updates an open PR, but an unchanged sync does not fetch it", async ({
+  page,
+  github,
+  start,
+}) => {
+  const { repo, number } = putThread(github, {
+    id: "a",
+    title: "First",
+    body: "First body",
+    author: "me",
+  })
+  github.state.inbox = []
+  failRun(github, "CI", { pull: number })
+  const sema = await start()
+  await page.goto(sema.url)
+  await openThread(page, "First")
+  await expect(page.getByText("First body")).toBeVisible()
+  const url = `https://api.github.com/repos/${repo}/pulls/${number}`
+  let count = 0
+  page.on("request", (r) => {
+    if (new URL(r.url()).pathname === "/api/thread") count++
+  })
+  await sema.sync()
+  github.state.subjects[url] = {
+    ...github.state.subjects[url],
+    body: "Second body",
+    body_html: "<p>Second body</p>",
+  }
+  await sema.sync()
+  await expect(page.getByText("Second body")).toBeVisible()
+  expect(count).toBe(1)
+})
+
+for (const trigger of ["Retry", "sync", "focus"])
+  test(`a missed thread update leaves the text visible and recovers on ${trigger}`, async ({
+    page,
+    github,
+    start,
+    allowErrors,
+  }) => {
+    allowErrors(/502/)
+    putThread(github, {
+      id: "a",
+      title: "Release notes",
+      events: [comment("bob", "Original text", 20)],
+    })
+    const sema = await start()
+    await page.goto(`${sema.url}thread/${sema.id("a")}`)
+    await expect(page.getByText("Original text")).toBeVisible()
+    let count = 0
+    await page.route("**/api/thread**", (route) =>
+      ++count === 1 ? route.fulfill({ status: 502 }) : route.continue(),
+    )
+    addEvents(github, "a", [comment("bob", "New reply", 1)])
+    await sema.sync()
+    const retry = page.getByRole("button", { name: "Retry" })
+    await expect(retry).toBeVisible()
+    await expect(page.getByText("Original text")).toBeVisible()
+    if (trigger === "Retry") await retry.click()
+    if (trigger === "sync") await sema.sync()
+    if (trigger === "focus")
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")))
+    await expect(page.getByText("New reply")).toBeVisible()
+    await expect(retry).toHaveCount(0)
+    expect(count).toBe(2)
+  })
+
+test("Retry after an initial sync failure lists GitHub again", async ({
+  page,
+  github,
+  start,
+}) => {
+  github.state.listingError = new Error("Service unavailable")
+  const sema = await start()
+  await page.goto(sema.url)
+  await expect(page.locator(".banner-error")).toContainText("Service unavailable")
+  await expect(page.getByText("Inbox is clear.")).toHaveCount(0)
+  github.state.listingError = null
+  const attempts = github.state.listings.length
+  await page.getByRole("button", { name: "Retry" }).focus()
+  await page.keyboard.press("Enter")
+  await expect(page.getByText("Inbox is clear.")).toBeVisible()
+  await expect(page.locator(".banner-error")).toHaveCount(0)
+  expect(github.state.listings.length).toBe(attempts + 1)
+})
+
+test("Tab and j both open the row with keyboard focus", async ({ page, github, start }) => {
+  putThread(github, { id: "a", title: "First" })
+  putThread(github, { id: "b", title: "Second" })
+  const sema = await start()
+  await page.goto(sema.url)
+  const links = page.locator(".thread-row")
+  await page.getByRole("button", { name: "Refresh" }).focus()
+  await page.keyboard.press("Tab")
+  await expect(links.first()).toBeFocused()
+  const first = await links.first().getAttribute("href")
+  await page.keyboard.press("Enter")
+  await expect(page).toHaveURL(new URL(first!, sema.url).href)
+  await page.goBack()
+  await page.getByRole("link", { name: "Done", exact: true }).focus()
+  await page.keyboard.press("j")
+  await expect(page.locator(".thread-row.is-current")).toBeFocused()
+  const next = await page.locator(".thread-row.is-current").getAttribute("href")
+  await page.keyboard.press("Enter")
+  await expect(page).toHaveURL(new URL(next!, sema.url).href)
+  await page.goBack()
+  await page.getByRole("link", { name: "Done", exact: true }).focus()
+  await page.keyboard.press("Enter")
+  await expect(page).toHaveURL(sema.url + "done")
+})
+
+test("a failed Show more keeps earlier Done rows and retries the same page", async ({
+  page,
+  github,
+  start,
+  allowErrors,
+}) => {
+  allowErrors(/502/)
+  for (let i = 1; i <= 51; i++) putThread(github, { id: String(i), title: "Build " + i })
+  const sema = await start({
+    filters: { rules: [{ id: "all", name: "all", repo: "acme/widgets" }] },
+  })
+  await page.goto(sema.url + "done")
+  await expect(page.locator(".thread-row")).toHaveCount(50)
+  await page.route("**/api/done**", (route) => route.fulfill({ status: 502 }), { times: 1 })
+  await page.getByRole("button", { name: "Show more" }).click()
+  await expect(page.locator(".banner-error")).toBeVisible()
+  await expect(page.locator(".thread-row")).toHaveCount(50)
+  await page.getByRole("button", { name: "Retry" }).click()
+  await expect(page.locator(".thread-row")).toHaveCount(51)
+  await expect(page.locator(".banner-error")).toHaveCount(0)
+})
+
+test("only the latest background response can update a thread", async ({
+  page,
+  github,
+  start,
+}) => {
+  putThread(github, { id: "a", title: "Widget" })
+  const sema = await start()
+  await page.goto(`${sema.url}thread/${sema.id("a")}`)
+  const held = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  await page.route(
+    "**/api/thread**",
+    async (route) => {
+      const response = await route.fetch()
+      held.resolve()
+      await release.promise
+      await route.fulfill({ response })
+    },
+    { times: 1 },
+  )
+  addEvents(github, "a", [comment("bob", "First reply", 5)])
+  await sema.sync()
+  await held.promise
+  addEvents(github, "a", [comment("bob", "Latest reply", 1)])
+  await sema.sync()
+  await expect(page.getByText("Latest reply")).toBeVisible()
+  const received = page.waitForResponse("**/api/thread**")
+  release.resolve()
+  await (await received).finished()
+  await expect(page.getByText("Latest reply")).toBeVisible()
+})
+
+test("a second tab drops actions while Done is held and restores them after Undo", async ({
+  page,
+  github,
+  start,
+}) => {
+  putThread(github, { id: "a", title: "Widget" })
+  const sema = await start({ undoMs: 2000 })
+  const reader = await page.context().newPage()
+  const url = `${sema.url}thread/${sema.id("a")}`
+  await reader.goto(url)
+  const done = (p: Page) => p.getByRole("button", { name: "Done", exact: true })
+  await expect(done(reader)).toBeVisible()
+  await page.goto(url)
+  await done(page).click()
+  await expect(done(reader)).toHaveCount(0)
+  await page.keyboard.press("z")
+  await expect(done(reader)).toBeVisible()
+  await expect(reader).toHaveURL(url)
+  await reader.close()
 })

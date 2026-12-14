@@ -29,6 +29,10 @@ const target = () => listRows.value.find((r) => r.id === current.value)
 const control = (key: string) =>
   document.querySelector<HTMLElement>(`.thread-head [data-key="${key}"]`)
 
+/** The link of the thread `id`'s row in the list */
+const rowLink = (id: number) =>
+  document.querySelector<HTMLElement>(`.row-wrap[data-thread="${id}"] .thread-row`)
+
 /** Move the highlight `by` rows, to the first or last row when there is none */
 function move(by: 1 | -1) {
   const ids = listRows.value.map((r) => r.id)
@@ -37,13 +41,13 @@ function move(by: 1 | -1) {
     i < 0 ? ids.at(by > 0 ? 0 : -1) : ids[Math.max(0, Math.min(ids.length - 1, i + by))]
   if (!id) return
   current.value = id
-  document
-    .querySelector(`.row-wrap[data-thread="${id}"]`)
-    ?.scrollIntoView({ block: "nearest" })
+  const link = rowLink(id)
+  link?.focus({ preventScroll: true })
+  link?.scrollIntoView({ block: "nearest" })
 }
 
 /** Act on the open thread through its action bar, or on the highlighted row,
- *  moving the highlight to the row that takes its place. Done on an open
+ *  moving the highlight and focus to the row that takes its place. Done on an open
  *  thread with no Done button, as when it is already done, goes to the list,
  *  where Done would have gone. */
 function act(kind: UserAct) {
@@ -61,6 +65,9 @@ function act(kind: UserAct) {
     ids.filter((id) => id !== row.id),
     row.id,
   )
+  // Enter goes to the link with focus, so it can't stay on the row going out
+  if (current.value === null) rowLink(row.id)?.blur()
+  else rowLink(current.value)?.focus({ preventScroll: true })
   void leave(row, kind)
 }
 
@@ -190,6 +197,13 @@ export function onKey(e: KeyboardEvent) {
     t instanceof HTMLElement &&
     (t.isContentEditable || t.matches("input, textarea, select"))
   if (editing || e.isComposing) return
+  if (
+    threadId.value === null &&
+    e.key === "Enter" &&
+    t instanceof Element &&
+    t.closest("a,button")
+  )
+    return
   // A key pressed in a thread leaves its row highlighted when the list is back
   if (openId.value !== null) current.value = openId.value
   // No shortcut works while a dialog is open, but ? closes the shortcuts

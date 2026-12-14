@@ -30,7 +30,7 @@ export const listed = computed(() =>
 )
 /** The Done list as far as it is loaded, or null before it first loads */
 export const doneList = signal<DoneView | null>(null)
-export const doneError = signal("")
+export const doneError = signal<{ message: string; more: boolean } | null>(null)
 /** The thread whose row is highlighted from the keyboard, or null */
 export const current = signal<number | null>(null)
 
@@ -162,7 +162,7 @@ export function step(by: Direction) {
 
 /** Hide a thread until the server drops it at `arrived` or something new
  *  arrives on it, or show it again when `arrived` is null */
-function setGone(id: number, arrived: number | null) {
+export function setGone(id: number, arrived: number | null) {
   const next = new Map(gone.value)
   if (arrived === null) next.delete(id)
   else next.set(id, arrived)
@@ -279,9 +279,9 @@ export async function loadDone(more = false) {
     if (!res.ok) throw await httpError(res)
     const page = checked((s) => s.DoneView, await res.json())
     doneList.value = more ? { rows: [...shown, ...page.rows], more: page.more } : page
-    doneError.value = ""
+    doneError.value = null
   } catch (e) {
-    doneError.value = `Couldn't load done threads: ${errorText(e)}`
+    doneError.value = { message: `Couldn't load done threads: ${errorText(e)}`, more }
   }
 }
 

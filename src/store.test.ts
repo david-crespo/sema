@@ -882,6 +882,23 @@ describe("Store", () => {
     expect([kept(1)?.id, kept(2)]).toEqual([1, null])
   })
 
+  test("gives each thread another revision when its subject changes, and after a restart", () => {
+    const n = makeNotification({ id: "1" })
+    const revision = (opened: string) => {
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date(opened) })
+      onTestFinished(() => void vi.useRealTimers())
+      const store = makeStore()
+      record(store, n, makeSighting(n))
+      return { store, now: () => store.inboxRows()[0]!.revision }
+    }
+    const { store, now } = revision(at(11))
+    const first = now()
+    store.saveSubject(id("1"), { ...makeSighting(n), title: "Fix widgets" })
+    const second = now()
+    expect(second).not.toBe(first)
+    expect([first, second]).not.toContain(revision(at(12)).now())
+  })
+
   test("records the sighting a thread was last opened at, and never an older one", () => {
     const store = makeStore()
     const T1 = "2026-11-20T11:00:00.000Z"

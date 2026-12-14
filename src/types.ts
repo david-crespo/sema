@@ -402,6 +402,9 @@ export const whyOf = (
 
 /** A thread row, as the inbox and Done lists have it */
 export const ThreadRow = z.object({
+  /** Changes with the thread's subject and timeline, and when the server
+   *  restarts */
+  revision: z.number(),
   /** Sema's id for the thread */
   id: z.number(),
   repo: z.string(),

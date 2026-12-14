@@ -56,8 +56,7 @@ test.describe("keyboard", () => {
     await expectHighlight(page, "Crash on save")
     await page.keyboard.press("j")
     await expectHighlight(page, "Add caching")
-    // The highlight isn't keyboard focus
-    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true)
+    await expect(row(page, "Add caching")).toBeFocused()
 
     await page.getByRole("heading", { name: /inbox/i }).click()
     await expectHighlight(page, null)
@@ -102,6 +101,30 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "b")).toEqual([["done", "user"]])
     expect(await actions(sema, "c")).toEqual([])
     expect(await actions(sema, "d")).toEqual([["done", "user"]])
+  })
+
+  test("Enter right after d opens the next thread, or nothing after the last", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, { id: "a", title: "Crash on save", updatedAt: minutesAgo(10) })
+    putThread(github, { id: "b", title: "Add caching", updatedAt: minutesAgo(20) })
+    const sema = await start()
+    await page.goto(sema.url)
+    await expect(row(page, "Crash on save")).toBeVisible()
+    await page.keyboard.press("j")
+    await page.keyboard.press("d")
+    await expect(row(page, "Add caching")).toBeFocused()
+    await page.keyboard.press("Enter")
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Add caching")
+    await page.goBack()
+    await expectHighlight(page, "Add caching")
+
+    await page.keyboard.press("d")
+    await page.keyboard.press("Enter")
+    await expect(page.getByText(/inbox is clear/i)).toBeVisible()
+    await expect(page).toHaveURL(sema.url)
   })
 
   test("z undoes the newest held action, then the one before, also after the toast goes, but not while an act waits for its response", async ({

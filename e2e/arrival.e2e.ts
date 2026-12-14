@@ -1,7 +1,7 @@
 // A thread's page while new activity arrives for it: the page stays as the
 // reader left it, with the new activity added in place.
 
-import type { Page } from "@playwright/test"
+import type { Page, Route } from "@playwright/test"
 import {
   addEvents,
   comment,
@@ -70,6 +70,38 @@ test.describe("new activity on an open thread", () => {
 
     await item(page, "Ready when you are").scrollIntoViewIfNeeded()
     await expect.poll(() => seen().has(`commented:${late.id}`)).toBe(true)
+  })
+
+  test("a restart of sema fetches the thread again and leaves the reader where they were", async ({
+    page,
+    github,
+    start,
+  }) => {
+    const sema = await openTallThread({ page, github, start })
+    await page.evaluate(() => window.scrollTo(0, 900))
+    // The server's answers as they are after a restart
+    const restarted = async (route: Route) => {
+      const response = await route.fetch({ timeout: 0 }).catch(() => null)
+      if (!response) return
+      const json = await response.json()
+      const again = (t: object) => ({ ...t, revision: 1 })
+      await route
+        .fulfill({
+          response,
+          json: json.rows
+            ? { ...json, boot: "restarted", rows: json.rows.map(again) }
+            : again(json),
+        })
+        .catch(() => {})
+    }
+    await page.route("**/api/inbox*", restarted)
+    await page.route("**/api/thread?*", restarted)
+    const fetched = page.waitForResponse("**/api/thread?*")
+    putThread(github, { id: "n", title: "Add caching" })
+    await sema.sync()
+    await fetched
+    await page.waitForTimeout(300)
+    expect(await page.evaluate(() => scrollY)).toBe(900)
   })
 
   test("leaves a card opened by hand open, and opens a review thread that was folded to one line for its new reply", async ({

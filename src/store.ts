@@ -492,9 +492,10 @@ const doneOf = (r: Record<string, SQLOutputValue>): Done => ({
   why: WhyJson.nullable().parse(r.done_why),
 })
 
-function rowOf(r: Record<string, SQLOutputValue>): ThreadRow {
+function rowOf(r: Record<string, SQLOutputValue>, revision: number): ThreadRow {
   return {
     id: Number(r.id),
+    revision,
     repo: text(r.repo),
     kind: text(r.kind),
     number: num(r.number),
@@ -519,6 +520,18 @@ export class Store {
   /** The mode the database was created in, which is the only one it opens in */
   readonly mode: Mode
   #db: DatabaseSync
+  // Arrival alone cannot distinguish edits fetched without a new sighting.
+  // Seen reports never advance a revision. Each thread's starts at the time
+  // the store opened, so that none is the same as before a restart and an
+  // open page fetches its thread again.
+  readonly #firstRevision = Date.now()
+  #revisions = new Map<number, number>()
+  #revisionOf(id: number) {
+    return this.#revisions.get(id) ?? this.#firstRevision
+  }
+  #revised(id: number) {
+    this.#revisions.set(id, this.#revisionOf(id) + 1)
+  }
   #lock: DatabaseSync | null = null
 
   constructor(path: string, mode: Mode) {
@@ -854,7 +867,9 @@ export class Store {
     return this.#tx(() => {
       const before = JSON.stringify(row.get(threadId))
       this.#writeSubject(threadId, s, null)
-      return JSON.stringify(row.get(threadId)) !== before
+      if (JSON.stringify(row.get(threadId)) === before) return false
+      this.#revised(threadId)
+      return true
     })
   }
 
@@ -985,7 +1000,7 @@ export class Store {
          ORDER BY ts.shown_at DESC, t.id`,
       )
       .all()
-      .map((r) => ({ ...rowOf(r), opened: r.opened === 1 }))
+      .map((r) => ({ ...rowOf(r, this.#revisionOf(Number(r.id))), opened: r.opened === 1 }))
   }
 
   /** The inbox pull requests whose every sighting is of a failed run
@@ -1015,7 +1030,7 @@ export class Store {
          ORDER BY a.id DESC LIMIT ?2`,
       )
       .all(before, limit + 1)
-      .map((r) => ({ ...rowOf(r), done: doneOf(r) }))
+      .map((r) => ({ ...rowOf(r, this.#revisionOf(Number(r.id))), done: doneOf(r) }))
     return { rows: rows.slice(0, limit), more: rows.length > limit }
   }
 
@@ -1033,7 +1048,7 @@ export class Store {
     if (!r) return null
     return {
       detail: {
-        ...rowOf(r),
+        ...rowOf(r, this.#revisionOf(Number(r.id))),
         inbox: r.inbox === 1,
         done: r.done_id === null ? null : doneOf(r),
         body: str(r.body),
@@ -1061,16 +1076,18 @@ export class Store {
 
   /** Persist a thread's timeline snapshot for notifications through `updatedAt` */
   saveTimeline(threadId: number, updatedAt: string, events: TimelineEvent[]) {
-    this.#db
+    const result = this.#db
       .prepare(
         `INSERT INTO timelines (thread_id, updated_at, events_json)
          VALUES (?, ?, ?)
          ON CONFLICT (thread_id) DO UPDATE SET
            updated_at = excluded.updated_at,
            events_json = excluded.events_json
-         WHERE excluded.updated_at >= timelines.updated_at`,
+         WHERE excluded.updated_at > timelines.updated_at OR
+           (excluded.updated_at = timelines.updated_at AND excluded.events_json != timelines.events_json)`,
       )
       .run(threadId, updatedAt, JSON.stringify(events))
+    if (result.changes) this.#revised(threadId)
   }
 
   /** A pull request's changed files when stored for the head commit

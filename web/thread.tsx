@@ -73,7 +73,7 @@ export function ThreadView({ id }: { id: number }) {
 function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   // Nothing is fetched before the inbox view arrives, which says whether the
   // inbox lists the thread
-  const [content, reload] = useThreadContent(id, row, !view.value)
+  const { content, reload, failed: refreshFailed } = useThreadContent(id, row, view.value)
   /** The Activity section, once it is on the page */
   const [timeline, setTimeline] = useState<HTMLElement | null>(null)
   const tabsRef = useRef<HTMLElement>(null)
@@ -94,12 +94,12 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
    *  the item first showed. */
   const seenNow = useSignal<ReadonlySet<string>>(new Set())
   const see = (keys: string[]) => (seenNow.value = new Set([...seenNow.value, ...keys]))
-  useKeepPosition(timeline, data)
+  useKeepPosition(timeline, data, refreshFailed)
 
   // Each time the content on screen changes, report the thread open with it,
   // along with the items that count as seen on open, and watch its cards to
   // report each as it is seen
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!data || !timeline) return
     const mark = (keys: string[]) => {
       seenQueue.add(data, keys)
@@ -154,7 +154,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
       target.classList.add("is-target")
     } else if (tabs && tabs.getBoundingClientRect().top < 0) tabs.scrollIntoView()
   })
-  const canAct = (row !== null || Boolean(data?.inbox)) && !gone.value.has(id)
+  const canAct = row !== null && !gone.value.has(id)
   const header = (
     <header class="topbar row">
       <button type="button" class="btn btn-back" onClick={() => goToList(true)}>
@@ -190,6 +190,14 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   return (
     <>
       {header}
+      {refreshFailed && (
+        <div class="banner-error row" role="status">
+          <span>Couldn’t update this thread.</span>
+          <button type="button" class="btn" onClick={reload}>
+            Retry
+          </button>
+        </div>
+      )}
       <Head
         thread={thread}
         post={hasBody ? data : null}
@@ -265,13 +273,15 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
  *  is kept instead.
  *  A reader with the start of `timeline` in the window stays put, and new
  *  rows show at the top as they would on opening the thread. */
-function useKeepPosition(timeline: HTMLElement | null, content: unknown) {
+function useKeepPosition(timeline: HTMLElement | null, content: unknown, failed: boolean) {
+  const banner = useRef(failed)
   const shown = useRef(content)
   /** The rows before the content changed, with the top of each: from the top
    *  of the window down, then those above it, nearest first */
   const before = useRef<{ row: Element; top: number }[]>([])
   // While rendering, the page still has the old rows
-  if (content !== shown.current) {
+  if (content !== shown.current || banner.current !== failed) {
+    banner.current = failed
     shown.current = content
     const rows =
       timeline && timeline.getBoundingClientRect().top < 0
@@ -287,7 +297,7 @@ function useKeepPosition(timeline: HTMLElement | null, content: unknown) {
     const anchor = before.current.find((a) => a.row.isConnected)
     before.current = []
     if (anchor) scrollBy(0, anchor.row.getBoundingClientRect().top - anchor.top)
-  }, [content])
+  }, [content, failed])
 }
 
 /** The Activity and Files tabs of a pull request's page, each a link to its

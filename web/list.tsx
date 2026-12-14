@@ -29,6 +29,7 @@ import {
   loadError,
   openThread,
   refresh,
+  setGone,
   showList,
   view,
 } from "./state.ts"
@@ -56,12 +57,12 @@ export function ListView() {
     : v
       ? `sema · Inbox (${latest.length})`
       : "sema · Inbox"
-  const error = loadError.value || v?.error || v?.filterError
+  const error = loadError.value || v?.error
   const status = !v
     ? loadError.value
       ? "Couldn't load the inbox."
       : "Loading inbox…"
-    : rows.current.length
+    : rows.current.length || (error && !v.syncedAt)
       ? null
       : v.syncing
         ? "Syncing inbox…"
@@ -87,9 +88,18 @@ export function ListView() {
       {error && (
         <div class="banner-error row">
           <span>{error}</span>
-          <button type="button" class="btn" onClick={() => void load().catch(() => {})}>
+          <button
+            type="button"
+            class="btn"
+            onClick={loadError.value ? () => void load().catch(() => {}) : refresh}
+          >
             Retry
           </button>
+        </div>
+      )}
+      {v?.filterError && (
+        <div class="banner-error" role="status">
+          Filters are off. Fix {v.filterError}
         </div>
       )}
       {v?.failures.map((f) => (
@@ -152,9 +162,9 @@ function DoneList() {
     if (d) applyScroll()
   }, [d])
   const error = doneError.value
-  if (!d) {
+  if (!d || (!d.rows.length && error)) {
     return error ? (
-      <Status error text={error} retry={() => void loadDone()} />
+      <Status error text={error.message} retry={() => void loadDone(error.more)} />
     ) : (
       <Status text="Loading…" />
     )
@@ -165,10 +175,19 @@ function DoneList() {
       {d.rows.map((r) => (
         <Row key={r.id} row={r} highlighted={r.id === current.value} />
       ))}
-      {d.more && (
-        <button type="button" class="btn list-more" onClick={() => void loadDone(true)}>
-          Show more
-        </button>
+      {error ? (
+        <div class="banner-error row" role="status">
+          <span>{error.message}</span>
+          <button type="button" class="btn" onClick={() => void loadDone(error.more)}>
+            Retry
+          </button>
+        </div>
+      ) : (
+        d.more && (
+          <button type="button" class="btn list-more" onClick={() => void loadDone(true)}>
+            Show more
+          </button>
+        )
       )}
     </div>
   )
@@ -227,6 +246,8 @@ export async function leave(thread: ThreadRow, act: UserAct) {
   const wrap = document.querySelector(`.row-wrap[data-thread="${thread.id}"]`)
   const row = wrap?.querySelector(".thread-row")
   busy.value++
+  // Its row stays up while `busy`, but the highlight can't go back to it
+  setGone(thread.id, thread.arrived)
   if (
     wrap instanceof HTMLElement &&
     row instanceof HTMLElement &&
