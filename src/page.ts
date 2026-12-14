@@ -227,12 +227,11 @@ export class Pages {
     }
     let unseen = this.#unseenItems.get(id)
     if (unseen === undefined) {
-      const t = this.#ctx.store.threadData(id)
       const { store, viewer } = this.#ctx
-      const events =
-        t && viewer && isIssueOrPr(t.detail) && store.timeline(id, t.newestUpdatedAt)
+      const t = store.threadData(id)
+      const events = t && isIssueOrPr(t.detail) && store.timeline(id, t.newestUpdatedAt)
       const activity =
-        events && t && viewer ? activityOf(t, events, viewer, store.seenKeys(id)) : null
+        events && viewer ? activityOf(t, events, viewer, store.seenKeys(id)) : null
       const readAt = activity?.readAt
       const read =
         opened || (!!readAt && Date.parse(shownAt) + READ_MARGIN_MS < Date.parse(readAt))
@@ -268,9 +267,9 @@ export class Pages {
     ])
     if (!activity || files === undefined) return null
     if (storedOnly && activity.preview && activity.preview.state !== "ready") return null
-    const { cleared, items, preview, autoMerge } = activity
+    const { cleared, items, omitted, preview, autoMerge } = activity
     const pull = files && { files, preview, autoMerge, canMerge, repoMerge }
-    const content = { ...d, bodyHtml, cleared, items, pull }
+    const content = { ...d, bodyHtml, cleared, items, omitted, pull }
     if (t.privateRepo === false) return withPermanentUploads(content)
     const stale = [bodyHtml, ...activity.items.map((e) => e.bodyHtml)].some(hasSignedUpload)
     return storedOnly && refreshable && stale ? null : content
@@ -350,6 +349,7 @@ export class Pages {
   ): Promise<{
     cleared: boolean
     items: ThreadItem[]
+    omitted: number
     preview: Preview | null
     autoMerge: boolean
     readAt: string | null
@@ -359,6 +359,7 @@ export class Pages {
       return {
         cleared: t.clearedSince !== null,
         items: [],
+        omitted: 0,
         preview: null,
         autoMerge: false,
         readAt: null,
@@ -379,10 +380,11 @@ export class Pages {
       me,
       this.#ctx.store.seenKeys(d.id),
     )
+    const omitted = all.length - listed.length
     const preview = await this.#preview(d, events, !storedOnly)
     const { enabled: autoMerge } = autoMergesIn(events)
     if (storedOnly || t.privateRepo === false)
-      return { cleared, items: listed, preview, autoMerge, readAt }
+      return { cleared, items: listed, omitted, preview, autoMerge, readAt }
     const ids = new Map(all.map((e) => [itemKey(e), e.id]))
     const refreshed = listed.map(async (e) => {
       const id = ids.get(e.key)
@@ -395,6 +397,7 @@ export class Pages {
     return {
       cleared,
       items: await Promise.all(refreshed),
+      omitted,
       preview,
       autoMerge,
       readAt,

@@ -314,7 +314,7 @@ describe("timeline", () => {
       review(30, { state: "APPROVED" }),
       item({ key: "comment" }),
     ]
-    expect(seenOnOpen(items)).toEqual([
+    expect(seenOnOpen(items, timeline(items))).toEqual([
       "reviewed:10",
       "reviewed:20",
       "m1",
@@ -439,14 +439,17 @@ describe("files", () => {
       rc(14, null, undefined, at("a.ts")),
       item({ key: "c" }),
     ]
-    expect(Object.fromEntries(fileThreads(items, new Set()))).toEqual({
-      "a.ts": { count: 2, unseen: true },
-      "b.ts": { count: 1, unseen: false },
+    expect(Object.fromEntries(fileThreads(timeline(items), new Set()))).toEqual({
+      "a.ts": { count: 2, unseen: true, target: "review_comment:10" },
+      "b.ts": { count: 1, unseen: false, target: "review_comment:12" },
     })
     // A comment seen on this visit counts as seen
-    expect(fileThreads(items, new Set(["review_comment:11"])).get("a.ts")).toEqual({
+    expect(
+      fileThreads(timeline(items), new Set(["review_comment:11"])).get("a.ts"),
+    ).toEqual({
       count: 2,
       unseen: false,
+      target: "review_comment:10",
     })
   })
 

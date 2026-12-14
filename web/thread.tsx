@@ -39,7 +39,7 @@ import {
 import { watchSeen } from "./seen.ts"
 import { commitAction, gone, load, loadError, seenQueue, view } from "./state.ts"
 import { showToast } from "./toast.tsx"
-import { hasText, seenAsShown, seenOnOpen } from "./timeline.ts"
+import { hasText, seenAsShown, seenOnOpen, timeline as groupTimeline } from "./timeline.ts"
 import type {
   Done,
   FailedRun,
@@ -77,7 +77,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   /** The Activity section, once it is on the page */
   const [timeline, setTimeline] = useState<HTMLElement | null>(null)
   const tabsRef = useRef<HTMLElement>(null)
-  /** A file whose first review thread to show once Activity is on screen */
+  /** The root key of a review thread to show once Activity is on screen */
   const jumpTo = useRef<string | null>(null)
   /** What `watchSeen` returned, once the content is on screen */
   const seenWatch = useRef<ReturnType<typeof watchSeen> | null>(null)
@@ -89,6 +89,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
     () => (data ? seenAsShown(data.items, shownSeen.current) : []),
     [data],
   )
+  const units = useMemo(() => groupTimeline(items), [items])
   /** The keys of the items seen on this visit, which clear the Activity tab's
    *  dot and the files' badges. Which items are folded stays as it was when
    *  the item first showed. */
@@ -105,7 +106,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
       seenQueue.add(data, keys)
       see(keys)
     }
-    mark(seenOnOpen(items))
+    mark(seenOnOpen(items, units))
     seenWatch.current ??= watchSeen(seenQueue, (key) => see([key]))
     seenWatch.current.scan(timeline, data)
     readAll = () => {
@@ -136,20 +137,20 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   }, [pull])
 
   // Another tab keeps the tabs on screen. Activity from a file's badge shows
-  // the file's first review thread.
+  // the first unread review thread, or the first if all are read.
   const shownTab = useRef(tab)
   useLayoutEffect(() => {
     if (tab === shownTab.current) return
     shownTab.current = tab
-    const path = jumpTo.current
+    const root = jumpTo.current
     jumpTo.current = null
     const target =
-      path && timeline?.querySelector(`.review-thread[data-path="${CSS.escape(path)}"]`)
+      root && timeline?.querySelector(`.review-thread[data-root="${CSS.escape(root)}"]`)
     const tabs = tabsRef.current
     if (target) {
       target.scrollIntoView({ block: "center" })
       seenWatch.current?.jumped()
-      target.classList.remove("is-target")
+      timeline?.querySelector(".is-target")?.classList.remove("is-target")
       void target.getBoundingClientRect()
       target.classList.add("is-target")
     } else if (tabs && tabs.getBoundingClientRect().top < 0) tabs.scrollIntoView()
@@ -233,7 +234,13 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
                 {!pull && (
                   <p class="timeline-label">{unseen ? "New activity" : "Activity"}</p>
                 )}
-                <Rows items={items} />
+                <Rows units={units} />
+                {data.omitted > 0 && (
+                  <a class="earlier muted" href={data.url} target="_blank" rel="noreferrer">
+                    {data.omitted} earlier {data.omitted === 1 ? "item" : "items"} on GitHub
+                    ↗
+                  </a>
+                )}
               </>
             ) : comment ? (
               <LatestComment comment={comment} />
@@ -250,10 +257,10 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
                   id={id}
                   url={thread.url}
                   files={data.pull?.files ?? null}
-                  items={items}
+                  units={units}
                   seenNow={seenNow}
-                  onJump={(path) => {
-                    jumpTo.current = path
+                  onJump={(root) => {
+                    jumpTo.current = root
                     showTab("activity")
                   }}
                 />

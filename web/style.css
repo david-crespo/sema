@@ -1019,6 +1019,18 @@ a.btn {
   }
 }
 
+.earlier {
+  display: block;
+  padding: 16px 0;
+  font-size: 13px;
+  text-align: center;
+  text-decoration: none;
+  &:hover {
+    color: var(--link);
+    text-decoration: underline;
+  }
+}
+
 .timeline-label {
   margin: 16px 0 8px;
   font-size: 13px;

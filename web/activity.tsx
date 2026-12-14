@@ -13,16 +13,16 @@ import {
   itemLook,
   labelTint,
   oneLineDesc,
-  timeline,
+  type TimelineUnit,
   type ReviewThread,
   type TimelineEntry,
 } from "./timeline.ts"
-import type { ThreadComment, ThreadItem } from "../src/types.ts"
+import type { ThreadComment } from "../src/types.ts"
 
 /** The timeline's rows, each review thread after the review it belongs to,
  *  with the date above the first row of each day more than a day ago */
-export function Rows({ items }: { items: ThreadItem[] }) {
-  const rows = timeline(items).flatMap((u) =>
+export function Rows({ units }: { units: TimelineUnit[] }) {
+  const rows = units.flatMap((u) =>
     u.kind === "item" ? [u.entry, ...u.threads] : [u.thread],
   )
   const days = rows.map((r) => dayOf(("comments" in r ? r.comments.at(-1)! : r).item.at))
@@ -141,7 +141,7 @@ function CommentThread({ t }: { t: ReviewThread }) {
   return (
     <article
       class={`event-card review-thread${collapsed ? " is-collapsed" : ""}`}
-      data-path={root.path}
+      data-root={root.key}
     >
       <div class="event-card-head">
         <button

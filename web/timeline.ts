@@ -276,9 +276,9 @@ export function seenAsShown(
  *  by its threads, and those with nothing to read, such as a commit or an
  *  approval with no body. A card is reported only after its end has been in
  *  or above the window for half a second. */
-export function seenOnOpen(items: ThreadItem[]): string[] {
+export function seenOnOpen(items: ThreadItem[], units: TimelineUnit[]): string[] {
   const tracked = new Set(
-    timeline(items)
+    units
       .flatMap((u) =>
         u.kind === "item"
           ? [u.entry, ...u.threads.flatMap((t) => t.comments)]
@@ -292,20 +292,19 @@ export function seenOnOpen(items: ThreadItem[]): string[] {
 /** The review threads on each file, by path, as the timeline groups them:
  *  how many there are, and whether one has a comment the user hasn't seen,
  *  as the item has it or in `seenNow` */
-export function fileThreads(items: ThreadItem[], seenNow: ReadonlySet<string>) {
-  const files = new Map<string, { count: number; unseen: boolean }>()
-  const threads = timeline(items).flatMap((u) =>
-    u.kind === "item" ? u.threads : [u.thread],
-  )
+export function fileThreads(units: TimelineUnit[], seenNow: ReadonlySet<string>) {
+  const files = new Map<string, { count: number; unseen: boolean; target: string }>()
+  const threads = units.flatMap((u) => (u.kind === "item" ? u.threads : [u.thread]))
   for (const t of threads) {
-    const path = t.comments[0]!.item.path
+    const { path, key } = t.comments[0]!.item
     if (!path) continue
-    const file = files.get(path) ?? { count: 0, unseen: false }
-    files.set(path, {
-      count: file.count + 1,
-      unseen:
-        file.unseen || t.comments.some((c) => !c.item.seen && !seenNow.has(c.item.key)),
-    })
+    const file = files.get(path) ?? { count: 0, unseen: false, target: key }
+    file.count++
+    if (!file.unseen && t.comments.some((c) => !c.item.seen && !seenNow.has(c.item.key))) {
+      file.unseen = true
+      file.target = key
+    }
+    files.set(path, file)
   }
   return files
 }

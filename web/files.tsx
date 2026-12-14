@@ -6,8 +6,8 @@ import { useState } from "preact/hooks"
 import { errorText } from "./api.ts"
 import { fetchFiles } from "./content.ts"
 import { Icon, Status } from "./parts.tsx"
-import { fileLabel, fileThreads } from "./timeline.ts"
-import type { ChangedFile, PullFiles, ThreadItem } from "../src/types.ts"
+import { fileLabel, fileThreads, type TimelineUnit } from "./timeline.ts"
+import type { ChangedFile, PullFiles } from "../src/types.ts"
 
 /** Lines added and removed, as `+12 −3` */
 export const Lines = (props: { class: string; additions: number; deletions: number }) => (
@@ -21,15 +21,15 @@ export const Lines = (props: { class: string; additions: number; deletions: numb
 const FILES_FIRST = 30
 
 /** A pull request's changed files, each a link to it in the diff on GitHub,
- *  with a badge for its review threads that goes to the first one. Files
+ *  with a badge for its review threads that goes to the first unseen one, or the first when all are seen. Files
  *  that failed to load have a retry, which fetches them again. */
 export function Files(props: {
   id: number
   url: string
   files: PullFiles | null
-  items: ThreadItem[]
+  units: TimelineUnit[]
   seenNow: Signal<ReadonlySet<string>>
-  onJump: (path: string) => void
+  onJump: (root: string) => void
 }) {
   const [all, setAll] = useState(false)
   /** A retry after `props.files` failed to load: the `props.files` it was
@@ -64,7 +64,7 @@ export function Files(props: {
     )
   }
   if (!files.length) return <Status text="No files changed." />
-  const threads = fileThreads(props.items, props.seenNow.value)
+  const threads = fileThreads(props.units, props.seenNow.value)
   const shown = all ? files : files.slice(0, FILES_FIRST)
   return (
     <div class="file-list">
@@ -89,7 +89,7 @@ export function Files(props: {
                 class={t.unseen ? "file-threads row is-unseen" : "file-threads row"}
                 title={`Go to the review thread${t.count === 1 ? "" : "s"}`}
                 aria-label={`${t.count} review thread${t.count === 1 ? "" : "s"}${t.unseen ? ", new" : ""}`}
-                onClick={() => props.onJump(f.path)}
+                onClick={() => props.onJump(t.target)}
               >
                 <Icon name="comment" />
                 {t.count}

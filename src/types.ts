@@ -604,6 +604,7 @@ export type PullContent = z.infer<typeof PullContent>
  *  kind of content for one kind of thread goes in a section of its own, as
  *  `pull` is, and not in more fields here. */
 export const ThreadContent = ThreadDetail.extend({
+  omitted: z.number(),
   cleared: z.boolean(),
   items: z.array(ThreadItem),
   pull: PullContent.nullable(),

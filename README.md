@@ -138,7 +138,7 @@ The Done tab, at `/done`, lists the threads that aren't in the inbox, the most r
 
 ## Files
 
-A pull request's page has two tabs under its description: Activity and Files, at `/thread/<id>/files`. Files lists the changed files in GitHub's order, each with whether it was added, removed, modified, or renamed and its lines added and removed. A file links to its place in the pull request's diff on GitHub. A file with review threads has a badge with their count, blue while one has a comment you haven't seen, that goes to the first of them under Activity. The page has no diffs.
+A pull request's page has two tabs under its description: Activity and Files, at `/thread/<id>/files`. Files lists the changed files in GitHub's order, each with whether it was added, removed, modified, or renamed and its lines added and removed. A file links to its place in the pull request's diff on GitHub. A file with review threads has a badge with their count, blue while one has a comment you haven't seen, that goes to the first unread conversation under Activity, or the first conversation when all are read. When older activity is omitted, a link at the bottom shows how many items are on GitHub beyond the ones shown here. The page has no diffs.
 
 `sema` fetches a pull request's file list once for each head commit and keeps it, and the `files` filter rule uses the same list. GitHub gives no list for a pull request that changes 3,000 files or more, and the tab then links to the files on GitHub.
 

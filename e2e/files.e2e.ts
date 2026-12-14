@@ -155,7 +155,7 @@ test.describe("a pull request's tabs", () => {
     await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("i")}$`))
   })
 
-  test("a file's badge counts its review threads, is blue while one has a comment not seen, and goes to the first", async ({
+  test("a file's badge counts its review threads, is blue while one has a comment not seen, and goes to the first unread one", async ({
     page,
     github,
     start,
@@ -202,6 +202,9 @@ test.describe("a pull request's tabs", () => {
     await page.keyboard.press("f")
     await expect(badge("docs/sync.md")).not.toHaveClass(/is-unseen/)
     await expect(badge("src/sync/backoff.ts")).toHaveClass(/is-unseen/)
+    await badge("src/sync/backoff.ts").click()
+    await expect(page.locator(".review-thread.is-target")).toContainText("backoff.ts:3")
+    await expect(page.getByText("Why three?")).toBeInViewport()
   })
 
   test("a badge's jump leaves the newer comments it passes over unseen until their end is on screen", async ({

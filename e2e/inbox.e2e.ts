@@ -1775,8 +1775,45 @@ test("a second tab drops actions while Done is held and restores them after Undo
   await page.goto(url)
   await done(page).click()
   await expect(done(reader)).toHaveCount(0)
-  await page.keyboard.press("z")
+  await page.getByRole("button", { name: "Undo" }).click()
   await expect(done(reader)).toBeVisible()
   await expect(reader).toHaveURL(url)
   await reader.close()
+})
+
+test("the earlier activity link counts only items still missing after restoring review context", async ({
+  page,
+  github,
+  start,
+}) => {
+  const root = review("bob", 100, {
+    comments: [{ path: "a.ts", line: 1, code: "x()", body: "Can we remove this?" }],
+  })
+  const comments = Array.from({ length: 20 }, (_, i) =>
+    comment("bob", "Comment " + i, 50 - i),
+  )
+  putThread(github, { id: "pr", title: "Review", events: [...root, ...comments] })
+  const sema = await start({ undoMs: 20 })
+  await page.goto(`${sema.url}thread/${sema.id("pr")}`)
+  const earlier = page.locator(".earlier")
+  await expect(earlier).toContainText("2 earlier items")
+  await expect(earlier).toHaveAttribute("href", "https://github.com/acme/widgets/pull/100")
+  addEvents(github, "pr", reply(root[0]!, "carol", "Yes", 10))
+  await sema.sync()
+  await expect(page.locator(".review-thread")).toHaveAttribute(
+    "data-root",
+    `review_comment:${root[0]!.id}`,
+  )
+  await expect(earlier).toContainText("3 earlier items")
+  await page.keyboard.press("d")
+  await expect(page).toHaveURL(sema.url)
+  await sema.settle()
+  addEvents(
+    github,
+    "pr",
+    Array.from({ length: 28 }, (_, i) => comment("bob", "Another " + i, 9 - i / 4)),
+  )
+  await sema.sync()
+  await openThread(page, "Review")
+  await expect(earlier).toContainText("1 earlier item on GitHub")
 })
