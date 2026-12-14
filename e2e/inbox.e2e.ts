@@ -1817,3 +1817,62 @@ test("the earlier activity link counts only items still missing after restoring 
   await openThread(page, "Review")
   await expect(earlier).toContainText("1 earlier item on GitHub")
 })
+
+test("the opened date stays on an inbox row after reading a direct review request", async ({
+  page,
+  github,
+  start,
+}) => {
+  putThread(github, {
+    id: "a",
+    title: "Update the sync loop",
+    reason: "review_requested",
+    createdAt: minutesAgo(200),
+    updatedAt: minutesAgo(3),
+  })
+  const sema = await start()
+  await page.goto(sema.url)
+  const link = row(page, "Update the sync loop")
+  const opened = link.locator("time[title^='Opened ']")
+  await expect(link.locator(".row-unseen")).toBeVisible()
+  await expect(opened).toBeVisible()
+  const date = await opened.getAttribute("title")
+  await openThread(page, "Update the sync loop")
+  await page.getByRole("button", { name: /inbox/i }).click()
+  await expect(link.locator(".row-unseen")).toHaveCount(0)
+  await expect(opened).toHaveAttribute("title", date!)
+})
+
+test("a broken filters file explains the edit instead of offering a retry", async ({
+  page,
+  github,
+  start,
+}) => {
+  putThread(github, { id: "a", title: "Widget" })
+  const sema = await start({ filters: { rules: "invalid" } })
+  await page.goto(sema.url)
+  await expect(page.locator(".banner-error")).toContainText(
+    "Filters are off. Fix filters.json",
+  )
+  await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(0)
+  await expect(row(page, "Widget")).toBeVisible()
+})
+
+test("the Done list follows native focus and j", async ({ page, github, start }) => {
+  putThread(github, { id: "a", title: "A" })
+  putThread(github, { id: "b", title: "B" })
+  const sema = await start({
+    filters: { rules: [{ id: "all", name: "all", repo: "acme/widgets" }] },
+  })
+  await page.goto(sema.url + "done")
+  const rows = page.locator(".thread-row")
+  await expect(rows).toHaveCount(2)
+  await page.getByRole("button", { name: "Refresh" }).focus()
+  await page.keyboard.press("j")
+  await expect(rows.first()).toBeFocused()
+  await page.keyboard.press("Tab")
+  await expect(rows.last()).toBeFocused()
+  const target = await rows.last().getAttribute("href")
+  await page.keyboard.press("Enter")
+  await expect(page).toHaveURL(new URL(target!, sema.url).href)
+})

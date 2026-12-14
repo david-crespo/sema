@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from "preact/hooks"
 import { fetchAhead } from "./content.ts"
 import { plainClick } from "./gesture.ts"
 import { FailedMark, Icon, kindInfo, RowSummary } from "./parts.tsx"
-import { list, threadPath } from "./route.ts"
+import { threadPath } from "./route.ts"
 import {
   closePeek,
   holdPeek,
@@ -18,15 +18,6 @@ import {
   step,
 } from "./state.ts"
 import type { DoneRow, InboxRow } from "../src/types.ts"
-
-/** What the neighbor in direction `by` is: its row, or at an end of the
- *  list, words that say so */
-function neighbor(by: Direction) {
-  const n = neighbors.value
-  const row = n && (by > 0 ? n.next : n.prev)
-  const end = `${by > 0 ? "Last" : "First"} in ${list.value === "inbox" ? "the inbox" : "Done"}`
-  return { row, end }
-}
 
 /** A link to the neighbor in direction `by` that moves to it */
 function ToNeighbor(props: {
@@ -55,20 +46,14 @@ function ToNeighbor(props: {
  *  each a line that goes to it. They are at the end of the page, or at the
  *  bottom of the window when the page is shorter. */
 export function Strip() {
-  if (!neighbors.value) return null
+  const n = neighbors.value
+  if (!n?.prev && !n?.next) return null
   return (
     <nav class="strip" aria-label="Threads before and after">
       {([-1, 1] as const).map((by) => {
-        const { row, end } = neighbor(by)
+        const row = by > 0 ? n.next : n.prev
+        if (!row) return null
         const chevron = <Icon name={by > 0 ? "chevron-down" : "chevron-up"} />
-        if (!row) {
-          return (
-            <div key={by} class="strip-line row muted">
-              {chevron}
-              {end}
-            </div>
-          )
-        }
         const k = kindInfo(row)
         return (
           <ToNeighbor key={by} row={row} by={by} class="strip-line row">
@@ -118,7 +103,11 @@ export function Peek() {
     shown.current = replaced.current = null
     return null
   }
-  const now: PeekCard = { by, row: neighbor(by).row ?? null, swap: false }
+  const now: PeekCard = {
+    by,
+    row: (by > 0 ? neighbors.value?.next : neighbors.value?.prev) ?? null,
+    swap: false,
+  }
   // A card keeps how it came in, so that its animation doesn't start again
   if (shown.current)
     now.swap = keyOf(shown.current) === keyOf(now) ? shown.current.swap : true

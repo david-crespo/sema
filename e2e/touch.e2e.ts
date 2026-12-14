@@ -168,15 +168,29 @@ test("on a thread page, a tap on the line for the thread before or after goes to
 
   await row(page, "Add caching").tap()
   await expect(title).toHaveText("Add caching")
+  await expect(lines.locator(".strip-line")).toHaveCount(2)
   await lines.getByRole("link", { name: /Release checklist/ }).tap()
   await expect(title).toHaveText("Release checklist")
-  await expect(lines).toContainText("Last in the inbox")
+  await expect(lines.locator(".strip-line")).toHaveCount(1)
   await lines.getByRole("link", { name: /Add caching/ }).tap()
   await lines.getByRole("link", { name: /Crash on save/ }).tap()
   await expect(title).toHaveText("Crash on save")
-  await expect(lines).toContainText("First in the inbox")
+  await expect(lines.locator(".strip-line")).toHaveCount(1)
 
   await page.goBack()
   await expect(page).toHaveURL(sema.url)
   await expect(row(page, "Release checklist")).toBeVisible()
+})
+
+test("a one-item inbox has no phone navigation strip @touch", async ({
+  page,
+  github,
+  start,
+}) => {
+  putThread(github, { id: "a", title: "Only thread" })
+  const sema = await start()
+  await page.goto(`${sema.url}thread/${sema.id("a")}`)
+  await expect(page.getByRole("heading", { name: "Only thread" })).toBeVisible()
+  await expect(page.locator(".strip")).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "Done", exact: true })).toBeInViewport()
 })

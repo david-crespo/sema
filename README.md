@@ -100,9 +100,9 @@ The first rule that matches marks the thread done, unless a keep rule matches to
 }
 ```
 
-A keep rule stops only the filters, never the merged, unsubscribed, or own rule. A rule with `itemActors`, `body`, `excludeBody`, or `skipIfAddressed` uses the thread's timeline, so it never matches a Discussion. A rule with `files` matches only pull requests. When `sema` can't get a pull request's changed files, a keep rule with `files` keeps the thread. An ordinary rule with `files` doesn't match.
+A keep rule stops only the filters, never the merged, unsubscribed, or own rule. A rule with `itemActors`, `body`, `excludeBody`, or `skipIfAddressed` uses the thread's timeline, so it never matches a Discussion. If a timeline fetch fails for an issue or pull request and a keep rule needs that timeline to decide, filtering waits until the read succeeds. A rule with `files` matches only pull requests. When `sema` can't get a pull request's changed files, a keep rule with `files` keeps the thread. An ordinary rule with `files` doesn't match.
 
-`sema` reloads `filters.json` at the next sync after it changes and checks the threads already in the inbox against the new rules too. While the file can't be read or parsed, no filter acts. The inbox shows the error.
+`sema` reloads `filters.json` at the next sync after it changes and checks the threads already in the inbox against the new rules too. Before sending a delayed Done from a filter, `sema` checks the current rules and activity again. While the file can't be read or parsed, no filter acts. The inbox shows the error.
 
 ## Writes to GitHub
 
@@ -122,7 +122,7 @@ When the repository allows only one merge method, the menu has that method in pl
 
 Merge…, or `m`, opens a dialog that fetches from GitHub whether the pull request can merge and which merge methods the repository allows. The dialog has a status line, such as "Ready to merge." or "Has conflicts with its base branch.", and a choice of method when the repository allows more than one. Its merge button is disabled when the pull request has conflicts, is a draft, or is already merged or closed, and when the repository allows no merge method. In any other state, such as with failing checks or a missing review, the button is enabled and GitHub decides. The merge is for the head commit GitHub reported when the dialog opened, so GitHub refuses it when someone has pushed since. It uses the repository's default commit message.
 
-If the commit GitHub reports differs from the one on the page, or the page has no commit to compare, the dialog links to the current diff and shows the new commit on the confirmation button. Pressing Enter as the dialog opens won’t confirm it.
+If the commit GitHub reports differs from the one on the page, or the page has no commit to compare, the dialog warns you and links to the current diff. Pressing Enter as the dialog opens won’t confirm it.
 
 Enable auto-merge, or `M`, acts immediately when the commits match. Otherwise you get the same warning and a choice to enable auto-merge for the new commit. If the commit changes again before you confirm, you’ll need to review the new one. GitHub then merges the pull request once its required reviews and checks pass. `sema` reads the pull request and the repository from GitHub first and picks the first merge method the repository allows, in the order squash, merge commit, and rebase. It refuses with a message when the repository doesn't allow auto-merge or the pull request has conflicts, is a draft, is merged or closed, or can merge now. GitHub refuses auto-merge for a pull request that can merge now too, since there is nothing to wait for. When auto-merge is already enabled, it sends nothing. Otherwise GitHub decides. Like a merge, auto-merge is for the head commit GitHub reported, so GitHub refuses it when someone has pushed since.
 
@@ -158,7 +158,7 @@ A failed run brings a done thread back. Since it counts as addressing you, the o
 
 In a thread, `d`, `u`, and `o` act on that thread. In the inbox, they act on the highlighted thread. In the Done list, `o` does.
 
-In a thread, `j` brings up a card at the bottom of the window with the next thread in the list, and `k` with the previous one. Pressed again, the same key goes to that thread and the card stays up with the one after it. The other key turns the card around without moving. `Enter` also goes to the thread on the card. `Escape`, a scroll, a click outside the card, or any other shortcut closes it, and it goes away by itself two seconds after the last of these keys unless the pointer is over it. Back returns to the list with the last thread highlighted. At phone width, two lines at the end of the page, just above the action bar, have the previous and next threads. A tap on a line goes to its thread, and so do `j` and `k`, at once.
+In a thread, `j` brings up a card at the bottom of the window with the next thread in the list, and `k` with the previous one. Pressed again, the same key goes to that thread and the card stays up with the one after it. The other key turns the card around without moving. `Enter` also goes to the thread on the card. `Escape`, a scroll, a click outside the card, or any other shortcut closes it, and it goes away by itself two seconds after the last of these keys unless the pointer is over it. Back returns to the list with the last thread highlighted. At phone width, the previous and next threads appear just above the action bar when available. A tap on a line goes to its thread, and so do `j` and `k`, at once.
 
 | Key                    | What it does                                                    |
 | ---------------------- | --------------------------------------------------------------- |
