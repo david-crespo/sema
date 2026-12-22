@@ -2,9 +2,9 @@
 // grouped into units with review threads, the words and look of each item,
 // diff hunks, and a pull request's changed files with their review threads.
 
-import { match } from "ts-pattern"
+import { match, P } from "ts-pattern"
 import type { IconName } from "./icons.ts"
-import type { Reactions, ThreadItem } from "../src/types.ts"
+import type { Reactions, RowNews, ThreadItem } from "../src/types.ts"
 
 const MESSAGE_EVENTS = new Set(["commented", "review_comment", "reviewed"])
 
@@ -18,8 +18,21 @@ export function reviewStateText(state: string | undefined): string {
   return "reviewed"
 }
 
+/** What an item's words are made from */
+type Described = Pick<
+  ThreadItem,
+  | "who"
+  | "state"
+  | "requested"
+  | "rename"
+  | "assignee"
+  | "label"
+  | "milestone"
+  | "mentionsYou"
+> & { event: string; body?: string | null }
+
 /** The words after the actor's name for an item shown as a single line */
-export function oneLineDesc(e: ThreadItem): string {
+export function oneLineDesc(e: Described): string {
   return match(e.event)
     .with("merged", "closed", "reopened", (event) => event)
     .with("head_ref_force_pushed", () => "force-pushed")
@@ -55,9 +68,25 @@ export function oneLineDesc(e: ThreadItem): string {
     .otherwise((event) => event.replaceAll("_", " "))
 }
 
+/** The words after the actor's name for an inbox row's news */
+export const newsDesc = (n: RowNews): string =>
+  match(n)
+    .with({ event: "opened" }, () =>
+      n.mentionsYou ? "mentioned you in the opening post" : "opened this",
+    )
+    .with({ event: "mentioned" }, () => "mentioned you")
+    .with({ event: P.union("commented", "review_comment") }, () =>
+      n.mentionsYou ? "mentioned you" : "commented",
+    )
+    .with({ event: "assigned", mentionsYou: true }, () => "assigned you")
+    .with({ event: P.union("assigned", "unassigned") }, () =>
+      [oneLineDesc(n), descSubject(n)].filter(Boolean).join(" "),
+    )
+    .otherwise(oneLineDesc)
+
 /** The label, milestone, or other person's login an item is about, which the
  *  page has after the item's words */
-export const descSubject = (e: ThreadItem) =>
+export const descSubject = (e: Described) =>
   e.label ?? e.milestone ?? (e.assignee === e.who ? undefined : e.assignee)
 
 /** The color of a label's pill as CSS, or undefined for a label that is gray
@@ -91,7 +120,7 @@ export function reactionChips(r: Reactions | undefined) {
 }
 
 /** The first line of a commit's message, cut at 100 characters */
-export function commitSubject(e: ThreadItem): string {
+export function commitSubject(e: Described): string {
   if (e.event !== "committed") return ""
   const line = (e.body ?? "").trim().split(/\r?\n/, 1)[0] ?? ""
   return line.length > 100 ? `${line.slice(0, 99)}…` : line

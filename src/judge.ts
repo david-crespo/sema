@@ -56,6 +56,12 @@ export function mergeOf(
   }
 }
 
+/** A direct mention of the user in a post or comment */
+export const mentionPattern = (login: string) =>
+  login
+    ? new RegExp(`(^|[^\\w/])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w/-])`, "i")
+    : null
+
 /** Extract all newsworthy events after `since`, sorted oldest first, each
  *  marked when it mentions `login`. A team mention is told by the
  *  notification's reason instead. The close that comes with a merge isn't
@@ -65,9 +71,7 @@ export function newsOf(
   since: string | null,
   login: string,
 ): NewsItem[] {
-  const mention = login
-    ? new RegExp(`(^|[^\\w/])@${login.replace(/[^\w-]/g, "\\$&")}(?![\\w/-])`, "i")
-    : null
+  const mention = mentionPattern(login)
   const merge = mergeOf(events)
   return events
     .filter(

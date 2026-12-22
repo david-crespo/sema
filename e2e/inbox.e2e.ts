@@ -1122,6 +1122,44 @@ test.describe("acting on threads", () => {
     expect(await actions(sema, "d")).toEqual([])
   })
 
+  test("a row says what is new under its title, keeping its opened date and time, and what is unread first", async ({
+    page,
+    github,
+    start,
+  }) => {
+    putThread(github, {
+      id: "pr",
+      title: "Add caching",
+      author: "carol",
+      body: "Keeps the last answer",
+      createdAt: minutesAgo(180),
+      events: [comment("ci[bot]", "Deployed", 100)],
+    })
+    putThread(github, { id: "r", title: "v2.0.0", kind: "Release" })
+    const sema = await start()
+    await page.goto(sema.url)
+    const pr = row(page, "Add caching")
+    const news = pr.locator(".row-news")
+    await expect(news).toHaveText("carol opened this: Keeps the last answer")
+    await expect(row(page, "v2.0.0").locator(".row-news")).toHaveCount(0)
+
+    addEvents(github, "pr", [
+      comment("bob", "@me can you look?", 5),
+      comment("dave", "I like it", 3),
+    ])
+    await sema.sync()
+    await expect(news).toHaveText("bob mentioned you: @me can you look?+1 more")
+    await expect(pr.locator(".row-top")).toHaveText(/#\d+3h3m$/)
+    await expect(pr.locator(".row-unseen")).toBeVisible()
+
+    // Once all of it is read, the row still says what it is about
+    await openThread(page, "Add caching")
+    await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(3)
+    await page.getByRole("button", { name: "← Inbox" }).click()
+    await expect(pr.locator(".row-unseen")).toHaveCount(0)
+    await expect(news).toHaveText("bob mentioned you: @me can you look?")
+  })
+
   test("a row under the mouse has Done and Unsubscribe buttons that act on its thread without opening it", async ({
     page,
     github,

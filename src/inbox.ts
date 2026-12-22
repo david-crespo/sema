@@ -312,7 +312,7 @@ export class Inbox {
       .filter((r) => !hidden.has(r.id))
       .map(({ opened, ...r }) => ({
         ...r,
-        unseen: this.pages.unseen(r.id, opened, r.updatedAt),
+        ...this.pages.row(r.id, opened, r.updatedAt),
       }))
 
     return {

@@ -2887,6 +2887,76 @@ describe("Inbox", () => {
     })
   })
 
+  describe("inbox row news", () => {
+    const setup = async (body: string, events: TimelineEvent[] = []) => {
+      const { state, client } = makeFakeGitHub()
+      state.subjects[PR_URL] = { user: { login: "alice" }, body }
+      state.timelines["o/r#7"] = events
+      state.inbox = [prSighting("1")]
+      const { inbox } = makeInbox(client)
+      await syncIdle(inbox)
+      const row = async () => (await inbox.view()).rows[0]!
+      const relist = async (minute: number, reason = "subscribed") => {
+        state.inbox = [prSighting("1", minute, reason)]
+        await syncIdle(inbox)
+        return row()
+      }
+      return { state, inbox, row, relist }
+    }
+
+    test("an opening mention outranks a reply until the user opens the thread", async () => {
+      const { inbox, row } = await setup("Please check, @Me", [comment(1, "bob", 0)])
+      expect((await row()).news).toMatchObject({
+        event: "opened",
+        mentionsYou: true,
+        text: "Please check, @Me",
+        more: 1,
+      })
+      inbox.markSeen(id("1"), arrivedAt(id("1"), T0), [])
+      expect((await row()).news).toMatchObject({ who: "bob", more: 0 })
+      inbox.markSeen(id("1"), arrivedAt(id("1"), T0), ["commented:1"])
+      expect((await row()).news).toMatchObject({
+        event: "opened",
+        mentionsYou: true,
+        more: 0,
+      })
+    })
+
+    test("a visit with no items keeps the opening preview until the author comments", async () => {
+      const { state, inbox, row, relist } = await setup("Original")
+      inbox.markSeen(id("1"), arrivedAt(id("1"), T0), [])
+      expect(await row()).toMatchObject({
+        unseen: false,
+        news: { event: "opened", text: "Original" },
+      })
+      state.timelines["o/r#7"]!.push(comment(1, "alice", 5, "Fixed"))
+      expect(await relist(5)).toMatchObject({
+        unseen: true,
+        news: { event: "commented", text: "Fixed" },
+      })
+    })
+
+    test("a mention added by an edit survives a visit but a repeated reason loses priority", async () => {
+      const { state, inbox, row, relist } = await setup("Original")
+      inbox.act(shown(id("1")), "done")
+      await pastDeadline(inbox)
+      state.subjects[PR_URL]!.body = "Original. @me can you check?"
+      const edited = await relist(5, "mention")
+      expect(edited).toMatchObject({
+        unseen: true,
+        news: { event: "mentioned", who: null, mentionsYou: true },
+      })
+      inbox.markSeen(edited.id, edited.arrived, [])
+      expect(await row()).toMatchObject({ unseen: false, news: edited.news })
+      state.timelines["o/r#7"]!.push(comment(1, "bob", 10, "Fixed"))
+      expect((await relist(10, "mention")).news).toMatchObject({
+        who: "bob",
+        text: "Fixed",
+        more: 0,
+      })
+    })
+  })
+
   describe("someone else's item before the user's own comment", () => {
     /** A pull request in the inbox with bob's comment at its first sighting
      *  at T0 (10:00), opened with the comment seen */
@@ -2946,9 +3016,17 @@ describe("Inbox", () => {
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
       // Bob comments and the user replies, both before the next sync
-      state.timelines["o/r#7"]!.push(comment(2, "bob", 10), comment(3, "me", 20))
+      state.timelines["o/r#7"]!.push(
+        comment(2, "bob", 10, "Ship it?"),
+        comment(3, "me", 20),
+      )
       await relist(at(20))
       expect(await rows()).toEqual([[at(20), false]])
+      expect((await inbox.view()).rows[0]?.news).toMatchObject({
+        who: "bob",
+        text: "Ship it?",
+        more: 0,
+      })
       expect((await seen())?.find(([key]) => key === "commented:2")).toEqual([
         "commented:2",
         true,

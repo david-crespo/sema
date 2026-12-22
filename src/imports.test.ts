@@ -12,7 +12,7 @@ const IMPORTS: Record<string, string[]> = {
   config: ["types"],
   filters: ["types"],
   judge: ["types"],
-  news: [],
+  news: ["types"],
   rules: ["types"],
   store: ["types"],
   github: ["log", "types"],

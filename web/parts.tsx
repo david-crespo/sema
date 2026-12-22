@@ -4,10 +4,12 @@
 
 import { match } from "ts-pattern"
 import { ICONS, type IconName } from "./icons.ts"
+import { newsDesc } from "./timeline.ts"
 import type {
   Done,
   DoneRow,
   InboxRow,
+  RowNews,
   RuleActor,
   ThreadRow,
   ThreadState,
@@ -144,10 +146,25 @@ export function FailedMark({ row }: { row: ThreadRow }) {
   )
 }
 
+/** What happened in a thread, on one line: who did what, the start of its
+ *  text, and how much else is unseen */
+function NewsLine({ news }: { news: RowNews }) {
+  return (
+    <div class="row-news muted">
+      <span class="truncate">
+        <span class="row-news-who">{news.who || "someone"}</span> {newsDesc(news)}
+        {news.text && `: ${news.text}`}
+      </span>
+      {news.more > 0 && <span class="nowrap shrink-0">+{news.more} more</span>}
+    </div>
+  )
+}
+
 /** What a thread's row in a list says: its kind, repo, and number, a red
  *  cross when the newest completed run of a workflow for it failed, when it
  *  was opened, a dot
- *  before its time when it has activity the user hasn't seen, and its title.
+ *  before its time when it has activity the user hasn't seen, its title, and
+ *  in the inbox, what happened (see NewsLine).
  *  A done thread's row has the time it was marked done in place of its latest
  *  activity, and a badge with who and why unless it was a plain Done by the
  *  user. */
@@ -186,6 +203,7 @@ export function RowSummary({ row }: { row: InboxRow | DoneRow }) {
           </time>
         </span>
         <div class="row-subject">{row.title}</div>
+        {"news" in row && row.news && <NewsLine news={row.news} />}
         {done && (done.actor !== "user" || done.unsubscribed) && <DoneBadge done={done} />}
       </span>
     </>

@@ -120,7 +120,7 @@ export class Context {
     return (this.#me ??= this.github
       .viewer()
       .then((user) => {
-        // Refresh the rows' dots now that the viewer is known (see Pages.unseen)
+        // Refresh the rows' dots and news now that the viewer is known (see Pages.row)
         this.viewer = user
         this.changed()
         return user

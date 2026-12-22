@@ -435,9 +435,32 @@ export const ThreadRow = z.object({
 })
 export type ThreadRow = z.infer<typeof ThreadRow>
 
+/** What an inbox row says happened in its thread (see rowNews in src/news.ts):
+ *  a news item, `opened` for the opening post, `mentioned` for a mention
+ *  without a matching item, or `failed` for failed runs,
+ *  whose workflows are in `who`. `mentionsYou` is true when it is addressed to
+ *  the user, `text` is the start of its text, and `more` counts the other
+ *  unseen news that matters. */
+export const RowNews = z.object({
+  event: z.enum([...NewsEventKind.options, "opened", "mentioned", "failed"]),
+  who: z.string().nullable(),
+  state: z.string().optional(),
+  requested: z.string().optional(),
+  assignee: z.string().optional(),
+  rename: TimelineEvent.shape.rename,
+  mentionsYou: z.boolean(),
+  text: z.string(),
+  more: z.number(),
+})
+export type RowNews = z.infer<typeof RowNews>
+
 /** An inbox thread row returned by GET /api/inbox, with whether the thread has
- *  activity the user hasn't seen */
-export const InboxRow = ThreadRow.extend({ unseen: z.boolean() })
+ *  activity the user hasn't seen, and what happened in it, or null when sema
+ *  has nothing to say, as for a release */
+export const InboxRow = ThreadRow.extend({
+  unseen: z.boolean(),
+  news: RowNews.nullable(),
+})
 export type InboxRow = z.infer<typeof InboxRow>
 
 /** A thread's latest done: its action's id and time, who marked it done,

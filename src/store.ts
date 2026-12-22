@@ -327,6 +327,10 @@ export interface FetchedSighting {
 
 export interface StoredThread {
   detail: ThreadDetail
+  /** Whether the user has ever opened this page in sema */
+  visited: boolean
+  /** Whether the sighting the row shows newly mentions the user */
+  mentioned: boolean
   /** Whether the repo is private, or null when no listing has said */
   privateRepo: boolean | null
   /** The newest sighting, which may be newer than the one the row shows */
@@ -1039,7 +1043,9 @@ export class Store {
     const r = this.#db
       .prepare(
         `SELECT ${ROW_COLUMNS}, ts.inbox, t.body, t.body_html, t.comment_json,
-           t.private_repo, ts.newest_at, ts.cleared_through, ts.cleared_by, ${DONE_COLUMNS}
+           t.private_repo, ts.newest_at, ts.cleared_through, ts.cleared_by, ${DONE_COLUMNS},
+           EXISTS (SELECT 1 FROM thread_opens WHERE thread_id = t.id) AS visited,
+           s.reason = 'mention' AND ${addressed("s")} AS mentioned
          FROM ${THREADS} JOIN sightings s ON s.id = ts.shown_sighting_id
            LEFT JOIN ${LATEST_DONE}
          WHERE t.id = ?`,
@@ -1055,6 +1061,8 @@ export class Store {
         bodyHtml: str(r.body_html),
         comment: r.comment_json ? json(ThreadComment, r.comment_json) : null,
       },
+      visited: r.visited === 1,
+      mentioned: r.mentioned === 1,
       privateRepo: r.private_repo === null ? null : r.private_repo === 1,
       newestUpdatedAt: text(r.newest_at),
       clearedSince: str(r.cleared_through),

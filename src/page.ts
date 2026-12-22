@@ -10,6 +10,7 @@ import {
   READ_MARGIN_MS,
   autoMergesIn,
   itemKey,
+  mentionPattern,
   newItems,
   newsOf,
   readByOwn,
@@ -17,7 +18,7 @@ import {
   type Me,
 } from "./judge.ts"
 import { logError } from "./log.ts"
-import { previewText } from "./news.ts"
+import { previewText, rowNews } from "./news.ts"
 import type { Pulls } from "./pulls.ts"
 import type { StoredThread } from "./store.ts"
 import type { Timelines } from "./timelines.ts"
@@ -29,6 +30,7 @@ import {
   isPull,
   nameOf,
   type CommentRef,
+  type InboxRow,
   type NewsItem,
   type Preview,
   type PullFiles,
@@ -187,24 +189,54 @@ function activityOf(
   // All the activity, with the user's own, what came before the last clear,
   // and what the user read on GitHub (see readByOwn) treated as seen
   // without being stored
-  const fresh = new Set(news.map(itemKey))
   const all = newsOf(events, null, me.login)
   const { at: readAt, read } = readByOwn(events, me)
+  const fresh = new Set(news.map(itemKey))
   const items = all.map((e) =>
     toThreadItem(e, seen.has(itemKey(e)) || !fresh.has(itemKey(e)) || read(e)),
   )
   const listed = threadViewItems(items, cleared, all)
-  return { cleared, listed, all, readAt }
+  return { cleared, listed, all, readAt, fresh }
+}
+
+/** A visit counts for the opening post even on a page with no items to mark
+ *  seen. An edit can mention the user without adding a timeline item. */
+function newsFor(
+  t: StoredThread,
+  activity: ReturnType<typeof activityOf> | null,
+  me: Me,
+  read: boolean,
+) {
+  const d = t.detail
+  const opened =
+    activity && !activity.cleared && d.author && d.author !== me.login
+      ? {
+          author: d.author,
+          body: d.body,
+          bodyHtml: d.bodyHtml,
+          seen: t.visited || !!activity.readAt,
+          mentionsYou: !!mentionPattern(me.login)?.test(d.body ?? ""),
+        }
+      : null
+  return rowNews({
+    items: activity?.listed.filter((e) => activity.fresh.has(e.key)) ?? [],
+    login: me.login,
+    opened,
+    mentioned: t.mentioned && isIssueOrPr(d) ? { seen: read } : null,
+    failed: d.reason === "ci_activity" ? d.failedRuns.map((r) => r.name) : [],
+    // The page shows it when there is no timeline, as for a discussion
+    comment: activity || d.comment?.author === me.login ? null : d.comment,
+  })
 }
 
 export class Pages {
   #ctx: Context
   #timelines: Timelines
   #pulls: Pulls
-  /** Whether each inbox thread has activity the user hasn't seen (see
-   *  unseen), for the inbox at #unseenVersion */
-  #unseenItems = new Map<number, boolean>()
-  #unseenVersion = -1
+  /** What each inbox thread's row says of its activity (see row), for the
+   *  inbox at #rowsVersion */
+  #rows = new Map<number, Pick<InboxRow, "unseen" | "news">>()
+  #rowsVersion = -1
 
   constructor(ctx: Context, timelines: Timelines, pulls: Pulls) {
     this.#ctx = ctx
@@ -212,7 +244,8 @@ export class Pages {
     this.#pulls = pulls
   }
 
-  /** Whether an inbox thread has activity the user hasn't seen. It has none
+  /** What an inbox thread's row says of its activity: what happened (see
+   *  rowNews), and whether the user hasn't seen some of it. It is all seen
    *  only when two things hold. Its page was `opened` at or after the
    *  sighting it needs to be opened at, or the user was on its page on
    *  GitHub more than READ_MARGIN_MS after `shownAt`, the time of the
@@ -223,14 +256,14 @@ export class Pages {
    *  milestone change (see UNNOTIFIED_EVENTS). When what is stored isn't
    *  enough for the page, or the thread isn't an issue or pull request,
    *  opening it is enough. */
-  unseen(id: number, opened: boolean, shownAt: string): boolean {
+  row(id: number, opened: boolean, shownAt: string): Pick<InboxRow, "unseen" | "news"> {
     const version = this.#ctx.version
-    if (this.#unseenVersion !== version) {
-      this.#unseenItems.clear()
-      this.#unseenVersion = version
+    if (this.#rowsVersion !== version) {
+      this.#rows.clear()
+      this.#rowsVersion = version
     }
-    let unseen = this.#unseenItems.get(id)
-    if (unseen === undefined) {
+    let row = this.#rows.get(id)
+    if (row === undefined) {
       const { store, viewer } = this.#ctx
       const t = store.threadData(id)
       const events = t && isIssueOrPr(t.detail) && store.timeline(id, t.newestUpdatedAt)
@@ -239,11 +272,12 @@ export class Pages {
       const readAt = activity?.readAt
       const read =
         opened || (!!readAt && Date.parse(shownAt) + READ_MARGIN_MS < Date.parse(readAt))
-      unseen =
+      const unseen =
         !read || !!activity?.listed.some((e) => !e.seen && !UNNOTIFIED_EVENTS.has(e.event))
-      this.#unseenItems.set(id, unseen)
+      row = { unseen, news: t && viewer && newsFor(t, activity, viewer, read) }
+      this.#rows.set(id, row)
     }
-    return unseen
+    return row
   }
 
   /** Full thread content for the thread detail view in one call, or null for
