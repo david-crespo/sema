@@ -1601,7 +1601,13 @@ test.describe("the Done list", () => {
     await expect(rows.nth(0).locator(".done-badge")).toHaveText("You · unsubscribed")
     await expect(rows.nth(0).locator(".row-time")).toHaveText(/^(now|\d+m)$/)
     await expect(rows.nth(1)).toContainText("Crash on save")
-    await expect(rows.nth(1).locator(".done-badge")).toHaveText("You")
+    // A plain Done by the user has no badge
+    await expect(rows.nth(1).locator(".done-badge")).toHaveCount(0)
+    // Under the mouse, its only action is the link to GitHub
+    await rows.nth(1).hover()
+    const actions = page.locator(".row-wrap").nth(1).locator(".row-actions")
+    await expect(actions.getByRole("link", { name: "Open on GitHub" })).toBeVisible()
+    await expect(actions.getByRole("button")).toHaveCount(0)
     await expect(rows.nth(2).locator(".done-badge")).toHaveText(
       'Filter "Dependency bumps" · title has "bump"',
     )

@@ -134,7 +134,7 @@ After a merge, or after auto-merge is enabled, `sema` marks the thread done as D
 
 ## Done
 
-The Done tab, at `/done`, lists the threads that aren't in the inbox, the most recently marked done first. Each row has a badge with who marked the thread done and why, such as `You · unsubscribed` or `Filter "omicron: internals" · title has "wicket"`. The row's time is when the thread was marked done. A done thread's page has "Done", who and why, and that time in a box under its title. A thread that comes back leaves the list until it is marked done again.
+The Done tab, at `/done`, lists the threads that aren't in the inbox, the most recently marked done first. A row has a badge with who marked the thread done and why, unless you marked it done with Done, such as `You · unsubscribed` or `Filter "omicron: internals" · title has "wicket"`. The row's time is when the thread was marked done. A done thread's page has "Done", who and why, and that time in a box under its title. A thread that comes back leaves the list until it is marked done again.
 
 ## Files
 

@@ -382,7 +382,7 @@ for (const early of [true, false]) {
     const done = page
       .locator(".thread-list .thread-row")
       .filter({ hasText: "Fix the widget" })
-    await expect(done.locator(".done-badge")).toHaveText("You")
+    await expect(done.locator(".done-badge")).toHaveCount(0)
     await done.click()
     await expect(page.locator("span.state-pill")).toHaveText(/merged$/i)
     await expect(pill(page)).toHaveCount(0)

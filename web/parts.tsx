@@ -148,8 +148,9 @@ export function FailedMark({ row }: { row: ThreadRow }) {
  *  cross when the newest completed run of a workflow for it failed, when it
  *  was opened, a dot
  *  before its time when it has activity the user hasn't seen, and its title.
- *  A done thread's row has a badge with who marked it done and why, and the
- *  time of that in place of its latest activity. */
+ *  A done thread's row has the time it was marked done in place of its latest
+ *  activity, and a badge with who and why unless it was a plain Done by the
+ *  user. */
 export function RowSummary({ row }: { row: InboxRow | DoneRow }) {
   const k = kindInfo(row)
   const done = "done" in row ? row.done : null
@@ -185,7 +186,7 @@ export function RowSummary({ row }: { row: InboxRow | DoneRow }) {
           </time>
         </span>
         <div class="row-subject">{row.title}</div>
-        {done && <DoneBadge done={done} />}
+        {done && (done.actor !== "user" || done.unsubscribed) && <DoneBadge done={done} />}
       </span>
     </>
   )

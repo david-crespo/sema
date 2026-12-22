@@ -268,7 +268,7 @@ export async function leave(thread: ThreadRow, act: UserAct) {
   void commitAction(thread, act, false)
 }
 
-/** A thread's row, which has no actions when the thread is done */
+/** A thread's row, which has only the link to GitHub when the thread is done */
 function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boolean }) {
   const done = "done" in row ? row.done : null
   return (
@@ -303,29 +303,29 @@ function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boole
       >
         <RowSummary row={row} />
       </a>
-      {!done && (
-        <div class="row-actions row">
-          <a
+      <div class="row-actions row">
+        <a
+          class="btn"
+          href={row.url}
+          target="_blank"
+          rel="noreferrer"
+          title="Open on GitHub"
+          aria-label="Open on GitHub"
+        >
+          <Icon name="mark-github" />
+        </a>
+        {!done && row.unsubscribable && (
+          <button
+            type="button"
             class="btn"
-            href={row.url}
-            target="_blank"
-            rel="noreferrer"
-            title="Open on GitHub"
-            aria-label="Open on GitHub"
+            title="Unsubscribe"
+            aria-label="Unsubscribe"
+            onClick={() => void leave(row, "unsubscribe")}
           >
-            <Icon name="mark-github" />
-          </a>
-          {row.unsubscribable && (
-            <button
-              type="button"
-              class="btn"
-              title="Unsubscribe"
-              aria-label="Unsubscribe"
-              onClick={() => void leave(row, "unsubscribe")}
-            >
-              <Icon name="bell-slash" />
-            </button>
-          )}
+            <Icon name="bell-slash" />
+          </button>
+        )}
+        {!done && (
           <button
             type="button"
             class="btn"
@@ -335,8 +335,8 @@ function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boole
           >
             <Icon name="check" />
           </button>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   )
 }
