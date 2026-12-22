@@ -22,5 +22,17 @@ export default defineConfig({
       use: { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true },
       grep: /@touch/,
     },
+    {
+      // Needs Playwright's own WebKit build: `npx playwright install webkit`
+      name: "iphone",
+      use: {
+        browserName: "webkit",
+        launchOptions: {},
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      },
+      grep: /@touch/,
+    },
   ],
 })

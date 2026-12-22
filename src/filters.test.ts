@@ -215,7 +215,7 @@ describe("evaluateFilters", () => {
 
   test("an itemActors rule matches when every new item is by one of its actors", () => {
     const rules = compileRules([
-      { id: "bots", name: "bots", itemActors: ["preview[bot]", "ci[bot]"] },
+      { id: "bots", name: "bots", itemActors: ["Preview[bot]", "ci[bot]"] },
     ])
     const comment = (who: string) => ({ event: "commented", who, body: "text" })
     expect(
@@ -233,13 +233,13 @@ describe("evaluateFilters", () => {
     expect(done(rules, baseInput({ items: null }))).toBeNull()
   })
 
-  test("an authors rule respects the addressed exception and title exclusion", () => {
+  test("an authors rule matches only its authors, and respects the addressed exception and title exclusion", () => {
     const rules = compileRules([
       {
         id: "bot-prs",
         name: "bot PRs",
         skipIfAddressed: true,
-        authors: ["dep-bot[bot]", "mirror-bot[bot]"],
+        authors: ["Dep-bot[bot]", "mirror-bot[bot]"],
         excludeTitle: ["SECURITY"],
       },
     ])
@@ -252,6 +252,11 @@ describe("evaluateFilters", () => {
     const input = (overrides: Partial<FilterInput>) =>
       baseInput({ repo: "acme/any-repo", author: "dep-bot[bot]", ...overrides })
     expect(done(rules, input({ title: "Bump foo from 1.0 to 1.1" }))).toEqual(byBotPrs)
+    expect(done(rules, input({ author: "Dep-Bot[bot]" }))).toMatchObject({
+      rule: "bot-prs",
+    })
+    expect(done(rules, input({ author: "alice" }))).toBeNull()
+    expect(done(rules, input({ author: null }))).toBeNull()
     expect(done(rules, input({ title: "Bump foo [SECURITY]" }))).toBeNull()
     expect(
       done(
@@ -280,6 +285,7 @@ describe("evaluateFilters", () => {
       { id: "repo", name: "Repo", repo: ["acme/other", "ACME/core"] },
       { id: "later", name: "Later", title: ["routine"] },
     ])
+    expect(done(rules, baseInput({ repo: "Acme/Core" }))).toMatchObject({ rule: "repo" })
     expect(done(rules, baseInput())).toEqual({
       rule: "repo",
       name: "Repo",

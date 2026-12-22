@@ -18,6 +18,8 @@ import {
 } from "./fixtures.ts"
 
 test.describe("swiping @touch", () => {
+  test.skip(({ browserName }) => browserName !== "chromium", "startSwipe needs Chromium")
+
   test("swiping a row right marks it done and left unsubscribes, each on the swiped thread, and the toast swipes away", async ({
     page,
     github,

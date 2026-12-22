@@ -3465,6 +3465,24 @@ describe("Inbox", () => {
     ])
   })
 
+  test("rules start working once a user lookup that failed at startup succeeds", async () => {
+    captureLog()
+    tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+    const filtersPath = join(tmp, "filters.json")
+    const rule = { id: "all", name: "all", repo: "o/r" }
+    writeFileSync(filtersPath, JSON.stringify({ rules: [rule] }))
+    const { state, client } = makeFakeGitHub()
+    state.inbox = [prSighting("1")]
+    const lookup = vi.spyOn(client, "viewer").mockRejectedValueOnce(new Error("GitHub 502"))
+    const { inbox, store } = makeInbox(client, { mode: "live", filtersPath })
+    await syncIdle(inbox)
+    await syncIdle(inbox, true)
+    expect(lookup).toHaveBeenCalledTimes(2)
+    expect(kinds(store, id("1"))).toEqual([["filter", "done"]])
+    expect(state.writes).toHaveLength(1)
+    expect(await rowIds(inbox)).toEqual([])
+  })
+
   describe("filter rules mark a notification done", () => {
     const BOTS = { id: "bots", name: "bots", itemActors: ["ci[bot]"] }
     const TITLE = { id: "bumps", name: "bumps", title: ["bump"], skipIfAddressed: true }

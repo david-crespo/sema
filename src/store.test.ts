@@ -1026,6 +1026,47 @@ describe("Store", () => {
     expect(schema(oldPath)).toEqual(schema(newPath))
     expect(store.doneRows(null, 10).rows.map((r) => r.title)).toEqual(["Fix widget"])
     expect(store.actionsFor(1)).toMatchObject([{ actor: "user", kind: "done" }])
+
+    // The copy to put back when rolling back to the older release
+    const copy = new DatabaseSync(`${oldPath}.v${oldest}`, { readOnly: true })
+    expect(copy.prepare("PRAGMA user_version").get()?.user_version).toBe(oldest)
+    expect(copy.prepare("SELECT title FROM threads").all()).toEqual([
+      { title: "Fix widget" },
+    ])
+    expect(copy.prepare("SELECT actor, kind FROM actions").all()).toEqual([
+      { actor: "user", kind: "done" },
+    ])
+    copy.close()
+  })
+
+  test("refuses a database that another store has open, until that one closes", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    const first = makeStore(dbPath)
+    expect(() => makeStore(dbPath)).toThrow(`${dbPath} is in use by another sema process`)
+    openStores.splice(openStores.indexOf(first), 1)
+    first.close()
+    expect(makeStore(dbPath).inboxRows()).toEqual([])
+  })
+
+  test("a write that fails partway leaves nothing behind, and the next one works", () => {
+    tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
+    const dbPath = join(tmp, "sema.db")
+    const store = makeStore(dbPath)
+    const raw = new DatabaseSync(dbPath)
+    onTestFinished(() => raw.close())
+    const count = (table: string) =>
+      raw.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n
+    // The thread's row is written before its sighting
+    raw.exec(`CREATE TRIGGER refuse BEFORE INSERT ON sightings
+      BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+    const n = makeNotification({ id: "1" })
+    expect(() => store.record(n, makeSighting(n))).toThrow("refused")
+    expect([count("threads"), count("sightings")]).toEqual([0, 0])
+
+    raw.exec("DROP TRIGGER refuse")
+    store.record(n, makeSighting(n))
+    expect(store.inboxRows().map((r) => r.title)).toEqual(["Fix widget"])
   })
 
   test("refuses a database with a schema version it can't migrate and leaves it as it is", () => {

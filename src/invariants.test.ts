@@ -2,12 +2,20 @@
 // interleavings of sightings, actions, and restarts, and checks the store's
 // invariants (see Store.check) and what the user sees after each step.
 
-import { mkdtempSync, rmSync } from "node:fs"
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { makeFakeGitHub, makeNotification } from "./fake-github.ts"
+import type { FilterRule } from "./filters.ts"
 import type { GitHubClient, Subject } from "./github.ts"
 import { Inbox } from "./inbox.ts"
 import { Store } from "./store.ts"
@@ -19,6 +27,14 @@ import {
   type TimelineEvent,
   type WorkflowRun,
 } from "./types.ts"
+
+// Sema reads filters.json in every sync. The interleavings' fake clock would
+// run on during a real read, so that a sync took a random time.
+vi.mock("node:fs/promises", async (original) => ({
+  ...(await original<typeof import("node:fs/promises")>()),
+  stat: async (path: string) => statSync(path),
+  readFile: async (path: string, encoding: "utf8") => readFileSync(path, encoding),
+}))
 
 /** Timestamp `minute` minutes and `second` seconds past 2026-11-20T10:00Z */
 const at = (minute: number, second = 0) =>
@@ -110,7 +126,7 @@ function reader(path: string) {
       db
         .prepare(
           `SELECT a.id, a.thread_id, a.at, a.actor, a.kind, a.sighting_id, s.notification_id,
-             s.updated_at
+             s.updated_at, a.why ->> 'rule' AS rule
            FROM actions a JOIN sightings s ON s.id = a.sighting_id ORDER BY a.id`,
         )
         .all() as {
@@ -122,6 +138,7 @@ function reader(path: string) {
         sighting_id: number
         notification_id: string
         updated_at: string
+        rule: string | null
       }[],
     close: () => db.close(),
   }
@@ -289,6 +306,14 @@ describe("interleavings", () => {
   const RUN_TRIES = 3
   afterEach(() => vi.useRealTimers())
 
+  /** What filters.json can have: a rule that needs the timeline and leaves
+   *  what addresses the user, one that matches every thread without it, and
+   *  one that keeps every thread from both */
+  const BOBS = { id: "bobs", name: "bobs", itemActors: ["bob"], skipIfAddressed: true }
+  const ALL = { id: "all", name: "all", repo: "o/r" }
+  const KEEP = { id: "keep", name: "keep", repo: "o/r", keep: true }
+  const FILTERS: FilterRule[][] = [[], [BOBS], [ALL], [BOBS, ALL, KEEP]]
+
   /** Timestamp `k` ten-second ticks past 2026-11-20T10:00Z */
   const tick = (k: number) =>
     new Date(Date.parse("2026-11-20T10:00:00.000Z") + k * 10_000).toISOString()
@@ -297,8 +322,8 @@ describe("interleavings", () => {
    *  notifications, a failed run's notification on its branch, and one on
    *  main, and on pull request 9, whose only notification is a failed run's,
    *  so that GitHub lists nothing when it is merged or reopened, checking the
-   *  invariants after each. Then check that quiet syncs
-   *  store what GitHub lists. */
+   *  invariants after each. Then check that quiet syncs store what GitHub
+   *  lists, and that a filter that matches all of it marks it done. */
   async function interleave(seed: number, steps: number, lines: string[]) {
     const rand = random(seed)
     const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)]!
@@ -368,6 +393,8 @@ describe("interleavings", () => {
     const fresh: number[] = []
     // The user's last close of the pull request at each accepted request
     const closes: string[] = []
+    // The rules filters.json had at each accepted request
+    const inForce: FilterRule[][] = []
     const github: GitHubClient = {
       ...client,
       async getTimeline(repo, number) {
@@ -413,6 +440,7 @@ describe("interleavings", () => {
         await client.write(op, id)
         accepted.push(db.sightings().at(-1)?.id ?? 0)
         fresh.push(fetchedThrough)
+        inForce.push(filters)
         closes.push(lastClose(id))
         if (op === "done") {
           truth.delete(id)
@@ -420,9 +448,24 @@ describe("interleavings", () => {
         }
       },
     }
+    const filtersPath = join(dirname(path), "filters.json")
+    let filters: FilterRule[] = []
+    let saves = 0
+    const saveFilters = (rules: FilterRule[]) => {
+      filters = rules
+      writeFileSync(filtersPath, JSON.stringify({ rules }))
+      // Sema reads the file again when its time changes
+      utimesSync(filtersPath, ++saves, saves)
+    }
     // With a fine-grained token for o, so that sema could merge o/r#7
     const start = () =>
-      new Inbox({ store, github, undoMs: UNDO_MS, fineGrainedOwners: ["o"] })
+      new Inbox({
+        store,
+        github,
+        filtersPath,
+        undoMs: UNDO_MS,
+        fineGrainedOwners: ["o"],
+      })
     let inbox = start()
     const db = reader(path)
     const reasons: Record<string, string> = { p: "subscribed", q: "mention" }
@@ -543,6 +586,10 @@ describe("interleavings", () => {
             : `toggle ${which} failures`
         },
         async () => {
+          saveFilters(pick(FILTERS))
+          return `filters [${filters.map((r) => r.id)}]`
+        },
+        async () => {
           const ms = Math.floor(rand() * 2 * POLL_MS)
           await inbox.view()
           await advance(ms)
@@ -642,6 +689,17 @@ describe("interleavings", () => {
     /** Whether the sighting `s` adds nothing (see Store) */
     const addsNothing = (s: Sighting, all: readonly Sighting[]) =>
       (s.found === "changed" || s.found === "same") && !addressed(s, all)
+    /** The unresolved sightings: those after their notification's last done, by
+     *  default of all the `actions`, that add something */
+    const unresolvedOf = (all: readonly Sighting[], actions = db.actions()) => {
+      const done = new Map<string, string>()
+      for (const a of actions)
+        if (a.kind === "done" && a.updated_at > (done.get(a.notification_id) ?? ""))
+          done.set(a.notification_id, a.updated_at)
+      return all.filter(
+        (s) => s.updated_at > (done.get(s.notification_id) ?? "") && !addsNothing(s, all),
+      )
+    }
     const check = () => {
       expect(store.check()).toEqual([])
       if (violations.length)
@@ -652,18 +710,11 @@ describe("interleavings", () => {
       // Only the user merges or sets auto-merge, through the page, which this
       // test never does
       expect([...state.merges, ...state.autoMerges], "merge requests").toEqual([])
-      // The unresolved sightings: those after their notification's last done
-      // that add something
-      const done = new Map<string, string>()
-      for (const a of db.actions())
-        if (a.kind === "done" && a.updated_at > (done.get(a.notification_id) ?? ""))
-          done.set(a.notification_id, a.updated_at)
       const all = db.sightings()
-      const unresolved = all.filter(
-        (s) => s.updated_at > (done.get(s.notification_id) ?? "") && !addsNothing(s, all),
-      )
+      const unresolved = unresolvedOf(all)
       // The merged, own, and unsubscribed rules never act on a sighting that
-      // newly addresses the user, except that the merged rule acts on a
+      // newly addresses the user, nor a filter with skipIfAddressed on one
+      // that addresses the user at all, except that the merged rule acts on a
       // failed run's from before the user's close: the newest unresolved one
       // of the thread when they decide, which is what sema had stored when it
       // sent the request, since nothing on the thread arrived after. A done is
@@ -671,13 +722,31 @@ describe("interleavings", () => {
       const actions = db.actions()
       expect(actions.length, "an action for each accepted request").toBe(accepted.length)
       for (const [i, a] of actions.entries()) {
-        if (!["merged", "own", "unsubscribed"].includes(a.actor)) continue
+        if (a.actor === "filter") {
+          const rules = inForce[i]!
+          if (rules.includes(KEEP) || !rules.some((r) => r.id === a.rule))
+            throw new Error(
+              `filter ${a.rule} marked thread ${a.thread_id} done while filters.json had [${rules.map((r) => r.id)}]`,
+            )
+        }
+        if (a.actor === "user") continue
         const bound = accepted[i]!
         const thread = all.filter((s) => s.thread_id === a.thread_id)
         const earlier = actions.slice(0, i).filter((b) => b.thread_id === a.thread_id)
+        const left = unresolvedOf(all, earlier)
+          .filter((s) => s.thread_id === a.thread_id && s.id <= bound)
+          .sort((x, y) => x.updated_at.localeCompare(y.updated_at) || x.id - y.id)
+        // Only the merged rule clears more than the sighting it judged
+        if (a.actor !== "merged" && left.length > 1)
+          throw new Error(
+            `${a.actor} marked thread ${a.thread_id} done with sightings ${left.map((s) => s.id)} unresolved`,
+          )
+        // This filter needs no timeline and marks done what addresses the user
+        if (a.rule === ALL.id) continue
         const resent = earlier.some(
           (b) =>
             b.actor === a.actor &&
+            b.rule === a.rule &&
             !thread.some((s) => s.id > accepted[actions.indexOf(b)]! && s.id <= bound),
         )
         if (resent) continue
@@ -691,24 +760,17 @@ describe("interleavings", () => {
           throw new Error(
             `${a.actor} marked thread ${a.thread_id} done with no timeline fetched since sighting ${since[0]!.id} arrived`,
           )
-        const doneAt = new Map<string, string>()
-        for (const b of earlier)
-          if (b.kind === "done" && b.updated_at > (doneAt.get(b.notification_id) ?? ""))
-            doneAt.set(b.notification_id, b.updated_at)
-        const judged = thread
-          .filter(
-            (s) =>
-              s.id <= bound &&
-              s.updated_at > (doneAt.get(s.notification_id) ?? "") &&
-              !addsNothing(s, all),
-          )
-          .sort((x, y) => x.updated_at.localeCompare(y.updated_at) || x.id - y.id)
-          .at(-1)
+        const judged = left.at(-1)
         const seenRun =
           a.actor === "merged" &&
           judged?.reason === "ci_activity" &&
           judged.updated_at < closes[i]!
-        if (judged && addressed(judged, all) && !seenRun)
+        const addresses =
+          judged &&
+          (a.actor === "filter"
+            ? DIRECT_REASONS.has(judged.reason)
+            : addressed(judged, all) && !seenRun)
+        if (addresses)
           throw new Error(
             `${a.actor} marked thread ${a.thread_id} done at ${judged.notification_id}'s ${judged.updated_at}, which addresses the user`,
           )
@@ -770,6 +832,29 @@ describe("interleavings", () => {
       await quiet(RUN_TRIES + 1)
       const { error } = await inbox.view()
       if (!error) expect(unstored(), "notifications not stored").toEqual([])
+
+      // A filter that matches every thread then leaves only those with more
+      // than one unresolved sighting, or with a notification marked done
+      // elsewhere. The refresh makes up for timeline fetches that sema gave
+      // up on.
+      saveFilters([ALL])
+      notModified = false
+      refreshing = true
+      await inbox.sync(true)
+      refreshing = false
+      await quiet(2)
+      const all = db.sightings()
+      const left = unresolvedOf(all)
+      const kept = store.inboxRows().filter(({ id }) => {
+        const elsewhere = all.some(
+          (s) => s.thread_id === id && !truth.has(s.notification_id),
+        )
+        return !elsewhere && left.filter((s) => s.thread_id === id).length === 1
+      })
+      expect(
+        kept.map((r) => r.id),
+        "threads that the filter should have marked done",
+      ).toEqual([])
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
       // A replay shows sema's log too
@@ -789,7 +874,7 @@ describe("interleavings", () => {
     const lines = captureLog()
     const seeds = process.env.SEED
       ? [Number(process.env.SEED)]
-      : Array.from({ length: 150 }, (_, i) => i + 1)
+      : Array.from({ length: 250 }, (_, i) => i + 1)
     for (const seed of seeds) await interleave(seed, 40, lines)
   }, 120_000)
 })

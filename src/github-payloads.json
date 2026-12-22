@@ -1,0 +1,439 @@
+{
+  "timeline": [
+    {
+      "sha": "47984cf325e1e998c312a3a04297f6cbc246c69f",
+      "url": "https://api.github.com/repos/acme/core/git/commits/47984cf325e1e998c312a3a04297f6cbc246c69f",
+      "html_url": "https://github.com/acme/core/commit/47984cf325e1e998c312a3a04297f6cbc246c69f",
+      "author": {
+        "name": "Bob Example",
+        "email": "bob@example.com",
+        "date": "2025-07-07T21:57:54Z"
+      },
+      "committer": {
+        "name": "Bob Example",
+        "email": "bob@example.com",
+        "date": "2025-07-07T21:57:54Z"
+      },
+      "tree": {
+        "sha": "368ced7ca01b5d5d0314bc41a24de9a1357cbec3",
+        "url": "https://api.github.com/repos/acme/core/git/trees/368ced7ca01b5d5d0314bc41a24de9a1357cbec3"
+      },
+      "message": "Some text",
+      "parents": [
+        {
+          "sha": "3da27b7e41d489f748c1085ffead568ee04594eb",
+          "url": "https://api.github.com/repos/acme/core/git/commits/3da27b7e41d489f748c1085ffead568ee04594eb",
+          "html_url": "https://github.com/acme/core/commit/3da27b7e41d489f748c1085ffead568ee04594eb"
+        }
+      ],
+      "verification": {
+        "verified": false,
+        "reason": "unsigned",
+        "signature": null,
+        "payload": null,
+        "verified_at": null
+      },
+      "event": "committed"
+    },
+    {
+      "id": 3002194741,
+      "user": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "body": null,
+      "commit_id": "e4be78940e898bd23163ddb67838c09258daf58b",
+      "state": "commented",
+      "html_url": "https://github.com/acme/core/pull/7#pullrequestreview-3002194741",
+      "pull_request_url": "https://api.github.com/repos/acme/core/pulls/7",
+      "_links": {
+        "html": {
+          "href": "https://github.com/acme/core/pull/7#pullrequestreview-3002194741"
+        },
+        "pull_request": {
+          "href": "https://api.github.com/repos/acme/core/pulls/7"
+        }
+      },
+      "submitted_at": "2025-07-09T16:13:27Z",
+      "updated_at": "2025-07-09T16:13:27Z",
+      "author_association": "MEMBER",
+      "event": "reviewed"
+    },
+    {
+      "url": "https://api.github.com/repos/acme/core/issues/comments/3053272801",
+      "html_url": "https://github.com/acme/core/pull/7#issuecomment-3053272801",
+      "issue_url": "https://api.github.com/repos/acme/core/issues/7",
+      "id": 3053272801,
+      "user": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "created_at": "2025-07-09T16:22:48Z",
+      "updated_at": "2025-07-09T16:22:48Z",
+      "body": "Some text",
+      "author_association": "MEMBER",
+      "reactions": {
+        "url": "https://api.github.com/repos/acme/core/issues/comments/3053272801/reactions",
+        "total_count": 0,
+        "+1": 0,
+        "-1": 0,
+        "laugh": 0,
+        "hooray": 0,
+        "confused": 0,
+        "heart": 0,
+        "rocket": 0,
+        "eyes": 0
+      },
+      "performed_via_github_app": null,
+      "minimized": null,
+      "event": "commented",
+      "actor": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      }
+    },
+    {
+      "id": 18552929411,
+      "url": "https://api.github.com/repos/acme/core/issues/events/18552929411",
+      "actor": {
+        "login": "bob",
+        "type": "User",
+        "site_admin": false
+      },
+      "event": "ready_for_review",
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2025-07-09T20:13:03Z",
+      "performed_via_github_app": null
+    },
+    {
+      "id": 19765101513,
+      "url": "https://api.github.com/repos/acme/core/issues/events/19765101513",
+      "actor": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "event": "renamed",
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2025-09-18T04:51:16Z",
+      "rename": {
+        "from": "Old title",
+        "to": "New title"
+      },
+      "performed_via_github_app": null
+    },
+    {
+      "id": 19765173766,
+      "url": "https://api.github.com/repos/acme/core/issues/events/19765173766",
+      "actor": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "event": "head_ref_force_pushed",
+      "commit_id": "2c6de5dcf99030a8e37bc62cfb55ca7057551c07",
+      "commit_url": "https://api.github.com/repos/acme/core/commits/2c6de5dcf99030a8e37bc62cfb55ca7057551c07",
+      "created_at": "2025-09-18T04:57:36Z",
+      "performed_via_github_app": null
+    },
+    {
+      "id": 19776209742,
+      "url": "https://api.github.com/repos/acme/core/issues/events/19776209742",
+      "actor": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "event": "review_requested",
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2025-09-18T13:50:19Z",
+      "review_requester": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "requested_reviewer": {
+        "login": "bob",
+        "type": "User",
+        "site_admin": false
+      },
+      "performed_via_github_app": null
+    },
+    {
+      "id": 19808610321,
+      "url": "https://api.github.com/repos/acme/core/issues/events/19808610321",
+      "actor": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "event": "auto_squash_enabled",
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2025-09-19T20:36:22Z",
+      "performed_via_github_app": null
+    },
+    {
+      "id": 18691929930,
+      "url": "https://api.github.com/repos/acme/core/issues/events/18691929930",
+      "actor": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "event": "merged",
+      "commit_id": "8c54bea3a9e44af939967abcaff4f6d95a57a0aa",
+      "commit_url": "https://api.github.com/repos/acme/core/commits/8c54bea3a9e44af939967abcaff4f6d95a57a0aa",
+      "created_at": "2025-07-18T02:45:44Z",
+      "performed_via_github_app": null
+    },
+    {
+      "id": 18691929938,
+      "url": "https://api.github.com/repos/acme/core/issues/events/18691929938",
+      "actor": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "event": "closed",
+      "commit_id": null,
+      "commit_url": null,
+      "created_at": "2025-07-18T02:45:44Z",
+      "state_reason": null,
+      "intent": null,
+      "performed_via_github_app": null
+    }
+  ],
+  "reviewComments": [
+    {
+      "url": "https://api.github.com/repos/acme/core/pulls/comments/2195432178",
+      "pull_request_review_id": 3002194741,
+      "id": 2195432178,
+      "diff_hunk": "@@ -1,2 +1,6 @@\n one\n+two\n+three\n+four\n+five",
+      "path": "src/a.ts",
+      "commit_id": "e3a7710ce0441abf3ef89ce9c2b82359da749cfb",
+      "original_commit_id": "e4be78940e898bd23163ddb67838c09258daf58b",
+      "user": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "body": "Some text",
+      "created_at": "2025-07-09T16:13:27Z",
+      "updated_at": "2025-07-09T16:13:27Z",
+      "html_url": "https://github.com/acme/core/pull/7#discussion_r2195432178",
+      "pull_request_url": "https://api.github.com/repos/acme/core/pulls/7",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/acme/core/pulls/comments/2195432178"
+        },
+        "html": {
+          "href": "https://github.com/acme/core/pull/7#discussion_r2195432178"
+        },
+        "pull_request": {
+          "href": "https://api.github.com/repos/acme/core/pulls/7"
+        }
+      },
+      "reactions": {
+        "url": "https://api.github.com/repos/acme/core/pulls/comments/2195432178/reactions",
+        "total_count": 0,
+        "+1": 0,
+        "-1": 0,
+        "laugh": 0,
+        "hooray": 0,
+        "confused": 0,
+        "heart": 0,
+        "rocket": 0,
+        "eyes": 0
+      },
+      "start_line": null,
+      "original_start_line": null,
+      "start_side": null,
+      "line": null,
+      "original_line": 480,
+      "side": "RIGHT",
+      "author_association": "MEMBER",
+      "original_position": 297,
+      "position": 1,
+      "subject_type": "line",
+      "is_copilot_code_review": false,
+      "copilot_code_review_severity": null,
+      "copilot_code_review_sources": []
+    },
+    {
+      "url": "https://api.github.com/repos/acme/core/pulls/comments/2195580277",
+      "pull_request_review_id": 3002411607,
+      "id": 2195580277,
+      "diff_hunk": "@@ -1,2 +1,6 @@\n one\n+two\n+three\n+four\n+five",
+      "path": "src/a.ts",
+      "commit_id": "e3a7710ce0441abf3ef89ce9c2b82359da749cfb",
+      "original_commit_id": "e4be78940e898bd23163ddb67838c09258daf58b",
+      "user": {
+        "login": "bob",
+        "type": "User",
+        "site_admin": false
+      },
+      "body": "Some text",
+      "created_at": "2025-07-09T17:23:42Z",
+      "updated_at": "2025-07-09T17:24:31Z",
+      "html_url": "https://github.com/acme/core/pull/7#discussion_r2195580277",
+      "pull_request_url": "https://api.github.com/repos/acme/core/pulls/7",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/acme/core/pulls/comments/2195580277"
+        },
+        "html": {
+          "href": "https://github.com/acme/core/pull/7#discussion_r2195580277"
+        },
+        "pull_request": {
+          "href": "https://api.github.com/repos/acme/core/pulls/7"
+        }
+      },
+      "reactions": {
+        "url": "https://api.github.com/repos/acme/core/pulls/comments/2195580277/reactions",
+        "total_count": 0,
+        "+1": 0,
+        "-1": 0,
+        "laugh": 0,
+        "hooray": 0,
+        "confused": 0,
+        "heart": 0,
+        "rocket": 0,
+        "eyes": 0
+      },
+      "start_line": null,
+      "original_start_line": null,
+      "start_side": null,
+      "line": null,
+      "original_line": 480,
+      "side": "RIGHT",
+      "in_reply_to_id": 2195432178,
+      "author_association": "MEMBER",
+      "original_position": 297,
+      "position": 1,
+      "subject_type": "line",
+      "is_copilot_code_review": false,
+      "copilot_code_review_severity": null,
+      "copilot_code_review_sources": []
+    },
+    {
+      "url": "https://api.github.com/repos/acme/core/pulls/comments/2198736753",
+      "pull_request_review_id": 3007362465,
+      "id": 2198736753,
+      "diff_hunk": "@@ -1,2 +1,6 @@\n one\n+two\n+three\n+four\n+five",
+      "path": "src/a.ts",
+      "commit_id": "e3a7710ce0441abf3ef89ce9c2b82359da749cfb",
+      "original_commit_id": "1f4b45d276c5e507c3efa69e3c59eec493c91a11",
+      "user": {
+        "login": "alice",
+        "type": "User",
+        "site_admin": false
+      },
+      "body": "Some text",
+      "created_at": "2025-07-10T21:01:29Z",
+      "updated_at": "2025-07-10T21:01:29Z",
+      "html_url": "https://github.com/acme/core/pull/7#discussion_r2198736753",
+      "pull_request_url": "https://api.github.com/repos/acme/core/pulls/7",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/acme/core/pulls/comments/2198736753"
+        },
+        "html": {
+          "href": "https://github.com/acme/core/pull/7#discussion_r2198736753"
+        },
+        "pull_request": {
+          "href": "https://api.github.com/repos/acme/core/pulls/7"
+        }
+      },
+      "reactions": {
+        "url": "https://api.github.com/repos/acme/core/pulls/comments/2198736753/reactions",
+        "total_count": 0,
+        "+1": 0,
+        "-1": 0,
+        "laugh": 0,
+        "hooray": 0,
+        "confused": 0,
+        "heart": 0,
+        "rocket": 0,
+        "eyes": 0
+      },
+      "start_line": null,
+      "original_start_line": null,
+      "start_side": null,
+      "line": 492,
+      "original_line": 495,
+      "side": "RIGHT",
+      "author_association": "MEMBER",
+      "original_position": 314,
+      "position": 309,
+      "subject_type": "line",
+      "is_copilot_code_review": false,
+      "copilot_code_review_severity": null,
+      "copilot_code_review_sources": []
+    }
+  ],
+  "pull": {
+    "url": "https://api.github.com/repos/acme/core/pulls/7",
+    "id": 2651829520,
+    "html_url": "https://github.com/acme/core/pull/7",
+    "diff_url": "https://github.com/acme/core/pull/7.diff",
+    "patch_url": "https://github.com/acme/core/pull/7.patch",
+    "issue_url": "https://api.github.com/repos/acme/core/issues/7",
+    "commits_url": "https://api.github.com/repos/acme/core/pulls/7/commits",
+    "review_comments_url": "https://api.github.com/repos/acme/core/pulls/7/comments",
+    "review_comment_url": "https://api.github.com/repos/acme/core/pulls/comments{/number}",
+    "comments_url": "https://api.github.com/repos/acme/core/issues/7/comments",
+    "statuses_url": "https://api.github.com/repos/acme/core/statuses/e3a7710ce0441abf3ef89ce9c2b82359da749cfb",
+    "number": 7,
+    "state": "closed",
+    "locked": false,
+    "title": "New title",
+    "user": {
+      "login": "bob",
+      "type": "User",
+      "site_admin": false
+    },
+    "body": "Some text",
+    "labels": [],
+    "milestone": null,
+    "active_lock_reason": null,
+    "created_at": "2025-07-09T06:41:56Z",
+    "updated_at": "2025-07-18T02:45:46Z",
+    "closed_at": "2025-07-18T02:45:44Z",
+    "merged_at": "2025-07-18T02:45:44Z",
+    "merge_commit_sha": "8c54bea3a9e44af939967abcaff4f6d95a57a0aa",
+    "assignee": null,
+    "assignees": [],
+    "requested_reviewers": [],
+    "requested_teams": [],
+    "head": {
+      "ref": "fix",
+      "sha": "e3a7710ce0441abf3ef89ce9c2b82359da749cfb"
+    },
+    "author_association": "MEMBER",
+    "auto_merge": null,
+    "draft": false,
+    "merged": true,
+    "mergeable": null,
+    "rebaseable": null,
+    "mergeable_state": "unknown",
+    "merged_by": {
+      "login": "alice",
+      "type": "User",
+      "site_admin": false
+    },
+    "comments": 13,
+    "review_comments": 11,
+    "maintainer_can_modify": false,
+    "commits": 25,
+    "additions": 1162,
+    "deletions": 267,
+    "changed_files": 19
+  }
+}

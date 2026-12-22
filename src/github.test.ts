@@ -9,6 +9,7 @@ import {
   type Tokens,
 } from "./github.ts"
 import { Inbox } from "./inbox.ts"
+import payloads from "./github-payloads.json" with { type: "json" }
 import { createApp } from "./server.ts"
 import { Store } from "./store.ts"
 import { captureLog } from "./test-log.ts"
@@ -636,6 +637,73 @@ describe("github client", () => {
     ])
   })
 
+  // github-payloads.json has events, review comments, and a pull request that
+  // GitHub returned for public pull requests, with names and text replaced.
+  // Unlike the payloads written by hand here, they have the fields GitHub
+  // sends and not only the ones this client reads.
+  test("reads a recorded timeline, where each kind of event has its author and time in fields of its own", async () => {
+    const client = createGitHubClient(ONE_TOKEN, async () =>
+      Response.json(payloads.timeline),
+    )
+    const events = await client.getTimeline("acme/core", 7)
+    expect(events.map((e) => [e.event, e.who, e.at])).toEqual([
+      ["committed", "Bob Example", "2025-07-07T21:57:54.000Z"],
+      ["reviewed", "alice", "2025-07-09T16:13:27.000Z"],
+      ["commented", "alice", "2025-07-09T16:22:48.000Z"],
+      ["ready_for_review", "bob", "2025-07-09T20:13:03.000Z"],
+      ["renamed", "alice", "2025-09-18T04:51:16.000Z"],
+      ["head_ref_force_pushed", "alice", "2025-09-18T04:57:36.000Z"],
+      ["review_requested", "alice", "2025-09-18T13:50:19.000Z"],
+      ["auto_squash_enabled", "alice", "2025-09-19T20:36:22.000Z"],
+      ["merged", "alice", "2025-07-18T02:45:44.000Z"],
+      ["closed", "alice", "2025-07-18T02:45:44.000Z"],
+    ])
+    const [commit, review, comment] = events
+    expect(commit).toMatchObject({
+      sha: "47984cf325e1e998c312a3a04297f6cbc246c69f",
+      body: "Some text",
+    })
+    expect(review).toMatchObject({ id: 3002194741, state: "commented", body: null })
+    expect(comment).toMatchObject({
+      id: 3053272801,
+      body: "Some text",
+      url: "https://github.com/acme/core/pull/7#issuecomment-3053272801",
+    })
+    expect(events[4]?.rename).toEqual({ from: "Old title", to: "New title" })
+    expect(events[6]?.requested).toBe("bob")
+  })
+
+  test("reads recorded review comments, with an outdated one at its original line", async () => {
+    const client = createGitHubClient(ONE_TOKEN, async () =>
+      Response.json(payloads.reviewComments),
+    )
+    const comments = await client.getReviewComments("acme/core", 7)
+    expect(comments.map((c) => [c.id, c.who, c.line, c.reviewId, c.inReplyTo])).toEqual([
+      [2195432178, "alice", 480, 3002194741, undefined],
+      [2195580277, "bob", 480, 3002411607, 2195432178],
+      // Moved since: it was on line 495
+      [2198736753, "alice", 492, 3007362465, undefined],
+    ])
+    expect(comments[0]).toMatchObject({
+      event: "review_comment",
+      at: "2025-07-09T16:13:27.000Z",
+      path: "src/a.ts",
+      diffHunk: "+two\n+three\n+four\n+five",
+    })
+  })
+
+  test("reads a recorded merged pull request", async () => {
+    const client = createGitHubClient(ONE_TOKEN, async () => Response.json(payloads.pull))
+    expect(await client.getSubject(`${API}/repos/acme/core/pulls/7`)).toMatchObject({
+      state: "closed",
+      merged: true,
+      draft: false,
+      user: { login: "bob" },
+      head: { sha: payloads.pull.head.sha },
+      changed_files: payloads.pull.changed_files,
+    })
+  })
+
   test("keeps the review and the replied-to comment of review comments", async () => {
     const client = createGitHubClient(
       ONE_TOKEN,
@@ -867,6 +935,38 @@ describe("github client", () => {
       },
     ])
   })
+
+  test.each(["done", "unsubscribe"] as const)(
+    "a rate-limited %s has GitHub's retry time, and one refused for another reason has no rateLimit",
+    async (op) => {
+      captureLog()
+      const reset = Math.ceil(Date.now() / 1000) + 600
+      const refused = (status: number, message: string, headers = {}) =>
+        createGitHubClient(ONE_TOKEN, async () =>
+          Response.json({ message }, { status, headers }),
+        )
+          .write(op, "1")
+          .then(
+            () => "sent",
+            (e: Partial<RateLimited>) => e.rateLimit,
+          )
+      const primary = await refused(403, "API rate limit exceeded", {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": `${reset}`,
+      })
+      expect(primary).toEqual({ retryAfterMs: expect.closeTo(600_000, -4) })
+      const secondary = "You have exceeded a secondary rate limit"
+      expect(await refused(403, secondary, { "retry-after": "60" })).toEqual({
+        retryAfterMs: 60_000,
+      })
+      expect(await refused(403, secondary)).toEqual({ retryAfterMs: null })
+      expect(await refused(429, "slow down", { "retry-after": "7" })).toEqual({
+        retryAfterMs: 7000,
+      })
+      expect(await refused(403, "Resource not accessible")).toBeUndefined()
+      expect(await refused(502, "Bad gateway", { "retry-after": "7" })).toBeUndefined()
+    },
+  )
 
   test("write refuses thread IDs that are not ASCII digits and unknown operations", async () => {
     const { client, sent } = recordingClient()
