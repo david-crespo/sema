@@ -85,6 +85,7 @@ test.describe("a pull request's tabs", () => {
     await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}/files$`))
     await expect(tab(page, "Files")).toHaveAttribute("aria-current", "page")
     await expect(fileLink(page, "docs/sync.md")).toBeVisible()
+    await expect(page.locator(".file-lines")).toHaveText(["+14−2", "+4−4", "+84"])
     await expect(fileLink(page, "limits.ts → rate-limit.ts")).toBeVisible()
     await expect(page.getByText("Looks right to me")).toBeHidden()
     // A file links to its place in GitHub's diff, in a new tab

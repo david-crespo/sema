@@ -9,11 +9,15 @@ import { Icon, Status } from "./parts.tsx"
 import { fileLabel, fileThreads, type TimelineUnit } from "./timeline.ts"
 import type { ChangedFile, PullFiles } from "../src/types.ts"
 
-/** Lines added and removed, as `+12 −3` */
+/** Lines added and removed, as `+12 −3`, without a side that is 0 unless both are */
 export const Lines = (props: { class: string; additions: number; deletions: number }) => (
   <span class={`lines ${props.class}`}>
-    <span class="lines-added">{`+${props.additions}`}</span>
-    <span class="lines-removed">{`−${props.deletions}`}</span>
+    {(props.additions > 0 || !props.deletions) && (
+      <span class="lines-added">{`+${props.additions}`}</span>
+    )}
+    {(props.deletions > 0 || !props.additions) && (
+      <span class="lines-removed">{`−${props.deletions}`}</span>
+    )}
   </span>
 )
 
