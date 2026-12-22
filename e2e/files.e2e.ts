@@ -11,6 +11,7 @@ import {
   failRun,
   file,
   openThread,
+  post,
   putThread,
   review,
   row,
@@ -192,19 +193,19 @@ test.describe("a pull request's tabs", () => {
     await badge("src/sync/backoff.ts").click()
     await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}$`))
     // The first thread on the page is the newest
-    await expect(page.getByText("And here?")).toBeInViewport()
+    await expect(post(page, "And here?")).toBeInViewport()
     await expect(page.locator(".review-thread.is-target")).toContainText("backoff.ts:9")
 
     // Once the thread's comments are seen, its badge is gray, with no reload.
     // The older thread on backoff.ts is far below, still unseen.
-    await expect(page.getByText("Typo")).toBeInViewport()
+    await expect(post(page, "Typo")).toBeInViewport()
     await seen
     await page.keyboard.press("f")
     await expect(badge("docs/sync.md")).not.toHaveClass(/is-unseen/)
     await expect(badge("src/sync/backoff.ts")).toHaveClass(/is-unseen/)
     await badge("src/sync/backoff.ts").click()
     await expect(page.locator(".review-thread.is-target")).toContainText("backoff.ts:3")
-    await expect(page.getByText("Why three?")).toBeInViewport()
+    await expect(post(page, "Why three?")).toBeInViewport()
   })
 
   test("a badge's jump leaves the newer comments it passes over unseen until their end is on screen", async ({
@@ -241,8 +242,8 @@ test.describe("a pull request's tabs", () => {
       .locator(".file-row", { hasText: "src/sync/backoff.ts" })
       .getByRole("button")
       .click()
-    await expect(page.getByText("Why three?")).toBeInViewport()
-    await expect(page.getByText("Step 40 of the plan.")).not.toBeInViewport()
+    await expect(post(page, "Why three?")).toBeInViewport()
+    await expect(post(page, "Step 40 of the plan.")).not.toBeInViewport()
     await expect.poll(() => seen().has(`review_comment:${inline[0]!.id}`)).toBe(true)
     // After the dwell time and the batch's send, the comment above the jump is
     // still unseen
@@ -250,7 +251,7 @@ test.describe("a pull request's tabs", () => {
     expect(seen().has(tallKey)).toBe(false)
     await expect(tab(page, "Activity").locator(".tab-dot")).toBeVisible()
 
-    await page.getByText("Step 40 of the plan.").scrollIntoViewIfNeeded()
+    await post(page, "Step 40 of the plan.").scrollIntoViewIfNeeded()
     await expect.poll(() => seen().has(tallKey)).toBe(true)
   })
 
@@ -389,6 +390,6 @@ test.describe("a pull request's tabs @touch", () => {
 
     await page.locator(".file-threads").tap()
     await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}$`))
-    await expect(page.getByText("And here?")).toBeInViewport()
+    await expect(post(page, "And here?")).toBeInViewport()
   })
 })

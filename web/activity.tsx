@@ -3,7 +3,7 @@
 // other activity, and each item's body.
 
 import { Fragment } from "preact"
-import { useLayoutEffect, useRef, useState } from "preact/hooks"
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
 import { Reactions } from "./reactions.tsx"
 import { dayOf, fullTime, Icon, timeOf, when } from "./parts.tsx"
 import {
@@ -17,7 +17,7 @@ import {
   type ReviewThread,
   type TimelineEntry,
 } from "./timeline.ts"
-import type { ThreadComment } from "../src/types.ts"
+import type { ThreadComment, ThreadItem } from "../src/types.ts"
 
 /** The timeline's rows, each review thread after the review it belongs to,
  *  with the date above the first row of each day more than a day ago */
@@ -56,6 +56,27 @@ const markdown = (html: string | null | undefined, text: string | null | undefin
         dangerouslySetInnerHTML: { __html: html },
       }
     : { class: "event-body markdown-body", children: <p>{text ?? ""}</p> }
+
+/** The start of a post's text on one line, for a card that is closed. Quotes
+ *  are left out unless the post is nothing else, since a reply often starts
+ *  with one. */
+function previewOf(e: ThreadItem): string {
+  const words = (text: string | null | undefined) =>
+    (text ?? "").replace(/\s+/g, " ").trim().slice(0, PREVIEW_CHARS)
+  if (!e.bodyHtml?.trim()) return words(e.body)
+  const { body } = new DOMParser().parseFromString(e.bodyHtml, "text/html")
+  // Joined with spaces, since blocks can have no space between them
+  const textOf = (blocks: Element[]) => words(blocks.map((b) => b.textContent).join(" "))
+  const blocks = [...body.children]
+  return (
+    textOf(blocks.filter((b) => !b.matches("blockquote"))) ||
+    textOf(blocks) ||
+    words(body.textContent)
+  )
+}
+
+/** More than fits on the line at any width */
+const PREVIEW_CHARS = 200
 
 /** The opening post, clamped when activity follows unless its full height is
  *  at most 1.5 times the cutoff */
@@ -128,7 +149,8 @@ const When = ({ at, dated }: { at: string | null; dated?: boolean }) =>
 
 /** A review thread: its location and diff once, then its comments, with the
  *  leading seen ones folded, or all of it on one line when nothing is new.
- *  The line says when the thread is resolved and counts the new comments. */
+ *  The line says when the thread is resolved, counts the comments and the new
+ *  ones, and has the start of the last one. */
 function CommentThread({ t }: { t: ReviewThread }) {
   const all = t.folded === t.comments.length
   const [collapsed, setCollapsed] = useState(all)
@@ -138,6 +160,7 @@ function CommentThread({ t }: { t: ReviewThread }) {
   const n = t.comments.length
   const fresh = t.comments.filter((c) => !c.item.seen).length
   const who = last.who || "someone"
+  const preview = useMemo(() => previewOf(last), [last])
   return (
     <article
       class={`event-card review-thread${collapsed ? " is-collapsed" : ""}`}
@@ -165,8 +188,11 @@ function CommentThread({ t }: { t: ReviewThread }) {
                 <span class="event-action truncate">
                   {[
                     t.resolved && "Resolved",
-                    n === 1 ? `1 comment by ${who}` : `${n} comments, last ${who}`,
+                    n > 1 && `${n} comments`,
                     fresh && `${fresh} new`,
+                    preview
+                      ? `${who}: ${preview}`
+                      : `${n > 1 ? "last" : "comment"} by ${who}`,
                   ]
                     .filter(Boolean)
                     .join(" · ")}
@@ -216,6 +242,10 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
   const { entry } = props
   const { item: e } = entry
   const [collapsed, setCollapsed] = useState(entry.collapsed)
+  const preview = useMemo(
+    () => (entry.card && collapsed ? previewOf(e) : ""),
+    [entry.card, collapsed, e],
+  )
   const who = <span class="event-who">{e.who || "someone"}</span>
   const when = <When at={e.at} dated={props.reply} />
   const end = entry.tracked && (
@@ -293,6 +323,7 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
           <span class="event-desc">
             {who}
             {action}
+            {preview && <span class="event-preview truncate">{preview}</span>}
             {collapsed && <Reactions of={e} />}
           </span>
           {(!e.url || verbLink) && when}

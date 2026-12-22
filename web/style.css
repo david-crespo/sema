@@ -1293,6 +1293,32 @@ a.btn {
   color: var(--ink-strong);
 }
 
+/* The start of a collapsed comment's text: after its verb, or on a phone on a
+   line of its own under it, as a review thread's summary is. Its reactions
+   stay beside the verb there, and are after the text on a wide screen. */
+.event-desc:has(> .event-preview) {
+  display: flex;
+  align-items: baseline;
+  > :not(.event-preview) {
+    flex-shrink: 0;
+  }
+  @media (max-width: 699px) {
+    flex-wrap: wrap;
+  }
+}
+
+.event-preview {
+  min-width: 0;
+  margin-left: 10px;
+  font-size: 13px;
+  @media (max-width: 699px) {
+    order: 1;
+    flex-basis: 100%;
+    margin-left: 0;
+    line-height: 18px;
+  }
+}
+
 /* The assignee, label, or milestone a one-line item is about */
 .event-subject {
   color: var(--ink);

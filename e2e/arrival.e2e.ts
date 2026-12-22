@@ -8,6 +8,7 @@ import {
   event,
   expect,
   openThread,
+  post,
   putThread,
   reply,
   review,
@@ -125,18 +126,18 @@ test.describe("new activity on an open thread", () => {
     await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(3)
     await page.getByRole("button", { name: /inbox/i }).click()
     await openThread(page, "Add caching")
-    await expect(page.getByText("Rename to cache")).toBeHidden()
+    await expect(post(page, "Rename to cache")).toBeHidden()
     await item(page, "carol").getByRole("button", { name: /carol/ }).click()
-    await expect(page.getByText("Ship it?")).toBeVisible()
+    await expect(post(page, "Ship it?")).toBeVisible()
 
     addEvents(github, "pr", [
       comment("erin", "Looks good", 2),
       ...reply(root!, "alice", "Renamed it", 1),
     ])
     await sema.sync()
-    await expect(page.getByText("Looks good")).toBeVisible()
-    await expect(page.getByText("Ship it?")).toBeVisible()
-    await expect(page.getByText("Renamed it")).toBeVisible()
+    await expect(post(page, "Looks good")).toBeVisible()
+    await expect(post(page, "Ship it?")).toBeVisible()
+    await expect(post(page, "Renamed it")).toBeVisible()
     await expect(page.getByRole("button", { name: /1 earlier comment/i })).toBeVisible()
   })
 
@@ -158,7 +159,7 @@ test.describe("new activity on an open thread", () => {
     await page.setViewportSize({ width: 1280, height: 500 })
     await page.goto(sema.url)
     await openThread(page, "Add caching")
-    await page.getByText("Step 20 of the plan.").evaluate((e) => e.scrollIntoView())
+    await post(page, "Step 20 of the plan.").evaluate((e) => e.scrollIntoView())
     const top = async () => (await item(page, "Before the review").boundingBox())!.y
     const before = await top()
 
@@ -167,7 +168,7 @@ test.describe("new activity on an open thread", () => {
       ...reply(root!, "alice", "Renamed it", 1),
     ])
     await sema.sync()
-    await expect(page.getByText("Renamed it")).toBeAttached()
+    await expect(post(page, "Renamed it")).toBeAttached()
     expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(1)
   })
 

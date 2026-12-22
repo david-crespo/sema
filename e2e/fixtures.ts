@@ -310,6 +310,11 @@ export const file = (path: string, extra: Partial<ChangedFile> = {}): ChangedFil
 export const row = (page: Page, title: string | RegExp) =>
   page.locator(".thread-list").getByRole("link", { name: title })
 
+/** The text of a post or comment itself, not the preview of it that a collapsed
+ *  comment has in its bar */
+export const post = (page: Page, text: string) =>
+  page.locator(".event-body").getByText(text)
+
 /** The count of threads beside the inbox's title */
 export const inboxCount = (page: Page) =>
   page.getByRole("heading", { name: /inbox/i }).locator(".inbox-count")

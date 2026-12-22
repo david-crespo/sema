@@ -14,6 +14,7 @@ import {
   minutesAgo,
   openThread,
   pauseLiveUpdates,
+  post,
   putThread,
   reply,
   review,
@@ -606,8 +607,8 @@ test.describe("review threads", () => {
     await openThread(page, "Add caching")
 
     await expect(thread(page, "Renamed it")).toContainText("src/cache.ts:12")
-    await expect(page.getByText("Rename to cache")).toBeHidden()
-    await expect(page.getByText("Ship it?")).toBeHidden()
+    await expect(post(page, "Rename to cache")).toBeHidden()
+    await expect(post(page, "Ship it?")).toBeHidden()
     await expectOrder(page, ["src/cache.ts:12", "Renamed it", "One more thing"])
     await page.getByRole("button", { name: /1 earlier comment/i }).click()
     await expect(thread(page, "Renamed it")).toContainText("Rename to cache")
@@ -634,8 +635,8 @@ test.describe("review threads", () => {
 
     const line = page.getByRole("button", { name: /src\/cache\.ts:12/ })
     await expect(line).toHaveAttribute("aria-expanded", "true")
-    await expect(line).toContainText("Resolved · 2 comments, last alice · 2 new")
-    await expect(page.getByText("Renamed it")).toBeVisible()
+    await expect(line).toContainText("Resolved · 2 comments · 2 new · alice: Renamed it")
+    await expect(post(page, "Renamed it")).toBeVisible()
     // Its two comments are seen, and the two reviews, which have no line of
     // their own
     await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(4)
@@ -643,13 +644,42 @@ test.describe("review threads", () => {
     await page.getByRole("button", { name: "← Inbox" }).click()
     await openThread(page, "Add caching")
     await expect(line).toHaveAttribute("aria-expanded", "false")
-    await expect(line).toContainText("Resolved · 2 comments, last alice")
+    await expect(line).toContainText("Resolved · 2 comments · alice: Renamed it")
     await expect(line).not.toContainText("new")
-    await expect(page.getByText("Renamed it")).toBeHidden()
+    await expect(post(page, "Renamed it")).toBeHidden()
     await line.click()
-    await expect(page.getByText("Rename to cache")).toBeVisible()
-    await expect(page.getByText("Renamed it")).toBeVisible()
+    await expect(post(page, "Rename to cache")).toBeVisible()
+    await expect(post(page, "Renamed it")).toBeVisible()
   })
+})
+
+test("a collapsed comment and a collapsed review thread each show the start of the text, without quotes", async ({
+  page,
+  github,
+  start,
+}) => {
+  const [root, verdict] = review("bob", 60, {
+    comments: [{ path: "src/cache.ts", line: 12, code: "x", body: "Rename to cache" }],
+  })
+  const quoted = {
+    ...comment("me", "", 40),
+    body: "> Ship it?\n\nNot yet.\n\nOne test left.",
+    bodyHtml:
+      "<blockquote><p>Ship it?</p></blockquote><p>Not yet.</p><p>One <b>test</b> left.</p>",
+  }
+  putThread(github, { id: "pr", title: "Add caching", events: [root!, verdict!, quoted] })
+  const sema = await start()
+  await page.goto(sema.url)
+  await openThread(page, "Add caching")
+
+  const mine = page.getByRole("button", { name: /^me/ })
+  await expect(mine).toHaveAttribute("aria-expanded", "false")
+  await expect(mine.locator(".event-preview")).toHaveText("Not yet. One test left.")
+  await mine.click()
+  await expect(mine.locator(".event-preview")).toHaveCount(0)
+  const line = page.getByRole("button", { name: /src\/cache\.ts:12/ })
+  await expect(line).toHaveAttribute("aria-expanded", "false")
+  await expect(line.getByText("bob: Rename to cache")).toBeVisible()
 })
 
 test("a comment's reactions show under it when open and after its verb when collapsed, and a collapsed review thread's summary has its last comment's", async ({
@@ -702,9 +732,9 @@ test("a comment's reactions show under it when open and after its verb when coll
     "Reactions: thumbs up 3, hooray 1",
   )
   await expect(ship.locator(".reactions")).toHaveCount(1)
-  // A collapsed one has them after its verb
+  // A collapsed one has them after its verb and the start of its text
   const fix = item(page, "Pushed a fix")
-  await expect(fix.getByRole("button")).toContainText("commented👍140m")
+  await expect(fix.getByRole("button")).toContainText("commentedPushed a fix👍140m")
   await fix.getByRole("button").click()
   await expect(fix.locator(".event-card-head .reactions")).toHaveCount(0)
   await expect(fix.locator(".event-card-content .reactions")).toBeVisible()
@@ -1000,7 +1030,7 @@ test.describe("seen and new activity", () => {
     addEvents(github, "x", [comment("carol", "Still happens on 2.1", 1)])
     await sema.sync()
     await openThread(page, "Crash on save")
-    await expect(page.getByText("Still happens on 2.1")).toBeVisible()
+    await expect(post(page, "Still happens on 2.1")).toBeVisible()
     const cards = page.locator(".timeline .event-card")
     await expect(cards).toHaveCount(2)
     await expect(cards.nth(0)).toContainText("carol")
@@ -1012,11 +1042,11 @@ test.describe("seen and new activity", () => {
     // A collapsed comment opens from its header, and folds again
     const earlier = page.getByRole("button", { name: /bob/ })
     await expect(earlier).toHaveAttribute("aria-expanded", "false")
-    await expect(page.getByText("Stack trace attached")).toBeHidden()
+    await expect(post(page, "Stack trace attached")).toBeHidden()
     await earlier.click()
-    await expect(page.getByText("Stack trace attached")).toBeVisible()
+    await expect(post(page, "Stack trace attached")).toBeVisible()
     await earlier.click()
-    await expect(page.getByText("Stack trace attached")).toBeHidden()
+    await expect(post(page, "Stack trace attached")).toBeHidden()
   })
 
   test("a thread marked done just before new activity arrives comes back when the page hears of it", async ({
