@@ -494,7 +494,8 @@ function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview |
           href={thread.url}
           target="_blank"
           rel="noreferrer"
-          title="Open on GitHub"
+          title="Open on GitHub (o)"
+          aria-label="Open on GitHub"
         >
           <Icon name="mark-github" />
           <span class="btn-label">GitHub ↗</span>
@@ -503,7 +504,7 @@ function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview |
           type="button"
           class={copied ? "btn btn-copy is-copied" : "btn btn-copy"}
           data-key="y"
-          title="Copy GitHub link"
+          title="Copy GitHub link (y)"
           aria-label={copied ? "Link copied" : "Copy GitHub link"}
           onClick={() => void copy()}
         >
@@ -517,7 +518,7 @@ function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview |
           href={preview.url}
           target="_blank"
           rel="noreferrer"
-          title={PREVIEW_LABELS[preview.state]}
+          title={`${PREVIEW_LABELS[preview.state]} (p)`}
           aria-label={PREVIEW_LABELS[preview.state]}
         >
           <Icon name="triangle" />
@@ -530,7 +531,7 @@ function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview |
               type="button"
               class="btn"
               data-key="u"
-              title="Unsubscribe"
+              title="Unsubscribe (u)"
               aria-label="Unsubscribe"
               onClick={act("unsubscribe")}
             >
@@ -542,7 +543,7 @@ function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview |
             type="button"
             class="btn btn-primary"
             data-key="d"
-            title="Done"
+            title="Done (d)"
             aria-label="Done"
             onClick={act("done")}
           >
