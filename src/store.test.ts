@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { afterEach, describe, expect, test } from "vitest"
+import { afterEach, describe, expect, onTestFinished, test, vi } from "vitest"
 import { decide, type Facts } from "./rules.ts"
 import { SCHEMA_VERSION, Store, subjectKey, type FetchedSighting } from "./store.ts"
 import {
@@ -794,6 +794,9 @@ describe("Store", () => {
   })
 
   test("finds the failed run that ended nearest before a time, and a stored pull request by a head commit", () => {
+    // The store drops old runs by the clock (see Store.saveRuns)
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(at(20)) })
+    onTestFinished(() => void vi.useRealTimers())
     const store = makeStore()
     const n = makeNotification({ id: "1" })
     record(store, n, makeSighting(n, { headSha: "c0ffee" }))

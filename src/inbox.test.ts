@@ -867,6 +867,14 @@ describe("Inbox", () => {
   })
 
   describe("failed workflow runs", () => {
+    // The store drops old runs by the clock (see Store.saveRuns). It runs from
+    // the fixtures' day, since an action's deadline and syncs are timed by it.
+    beforeEach(() => {
+      const now = Date.now
+      const ahead = now() - Date.parse(at(59))
+      vi.spyOn(Date, "now").mockImplementation(() => now() - ahead)
+    })
+    afterEach(() => void vi.restoreAllMocks())
     /** The notification GitHub lists 25 seconds after a failed run of
      *  `workflow` on `branch` that ended at `minute` */
     const checkSuite = (
