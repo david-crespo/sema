@@ -48,6 +48,8 @@
   :root {
     --gutter: 16px;
     --card-pad: 8px;
+    /* The height of a thread page's action bar, without the safe area */
+    --bar: 65px;
     /* Room under a thread page's content for the action bar fixed at the
        bottom, or a gap when the neighbors' lines come after the content and
        leave the room themselves */
@@ -1893,6 +1895,12 @@ a.btn {
   &[hidden] {
     display: none;
   }
+  /* As far above a thread page's action bar as it is from the window's edge */
+  @media (max-width: 699px) {
+    body:has(.thread-actions) & {
+      bottom: calc(var(--bar) + 16px + env(safe-area-inset-bottom));
+    }
+  }
 }
 
 .undo-text {
@@ -2220,7 +2228,7 @@ kbd {
 
 .strip {
   margin-top: auto;
-  margin-bottom: calc(65px + env(safe-area-inset-bottom));
+  margin-bottom: calc(var(--bar) + env(safe-area-inset-bottom));
   background: var(--surface);
   border-top: 1px solid var(--border);
   @media (min-width: 700px) {

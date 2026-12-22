@@ -218,3 +218,19 @@ test("a tap on a collapsed comment's verb opens the comment, and the verb is a l
   await expect(post(page, "Stack trace attached")).toBeVisible()
   await expect(verb).toBeVisible()
 })
+
+test("a toast on a thread page is above the action bar @touch", async ({
+  page,
+  github,
+  start,
+}) => {
+  putThread(github, { id: "a", title: "Crash on save" })
+  const sema = await start()
+  await page.goto(sema.url)
+  await openThread(page, "Crash on save")
+  await page.keyboard.press("r")
+  await expect(toast(page)).toHaveText("Marked read")
+  const shown = (await toast(page).boundingBox())!
+  const bar = (await page.locator(".thread-actions").boundingBox())!
+  expect(bar.y - (shown.y + shown.height)).toBeCloseTo(16, 0)
+})
