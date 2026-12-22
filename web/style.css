@@ -1509,6 +1509,19 @@ a.btn {
   }
 }
 
+/* On a touch screen, a tap anywhere on a collapsed card's bar opens it. The
+   verb is a link once the card is open. */
+@media (hover: none) {
+  .is-collapsed > .event-card-head {
+    .event-over > a {
+      visibility: hidden;
+    }
+    .event-action.is-link {
+      text-decoration: none;
+    }
+  }
+}
+
 .event-link {
   grid-column: 3;
   grid-row: 1;

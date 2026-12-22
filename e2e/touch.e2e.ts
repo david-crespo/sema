@@ -7,6 +7,8 @@ import {
   comment,
   expect,
   minutesAgo,
+  openThread,
+  post,
   putThread,
   row,
   startSwipe,
@@ -193,4 +195,26 @@ test("a one-item inbox has no phone navigation strip @touch", async ({
   await expect(page.getByRole("heading", { name: "Only thread" })).toBeVisible()
   await expect(page.locator(".strip")).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Done", exact: true })).toBeInViewport()
+})
+
+test("a tap on a collapsed comment's verb opens the comment, and the verb is a link once it is open @touch", async ({
+  page,
+  github,
+  start,
+}) => {
+  putThread(github, {
+    id: "a",
+    title: "Crash on save",
+    events: [comment("me", "Stack trace attached", 30)],
+  })
+  const sema = await start()
+  await page.goto(sema.url)
+  await openThread(page, "Crash on save")
+  const verb = page.getByRole("link", { name: "Open on GitHub" }).filter({
+    hasText: "commented",
+  })
+  await expect(verb).toHaveCount(0)
+  await page.locator(".event-card .event-action").first().tap()
+  await expect(post(page, "Stack trace attached")).toBeVisible()
+  await expect(verb).toBeVisible()
 })
