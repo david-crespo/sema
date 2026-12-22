@@ -12,6 +12,7 @@ const IMPORTS: Record<string, string[]> = {
   config: ["types"],
   filters: ["types"],
   judge: ["types"],
+  news: [],
   rules: ["types"],
   store: ["types"],
   github: ["log", "types"],
@@ -19,7 +20,7 @@ const IMPORTS: Record<string, string[]> = {
   timelines: ["context", "judge", "log", "store", "types"],
   subjects: ["context", "github", "store", "timelines", "types"],
   pulls: ["context", "github", "log", "types"],
-  page: ["context", "judge", "log", "pulls", "store", "timelines", "types"],
+  page: ["context", "judge", "log", "news", "pulls", "store", "timelines", "types"],
   inbox: [
     "context",
     "filters",

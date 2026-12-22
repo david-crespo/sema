@@ -17,12 +17,14 @@ import {
   type Me,
 } from "./judge.ts"
 import { logError } from "./log.ts"
+import { previewText } from "./news.ts"
 import type { Pulls } from "./pulls.ts"
 import type { StoredThread } from "./store.ts"
 import type { Timelines } from "./timelines.ts"
 import {
   UNNOTIFIED_EVENTS,
   errorMessage,
+  hasTextToRead,
   isIssueOrPr,
   isPull,
   nameOf,
@@ -144,6 +146,7 @@ export function threadViewItems(
 
 /** Build an explicit API ThreadItem without leaking internal event fields */
 export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
+  const preview = hasTextToRead(e) && previewText(e)
   return {
     key: itemKey(e),
     event: e.event,
@@ -166,6 +169,7 @@ export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
     ...(e.inReplyTo !== undefined && { replyTo: `review_comment:${e.inReplyTo}` }),
     ...(e.resolved && { resolved: true }),
     ...(e.reactions && { reactions: e.reactions }),
+    ...(preview && { preview }),
     mentionsYou: e.mentionsYou,
     seen,
   }

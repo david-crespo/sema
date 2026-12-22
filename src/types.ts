@@ -484,6 +484,8 @@ export const ThreadItem = TimelineEvent.pick({
   url: z.string().nullable(),
   mentionsYou: z.boolean(),
   seen: z.boolean(),
+  /** The start of its text on one line, when it has text to read */
+  preview: z.string().optional(),
   /** For a review comment, the keys of its review and of the comment it replies to */
   review: z.string().optional(),
   replyTo: z.string().optional(),
