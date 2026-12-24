@@ -32,6 +32,7 @@ async function main() {
     github,
     skipRepos: config.skipRepos,
     filtersPath: config.filtersPath,
+    schemaCacheDir: join(config.stateDir, "schemas"),
     idleSyncMs: config.idleSyncSeconds * 1000,
     fineGrainedOwners: tokens.fineGrained.keys(),
   })

@@ -33,7 +33,14 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
   const store = new Store(":memory:", options.mode ?? "simulate")
   const undoMs = options.undoMs ?? 2500
   const fineGrainedOwners = options.fineGrainedOwners ?? ["o"]
-  const inbox = new Inbox({ store, github, filtersPath, undoMs, fineGrainedOwners })
+  const inbox = new Inbox({
+    store,
+    github,
+    filtersPath,
+    schemaCacheDir: join(dir, "schemas"),
+    undoMs,
+    fineGrainedOwners,
+  })
   // When the last action was taken, for settle()
   let actedAt = 0
   const act = inbox.act.bind(inbox)

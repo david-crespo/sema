@@ -3,13 +3,15 @@
 // the inbox, the opening post, and the thread's activity, with seen tracking
 // over the timeline. New activity that arrives while the page is open is
 // added in place, and the rows on screen stay where they are. A pull
-// request's page has its activity and its changed files under two tabs. The
-// timeline, the files, and the threads before and after this one are in
-// activity.tsx, files.tsx, and neighbors.tsx.
+// request's page has its activity, its changed files, and in Omicron its API
+// diff under tabs. The timeline, the files, the API diff, and the threads
+// before and after this one are in activity.tsx, files.tsx, api-diff.tsx, and
+// neighbors.tsx.
 
 import { useSignal, type Signal } from "@preact/signals"
 import { Fragment, type ComponentChildren, type Ref } from "preact"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks"
+import { ApiDiffPanel, changedLines, useApiDiff, type LoadedApiDiff } from "./api-diff.tsx"
 import { Avatar, BodyPreview, LatestComment, Rows } from "./activity.tsx"
 import { useThreadContent } from "./content.ts"
 import { Files, Lines } from "./files.tsx"
@@ -27,15 +29,7 @@ import {
   Status,
   when,
 } from "./parts.tsx"
-import {
-  goToList,
-  list,
-  showTab,
-  tabbed,
-  threadPath,
-  threadTab,
-  type Tab,
-} from "./route.ts"
+import { goToList, list, showTab, tabs, threadPath, threadTab, type Tab } from "./route.ts"
 import { watchSeen } from "./seen.ts"
 import { commitAction, gone, load, loadError, seenQueue, view } from "./state.ts"
 import { showToast } from "./toast.tsx"
@@ -129,12 +123,24 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   // The content once it loads, and the row until then
   const thread = data ?? row
   const pull = thread?.kind === "PullRequest"
-  const tab = pull ? threadTab.value : "activity"
+  const { apiDiff, expected, retry: retryApiDiff } = useApiDiff(data)
+  const onApi = threadTab.value === "api"
+  // The API tab shows once there is a diff, or before that when there should
+  // be one or a link to the tab was opened
+  const hasApi = pull && (expected || onApi || changedLines(apiDiff) !== null)
+  const apiTab = hasApi ? apiDiff : null
+  const noApi = onApi && !apiTab
+  const tab = pull && !noApi ? threadTab.value : "activity"
   // Before the page paints, so that a key pressed as soon as it shows works
   useLayoutEffect(() => {
-    tabbed.value = pull
-    return () => void (tabbed.value = false)
-  }, [pull])
+    tabs.value = pull ? ["activity", "files", ...(apiTab ? (["api"] as const) : [])] : []
+    return () => void (tabs.value = [])
+  }, [pull, !apiTab])
+  // The address of an API tab that isn't there becomes Activity's
+  const leaveApi = thread !== null && noApi
+  useLayoutEffect(() => {
+    if (leaveApi) showTab("activity")
+  }, [leaveApi])
 
   // Another tab keeps the tabs on screen. Activity from a file's badge shows
   // the first unread review thread, or the first if all are read.
@@ -217,6 +223,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
           items={items}
           seenNow={seenNow}
           count={thread.size?.files ?? null}
+          apiDiff={apiTab}
           size={thread.size}
         />
       )}
@@ -249,7 +256,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
             )}
           </section>
           {pull && (
-            <section class="file-panel" hidden={tab !== "files"}>
+            <section class="tab-panel" hidden={tab !== "files"}>
               {!data ? (
                 <Status text="Loading files…" />
               ) : (
@@ -265,6 +272,11 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
                   }}
                 />
               )}
+            </section>
+          )}
+          {apiTab && (
+            <section class="tab-panel" hidden={tab !== "api"}>
+              <ApiDiffPanel apiDiff={apiTab} retry={retryApiDiff} />
             </section>
           )}
         </>
@@ -307,8 +319,8 @@ function useKeepPosition(timeline: HTMLElement | null, content: unknown, failed:
   }, [content, failed])
 }
 
-/** The Activity and Files tabs of a pull request's page, each a link to its
- *  own address, and the size of the pull request at their right */
+/** The tabs of a pull request's page, each a link to its own address, and the
+ *  size of the pull request at their right */
 function Tabs(props: {
   navRef: Ref<HTMLElement>
   id: number
@@ -316,9 +328,12 @@ function Tabs(props: {
   items: ThreadItem[]
   seenNow: Signal<ReadonlySet<string>>
   count: number | null
+  /** Null without an API tab */
+  apiDiff: LoadedApiDiff | null
   size: ThreadSize | null
 }) {
   const seen = props.seenNow.value
+  const apiLines = changedLines(props.apiDiff)
   const unseen = props.items.some((e) => !e.seen && !seen.has(e.key))
   const link = (tab: Tab, key: string, label: string, extra: ComponentChildren) => (
     <a
@@ -350,6 +365,20 @@ function Tabs(props: {
         "Files",
         props.count !== null && <span class="tab-count">{props.count}</span>,
       )}
+      {props.apiDiff &&
+        link(
+          "api",
+          "i",
+          "API",
+          apiLines !== null && (
+            <span
+              class="tab-count"
+              title={`${apiLines} changed line${apiLines === 1 ? "" : "s"}`}
+            >
+              {apiLines}
+            </span>
+          ),
+        )}
       {props.size && (
         <Lines
           class="tabs-size"

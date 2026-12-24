@@ -4,7 +4,7 @@
 // swipe.
 
 import { test as base, expect, type Locator, type Page } from "@playwright/test"
-import { HEAD_SHA, makeFakeGitHub } from "../src/fake-github.ts"
+import { BASE_SHA, HEAD_SHA, makeFakeGitHub } from "../src/fake-github.ts"
 import type { ChangedFile, ThreadKind, TimelineEvent, WorkflowRun } from "../src/types.ts"
 import { startSema, type Sema, type SemaOptions } from "./sema.ts"
 
@@ -108,6 +108,7 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
     // it has no head and no size
     ...(spec.files && {
       head: { sha: spec.head ?? HEAD_SHA },
+      base: { sha: BASE_SHA },
       additions: spec.files.reduce((n, f) => n + f.additions, 0),
       deletions: spec.files.reduce((n, f) => n + f.deletions, 0),
       changed_files: spec.files.length,

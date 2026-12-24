@@ -20,7 +20,10 @@
   "dependencies": {
     "@hono/node-server": "^2.1.11",
     "@hono/zod-validator": "^0.9.1",
+    "@oxide/openapi-gen-ts": "0.19.0",
+    "diff": "10.0.1",
     "hono": "^4.13.20",
+    "oxfmt": "0.79.0",
     "ts-pattern": "^5.9.2",
     "zod": "^4.6.7"
   },
@@ -28,7 +31,6 @@
     "@playwright/test": "1.65.0",
     "@preact/signals": "^2.11.4",
     "@types/node": "^26.6.6",
-    "oxfmt": "^0.79.0",
     "oxlint": "^1.94.0",
     "preact": "^11.2.0",
     "typescript": "^7.0.2",

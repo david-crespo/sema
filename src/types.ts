@@ -606,9 +606,33 @@ export const RepoMerge = z.object({
 })
 export type RepoMerge = z.infer<typeof RepoMerge>
 
+/** Some lines of an API diff that are near each other, each starting with its
+ *  sign, or a space for an unchanged line. `within` is the type or method the
+ *  change is in, unless the lines show it or it isn't in one. */
+export const ApiHunk = z.object({
+  within: z.string().nullable(),
+  lines: z.array(z.string()),
+})
+export type ApiHunk = z.infer<typeof ApiHunk>
+
+/** Response payload for GET /api/api-diff: what a pull request changes in the
+ *  client generated from the Nexus API's schema, between the versions `from`
+ *  and `to`. They are the same for a pull request that edits its latest
+ *  version in place, or that has no change to it. */
+export const ApiDiff = z.object({
+  from: z.string(),
+  to: z.string(),
+  hunks: z.array(ApiHunk),
+})
+export type ApiDiff = z.infer<typeof ApiDiff>
+
 /** What only a pull request's page has */
 export const PullContent = z.object({
   files: PullFiles,
+  /** Whether the page asks for an API diff: null when it doesn't, `expected`
+   *  when the files sema has for the pull request include schemas, and
+   *  `possible` when they don't, though a later push may have added one */
+  apiDiff: z.enum(["expected", "possible"]).nullable(),
   /** Its Vercel preview, or null when it has none */
   preview: Preview.nullable(),
   /** Whether the timeline has auto-merge enabled: the latest of its events

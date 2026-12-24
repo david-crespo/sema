@@ -1343,6 +1343,28 @@ describe("github client", () => {
     })
   })
 
+  test("reads a directory's files at a commit, a file by its blob sha, and a merge base, each with one GET", async () => {
+    const urls: string[] = []
+    const client = createGitHubClient(ONE_TOKEN, async (input) => {
+      const url = String(input)
+      urls.push(url.slice(API.length))
+      return url.includes("/contents/")
+        ? Response.json([{ name: "a.json", sha: SHA, type: "file" }])
+        : url.includes("/compare/")
+          ? Response.json({ merge_base_commit: { sha: SHA }, commits: [] })
+          : new Response("12345")
+    })
+    expect(await client.listFiles("o/r", "x/y", "abc")).toEqual(new Map([["a.json", SHA]]))
+    expect((await client.getBlob("o/r", SHA, 5)).toString()).toBe("12345")
+    expect(await client.getMergeBase("o/r", "abc", "def")).toBe(SHA)
+    expect(urls).toEqual([
+      "/repos/o/r/contents/x/y?ref=abc",
+      `/repos/o/r/git/blobs/${SHA}`,
+      "/repos/o/r/compare/abc...def?per_page=1&page=2",
+    ])
+    await expect(client.getBlob("o/r", SHA, 4)).rejects.toThrow("over 4 bytes")
+  })
+
   test("getRepoMerge reads the repo's merge methods and whether it allows auto-merge, with one GET", async () => {
     const paths: string[] = []
     const client = createGitHubClient(ONE_TOKEN, async (input) => {

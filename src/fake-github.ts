@@ -26,6 +26,8 @@ import type {
 
 /** The head commit of the fake's pull requests, unless a test gives another */
 export const HEAD_SHA = "c0ffee0000000000000000000000000000000000"
+/** The commit of the base branch they are compared with */
+export const BASE_SHA = "ba5e000000000000000000000000000000000000"
 
 export const PR_URL = "https://api.github.com/repos/o/r/pulls/7"
 const PR_8_URL = "https://api.github.com/repos/o/r/pulls/8"
@@ -118,6 +120,16 @@ export function makeFakeGitHub() {
     files: {} as Record<string, ChangedFile[] | null>,
     fileFetches: 0,
     filesError: null as Error | null,
+    /** The content of each file in a directory at a commit, by
+     *  "commit:directory" and then by name */
+    dirs: {} as Record<string, Record<string, string>>,
+    /** Each read of a file, by its name */
+    blobReads: [] as string[],
+    blobError: null as Error | null,
+    /** While set, each read of a file waits for it */
+    blobHold: null as Promise<void> | null,
+    /** The commit each pair of commits, as "base...head", has in common */
+    mergeBases: {} as Record<string, string>,
     /** The HTML GitHub renders now for an opening post, by "repo#number", and
      *  for a comment, review comment, or review, by "repo#number event:id".
      *  A post or item with no entry is gone. */
@@ -313,6 +325,22 @@ export function makeFakeGitHub() {
       const key = `${repo}#${number}`
       return key in state.files ? state.files[key]! : []
     },
+    async listFiles(_repo, dir, commit) {
+      const files = state.dirs[`${commit}:${dir}`]
+      if (!files) throw gitHubError(404, `listing ${dir}`, "Not Found")
+      return new Map(Object.entries(files).map(([name, text]) => [name, shaOf(text)]))
+    },
+    async getBlob(_repo, sha) {
+      const files = Object.values(state.dirs).flatMap((d) => Object.entries(d))
+      const [name, text] = files.find(([, text]) => shaOf(text) === sha)!
+      state.blobReads.push(name)
+      await state.blobHold
+      if (state.blobError) throw state.blobError
+      return Buffer.from(text)
+    },
+    async getMergeBase(_repo, base, head) {
+      return state.mergeBases[`${base}...${head}`]!
+    },
     async listRuns(repo: string) {
       state.runFetches.push(repo)
       if (state.runsError) throw state.runsError
@@ -392,6 +420,33 @@ export function makeFakeGitHub() {
   }
 
   return { state, client, autoMerge }
+}
+
+/** The sha git gives a file with the content `text` */
+const shaOf = (text: string) =>
+  createHash("sha1")
+    .update(`blob ${Buffer.byteLength(text)}\0${text}`)
+    .digest("hex")
+
+/** A schema for Omicron's openapi/nexus/, with `types`: the fields of each by
+ *  name, all strings, each with its description */
+export const nexusSchema = (
+  version: string,
+  types: Record<string, Record<string, string>>,
+) => {
+  const schemas = Object.entries(types).map(([name, fields]) => {
+    const properties = Object.entries(fields).map(([field, description]) => [
+      field,
+      { description, type: "string" },
+    ])
+    return [name, { type: "object", properties: Object.fromEntries(properties) }]
+  })
+  return JSON.stringify({
+    openapi: "3.0.3",
+    info: { title: "Oxide Region API", version },
+    paths: {},
+    components: { schemas: Object.fromEntries(schemas) },
+  })
 }
 
 /** The login of the fake's user */

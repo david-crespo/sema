@@ -140,9 +140,17 @@ The Done tab, at `/done`, lists the threads that aren't in the inbox, the most r
 
 ## Files
 
-A pull request's page has two tabs under its description: Activity and Files, at `/thread/<id>/files`. Files lists the changed files in GitHub's order, each with whether it was added, removed, modified, or renamed and its lines added and removed. A file links to its place in the pull request's diff on GitHub. A file with review threads has a badge with their count, blue while one has a comment you haven't seen, that goes to the first unread conversation under Activity, or the first conversation when all are read. When older activity is omitted, a link at the bottom shows how many items are on GitHub beyond the ones shown here. The page has no diffs.
+A pull request's page has tabs under its description: Activity, Files, at `/thread/<id>/files`, and for some pull requests API (see API diff). Files lists the changed files in GitHub's order, each with whether it was added, removed, modified, or renamed and its lines added and removed. A file links to its place in the pull request's diff on GitHub. A file with review threads has a badge with their count, blue while one has a comment you haven't seen, that goes to the first unread conversation under Activity, or the first conversation when all are read. When older activity is omitted, a link at the bottom shows how many items are on GitHub beyond the ones shown here. The tab has no diffs.
 
 `sema` fetches a pull request's file list once for each head commit and keeps it, and the `files` filter rule uses the same list. GitHub gives no list for a pull request that changes 3,000 files or more, and the tab then links to the files on GitHub.
+
+## API diff
+
+A pull request in `oxidecomputer/omicron` that changes the schemas of the Nexus external API, in `openapi/nexus/`, has a third tab, API, at `/thread/<id>/api`. It has a diff of the TypeScript client, generated with `@oxide/openapi-gen-ts` and formatted with `oxfmt`. It compares the latest version of the schema at the pull request's head commit with the version before it, and shows both versions. When the pull request edits the latest version in place instead of adding one, the diff is from that version as it was where the pull request's branch left its base, and says "edited in place". The change of the client's `apiVersion` is left out. The tab has the number of lines the diff adds and removes, which is 0 when nothing in the client changes.
+
+The page shows without waiting for the diff, which takes a few seconds the first time, and the number appears when it is ready. When the changed files `sema` has stored for the pull request include no schemas, as before a push that adds one, the tab appears only once there is a diff. On a pull request without one, the tab's address goes to Activity. Each time you open the page of an Omicron pull request, and when new activity arrives while it is open, `sema` asks GitHub for the pull request's head commit, so the diff is right after a push that GitHub sent no notification for. If the diff can't be made, the tab says why, with Retry.
+
+`sema` keeps the schema files it downloads, about 100 KB each compressed, in `<stateDir>/schemas`. It deletes a file once it is over a week old and no pull request in the inbox uses it. When the files take more than 50 MB, it deletes the oldest, those not in use first. You can delete the directory at any time.
 
 ## Failed CI
 
@@ -178,7 +186,7 @@ In a thread, `j` brings up a card at the bottom of the window with the next thre
 | `p`                    | Opens the thread's Vercel preview in a new tab                  |
 | `m`                    | Opens the dialog to merge a pull request (see Merge)            |
 | `M`                    | Enables or disables a pull request's auto-merge (see Merge)     |
-| `a`, `f`               | Shows a pull request's Activity or Files                        |
+| `a`, `f`, `i`          | Shows a pull request's Activity, Files, or API                  |
 | `z`, `Cmd+Z`, `Ctrl+Z` | Undoes the newest unsent action from this tab                   |
 | `?`                    | Shows these shortcuts                                           |
 

@@ -2,7 +2,7 @@
 // lists them. One table has each key, its label, and what it does.
 
 import { leave } from "./list.tsx"
-import { goToList, list, showTab, tabbed, threadId, type List } from "./route.ts"
+import { goToList, list, showTab, tabs, threadId, type List, type Tab } from "./route.ts"
 import {
   closePeek,
   current,
@@ -76,17 +76,18 @@ type Here = List | "thread" | "pull"
 const LISTS: Here[] = ["inbox", "done"]
 const THREADS: Here[] = ["thread", "pull"]
 const here = (): Here =>
-  threadId.value === null ? list.value : tabbed.value ? "pull" : "thread"
+  threadId.value === null ? list.value : tabs.value.length ? "pull" : "thread"
 
 /** The shortcuts. A `key` with a space is two keys pressed in turn. `chord`
  *  is another key that does the same, for the dialog to list. `only` has the
- *  views a key works in, when it isn't all of them. `when` returns whether it
- *  does something there now. */
+ *  views a key works in, when it isn't all of them, and `tab` a tab the
+ *  thread must have. `when` returns whether it does something there now. */
 const KEYS: {
   key: string
   chord?: string
   label: string
   only?: Here[]
+  tab?: Tab
   when?: () => boolean
   run: () => void
 }[] = [
@@ -125,8 +126,9 @@ const KEYS: {
     run: () => act("unsubscribe"),
   },
   { key: "r", label: "Mark read", only: THREADS, run: markRead },
-  { key: "a", label: "Show activity", only: ["pull"], run: () => showTab("activity") },
-  { key: "f", label: "Show files", only: ["pull"], run: () => showTab("files") },
+  { key: "a", label: "Show activity", tab: "activity", run: () => showTab("activity") },
+  { key: "f", label: "Show files", tab: "files", run: () => showTab("files") },
+  { key: "i", label: "Show API diff", tab: "api", run: () => showTab("api") },
   {
     key: "o",
     label: "Open on GitHub",
@@ -184,7 +186,8 @@ const KEYS: {
 ]
 
 /** Whether a key works in the view on screen */
-const works = (k: (typeof KEYS)[number]) => k.only?.includes(here()) ?? true
+const works = (k: (typeof KEYS)[number]) =>
+  (k.only?.includes(here()) ?? true) && (!k.tab || tabs.value.includes(k.tab))
 
 /** The time allowed between the keys of a two-key shortcut */
 const PREFIX_MS = 1500

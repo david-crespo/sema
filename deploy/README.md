@@ -1,6 +1,6 @@
 # Running sema on a VM
 
-sema runs as the `sema` system user from `/opt/sema/current`, a link to `/opt/sema/a` or `/opt/sema/b`. Its database, `filters.json`, and backups are in `/var/lib/sema`. Settings and tokens are in `/etc/sema/sema.env`. It listens on `127.0.0.1:7440`.
+sema runs as the `sema` system user from `/opt/sema/current`, a link to `/opt/sema/a` or `/opt/sema/b`. Its database, `filters.json`, backups, and downloaded API schemas (`schemas/`, which can be deleted at any time) are in `/var/lib/sema`. Settings and tokens are in `/etc/sema/sema.env`. It listens on `127.0.0.1:7440`.
 
 ## First-time setup
 

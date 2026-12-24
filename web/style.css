@@ -1064,8 +1064,8 @@ a.btn {
   color: var(--ink-strong);
 }
 
-/* A pull request's Activity and Files tabs, with the size of the pull
-   request at their right. A tab has a dot for new activity or a count. */
+/* A pull request's tabs, with the size of the pull request at their right. A
+   tab has a dot for new activity or a count. */
 .thread-tabs {
   gap: 20px;
   padding: 0 var(--gutter);
@@ -1131,13 +1131,20 @@ a.btn {
   padding-top: 4px;
 }
 
-/* The Files tab: one box with a row for each file. The box reaches past the
-   edges as a timeline's box does, so its squares line up with the markers. */
-.file-panel {
+/* The Files and API tabs: each has one box, which reaches past the edges as a
+   timeline's box does, so its text or its squares line up with the markers. */
+.tab-panel {
   padding: 12px var(--gutter) 0;
   @media (max-width: 699px) {
     padding-bottom: calc(var(--bar-room) + env(safe-area-inset-bottom));
   }
+}
+
+.file-list,
+.api-diff {
+  margin: 0 calc(-1px - var(--card-pad));
+  border: 1px solid var(--border);
+  border-radius: 4px;
 }
 
 .files-none {
@@ -1152,10 +1159,7 @@ a.btn {
   display: grid;
   grid-template-columns: calc(16px + var(--card-pad)) minmax(0, 1fr) auto auto;
   column-gap: 8px;
-  margin: 0 calc(-1px - var(--card-pad));
   padding: 4px 0;
-  border: 1px solid var(--border);
-  border-radius: 4px;
 }
 
 .file-row,
@@ -1259,6 +1263,31 @@ a.btn {
   &:hover {
     color: var(--ink);
   }
+}
+
+.api-diff {
+  overflow: clip;
+}
+
+.api-diff-head {
+  padding: 8px var(--card-pad);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  background: var(--surface);
+}
+
+.api-diff-size {
+  margin-left: auto;
+}
+
+.api-diff-hunk {
+  border-top: 1px solid var(--border);
+}
+
+/* The type or method a hunk is in */
+.api-diff-within {
+  padding: 4px var(--card-pad) 0;
+  font: 12px/18px var(--mono);
 }
 
 /* A review thread that a file's badge went to */
@@ -1775,6 +1804,18 @@ a.btn {
     display: inline-block;
     min-width: 100%;
     padding: 0 var(--card-pad);
+  }
+}
+
+/* The API diff's lines. The long ones are comments, so they wrap, with the
+   rest of a line under where its text starts. */
+.diff-hunk.is-wrapped {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  span {
+    display: block;
+    padding-left: calc(var(--card-pad) + var(--hang));
+    text-indent: calc(-1 * var(--hang));
   }
 }
 

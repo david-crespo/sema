@@ -127,6 +127,15 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     async getResolvedThreads() {
       return []
     },
+    async listFiles() {
+      return new Map()
+    },
+    async getBlob() {
+      return Buffer.from("")
+    },
+    async getMergeBase() {
+      return SHA
+    },
     async listRuns() {
       return []
     },
@@ -452,6 +461,7 @@ describe("HTTP server", () => {
       "/done",
       "/thread/1",
       "/thread/1/files",
+      "/thread/1/api",
       "/thread/99",
       "/?x=1",
     ]) {

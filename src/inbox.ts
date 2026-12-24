@@ -13,6 +13,7 @@
 
 import { stat } from "node:fs/promises"
 import { match } from "ts-pattern"
+import { ApiDiffs } from "./api-diff.ts"
 import { Context, pool } from "./context.ts"
 import {
   evaluateFilters,
@@ -142,6 +143,9 @@ export interface InboxOptions {
   github: GitHubClient
   skipRepos?: string[]
   filtersPath?: string | null
+  /** The directory for the schema files that API diffs are made from (see
+   *  SchemaCache). Without it, no pull request has an API diff. */
+  schemaCacheDir?: string
   /** How long after a user action its requests are sent. The page offers
    *  Undo until UNDO_GRACE_MS before then. */
   undoMs?: number
@@ -180,8 +184,10 @@ interface Held {
 
 export class Inbox {
   readonly mode: Mode
-  /** A thread's page, and what the user asks of a pull request */
+  /** A thread's page, a pull request's API diff, and what the user asks of a
+   *  pull request */
   readonly pages: Pages
+  readonly apiDiffs: ApiDiffs
   readonly pulls: Pulls
   #ctx: Context
   #store: Store
@@ -262,7 +268,8 @@ export class Inbox {
     this.pulls = new Pulls(ctx, options.github, options.fineGrainedOwners ?? [], () =>
       this.wake(),
     )
-    this.pages = new Pages(ctx, this.#timelines, this.pulls)
+    this.apiDiffs = new ApiDiffs(ctx, options.schemaCacheDir ?? null)
+    this.pages = new Pages(ctx, this.#timelines, this.pulls, this.apiDiffs)
     this.#filtersPath = options.filtersPath ?? null
     this.#undoMs = options.undoMs ?? UNDO_MS
     this.#waitMs = options.waitMs ?? WAIT_MS
@@ -423,6 +430,7 @@ export class Inbox {
         if (this.#ctx.closed) return
         this.#ctx.changed()
         this.#scheduleSync()
+        void this.apiDiffs.sweep()
       })
   }
 

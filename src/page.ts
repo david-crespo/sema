@@ -5,6 +5,7 @@
 
 import { createHash } from "node:crypto"
 import { z } from "zod"
+import type { ApiDiffs } from "./api-diff.ts"
 import type { Context } from "./context.ts"
 import {
   READ_MARGIN_MS,
@@ -233,15 +234,17 @@ export class Pages {
   #ctx: Context
   #timelines: Timelines
   #pulls: Pulls
+  #apiDiffs: ApiDiffs
   /** What each inbox thread's row says of its activity (see row), for the
    *  inbox at #rowsVersion */
   #rows = new Map<number, Pick<InboxRow, "unseen" | "news">>()
   #rowsVersion = -1
 
-  constructor(ctx: Context, timelines: Timelines, pulls: Pulls) {
+  constructor(ctx: Context, timelines: Timelines, pulls: Pulls, apiDiffs: ApiDiffs) {
     this.#ctx = ctx
     this.#timelines = timelines
     this.#pulls = pulls
+    this.#apiDiffs = apiDiffs
   }
 
   /** What an inbox thread's row says of its activity: what happened (see
@@ -306,7 +309,9 @@ export class Pages {
     if (!activity || files === undefined) return null
     if (storedOnly && activity.preview && activity.preview.state !== "ready") return null
     const { cleared, items, omitted, preview, autoMerge } = activity
-    const pull = files && { files, preview, autoMerge, canMerge, repoMerge }
+    const apiDiff =
+      files && this.#apiDiffs.outlook(d.repo, "list" in files ? files.list : null)
+    const pull = files && { files, apiDiff, preview, autoMerge, canMerge, repoMerge }
     const content = { ...d, bodyHtml, cleared, items, omitted, pull }
     if (t.privateRepo === false) return withPermanentUploads(content)
     const stale = [bodyHtml, ...activity.items.map((e) => e.bodyHtml)].some(hasSignedUpload)

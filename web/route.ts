@@ -12,15 +12,17 @@ export const LIST_PATHS: Record<List, string> = { inbox: "/", done: "/done" }
 const listAt = (path: string): List => (path === LIST_PATHS.done ? "done" : "inbox")
 
 /** The tabs of a pull request's thread page */
-export type Tab = "activity" | "files"
+export type Tab = "activity" | "files" | "api"
 
 export const threadPath = (id: number, tab: Tab = "activity") =>
-  `/thread/${id}${tab === "files" ? "/files" : ""}`
-/** The thread and tab at a path, `/thread/<id>` or `/thread/<id>/files`, or
- *  null for a list at any other */
+  `/thread/${id}${tab === "activity" ? "" : `/${tab}`}`
+/** The thread and tab at a path, `/thread/<id>`, `/thread/<id>/files`, or
+ *  `/thread/<id>/api`, or null for a list at any other */
 function threadAt(path: string): { id: number; tab: Tab } | null {
-  const [, id, files] = /^\/thread\/(\d+)(\/files)?$/.exec(path) ?? []
-  return id ? { id: Number(id), tab: files ? "files" : "activity" } : null
+  const [, id, tab] = /^\/thread\/(\d+)(?:\/(files|api))?$/.exec(path) ?? []
+  return id
+    ? { id: Number(id), tab: tab === "files" || tab === "api" ? tab : "activity" }
+    : null
 }
 
 /** What the page keeps in a history entry it adds: how many entries back is
@@ -39,9 +41,9 @@ const start = threadAt(location.pathname)
 export const threadId = signal(start?.id ?? null)
 /** The tab on screen, when the thread is a pull request */
 export const threadTab = signal<Tab>(start?.tab ?? "activity")
-/** Whether the thread on screen has tabs, which only a pull request's page
- *  has. The thread view sets it. */
-export const tabbed = signal(false)
+/** The tabs of the thread on screen, which only a pull request's page has. The
+ *  thread view sets them. */
+export const tabs = signal<Tab[]>([])
 /** The list on screen, or the one the open thread was opened from */
 export const list = signal(listAt(location.pathname))
 
@@ -166,7 +168,7 @@ export function goToList(useHistoryBack: boolean) {
 }
 
 /** Show another thread of the list in place of the open one, waiting up to
- *  READY_WAIT_MS for `ready`. From Files, the entry before it, the same
+ *  READY_WAIT_MS for `ready`. From another tab, the entry before it, the same
  *  thread's Activity, goes too, so Back returns to where it did before. */
 export function toSibling(id: number, ready?: Promise<unknown>) {
   const { list: back, activity } = entry()
@@ -185,18 +187,19 @@ export function replaceWithThread(id: number) {
   void go(threadPath(id), true)
 }
 
-/** Show a tab of the open thread. Files is added to history after Activity,
- *  so that back returns to Activity. Activity is back in history when Files
- *  was added after it, and in place of Files otherwise. */
+/** Show a tab of the open thread. Another tab is added to history after
+ *  Activity, so that back returns to Activity, and one of the others takes the
+ *  place of the other. Activity is back in history when the tab on screen was
+ *  added after it, and in place of that tab otherwise. */
 export function showTab(tab: Tab) {
   const id = threadId.value
   // Once toSibling has started, this thread is on its way out
   if (id === null || tab === threadTab.value || goingBack) return
   const { list, activity } = entry()
-  if (tab === "files") {
+  if (threadTab.value === "activity") {
     void go(threadPath(id, tab), false, {
       state: { ...(list && { list: list + 1 }), activity: true },
     })
-  } else if (activity) history.back()
-  else void go(threadPath(id), true, { state: list ? { list } : null })
+  } else if (tab === "activity" && activity) history.back()
+  else void go(threadPath(id, tab), true, { state: entry() })
 }

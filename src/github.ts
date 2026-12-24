@@ -57,6 +57,8 @@ const Subject = z.object({
   deletions: z.number().nullish(),
   changed_files: z.number().nullish(),
   head: z.object({ sha: z.string() }).nullish(),
+  /** The commit of the base branch that GitHub compares `head` with */
+  base: z.object({ sha: z.string() }).nullish(),
   /** On the issue of a pull request */
   pull_request: z.object({ merged_at: z.string().nullish() }).nullish(),
 })
@@ -126,6 +128,14 @@ export interface GitHubReads {
   /** The REST ids of the first comments of a pull request's resolved review
    *  threads, or null without a fine-grained token for the repository's owner */
   getResolvedThreads(repo: string, number: number): Promise<number[] | null>
+  /** The blob sha of each file in the directory `dir` at `commit`, by name.
+   *  GitHub lists at most 1,000. */
+  listFiles(repo: string, dir: string, commit: string): Promise<Map<string, string>>
+  /** The content of the file with the blob sha `sha`, which fails when it is
+   *  over `maxBytes` */
+  getBlob(repo: string, sha: string, maxBytes: number): Promise<Buffer>
+  /** The newest commit that both `base` and `head` have */
+  getMergeBase(repo: string, base: string, head: string): Promise<string>
   /** A repo's most recent completed workflow runs, newest first */
   listRuns(repo: string): Promise<WorkflowRun[]>
   viewer(): Promise<{ login: string; name: string | null }>
@@ -575,6 +585,11 @@ const WorkflowRuns = (repo: string) =>
   })
 /** How many completed runs to list for a repo, the most GitHub lists at once */
 const RUNS = 100
+
+/** How long reading a file can take */
+const BLOB_MS = 30_000
+const DirEntry = z.object({ name: z.string(), sha: CommitSha })
+const Comparison = z.object({ merge_base_commit: z.object({ sha: CommitSha }) })
 
 /** The most files GitHub lists for a pull request */
 const MAX_FILES = 3000
@@ -1048,6 +1063,36 @@ export function createGitHubClient(
         after = threads.pageInfo.hasNextPage ? threads.pageInfo.endCursor : null
       } while (after)
       return ids
+    },
+
+    async listFiles(repo, dir, commit) {
+      const url = `${API}/repos/${repo}/contents/${dir}?ref=${commit}`
+      const files = await getJson(url, z.array(DirEntry), `listing ${dir}`)
+      return new Map(files.map((f) => [f.name, f.sha]))
+    },
+
+    async getBlob(repo, sha, maxBytes) {
+      const url = `${API}/repos/${repo}/git/blobs/${sha}`
+      const res = await ghFetch(url, {
+        headers: { accept: "application/vnd.github.raw+json" },
+        signal: AbortSignal.timeout(BLOB_MS),
+      })
+      if (!res.ok) throw await readFailure(res, "GET", url, "reading a file")
+      const chunks: Uint8Array[] = []
+      let size = 0
+      for await (const chunk of res.body ?? []) {
+        size += chunk.length
+        if (size > maxBytes) throw new Error(`A file on GitHub is over ${maxBytes} bytes`)
+        chunks.push(chunk)
+      }
+      return Buffer.concat(chunks)
+    },
+
+    async getMergeBase(repo, base, head) {
+      // Only the first page has the changed files, which aren't needed
+      const url = `${API}/repos/${repo}/compare/${base}...${head}?per_page=1&page=2`
+      const c = await getJson(url, Comparison, "comparing commits")
+      return c.merge_base_commit.sha
     },
 
     async listRuns(repo: string): Promise<WorkflowRun[]> {

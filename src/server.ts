@@ -1,8 +1,8 @@
 // HTTP layer for sema: logs each request, checks the Host header against an
 // allowlist and Sec-Fetch-Site on POSTs, validates each route's input, calls
-// Inbox, and serves the page at /, /done, /thread/<id>, and /thread/<id>/files,
-// with the current inbox view in it, under a Content-Security-Policy, and the
-// sync status at /api/health for monitoring. Responses are compressed when
+// Inbox, and serves the page at /, /done, /thread/<id>, /thread/<id>/files, and
+// /thread/<id>/api, with the current inbox view in it, under a
+// Content-Security-Policy, and the sync status at /api/health for monitoring. Responses are compressed when
 // the client accepts it. The chained app's type is the page's typed API client.
 // exitOnSignals closes the server, sends the held actions, and closes the
 // inbox on SIGINT and SIGTERM.
@@ -245,6 +245,10 @@ export function createApp(options: ServerOptions) {
       const files = await inbox.pages.files(c.req.valid("query").id)
       return files ? c.json(files, 200) : c.text("Pull request not found", 404)
     })
+    .get("/api/api-diff", valid("query", ThreadQuery), async (c) => {
+      const diff = await inbox.apiDiffs.diff(c.req.valid("query").id).catch(upstream)
+      return c.json(diff, 200)
+    })
     .get("/api/done", valid("query", DoneQuery), (c) => {
       const { before, limit } = c.req.valid("query")
       return c.json(inbox.done(before ?? null, limit), 200)
@@ -309,7 +313,7 @@ export function createApp(options: ServerOptions) {
         ? c.json({ ok: true }, 200)
         : c.text("Thread not found", 404)
     })
-    .on("GET", ["/", "/done", THREAD_PAGE, `${THREAD_PAGE}/files`], async (c) => {
+    .on("GET", ["/", "/done", THREAD_PAGE, `${THREAD_PAGE}/:tab{files|api}`], async (c) => {
       const page = await readPage()
       const view = dataBlock("inbox-view", {
         ...(await inbox.view()),
