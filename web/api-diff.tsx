@@ -6,6 +6,7 @@ import { useEffect, useState } from "preact/hooks"
 import { match, P } from "ts-pattern"
 import { api, checked, errorText, httpError } from "./api.ts"
 import { threadVersion } from "./content.ts"
+import { CopyButton } from "./copy.tsx"
 import { Lines } from "./files.tsx"
 import { Status } from "./parts.tsx"
 import { hunkLines } from "./timeline.ts"
@@ -76,6 +77,21 @@ export function ApiDiffPanel(props: { apiDiff: LoadedApiDiff; retry: () => void 
     .exhaustive()
 }
 
+/** A diff as a code block to paste into a comment on GitHub, which colors it.
+ *  A line between hunks says what the next one is in. */
+function markdown({ hunks }: ApiDiff) {
+  const text = hunks
+    .flatMap(({ within, lines }, i) => [
+      ...(within || i > 0 ? [`@@ ${within ?? "..."} @@`] : []),
+      ...lines,
+    ])
+    .join("\n")
+  // Longer than any run of backticks in the diff, so none of them ends the block
+  const runs = text.match(/`{3,}/g) ?? []
+  const fence = "`".repeat(Math.max(3, ...runs.map((r) => r.length + 1)))
+  return `${fence}diff\n${text}\n${fence}\n`
+}
+
 function Diff({ diff }: { diff: ApiDiff }) {
   const { from, to, hunks } = diff
   return (
@@ -87,6 +103,7 @@ function Diff({ diff }: { diff: ApiDiff }) {
           additions={count(diff, "+")}
           deletions={count(diff, "-")}
         />
+        <CopyButton label="diff" copiedLabel="Diff copied" text={() => markdown(diff)} />
       </div>
       {hunks.map((h, i) => (
         <div key={i} class="api-diff-hunk">

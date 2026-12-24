@@ -14,6 +14,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { ApiDiffPanel, changedLines, useApiDiff, type LoadedApiDiff } from "./api-diff.tsx"
 import { Avatar, BodyPreview, LatestComment, Rows } from "./activity.tsx"
 import { useThreadContent } from "./content.ts"
+import { CopyButton } from "./copy.tsx"
 import { Files, Lines } from "./files.tsx"
 import { plainClick } from "./gesture.ts"
 import { MergeMenu } from "./merge.tsx"
@@ -501,19 +502,6 @@ const PREVIEW_LABELS = {
 function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview | null }) {
   const { thread, canAct, preview } = props
   const act = (act: "done" | "unsubscribe") => () => void commitAction(thread, act, true)
-  // True for 1.5 s after a copy, while the button shows a check
-  const [copied, setCopied] = useState(false)
-  const copiedTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(thread.url)
-    } catch {
-      return showToast("Couldn't copy the link", { ms: 4000 })
-    }
-    setCopied(true)
-    clearTimeout(copiedTimer.current)
-    copiedTimer.current = setTimeout(() => setCopied(false), 1500)
-  }
   return (
     <div class="thread-actions row">
       <span class="btn-group row">
@@ -529,16 +517,12 @@ function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview |
           <Icon name="mark-github" />
           <span class="btn-label">GitHub ↗</span>
         </a>
-        <button
-          type="button"
-          class={copied ? "btn btn-copy is-copied" : "btn btn-copy"}
-          data-key="y"
-          title="Copy GitHub link (y)"
-          aria-label={copied ? "Link copied" : "Copy GitHub link"}
-          onClick={() => void copy()}
-        >
-          <Icon key={String(copied)} name={copied ? "check" : "copy"} />
-        </button>
+        <CopyButton
+          label="GitHub link"
+          copiedLabel="Link copied"
+          text={() => thread.url}
+          shortcut="y"
+        />
       </span>
       {preview && (
         <a

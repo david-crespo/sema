@@ -1269,11 +1269,28 @@ a.btn {
   overflow: clip;
 }
 
+/* The copy button is as tall as the row, and a square at its end */
 .api-diff-head {
-  padding: 8px var(--card-pad);
+  padding-left: var(--card-pad);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
   background: var(--surface);
+  .btn-copy {
+    width: 36px;
+    padding: 0;
+    background: none;
+    border: 0;
+    border-radius: 0;
+    color: var(--muted);
+    &:hover {
+      background: color-mix(in srgb, var(--ink) 8%, transparent);
+      color: var(--ink-strong);
+    }
+    @media (max-width: 699px) {
+      width: 44px;
+      min-height: 44px;
+    }
+  }
 }
 
 .api-diff-size {

@@ -157,6 +157,50 @@ test("i shows the API tab, and back goes from it to Activity to the list, also b
   await expect(page).not.toHaveURL(/\/thread/)
 })
 
+test("Copy diff copies the diff as a code block for a comment on GitHub", async ({
+  page,
+  context,
+  github,
+  start,
+}) => {
+  const fields = { ...FIELDS, name: "Its name", slot: "Its slot" }
+  putSchema(github, {
+    ...fields,
+    ram: "Its RAM, as in\n\n```json\n8\n```",
+  })
+  github.state.dirs[`${BASE_SHA}:${DIR}`] = {
+    [OLD]: nexusSchema("2026121500.0.0", { Sled: fields }),
+  }
+  putPull(github)
+  const sema = await start()
+  await context.grantPermissions(["clipboard-read", "clipboard-write"])
+  await page.goto(`${sema.url}thread/${sema.id("pr")}/api`)
+  await page.getByRole("button", { name: "Copy diff" }).click()
+  await expect(page.getByRole("button", { name: "Diff copied" })).toBeVisible()
+  // The fence is longer than the one in the comment, which would end it
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    [
+      "````diff",
+      "@@ Sled @@",
+      "   name?: string;",
+      "   /** Its slot */",
+      "   slot?: string;",
+      "+  /** Its RAM, as in",
+      "+",
+      "+```json",
+      "+8",
+      "+``` */",
+      "+  ram?: string;",
+      " };",
+      " ",
+      " type EmptyObj = Record<string, never>;",
+      "````",
+      "",
+    ].join("\n"),
+  )
+  await expect(page.getByRole("button", { name: "Copy diff" })).toBeVisible()
+})
+
 test("a diff that can't be made says why in the tab, and Retry makes it", async ({
   page,
   github,
