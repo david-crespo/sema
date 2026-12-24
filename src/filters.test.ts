@@ -358,6 +358,59 @@ describe("a files condition", () => {
   })
 })
 
+describe("an excludeFiles condition", () => {
+  const db = ["db/**", "models/*"]
+  const rules = compileRules([
+    { id: "planner", name: "planner", title: ["planner"], excludeFiles: db },
+    { id: "agent", name: "agent", files: ["agent/**"], excludeFiles: db },
+  ])
+  const byTitle = { rule: "planner", name: "planner", condition: "title", term: "planner" }
+  const byFile = { rule: "agent", name: "agent", condition: "files", term: "agent/a.rs" }
+  const changes = (title: string, ...files: string[]) => baseInput({ title, files })
+
+  test("excludes a pull request that changes any matching path", () => {
+    expect(done(rules, changes("Fix planner", "docs/a.md"))).toEqual(byTitle)
+    expect(done(rules, changes("Fix planner", "docs/a.md", "db/q/a.rs"))).toBeNull()
+    expect(done(rules, changes("Fix agent", "agent/a.rs", "models/q/a.rs"))).toEqual(byFile)
+    expect(done(rules, changes("Fix agent", "agent/a.rs", "models/a.rs"))).toBeNull()
+  })
+
+  test("doesn't match while the pull request's files are unknown, and asks for them", () => {
+    const unknown = { done: null, kept: null, needsFiles: true }
+    expect(evaluateFilters(rules, baseInput({ title: "Fix planner" }))).toEqual(unknown)
+  })
+
+  test("doesn't exclude an issue, which has no files to ask for", () => {
+    expect(
+      evaluateFilters(rules, baseInput({ title: "Fix planner", kind: "Issue" })),
+    ).toEqual({ done: byTitle, kept: null, needsFiles: false })
+  })
+
+  test("on a keep rule, lets an ordinary rule act, once the files are known", () => {
+    const kept = compileRules([
+      { id: "planner", name: "planner", title: ["planner"] },
+      {
+        id: "alice",
+        name: "alice",
+        keep: true,
+        authors: ["alice"],
+        excludeFiles: ["docs/**"],
+      },
+    ])
+    const result = (files: string[] | null) =>
+      evaluateFilters(kept, baseInput({ title: "Fix planner", files }))
+    expect(result(["docs/a.md"]).done).toEqual(byTitle)
+    expect(result(["src/a.rs"]).kept).toBe("alice")
+    expect(result(null)).toEqual({ done: null, kept: "alice", needsFiles: true })
+  })
+
+  test("isn't a matcher on its own", () => {
+    expect(() =>
+      parseFiltersFile('{"rules": [{"id": "a", "name": "A", "excludeFiles": ["x"]}]}'),
+    ).toThrow("needs at least one matcher")
+  })
+})
+
 describe("a keep rule", () => {
   const rules = compileRules([
     { id: "bundles", name: "support bundles", title: ["support bundle"] },

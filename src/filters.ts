@@ -65,6 +65,10 @@ const Rule = z
       /** Match a pull request that changes a path matching any of these globs,
        *  with a renamed file at its old or new path */
       files: terms,
+      /** Exclude a pull request that changes a path matching any of these globs,
+       *  as `files` matches them. Anything else has no changed files, so this
+       *  doesn't exclude it. */
+      excludeFiles: terms,
       /** When true, a match keeps the thread from every other rule's done */
       keep: z.boolean("must be a boolean").optional(),
     },
@@ -263,10 +267,11 @@ function messageText(input: FilterInput): string {
  *  A rule that looks at the new items (`itemActors`, `body`, `excludeBody`,
  *  or `skipIfAddressed`) matches only when they are known, and one that looks
  *  at the message text (`body` or `excludeBody`) only when the opening body
- *  is known or isn't part of it. A rule's `files`, checked last, match only a
- *  pull request. While its files are unknown, an ordinary rule that needs
- *  them doesn't match and a keep rule does. A possible keep also defers
- *  filtering when its timeline could not be read. */
+ *  is known or isn't part of it. A rule's `files` and `excludeFiles` are
+ *  checked last, and `files` match only a pull request. While its files are
+ *  unknown, an ordinary rule that needs them doesn't match and a keep rule
+ *  does. A possible keep also defers filtering when its timeline could not be
+ *  read. */
 export function evaluateFilters(
   rules: readonly CompiledRule[],
   input: FilterInput,
@@ -276,6 +281,9 @@ export function evaluateFilters(
   const text = messageText(input)
   const textKnown = input.body !== null || input.cleared
   const { items, files } = input
+  const isPull = input.kind === "PullRequest"
+  const changed = (globs: readonly string[] = []) =>
+    files?.find((path) => globs.some((glob) => matchesGlob(path, glob)))
 
   const judge = (c: CompiledRule): RuleMatch | "files" | "timeline" | null => {
     const { rule } = c
@@ -286,7 +294,7 @@ export function evaluateFilters(
     const title = find(c.title, input.title)
     if (c.title.length && !title) return null
     if (find(c.excludeTitle, input.title)) return null
-    if (rule.files?.length && input.kind !== "PullRequest") return null
+    if (rule.files?.length && !isPull) return null
     if ((needsItems && !items) || (needsText && !textKnown))
       return input.timelineMissing ? "timeline" : null
     const body = find(c.body, text)
@@ -310,13 +318,11 @@ export function evaluateFilters(
       !!others.length && others.every((i) => !!i.who && !!actors?.has(i.who.toLowerCase()))
     if (actors && !byActors) return null
 
-    const globs = rule.files ?? []
-    let file: string | undefined
-    if (globs.length) {
-      if (!files) return "files"
-      file = files.find((path) => globs.some((glob) => matchesGlob(path, glob)))
-      if (!file) return null
-    }
+    const needsFiles = !!rule.files?.length || !!rule.excludeFiles?.length
+    if (isPull && needsFiles && !files) return "files"
+    const file = changed(rule.files)
+    if (rule.files?.length && !file) return null
+    if (isPull && changed(rule.excludeFiles)) return null
 
     const named = { rule: rule.id, name: rule.name }
     if (file) return { ...named, condition: "files", term: file }

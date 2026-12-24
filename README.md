@@ -76,6 +76,7 @@ An inbox row has a line under its title that says what happened, such as `carol 
 | `files`           | A pull request that changes a path matching one of these patterns, where `*` matches within a directory and `**` across directories. A renamed file matches at its old or new path. |
 | `excludeTitle`    | Doesn't match when a term is in the title                                                                                                                                           |
 | `excludeBody`     | Doesn't match when a term appears anywhere that `body` matches                                                                                                                      |
+| `excludeFiles`    | Doesn't match a pull request that changes a path matching one of these patterns, as in `files`                                                                                      |
 | `skipIfAddressed` | With `true`, doesn't match a notification that addresses you, such as a mention, a review request, or an assignment                                                                 |
 | `keep`            | With `true`, the rule is a keep rule: when it matches, no filter marks the thread done. It can't have `skipIfAddressed`.                                                            |
 
@@ -102,7 +103,7 @@ The first rule that matches marks the thread done, unless a keep rule matches to
 }
 ```
 
-A keep rule stops only the filters, never the merged, unsubscribed, or own rule. A rule with `itemActors`, `body`, `excludeBody`, or `skipIfAddressed` uses the thread's timeline, so it never matches a Discussion. If a timeline fetch fails for an issue or pull request and a keep rule needs that timeline to decide, filtering waits until the read succeeds. A rule with `files` matches only pull requests. When `sema` can't get a pull request's changed files, a keep rule with `files` keeps the thread. An ordinary rule with `files` doesn't match.
+A keep rule stops only the filters, never the merged, unsubscribed, or own rule. A rule with `itemActors`, `body`, `excludeBody`, or `skipIfAddressed` uses the thread's timeline, so it never matches a Discussion. If a timeline fetch fails for an issue or pull request and a keep rule needs that timeline to decide, filtering waits until the read succeeds. A rule with `files` matches only pull requests. `excludeFiles` has no effect on anything else, so a rule with `title` and `excludeFiles` still matches issues. When `sema` can't get a pull request's changed files, a keep rule with `files` or `excludeFiles` keeps the thread. An ordinary rule with either doesn't match.
 
 `sema` reloads `filters.json` at the next sync after it changes and checks the threads already in the inbox against the new rules too. Before sending a delayed Done from a filter, `sema` checks the current rules and activity again. While the file can't be read or parsed, no filter acts. The inbox shows the error.
 
