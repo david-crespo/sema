@@ -1845,17 +1845,6 @@ describe("tokens", () => {
     for (const secret of [...SECRETS, FALLBACK]) expect(summary).not.toContain(secret)
   })
 
-  test("refuses to start with a token under the old name SEMA_READ_TOKEN_", async () => {
-    for (const mode of ["simulate", "live"] as const) {
-      for (const env of [ENV, FALLBACK_ENV]) {
-        const old = { ...env, SEMA_READ_TOKEN_ACME: OXIDE }
-        const error = await refusal(resolveTokens(mode, old, noFetch))
-        expect(error).toMatch(/SEMA_READ_TOKEN_ACME must be renamed to SEMA_FG_TOKEN_/)
-        expect(error).not.toContain(OXIDE)
-      }
-    }
-  })
-
   test("live mode refuses to start without SEMA_NOTIFICATIONS_TOKEN", async () => {
     const error = await refusal(resolveTokens("live", FALLBACK_ENV, noFetch))
     expect(error).toMatch(/live mode requires SEMA_NOTIFICATIONS_TOKEN/)

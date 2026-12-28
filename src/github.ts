@@ -636,21 +636,13 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
  *  OWNER is the login in uppercase with each hyphen replaced by an underscore,
  *  or without SEMA_NOTIFICATIONS_TOKEN use SEMA_GITHUB_TOKEN or `gh auth token`
  *  for every request but those that need a fine-grained token. Live mode
- *  requires SEMA_NOTIFICATIONS_TOKEN and checks its scopes. Refuses
- *  SEMA_READ_TOKEN_*, the fine-grained tokens' old name, so that an
- *  environment that still has it doesn't run without them. `summary`
+ *  requires SEMA_NOTIFICATIONS_TOKEN and checks its scopes. `summary`
  *  describes the setup for the startup log. */
 export async function resolveTokens(
   mode: Mode,
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ tokens: Tokens; summary: string }> {
-  const old = Object.keys(env).filter((name) => name.startsWith("SEMA_READ_TOKEN_"))
-  if (old.length) {
-    throw new Error(
-      `Refusing to start: ${old.join(", ")} must be renamed to SEMA_FG_TOKEN_*, the new name of SEMA_READ_TOKEN_*`,
-    )
-  }
   const fineGrained = new Map(
     Object.entries(env).flatMap(([name, value]): [string, string][] => {
       const owner = name.match(/^SEMA_FG_TOKEN_(.+)$/)?.[1]
