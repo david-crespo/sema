@@ -201,4 +201,6 @@ npm run ci    # typecheck, lint, format check, tests, and build
 npm run e2e   # builds the page and runs the browser tests
 ```
 
+The browser tests need Playwright's own browsers: `npx playwright install chromium webkit`.
+
 `npm run dev` builds the page in development mode, so the page also checks each API response against the server's Zod schemas.
