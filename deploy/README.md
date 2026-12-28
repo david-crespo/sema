@@ -1,60 +1,124 @@
 # Running sema on a VM
 
-sema runs as the `sema` system user from `/opt/sema/current`, a link to `/opt/sema/a` or `/opt/sema/b`. Its database, `filters.json`, backups, and downloaded API schemas (`schemas/`, which can be deleted at any time) are in `/var/lib/sema`. Settings and tokens are in `/etc/sema/sema.env`. It listens on `127.0.0.1:7440`.
+`sema` runs on the VM as the `sema` system user, listening on `127.0.0.1:7440`. `tailscale serve` makes it reachable from the tailnet.
+
+- `/opt/sema/a` and `/opt/sema/b`: the current release and the previous one. `/opt/sema/current` links to the one that is live.
+- `/etc/sema/sema.env`: settings and tokens.
+- `/var/lib/sema`: the database (`sema-<mode>.db`), `filters.json`, `backups/`, and `schemas/`. `schemas/` holds downloaded API schemas and can be deleted at any time.
+
+The scripts in this directory run on your own machine, not the VM. Run them from the root of the repo. They connect to the VM with `tailscale ssh`. If Tailscale SSH is in check mode, open the link it prints.
 
 ## First-time setup
 
-On the VM (`tailscale ssh <user>@<host>`; in check mode, open the link it prints):
+The VM needs Tailscale and Node.js 24.8 or later at `/usr/bin/node`.
 
-1. Create the user: `sudo useradd --system --home-dir /var/lib/sema --no-create-home --shell /usr/sbin/nologin sema`
-2. Create the directories: `sudo mkdir --parents /opt/sema /etc/sema`
-3. If there is a data disk for sema, mount it at `/var/lib/sema`.
-4. Install the SQLite CLI, for looking at the database: `sudo apt-get install --yes sqlite3`. Always open the live database with `-readonly`: `sudo sqlite3 -readonly /var/lib/sema/sema-live.db "<query>"`.
+On the VM (`tailscale ssh <user>@<host>`):
 
-In the checkout's `.env` on the laptop, set `SEMA_DEPLOY_HOST=<user>@<full tailnet name>`, such as `debian@box.tail1234.ts.net`. `deploy/settings.sh` sets `SEMA_ALLOWED_HOSTS` to the part after the `@`, the `Host` header sema accepts, so a short name won't work.
+1. If there is a data disk for `sema`, mount it at `/var/lib/sema`.
+2. Create the user and directories, and install the SQLite CLI for looking at the database:
 
-Then from the laptop:
+   ```bash
+   sudo useradd --system --home-dir /var/lib/sema --no-create-home --shell /usr/sbin/nologin sema
+   sudo mkdir --parents /opt/sema /etc/sema /var/lib/sema
+   sudo apt-get install --yes sqlite3
+   ```
 
-5. Write the settings: `deploy/settings.sh simulate` (or `live`). It writes `/etc/sema/sema.env` from the mode, the allowed host, and the token lines of the checkout's `.env`, and copies the laptop's `filters.json`.
-6. Deploy (below). The first deploy installs the units and enables `sema.service` and `sema-backup.timer`.
-7. On the VM, put sema on the tailnet: `sudo tailscale serve --bg --https=443 7440` replaces the app at the root, or use another HTTPS port such as `--https=8443`.
+On your machine:
+
+3. In the repo's `.env`, set the [tokens](../docs/setup.md#tokens) and `SEMA_DEPLOY_HOST=<user>@<full tailnet name>`, such as `debian@box.tail1234.ts.net`. A short host name won't work, because `sema` accepts only requests for the name given here.
+4. Write the settings. This also copies your local `filters.json`, so create one first if you don't have one. `{"rules": []}` is enough.
+
+   ```bash
+   deploy/settings.sh simulate # or live
+   ```
+
+5. Deploy. The first deploy also installs and enables `sema.service` and `sema-backup.timer`.
+
+   ```bash
+   deploy/deploy.sh
+   ```
+
+On the VM:
+
+6. Put `sema` on the tailnet. This replaces whatever is served at the root of port 443. To keep that, use another port, such as `--https=8443`.
+
+   ```bash
+   sudo tailscale serve --bg --https=443 7440
+   ```
 
 ## Deploy
 
-1. From the repo on the laptop: `deploy/deploy.sh` (or `deploy/deploy.sh <user>@<host>`). In check mode, open the link it prints. It also replaces the tokens in `/etc/sema/sema.env` with those of the checkout's `.env`, so a deploy fails before it changes anything when `.env` has no `SEMA_NOTIFICATIONS_TOKEN`. The mode and the other settings stay as they are.
-2. It prints sema's `/api/health` when the new release is up, or the last 30 lines of its log when it isn't.
+```bash
+deploy/deploy.sh
+```
 
-An open page reloads by itself when the server's build differs from its own. It waits until no toast is up and no action from the page is still held on the server. A page from a release before this check doesn't reload, so reload it by hand.
+It prints the response from `/api/health` when the new release is up, or the last 30 lines of the log if it doesn't come up. Open pages reload by themselves.
+
+A deploy also replaces the tokens on the VM with those in your local `.env`. The mode and other settings stay as they are.
+
+## Change the filters, mode, or tokens
+
+- **Filters:** edit your local `filters.json` and run `deploy/filters.sh`. `sema` reads the new file at its next sync, without a restart.
+- **Mode or tokens:** run `deploy/settings.sh <simulate|live>`. It writes a new `/etc/sema/sema.env` from your local `.env`, restarts `sema`, and copies the filters too. Any other settings you added to `sema.env` by hand are lost. Each mode has its own database.
 
 ## Roll back
 
-1. On the VM, see which release is live: `readlink /opt/sema/current`
-2. Point the link at the other one, for example: `sudo ln --symbolic --no-dereference --force a /opt/sema/current`
-3. `sudo systemctl restart sema`
+On the VM:
 
-The tokens aren't rolled back: the older release starts with the tokens that `/etc/sema/sema.env` has now.
+1. See which release is live, `a` or `b`:
 
-A release with a newer schema migrates an older database when it starts. Older releases refuse to start on a migrated database. Before migrating, sema copies the database to `<database path>.v<old schema version>`, such as `/var/lib/sema/sema-live.db.v7`. To roll back past a migration, stop sema, switch `/opt/sema/current` as in steps 1 and 2, replace the database with that copy as in "Restore a backup" below, and start sema. Changes recorded after the migration are lost.
+   ```bash
+   readlink /opt/sema/current
+   ```
 
-## Change the filters
+2. Link to the other one and restart. If `b` is live:
 
-1. Edit `filters.json` on the laptop, then from the repo: `deploy/filters.sh`. sema reads the new file at its next sync, without a restart.
+   ```bash
+   sudo ln --symbolic --no-dereference --force a /opt/sema/current
+   sudo systemctl restart sema
+   ```
 
-## Change the mode or tokens
+The older release runs with the current settings and tokens, since those aren't rolled back.
 
-1. From the repo on the laptop: `deploy/settings.sh <simulate|live>`. It rewrites the settings from the checkout's `.env`, restarts sema, and copies the filters too. Each mode has its own database, `/var/lib/sema/sema-<mode>.db`. A deploy also replaces the tokens, so use this to change the mode, or to change the tokens without deploying.
+If the newer release changed the database schema, the older one refuses to start on the migrated database. `sema` copies the database before it migrates, to a file named for the old schema version, such as `/var/lib/sema/sema-live.db.v7`. Follow [Restore a database](#restore-a-database) with that copy. Anything recorded since the migration is lost.
 
-## Restore a backup
+## Restore a database
 
-Backups are `/var/lib/sema/backups/sema-<mode>-<UTC time>.db`, one a day, the newest 14 kept. To make one now: `sudo systemctl start sema-backup`.
+A daily timer backs up the current mode's database to `/var/lib/sema/backups/sema-<mode>-<UTC time>.db` and keeps the newest 14. To make a backup now, run `sudo systemctl start sema-backup`.
 
-1. `sudo systemctl stop sema`
-2. Move the database and its `-wal` and `-shm` files aside, for example: `sudo mv /var/lib/sema/sema-live.db /var/lib/sema/sema-live.db.old`, and the same for `sema-live.db-wal` and `sema-live.db-shm` if they exist.
-3. Copy the backup in place: `sudo install --owner sema --group sema --mode 0600 /var/lib/sema/backups/sema-live-20261122T080000Z.db /var/lib/sema/sema-live.db`
-4. `sudo systemctl start sema`
+These commands are for `live` mode. On the VM:
 
-## Logs
+1. Stop `sema` and list its files:
 
-- sema: `journalctl --unit sema`
-- Backups: `journalctl --unit sema-backup`
-- Health: `curl http://127.0.0.1:7440/api/health` on the VM
+   ```bash
+   sudo systemctl stop sema
+   sudo ls /var/lib/sema /var/lib/sema/backups
+   ```
+
+2. Move the database aside:
+
+   ```bash
+   sudo mv /var/lib/sema/sema-live.db /var/lib/sema/sema-live.db.old
+   ```
+
+   If `sema-live.db-wal` or `sema-live.db-shm` is there, move it aside the same way. SQLite could otherwise apply the old database's leftover changes to the restored one.
+
+3. Copy the backup into place, with the name of the one you want:
+
+   ```bash
+   sudo install --owner sema --group sema --mode 0600 /var/lib/sema/backups/sema-live-20261122T080000Z.db /var/lib/sema/sema-live.db
+   ```
+
+4. Start `sema`:
+
+   ```bash
+   sudo systemctl start sema
+   ```
+
+## Logs and debugging
+
+On the VM:
+
+- Logs: `journalctl --unit sema`, or `--unit sema-backup` for backups
+- Health: `curl http://127.0.0.1:7440/api/health`
+- Database: `sudo sqlite3 -readonly /var/lib/sema/sema-live.db "<query>"`. Always pass `-readonly`, since `sema` is using the database.
