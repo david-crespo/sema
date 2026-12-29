@@ -1,6 +1,4 @@
-// Keyboard shortcuts at desktop size: moving a highlight through the list,
-// acting on the highlighted or open thread, moving between threads, and the
-// dialog that lists them.
+// Desktop keyboard shortcuts: list navigation, thread actions, thread-to-thread stepping, and the help dialog.
 
 import {
   actions,
@@ -18,15 +16,14 @@ import {
 import { vercelBody } from "../src/fake-github.ts"
 import type { Page } from "@playwright/test"
 
-/** Three threads, listed newest first: a, then b, then c */
+/** Add three threads ordered newest-first: a, b, and c. */
 function putThree(github: FakeGitHub) {
   putThread(github, { id: "a", title: "Crash on save", updatedAt: minutesAgo(10) })
   putThread(github, { id: "b", title: "Add caching", updatedAt: minutesAgo(20) })
   putThread(github, { id: "c", title: "Release checklist", updatedAt: minutesAgo(30) })
 }
 
-/** Expect the row highlighted from the keyboard to be the one titled
- *  `title`, or with null no row to be */
+/** Assert that the keyboard-highlighted row matches `title`, or that no row is highlighted when null. */
 async function expectHighlight(page: Page, title: string | null) {
   const highlighted = page.locator(".thread-row.is-current")
   if (title === null) await expect(highlighted).toHaveCount(0)
@@ -34,7 +31,7 @@ async function expectHighlight(page: Page, title: string | null) {
 }
 
 test.describe("keyboard", () => {
-  test("j and k move a highlight through the list and stop at its ends, and a click clears it", async ({
+  test("j and k move the row highlight, clamp at the ends, and clear on click", async ({
     page,
     github,
     start,
@@ -64,7 +61,7 @@ test.describe("keyboard", () => {
     await expectHighlight(page, "Crash on save")
   })
 
-  test("d marks the highlighted thread done and highlights the next, or the previous at the end", async ({
+  test("d and u act on the highlighted thread, advance the highlight, and undo with z", async ({
     page,
     github,
     start,
@@ -92,7 +89,6 @@ test.describe("keyboard", () => {
     await page.keyboard.press("u")
     await expect(toast(page)).toContainText(/unsubscribed: release checklist/i)
     await expect(page.getByText(/inbox is clear/i)).toBeVisible()
-    // z undoes the last action
     await page.keyboard.press("z")
     await expect(toast(page)).toContainText(/undone/i)
     await expect(row(page, "Release checklist")).toBeVisible()
@@ -127,7 +123,7 @@ test.describe("keyboard", () => {
     await expect(page).toHaveURL(sema.url)
   })
 
-  test("z undoes the newest held action, then the one before, also after the toast goes, but not while an act waits for its response", async ({
+  test("z undoes held actions in LIFO order even after the toast hides, unless a new action is in flight", async ({
     page,
     github,
     start,
@@ -140,8 +136,7 @@ test.describe("keyboard", () => {
     await page.keyboard.press("d")
     await expect(toast(page).getByRole("button", { name: "Undo" })).toBeVisible()
 
-    // While the next act waits for its response, z means that act, so it
-    // doesn't undo the one before
+    // While a new /api/act request is in flight, z is ignored rather than undoing an earlier action.
     let respond!: () => void
     const responding = new Promise<void>((resolve) => (respond = resolve))
     await page.route("**/api/act", async (route) => {
@@ -156,7 +151,7 @@ test.describe("keyboard", () => {
     await expect(toast(page)).toContainText("Unsubscribed: Add caching")
     await page.unroute("**/api/act")
 
-    // The toast lasts 4 s, and the actions stay held for 15
+    // Toast auto-hides after 4s while actions remain undoable for 15s.
     await expect(toast(page)).toBeHidden({ timeout: 7000 })
     await page.keyboard.press("z")
     await expect(toast(page)).toContainText("Undone · Unsubscribe · Add caching")
@@ -191,7 +186,7 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "a")).toEqual([])
   })
 
-  test("Ctrl+Z, and Cmd+Z with Caps Lock, undo as Cmd+Z does, but not while a dialog is open; with nothing to undo the browser has Cmd+Z", async ({
+  test("Ctrl+Z and Caps Lock Cmd+Z undo unless a dialog is open, and pass through when nothing is undoable", async ({
     page,
     github,
     start,
@@ -211,7 +206,7 @@ test.describe("keyboard", () => {
 
     await page.keyboard.press("d")
     await expect(undoButton).toBeVisible()
-    // Caps Lock gives Z with no Shift
+    // Caps Lock dispatches uppercase "Z" without shiftKey.
     await page.evaluate(() =>
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Z", metaKey: true })),
     )
@@ -220,7 +215,6 @@ test.describe("keyboard", () => {
     await page.keyboard.press("d")
     await expect(undoButton).toBeVisible()
     await page.keyboard.press("?")
-    // The shortcuts list the chord with z
     await expect(page.getByRole("dialog", { name: "Keyboard" })).toContainText(
       "z or ⌘ZUndo",
     )
@@ -231,7 +225,7 @@ test.describe("keyboard", () => {
     await expect(toast(page)).toContainText(/undone/i)
     for (const id of ["a", "b", "c"]) expect(await actions(sema, id)).toEqual([])
 
-    // With nothing to undo, nothing takes Cmd+Z from the browser
+    // Let the browser handle Cmd+Z when nothing is undoable.
     const prevented = await page.evaluate(() => {
       const e = new KeyboardEvent("keydown", { key: "z", metaKey: true, cancelable: true })
       document.dispatchEvent(e)
@@ -281,7 +275,7 @@ test.describe("keyboard", () => {
     ])
   })
 
-  test("a pull request with a Vercel preview has a link to it, or to its failed deployment, which p opens in a new tab", async ({
+  test("p opens a PR's Vercel preview or failed deployment link in a new tab", async ({
     page,
     github,
     start,
@@ -323,7 +317,7 @@ test.describe("keyboard", () => {
     await page.keyboard.press("p")
     await page.goBack()
 
-    // A failed deploy's link goes to the deployment's page on Vercel
+    // Failed deployments link to the Vercel deployment page.
     await openThread(page, "Release checklist")
     await expect(page.getByRole("link", { name: "Vercel deploy failed" })).toBeVisible()
     await page.keyboard.press("p")
@@ -333,7 +327,7 @@ test.describe("keyboard", () => {
     ])
   })
 
-  test("y and the Copy GitHub link button each copy the open thread's link and show a check for a moment", async ({
+  test("y and the Copy GitHub link button copy the thread URL and briefly show confirmation", async ({
     page,
     context,
     github,
@@ -346,7 +340,7 @@ test.describe("keyboard", () => {
     const copied = () => page.evaluate(() => navigator.clipboard.readText())
     await page.evaluate(() => navigator.clipboard.writeText("before"))
 
-    // In the list, y does nothing
+    // y is a no-op on the list view.
     await page.keyboard.press("j")
     await page.keyboard.press("y")
     expect(await copied()).toBe("before")
@@ -364,7 +358,7 @@ test.describe("keyboard", () => {
     expect(await copied()).toBe("https://github.com/acme/widgets/pull/101")
   })
 
-  test("Enter opens the highlighted thread; back in the list, its row or the one in its place is highlighted", async ({
+  test("Enter opens the highlighted thread and preserves or advances the highlight on return", async ({
     page,
     github,
     start,
@@ -389,7 +383,7 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "b")).toEqual([["done", "user"]])
   })
 
-  test("d in a thread that is already done goes to the list", async ({
+  test("d on an already-done thread returns to the inbox without recording another action", async ({
     page,
     github,
     start,
@@ -412,7 +406,7 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "a")).toEqual([["done", "user"]])
   })
 
-  test("d in a thread marked done from its page and opened again from Done goes back to Done, from Activity or Files, so Back doesn't return to it", async ({
+  test("d on a done thread opened from Done returns to Done from Activity or Files and replaces history", async ({
     page,
     github,
     start,
@@ -444,7 +438,7 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "a")).toEqual([["done", "user"]])
   })
 
-  test("in a thread, j and k show the next or previous thread and pressed again go to it; Enter goes, and Escape, a scroll, a click, or another key closes it", async ({
+  test("j and k preview adjacent threads, navigate on a second press or Enter, and dismiss on Escape, scroll, click, or other keys", async ({
     page,
     github,
     start,
@@ -473,7 +467,7 @@ test.describe("keyboard", () => {
     await expect(title).toHaveText("Release checklist")
     await expect(next).toContainText("Already at last item")
 
-    // k turns the card without moving
+    // Switching direction flips the preview card without navigating.
     await page.keyboard.press("k")
     await expect(previous).toContainText("Add caching")
     await expect(title).toHaveText("Release checklist")
@@ -506,7 +500,7 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "a")).toEqual([])
   })
 
-  test("the thread j or k shows goes away by itself, unless a key keeps it up or the pointer is over it; j then shows it again without moving", async ({
+  test("j/k thread preview auto-dismisses after a timeout unless extended by keypress or hover", async ({
     page,
     github,
     start,
@@ -515,7 +509,7 @@ test.describe("keyboard", () => {
       putThread(github, { id, title: `Thread ${id}`, updatedAt: minutesAgo(10 * (i + 1)) })
     }
     const sema = await start()
-    // The page's clock, to pass the two seconds the thread stays shown
+    // Control browser timers to test the 2-second preview timeout.
     await page.clock.install()
     await page.goto(sema.url)
     await openThread(page, "Thread a")
@@ -524,8 +518,7 @@ test.describe("keyboard", () => {
 
     await page.keyboard.press("j")
     await expect(next).toContainText("Thread b")
-    // A j before the time is up goes, and the thread after is shown for a
-    // full period more, so the next j goes too
+    // Pressing j before the timeout navigates and resets the preview timer.
     await page.clock.fastForward(1200)
     await page.keyboard.press("j")
     await expect(title).toHaveText("Thread b")
@@ -540,7 +533,7 @@ test.describe("keyboard", () => {
     await expect(next).toContainText("Thread d")
     await expect(title).toHaveText("Thread c")
 
-    // It stays while the pointer is over it, and goes once the pointer leaves
+    // Hovering pauses auto-dismiss until the pointer leaves.
     await next.hover()
     await page.clock.fastForward(5000)
     await page.keyboard.press("j")
@@ -554,7 +547,7 @@ test.describe("keyboard", () => {
     await expect(title).toHaveText("Thread d")
   })
 
-  test("after j or k move between threads, from Activity or Files, Back returns to the list with the last one highlighted", async ({
+  test("Back returns to the list with the last-viewed thread highlighted after j/k stepping from Activity or Files", async ({
     page,
     github,
     start,
@@ -584,8 +577,7 @@ test.describe("keyboard", () => {
     await expect(title).toHaveText("Add caching")
     await page.keyboard.press("f")
     await expect(page).toHaveURL(/\/files$/)
-    // j, j, and a at once, so a comes while the move goes back past Files,
-    // when it is too late to count
+    // Dispatch j, j, a in one tick so "a" fires while history is stepping back out of Files.
     await page.evaluate(() => {
       for (const key of ["j", "j", "a"]) {
         document.dispatchEvent(new KeyboardEvent("keydown", { key }))
@@ -598,7 +590,7 @@ test.describe("keyboard", () => {
     await expectHighlight(page, "Release checklist")
   })
 
-  test("keys typed in a text field go to the field, in the list and in a thread", async ({
+  test("ignores keyboard shortcuts while focus is in a text field", async ({
     page,
     github,
     start,
@@ -634,7 +626,7 @@ test.describe("keyboard", () => {
     expect(await actions(sema, "b")).toEqual([])
   })
 
-  test("? shows the shortcuts for the view, and other keys wait until it closes", async ({
+  test("? toggles the view-specific shortcut dialog and blocks other shortcuts while open", async ({
     page,
     github,
     start,
@@ -665,7 +657,6 @@ test.describe("keyboard", () => {
     await expect(help.getByText("Mark done")).toBeVisible()
     await expect(help.getByText("Next thread")).toBeVisible()
     await expect(help.getByText("Next row")).toHaveCount(0)
-    // Escape closes the dialog and stays in the thread
     await page.keyboard.press("Escape")
     await expect(help).toBeHidden()
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Add caching")

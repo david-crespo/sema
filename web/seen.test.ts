@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest"
 import { SEEN_BATCH_MS, SEEN_RETRY_MS, SeenQueue } from "./seen.ts"
 
-/** Thread 1's page, showing its content for when its sighting 10 had
- *  arrived last */
+/** Thread 1 at sighting 10. */
 const t = { id: 1, arrived: 10 }
 
 describe("seen queue", () => {
@@ -10,7 +9,7 @@ describe("seen queue", () => {
     vi.useRealTimers()
   })
 
-  test("batches keys and keeps them until the server acknowledges them", async () => {
+  test("batches keys and retries until acknowledged", async () => {
     vi.useFakeTimers()
     const statuses = [503, 200]
     const sent: string[][] = []
@@ -23,7 +22,7 @@ describe("seen queue", () => {
     expect(sent).toEqual([])
     await vi.advanceTimersByTimeAsync(SEEN_BATCH_MS)
     expect(sent).toEqual([["a", "b"]])
-    // A server error keeps the keys for a retry
+    // Keys stay queued for retry after a server error
     expect([...(queue.pending.get(1)?.keys ?? [])]).toEqual(["a", "b"])
     queue.add(t, ["c"])
     await vi.advanceTimersByTimeAsync(SEEN_RETRY_MS)
@@ -31,7 +30,7 @@ describe("seen queue", () => {
     expect(queue.pending.size).toBe(0)
   })
 
-  test("a late acknowledgement leaves keys added since it was sent", async () => {
+  test("preserves keys added after an in-flight flush was sent", async () => {
     const replies: PromiseWithResolvers<number>[] = []
     const sent: string[][] = []
     const queue = new SeenQueue((_thread, items) => {
@@ -39,7 +38,7 @@ describe("seen queue", () => {
       replies.push(Promise.withResolvers())
       return replies.at(-1)!.promise
     })
-    // Resolve a send and let its acknowledgement land
+    /** Resolve a pending flush and yield so its handler runs. */
     const reply = (i: number) => {
       replies[i]!.resolve(200)
       return new Promise((r) => setTimeout(r))
@@ -56,7 +55,7 @@ describe("seen queue", () => {
     expect(sent).toEqual([["a"], ["a"], ["b"]])
   })
 
-  test("reports a thread's page open with no keys, at the last sighting it showed", async () => {
+  test("tracks the latest sighting with or without keys", async () => {
     const sent: [number, number, string[]][] = []
     const reply = Promise.withResolvers<number>()
     const queue = new SeenQueue(({ id, arrived }, items) => {
@@ -67,14 +66,14 @@ describe("seen queue", () => {
     queue.add(t, ["a"])
     queue.flush(false)
     expect(sent).toEqual([[1, 11, ["a"]]])
-    // A later sighting shown while the report is out is sent again
+    // A newer sighting arriving mid-flight stays queued for another send
     queue.add({ id: 1, arrived: 12 })
     reply.resolve(200)
     await new Promise((r) => setTimeout(r))
     expect(queue.pending.get(1)).toEqual({ arrived: 12, keys: new Set() })
   })
 
-  test("drops keys the server refuses, since a 4xx can't succeed, and logs the refusal", async () => {
+  test("drops keys and logs an error on a 4xx response", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {})
     const queue = new SeenQueue(async () => 404)
     queue.add(t, ["a"])

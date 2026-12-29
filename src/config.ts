@@ -90,7 +90,7 @@ const csv = (raw: string) =>
 
 export type Config = ReturnType<typeof loadConfig>
 
-/** Load configuration from an optional JSON file plus SEMA_* environment variables */
+/** Load configuration from an optional JSON file plus SEMA_* environment variables. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   const envStateDir = env.SEMA_STATE_DIR?.trim()
   const configPath = env.SEMA_CONFIG?.trim()
@@ -120,7 +120,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       fromEnv("SEMA_FILTERS_PATH", z.string().transform(absolute)) ??
       file.filtersPath ??
       join(stateDir, "filters.json"),
-    // Each mode has its own database, so changing the mode opens that mode's file
+    // Each mode has its own database so switching modes opens the matching file.
     dbPath:
       fromEnv("SEMA_DB_PATH", z.string().transform(absolute)) ??
       file.dbPath ??

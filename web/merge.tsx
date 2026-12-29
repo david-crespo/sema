@@ -1,7 +1,4 @@
-// The merge menu of an open pull request's state pill, and the dialog that
-// confirms a merge: what GitHub says the merge would meet, the merge method,
-// and GitHub's error when it refuses. Merging or enabling auto-merge then
-// marks the thread done, as Done does.
+// Pull request merge menu and confirmation dialog.
 
 import { signal } from "@preact/signals"
 import type { ComponentChildren } from "preact"
@@ -19,8 +16,7 @@ import type {
   ThreadRow,
 } from "../src/types.ts"
 
-/** The threads with a merge or auto-merge request in flight. Merge and
- *  Auto-merge are disabled on a thread while it has one. */
+/** Thread IDs with an in-flight merge or auto-merge request (disables menu items). */
 const sendingFor = signal<ReadonlySet<number>>(new Set())
 
 function setSending(id: number, on: boolean) {
@@ -30,16 +26,9 @@ function setSending(id: number, on: boolean) {
   sendingFor.value = next
 }
 
-/** Send a merge or auto-merge request for `thread` with `send`, unless one
- *  is in flight for it already, and act on GitHub's answer whether or not
- *  the view that sent it is still open. `send` resolves to the note for the
- *  toast when the thread is now done, as after a merge, or else to null.
- *  Then the thread is marked done, as with Done, and the page goes to the
- *  list if the thread is still the one on screen. When the inbox no longer
- *  lists the thread, as after Done while the request was in flight, only the
- *  note shows. A failure shows in `onError` when that returns true, as the
- *  open merge dialog does, and otherwise in a toast that starts with
- *  "Couldn't `verb`". */
+/** Run a merge or auto-merge request if none is in flight for `thread`.
+ *  Commits Done when `send` returns a toast note and the thread is still listed;
+ *  routes errors to `onError` if it handles them, otherwise to a toast. */
 async function sendForMerge(
   thread: ThreadRow,
   verb: string,
@@ -65,8 +54,7 @@ async function sendForMerge(
   else showToast(`${note}: ${thread.title}`, { ms: 5000 })
 }
 
-/** The status line for each state, and whether Merge is offered in it.
- *  GitHub decides for the states it may still merge in. */
+/** Status copy and mergeability by GitHub merge state. */
 const STATES: Record<MergeState, { text: string; mergeable: boolean }> = {
   clean: { text: "Ready to merge.", mergeable: true },
   unstable: { text: "Some checks are failing or still running.", mergeable: true },
@@ -79,7 +67,6 @@ const STATES: Record<MergeState, { text: string; mergeable: boolean }> = {
   closed: { text: "Already closed.", mergeable: false },
 }
 
-/** Each method's name, as on GitHub's merge button */
 const METHODS: Record<MergeMethod, string> = {
   squash: "Squash and merge",
   merge: "Create a merge commit",
@@ -97,12 +84,9 @@ async function fetchInfo(id: number): Promise<MergeInfo> {
   return checked((s) => s.MergeInfo, await res.json())
 }
 
-/** The dialog for merging `thread`, open from when it mounts until it calls
- *  `onClose`. It fetches what the merge needs as it opens. Escape and Cancel
- *  close it, except while the merge is being sent. */
+/** Confirmation dialog for merging or confirming auto-merge on a changed head commit. */
 function MergeDialog(props: { thread: ThreadRow; onClose: () => void; auto?: () => void }) {
-  // Compare with the page as it was when the dialog opened, even if the
-  // page underneath it updates while GitHub is answering.
+  // Snapshot the thread at open time so background updates don't skew the head comparison.
   const thread = useRef(props.thread).current
   const { auto } = props
   const dialog = useRef<HTMLDialogElement>(null)
@@ -111,12 +95,12 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void; auto?: () 
   const [method, setMethod] = useState<MergeMethod | null>(null)
   const sending = sendingFor.value.has(thread.id)
   const [error, setError] = useState("")
-  // Whether it is still on the page, which a request it started may outlast
+  // Requests can outlive the dialog if the user navigates away.
   const mounted = useRef(true)
 
   useLayoutEffect(() => {
     dialog.current?.showModal()
-    // Nothing in it can be chosen until what the merge needs arrives
+    // Focus the dialog itself until merge info arrives.
     dialog.current?.focus()
     if (auto) return
     fetchInfo(thread.id).then(
@@ -138,8 +122,7 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void; auto?: () 
     if (ready && !changed) mergeButton.current?.focus()
   }, [ready, changed])
 
-  /** Close it at once, since the browser's close event comes a moment later,
-   *  when another dialog may already be open */
+  /** Close synchronously; the native close event fires asynchronously. */
   const close = () => {
     dialog.current?.close()
     props.onClose()
@@ -166,7 +149,7 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void; auto?: () 
     )
   }
 
-  // A repo that allows no merge method can't merge, whatever its state
+  // Disallow merging if the repo enables no merge methods, regardless of PR state.
   const status = info && (info.methods.length ? STATES[info.state] : NO_METHOD)
   return (
     <dialog
@@ -178,7 +161,7 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void; auto?: () 
         e.preventDefault()
         if (!sending) close()
       }}
-      // When the browser closes it anyway, as it may on a second Escape
+      // Fallback when the browser closes the dialog directly (e.g. a second Escape).
       onClose={() => dialog.current && props.onClose()}
       onClick={(e) => e.target === e.currentTarget && !sending && close()}
     >
@@ -249,20 +232,8 @@ function MergeDialog(props: { thread: ThreadRow; onClose: () => void; auto?: () 
   )
 }
 
-/** An open pull request's state pill as a button for its merge actions,
- *  which are about the pull request where the bar's are about the
- *  notification. It opens a menu under it with Merge, which opens
- *  MergeDialog, and Enable auto-merge, or Disable auto-merge once auto-merge
- *  is enabled. Enabling asks first if the head differs from the page. Merge has the name of the repo's merge
- *  method when it allows only one, and Enable auto-merge is left out when
- *  the repo doesn't allow auto-merge. While auto-merge is enabled, a hairline
- *  and a lightning bolt sit between the word and the caret. After a merge or
- *  enabling auto-merge, the thread is marked done, as with Done. `autoMerge`
- *  is from the stored timeline, so after Disable the pill shows the state the
- *  server answered until the timeline changes. Each item has its shortcut key
- *  in `data-key`, and the key clicks it whether or not the menu is open.
- *  ArrowDown, ArrowUp, Home, and End move between the items (see
- *  web/keys.tsx). */
+/** State pill popover menu for merging and toggling auto-merge on open PRs.
+ *  Shortcut keys (`m`, `M`) trigger items via `data-key` even when the menu is closed. */
 export function MergeMenu(props: {
   thread: ThreadRow
   autoMerge: boolean
@@ -273,12 +244,10 @@ export function MergeMenu(props: {
   const [merging, setMerging] = useState(false)
   const [confirmSha, setConfirmSha] = useState<string | null>(null)
   const sending = sendingFor.value.has(thread.id)
-  // Whether it can still ask to confirm a head that differs, which it can't
-  // once the page has moved on
+  // Guard against prompting for a changed head after navigating away.
   const mounted = useRef(true)
   useLayoutEffect(() => () => void (mounted.current = false), [])
-  // Disabled on this visit, until new activity comes with a newer timeline,
-  // where someone else may have enabled it again
+  // Optimistically clear auto-merge until the next timeline arrival reflects the server state.
   const [disabledHere, setDisabledHere] = useState(false)
   useEffect(() => setDisabledHere(false), [autoMerge, thread.arrived])
   const enabled = autoMerge && !disabledHere
@@ -307,7 +276,7 @@ export function MergeMenu(props: {
     if (menu.current?.matches(":popover-open")) menu.current.hidePopover()
     run()
   }
-  // Opened from the keyboard, the menu has its first item focused
+  // Focus the first enabled item when opened via keyboard.
   const toggled = (state: string) => {
     const pill = menu.current?.previousElementSibling
     if (state === "open" && pill?.matches(":focus-visible"))
@@ -322,7 +291,7 @@ export function MergeMenu(props: {
         class="state-pill pill-open pill-menu row"
         popovertarget={id}
         aria-haspopup="menu"
-        // The bolt is the only sign of auto-merge on screen, so it is in words too
+        // Include auto-merge in aria-label since the bolt icon is otherwise visual-only.
         aria-label={enabled ? "Open, auto-merge enabled" : undefined}
         title={enabled ? "Open, auto-merge enabled" : "Merge or auto-merge"}
       >

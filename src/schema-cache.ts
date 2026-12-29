@@ -1,11 +1,8 @@
-// The schema files the API diffs are made from (see api-diff.ts), kept on disk
-// so that each is downloaded once. A file is gzipped under its git blob sha,
-// which GitHub's listings have for it and which is checked against its content
-// each time it is read or downloaded, so a pull request can't put a wrong file
-// in another's place, and a corrupt file is downloaded again. Beside the files
-// is a small record for each pull request of which ones its diff needed. A file
-// is deleted once it was downloaded over a week ago and no pull request in the
-// inbox uses it. Everything here can be deleted at any time.
+// On-disk cache of gzipped Nexus schema files for API diffs (see api-diff.ts).
+//
+// Files are stored by git blob SHA and verified on read and write so a PR cannot
+// substitute mismatched content and corrupt entries are re-downloaded. Per-PR usage
+// records prevent sweeping schemas still referenced by inbox PRs. Safe to delete anytime.
 
 import { createHash } from "node:crypto"
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
@@ -16,27 +13,27 @@ import { z } from "zod"
 import { logError } from "./log.ts"
 import { errorMessage } from "./types.ts"
 
-/** How long a file that no inbox pull request uses is kept */
+/** Retention period for schema files not used by any inbox PR. */
 const KEEP_MS = 7 * 24 * 60 * 60_000
-/** The most the files take on disk, about 500 of them */
+/** Total on-disk cache size cap (~500 gzipped schemas). */
 const MAX_BYTES = 50 * 1024 * 1024
-/** The largest file, unpacked. The schemas are about 1 MB. */
+/** Max uncompressed schema size (schemas are ~1 MB). */
 export const MAX_FILE_BYTES = 8 * 1024 * 1024
 
 const BLOB = /^[0-9a-f]{40}\.gz$/
 const USE = /^pull-(\d+)\.json$/
 
-/** The record of a pull request: the blob shas of the files it uses */
+/** Blob SHAs used by a single PR's API diff. */
 const Use = z.array(z.string())
 
-/** The sha git gives a file with this content */
+/** Compute the git blob SHA-1 for `content`. */
 export const blobSha = (content: Buffer) =>
   createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex")
 
 export class SchemaCache {
   #dir: string
   #maxBytes: number
-  /** Reads and downloads in flight, by sha */
+  /** In-flight reads and downloads keyed by blob SHA. */
   #pending = new Map<string, Promise<string>>()
 
   constructor(dir: string, maxBytes = MAX_BYTES) {
@@ -44,7 +41,7 @@ export class SchemaCache {
     this.#maxBytes = maxBytes
   }
 
-  /** The file with the blob sha `sha`, from disk or else from `download` */
+  /** Load blob `sha` from disk cache, or download, verify, and cache it. */
   get(sha: string, download: () => Promise<Buffer>): Promise<string> {
     let file = this.#pending.get(sha)
     if (!file) {
@@ -61,7 +58,7 @@ export class SchemaCache {
       const kept = await promisify(gunzip)(packed, { maxOutputLength: MAX_FILE_BYTES })
       if (blobSha(kept) === sha) return kept.toString()
     } catch {
-      // Missing or corrupt, so downloaded
+      // Cache miss or corrupt file; fall through to download.
     }
     const content = await download()
     if (blobSha(content) !== sha) throw new Error(`GitHub sent the wrong file for ${sha}`)
@@ -69,8 +66,7 @@ export class SchemaCache {
     return content.toString()
   }
 
-  /** Write a file whole or not at all. A failure, such as a full disk, is
-   *  logged, since the cache only saves downloads. */
+  /** Atomically write a cache file, logging and ignoring disk errors. */
   async #write(name: string, content: string | Buffer) {
     const part = join(this.#dir, `${name}.${crypto.randomUUID()}.part`)
     try {
@@ -83,8 +79,7 @@ export class SchemaCache {
     }
   }
 
-  /** Record that the diff of the pull request `number` is made from the files
-   *  with the blob shas `files`, in place of what it was made from before */
+  /** Record the blob SHAs currently used by PR `number`. */
   use(number: number, files: string[]) {
     return this.#write(`pull-${number}.json`, JSON.stringify(files))
   }
@@ -97,9 +92,8 @@ export class SchemaCache {
     }
   }
 
-  /** Delete what is over a week old and that no pull request in `inbox`, by
-   *  number, uses. If the files left still take too much space, delete the
-   *  oldest, those not in use first. */
+  /** Delete unused cache entries older than KEEP_MS, then evict oldest files
+   *  (unused first) until total size fits under `#maxBytes`. */
   async sweep(inbox: ReadonlySet<number>) {
     const names = await readdir(this.#dir).catch(() => [])
     const used = new Set<string>()

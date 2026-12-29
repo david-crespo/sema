@@ -1,6 +1,5 @@
-// Builds the page into dist/: the script and stylesheets under assets/ with
-// content hashes in their names, and the files in web/public/ copied as-is.
-// The page links them from the root, since it is also served at /thread/<id>.
+// Vite build config for the frontend (`dist/`).
+// Uses root-relative asset paths so `/thread/<id>` loads assets correctly.
 
 import { defineConfig } from "vite"
 

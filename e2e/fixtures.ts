@@ -1,7 +1,5 @@
-// Shared steps for the end-to-end tests: a `test` whose page fails on any
-// uncaught error or console error, a fake GitHub to describe threads in, and
-// helpers to start sema, add activity, fail a workflow run, open a thread, and
-// swipe.
+// Shared fixtures and helpers for e2e tests. Extends Playwright's `test` to fail
+// on uncaught or console errors, wire up a fake GitHub backend, and manage server lifecycle.
 
 import { test as base, expect, type Locator, type Page } from "@playwright/test"
 import { BASE_SHA, HEAD_SHA, makeFakeGitHub } from "../src/fake-github.ts"
@@ -13,7 +11,7 @@ export type FakeGitHub = ReturnType<typeof makeFakeGitHub>
 
 export const test = base.extend<{
   github: FakeGitHub
-  /** Expect page console errors matching `pattern`, such as a 409 the test causes */
+  /** Allow expected console or page errors matching `pattern` (e.g., an intentional 409). */
   allowErrors: (pattern: RegExp) => void
   start: (options?: SemaOptions) => Promise<Sema>
 }>({
@@ -40,13 +38,13 @@ export const test = base.extend<{
   start: async ({ github, page }, use) => {
     let sema: Sema | undefined
     await use(async (options) => (sema = await startSema(github.client, options)))
-    // Close the page first, so its pending requests don't fail as the server stops
+    // Close the page first so pending requests do not fail during server shutdown.
     await page.close()
     await sema?.close()
   },
 })
 
-/** An ISO timestamp `minutes` ago */
+/** ISO timestamp for `minutes` ago. */
 export const minutesAgo = (minutes: number) =>
   new Date(Date.now() - minutes * 60_000).toISOString()
 
@@ -58,19 +56,18 @@ export interface ThreadSpec {
   number?: number
   state?: "open" | "draft" | "merged" | "closed" | "not_planned"
   author?: string
-  /** When the subject was opened */
+  /** Subject creation timestamp. */
   createdAt?: string
   reason?: string
-  /** Opening post; blank lines separate paragraphs */
+  /** Opening post body; blank lines separate paragraphs. */
   body?: string
   events?: TimelineEvent[]
-  /** Latest comment, which the page shows for a thread without a timeline */
+  /** Latest comment shown for threads without a timeline. */
   comment?: { who: string; body: string }
   updatedAt?: string
-  /** A pull request's changed files, which give it a head commit and a size,
-   *  or null for one too large for GitHub to list */
+  /** Changed files for a PR (populates head SHA and diff stats), or null if too large to list. */
   files?: ChangedFile[] | null
-  /** The pull request's head commit, when it has files */
+  /** Head commit SHA when `files` is provided. */
   head?: string
 }
 
@@ -80,7 +77,7 @@ const html = (text: string) =>
     .map((p) => `<p>${p}</p>`)
     .join("")
 
-/** Add a thread to the fake GitHub's inbox, or replace it */
+/** Add or replace a thread in the fake GitHub inbox. */
 export function putThread(github: FakeGitHub, spec: ThreadSpec) {
   const { id, title, kind = "PullRequest", repo = "acme/widgets", state = "open" } = spec
   const number = spec.number ?? 100 + github.state.inbox.length
@@ -104,8 +101,7 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
     draft: state === "draft",
     merged: state === "merged",
     state_reason: state === "not_planned" ? "not_planned" : null,
-    // Without a list, the pull request is too large for GitHub to return, so
-    // it has no head and no size
+    // When `files` is null, omit head and diff stats to match oversized PRs on GitHub.
     ...(spec.files && {
       head: { sha: spec.head ?? HEAD_SHA },
       base: { sha: BASE_SHA },
@@ -138,16 +134,14 @@ export function putThread(github: FakeGitHub, spec: ThreadSpec) {
   return { repo, number }
 }
 
-/** Serve a PR's review comments from the review comments endpoint, as
- *  GitHub does, and its other events from the timeline */
+/** Split review comments and other events into their separate GitHub endpoints. */
 function setEvents(github: FakeGitHub, key: string, events: TimelineEvent[]) {
   const inline = (e: TimelineEvent) => e.event === "review_comment"
   github.state.timelines[key] = events.filter((e) => !inline(e))
   github.state.reviewComments[key] = events.filter(inline)
 }
 
-/** Add events to a thread on the fake GitHub, with a new notification for
- *  them, without syncing */
+/** Append events to a thread and bump its notification timestamp without syncing. */
 export function addEvents(
   github: FakeGitHub,
   id: string,
@@ -170,9 +164,7 @@ export function addEvents(
 
 let eventId = 1000
 
-/** Fail a run of `workflow` on the fake GitHub, at the head commit `head` of
- *  `branch` and for the pull request `pull`, if any, with the CheckSuite
- *  notification GitHub sends for it, without syncing */
+/** Record a failed workflow run and its CheckSuite notification without syncing. */
 export function failRun(
   github: FakeGitHub,
   workflow: string,
@@ -199,7 +191,7 @@ export function failRun(
   github.state.inbox.push({
     id: `run-${id}`,
     reason: "ci_activity",
-    // GitHub lists the notification about 25 seconds after the run ends
+    // GitHub lists CheckSuite notifications roughly 25 seconds after the run finishes.
     updatedAt: new Date(Date.parse(at) + 25_000).toISOString(),
     repo,
     privateRepo: false,
@@ -213,7 +205,7 @@ export function failRun(
   return run
 }
 
-/** A comment by `who`, `minutes` ago */
+/** Build a comment event by `who` from `minutes` ago. */
 export const comment = (who: string, body: string, minutes = 5): TimelineEvent => ({
   event: "commented",
   id: eventId++,
@@ -224,7 +216,7 @@ export const comment = (who: string, body: string, minutes = 5): TimelineEvent =
   url: `https://github.com/acme/widgets/pull/1#issuecomment-${eventId}`,
 })
 
-/** A timeline event of kind `event` by `who`, `minutes` ago */
+/** Build a timeline event of kind `event` by `who` from `minutes` ago. */
 export const event = (
   event: string,
   who: string,
@@ -232,8 +224,7 @@ export const event = (
   extra: Partial<TimelineEvent> = {},
 ): TimelineEvent => ({ event, id: eventId++, who, at: minutesAgo(minutes), ...extra })
 
-/** A review by `who`, `minutes` ago, with inline comments that each open a
- *  thread on a line of code */
+/** Build a review event and its inline review comments by `who` from `minutes` ago. */
 export function review(
   who: string,
   minutes: number,
@@ -270,8 +261,7 @@ export function review(
   ]
 }
 
-/** A reply by `who` in the thread of review comment `to`, `minutes` ago, and
- *  the review GitHub creates for it */
+/** Build a reply to review comment `to` along with its companion review event. */
 export function reply(
   to: TimelineEvent,
   who: string,
@@ -298,7 +288,7 @@ export function reply(
   ]
 }
 
-/** A changed file at `path`, modified unless `extra` says otherwise */
+/** Build a changed file entry, defaulting to status "modified". */
 export const file = (path: string, extra: Partial<ChangedFile> = {}): ChangedFile => ({
   path,
   status: "modified",
@@ -307,31 +297,29 @@ export const file = (path: string, extra: Partial<ChangedFile> = {}): ChangedFil
   ...extra,
 })
 
-/** The inbox row for a thread, found by its title */
+/** Inbox row link matching `title`. */
 export const row = (page: Page, title: string | RegExp) =>
   page.locator(".thread-list").getByRole("link", { name: title })
 
-/** The text of a post or comment itself, not the preview of it that a collapsed
- *  comment has in its bar */
+/** Body text inside an expanded post or comment (excluding collapsed header previews). */
 export const post = (page: Page, text: string) =>
   page.locator(".event-body").getByText(text)
 
-/** The count of threads beside the inbox's title */
+/** Thread count badge next to the inbox heading. */
 export const inboxCount = (page: Page) =>
   page.getByRole("heading", { name: /inbox/i }).locator(".inbox-count")
 
-/** The toast that confirms an action and offers Undo */
+/** Status toast element. */
 export const toast = (page: Page) => page.getByRole("status")
 
-/** Open a thread from the list and wait for its activity to load */
+/** Open a thread from the list and wait for its activity to load. */
 export async function openThread(page: Page, title: string) {
   await row(page, title).click()
   await expect(page.getByRole("heading", { level: 1 })).toHaveText(title)
   await expect(page.getByText(/loading/i)).toHaveCount(0)
 }
 
-/** From the call on, keep live updates from reaching the page, as if they were
- *  slow to arrive. Each long-poll still reaches the server. */
+/** Intercept `/api/inbox?since=...` long-polls and drop responses once the returned callback is invoked. */
 export async function holdLiveUpdates(page: Page) {
   let held = false
   await page.route(
@@ -346,8 +334,7 @@ export async function holdLiveUpdates(page: Page) {
   }
 }
 
-/** Between pause() and resume(), keep live updates waiting, as if the network
- *  were slow, then deliver what the server has at resume() */
+/** Buffer `/api/inbox?since=...` long-polls between `pause()` and `resume()`, then deliver fresh state. */
 export async function pauseLiveUpdates(page: Page) {
   let paused: PromiseWithResolvers<void> | null = null
   await page.route(
@@ -373,16 +360,13 @@ export async function pauseLiveUpdates(page: Page) {
   }
 }
 
-/** The actions on the thread of the notification `id`, as [kind, actor]
- *  pairs, once every action taken so far is sent */
+/** Settle pending actions and return recorded `[kind, actor]` pairs for notification `id`. */
 export async function actions(sema: Sema, id: string) {
   await sema.settle()
   return sema.store.actionsFor(sema.id(id)).map((a) => [a.kind, a.actor])
 }
 
-/** Put a touch point down on `target`, at its center for a press (dx 0) and
- *  otherwise away from the screen edges, and drag it by (dx, dy) through the
- *  browser's own touch input. Returns a function that lifts it. */
+/** Start a CDP touch drag on `target` by `(dx, dy)` and return a function to lift the finger. */
 export async function startSwipe(page: Page, target: Locator, dx: number, dy = 0) {
   const box = (await target.boundingBox())!
   const x = dx < 0 ? box.x + box.width - 60 : dx > 0 ? box.x + 60 : box.x + box.width / 2
@@ -402,6 +386,6 @@ export async function startSwipe(page: Page, target: Locator, dx: number, dy = 0
   }
 }
 
-/** Drag a touch point across `target` by (dx, dy) and lift it */
+/** Drag across `target` by `(dx, dy)` and lift immediately. */
 export const swipe = async (page: Page, target: Locator, dx: number, dy = 0) =>
   (await startSwipe(page, target, dx, dy))()

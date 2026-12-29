@@ -1,5 +1,4 @@
-// Scenarios at phone size with touch input: swiping rows and the toast, and
-// moving between threads.
+// Phone touch e2e tests: row and toast swipes, thread navigation strip, and mobile layout.
 
 import {
   actions,
@@ -20,7 +19,7 @@ import {
 test.describe("swiping @touch", () => {
   test.skip(({ browserName }) => browserName !== "chromium", "startSwipe needs Chromium")
 
-  test("swiping a row right marks it done and left unsubscribes, each on the swiped thread, and the toast swipes away", async ({
+  test("swiping right marks done, swiping left unsubscribes, and swiping the toast dismisses it", async ({
     page,
     github,
     start,
@@ -50,9 +49,8 @@ test.describe("swiping @touch", () => {
     expect(await actions(sema, "c")).toEqual([])
   })
 
-  // The toast shows for 4 seconds, and the page offers Undo until about 5.7
-  // seconds after the act
-  test("a finger on the toast keeps its Undo past the toast's time, and lifting it on Undo undoes", async ({
+  // The toast hides after 4s, while Undo remains available until ~5.7s after the action.
+  test("holding a touch on the toast keeps Undo open past 4s and releasing on Undo triggers it", async ({
     page,
     github,
     start,
@@ -73,7 +71,7 @@ test.describe("swiping @touch", () => {
     expect(await actions(sema, "a")).toEqual([])
   })
 
-  test("Undo goes away at the action's deadline while a finger is on the toast, and the toast goes when it lifts", async ({
+  test("hides Undo at the deadline while held and dismisses the toast on release", async ({
     page,
     github,
     start,
@@ -114,7 +112,7 @@ test.describe("swiping @touch", () => {
     await expect(page.getByRole("link", { name: /thread/i })).toHaveCount(3)
   })
 
-  test("new activity that the page hears of during a swipe keeps the swipe from acting on it", async ({
+  test("cancels a swipe action with 409 when new activity arrives mid-swipe", async ({
     page,
     github,
     start,
@@ -157,7 +155,7 @@ test.describe("swiping @touch", () => {
   })
 })
 
-test("on a thread page, a tap on the line for the thread before or after goes to it, and Back returns to the list @touch", async ({
+test("tapping adjacent thread links navigates between threads and Back returns to the list @touch", async ({
   page,
   github,
   start,
@@ -199,7 +197,7 @@ test("a one-item inbox has no phone navigation strip @touch", async ({
   await expect(page.getByRole("button", { name: "Done", exact: true })).toBeInViewport()
 })
 
-test("a tap on a collapsed comment's verb opens the comment, and the verb is a link once it is open @touch", async ({
+test("tapping a collapsed comment's action verb expands it and turns the verb into a link @touch", async ({
   page,
   github,
   start,

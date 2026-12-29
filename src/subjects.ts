@@ -1,8 +1,6 @@
-// Threads' subjects: what sema stores from the issue, pull request, or
-// release that a notification is about. A sync fetches the subject at each
-// new sighting. GitHub lists no notification when an inbox pull request whose
-// every notification is a failed run's changes, as when the user merges it,
-// so each sync also checks those pull requests (see RunOnlyPulls).
+// Fetches and normalizes thread subjects (issues, PRs, releases).
+// Also polls inbox PRs that only have failed-run notifications (RunOnlyPulls),
+// since GitHub doesn't update those notifications when the PR is merged or pushed.
 
 import { pool, type Context } from "./context.ts"
 import type { GitHubClient, Subject } from "./github.ts"
@@ -33,8 +31,7 @@ function normalizeState(s: Subject | null, kind: string): ThreadState | null {
   return null
 }
 
-/** What the thread of a subject of `kind` in `repo` has from GitHub's `s`
- *  for it, or from nothing when `s` is null */
+/** Normalize a GitHub subject payload into stored thread detail fields. */
 const detailOf = (s: Subject | null, repo: string, kind: string) => ({
   url: s?.html_url ?? `https://github.com/${repo}`,
   state: normalizeState(s, kind),
@@ -50,8 +47,7 @@ const detailOf = (s: Subject | null, repo: string, kind: string) => ({
 })
 
 /** Fetch a notification's subject and optional latest comment from GitHub.
- *  When either is gone (404 or 410), its detail is the `stored` thread's.
- *  The body of a subject never fetched is null, unlike an empty one (""). */
+ *  Falls back to `stored` fields on 404/410; an unfetched body is null (unlike empty ""). */
 export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
@@ -97,8 +93,7 @@ export async function fetchThreadSubject(
   }
 }
 
-/** The checks of the inbox pull requests whose every notification is a
- *  failed run's (see Store.runOnlyPulls) */
+/** Polls inbox PRs whose only notifications are failed workflow runs (see Store.runOnlyPulls). */
 export class RunOnlyPulls {
   #ctx: Context
   #timelines: Timelines
@@ -108,15 +103,9 @@ export class RunOnlyPulls {
     this.#timelines = timelines
   }
 
-  /** Check each such pull request, except those in `skip`, with the ETag of
-   *  its last check. When it changed, store its subject. When its state or
-   *  head commit changed too, fetch its timeline first and store it as fresh
-   *  for the thread's newest sighting. The rules then judge it from that
-   *  timeline (see Inbox.#decide), so the merged rule marks it done when the
-   *  user merged or closed it. Nothing is checked during a throttle or in a
-   *  skipped repo. Nothing is stored from a failed check, so the next sync
-   *  repeats it in full. Returns the threads whose stored subject or
-   *  timeline changed, and an error for each failed check. */
+  /** Conditionally fetch each run-only PR (except `skip`) using cached ETags.
+   *  Updates stored subject on changes and fetches a fresh timeline when state or head SHA
+   *  changes so automatic rules (such as `merged`) can evaluate it. */
   async check(skip: ReadonlySet<number>) {
     const { store } = this.#ctx
     const ids = store.runOnlyPulls()

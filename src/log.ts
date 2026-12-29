@@ -1,10 +1,9 @@
-// The server log: each event is one line on standard output, or standard
-// error for an error, starting with an ISO-8601 UTC timestamp. A line break in
-// an event is written as \n, so the event stays one line.
+// Line-oriented server logger writing ISO-8601 UTC timestamps to stdout/stderr
+// (escaping newlines as \n).
 
 import { errorMessage } from "./types.ts"
 
-/** The page can show the detail, but only the summary belongs in the log. */
+/** Error with a log-safe `summary`; the full `message` is only shown in the UI. */
 export class DetailedError extends Error {
   readonly summary: string
 

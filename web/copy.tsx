@@ -1,20 +1,18 @@
-// A button that copies text, and shows a check for a moment once it has.
+// Clipboard copy button with brief checkmark confirmation.
 
 import { useRef, useState } from "preact/hooks"
 import { Icon } from "./parts.tsx"
 import { showToast } from "./toast.tsx"
 
 export function CopyButton(props: {
-  /** What it copies: `GitHub link` makes the button "Copy GitHub link" */
+  /** Noun phrase for the copied item (e.g. "GitHub link" -> "Copy GitHub link"). */
   label: string
-  /** The button's name while it shows the check */
+  /** Accessible label shown during the checkmark confirmation. */
   copiedLabel: string
   text: () => string
-  /** Its shortcut */
   shortcut?: string
 }) {
   const { label, shortcut } = props
-  // True for 1.5 s after a copy, while the button shows a check
   const [copied, setCopied] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
   const copy = async () => {

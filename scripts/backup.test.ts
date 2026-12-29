@@ -33,7 +33,7 @@ const run = (...args: string[]) =>
     { encoding: "utf8" },
   )
 
-test("copies a database that sema has open, with its uncheckpointed writes, into a checked backup", () => {
+test("backs up an open WAL database with uncheckpointed writes and strict permissions", () => {
   const { dbPath, backups } = setup()
   const store = new Store(dbPath, "simulate")
   try {
@@ -54,14 +54,14 @@ test("copies a database that sema has open, with its uncheckpointed writes, into
       value: "2026-11-22T10:00:00.000Z",
     })
     copy.close()
-    // The store still works after the backup
+    // Verify the open store remains writable after the backup.
     store.setMeta("synced_at", null)
   } finally {
     store.close()
   }
 })
 
-test("keeps the newest --keep backups of the database and leaves other files alone", () => {
+test("retains the newest --keep backups and leaves unrelated files untouched", () => {
   const { dbPath, backups } = setup()
   new Store(dbPath, "simulate").close()
   mkdirSync(backups)
@@ -88,7 +88,7 @@ test("keeps the newest --keep backups of the database and leaves other files alo
   expect(left.filter((f) => others.includes(f)).sort()).toEqual(others.sort())
 })
 
-test("fails without creating anything for a missing database or bad arguments", () => {
+test("exits with an error and creates no files for a missing database or invalid arguments", () => {
   const { dbPath, backups } = setup()
   const missing = run(dbPath, backups)
   expect(missing.status).toBe(1)

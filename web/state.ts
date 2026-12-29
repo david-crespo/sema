@@ -1,6 +1,4 @@
-// Page state and the actions that change it: the inbox view from the
-// long-poll, the Done list, the highlighted row, threads acted on, and on a
-// thread page, the neighbor shown and moving to it.
+// Client state: long-polled inbox, Done list, keyboard selection, pending actions, and thread peek.
 
 import { computed, effect, signal } from "@preact/signals"
 import { checked, errorText, api, httpError, pageData, serial, HttpError } from "./api.ts"
@@ -21,22 +19,19 @@ import type { DoneView, InboxView, ThreadRow, UserAct } from "../src/types.ts"
 
 export const view = signal<InboxView | null>(null)
 export const loadError = signal("")
-/** Threads acted on that the server may still list, each with the
- *  `arrived` the page acted on */
+/** Optimistically hidden thread IDs mapped to the `arrived` value acted on. */
 export const gone = signal<ReadonlyMap<number, number>>(new Map())
-/** The threads the list shows: the view's, less those acted on */
+/** Inbox rows excluding optimistically hidden threads. */
 export const listed = computed(() =>
   (view.value?.rows ?? []).filter((r) => !gone.value.has(r.id)),
 )
-/** The Done list as far as it is loaded, or null before it first loads */
+/** Loaded Done list pages, or null before the first fetch. */
 export const doneList = signal<DoneView | null>(null)
 export const doneError = signal<{ message: string; more: boolean } | null>(null)
-/** The thread whose row is highlighted from the keyboard, or null */
+/** Keyboard-highlighted thread ID, or null. */
 export const current = signal<number | null>(null)
 
-/** The thread to highlight when `id` leaves the list, going from the ids
- *  listed `before` to those listed `after`: the next one still listed, or
- *  else the previous one */
+/** Pick the next thread to highlight after `id` leaves: the next surviving neighbor, or the previous one. */
 export function successor(before: readonly number[], after: readonly number[], id: number) {
   const i = before.indexOf(id)
   if (i < 0) return null
@@ -48,12 +43,11 @@ export function successor(before: readonly number[], after: readonly number[], i
   )
 }
 
-/** The rows of that list */
 export const listRows = computed(() =>
   list.value === "done" ? (doneList.value?.rows ?? []) : listed.value,
 )
 
-// When the highlighted thread leaves the list, the highlight moves to its successor
+// Keep keyboard highlight on a surviving neighbor when the highlighted row leaves.
 let order: number[] = []
 effect(() => {
   const ids = listRows.value.map((r) => r.id)
@@ -62,20 +56,18 @@ effect(() => {
   order = ids
 })
 
-// The highlighted thread is the one Enter opens, so its content is fetched
+// Prefetch the highlighted row so Enter opens it immediately.
 effect(() => {
   const row = listRows.value.find((r) => r.id === current.value)
   if (row && threadId.value === null) void fetchAhead(row)
 })
 
-/** The thread a step is on its way to, until the route shows it, so that a
- *  second step taken before then goes on from it */
+/** Target thread ID of an in-flight `j`/`k` step so rapid presses chain from it. */
 const stepping = signal<number | null>(null)
-/** The open thread, or the one a step is on its way to */
+/** Active thread ID, preferring an in-flight step target. */
 export const openId = computed(() => stepping.value ?? threadId.value)
 
-/** The threads before and after the open one in its list, as the list is
- *  now, or null when the list doesn't have it */
+/** Previous and next rows around the open thread in the active list, or null if not listed. */
 export const neighbors = computed(() => {
   const id = openId.value
   const rows = listRows.value
@@ -83,21 +75,19 @@ export const neighbors = computed(() => {
   return i < 0 ? null : { prev: rows[i - 1] ?? null, next: rows[i + 1] ?? null }
 })
 
-/** After the open thread with 1, before it with -1 */
+/** Navigation direction: 1 for next, -1 for previous. */
 export type Direction = 1 | -1
-/** Which neighbor the thread page shows, after with 1 and before with -1, or
- *  null when it shows neither */
+/** Direction of the visible neighbor peek card, or null when hidden. */
 export const peek = signal<Direction | null>(null)
-/** How long a neighbor stays shown with no key pressed and no pointer over it */
+/** Auto-hide delay for the neighbor peek card. */
 const PEEK_MS = 2000
 let peekTimer: ReturnType<typeof setTimeout> | undefined
-/** Whether the pointer is over the neighbor shown, which keeps it up */
+/** True while the pointer hovers the peek card, pausing auto-hide. */
 let peekHeld = false
-/** Whether the neighbor last shown went away by itself and not by a key, a
- *  scroll, or a click */
+/** True when the peek card closed by timeout rather than user dismissal. */
 export const peekExpired = signal(false)
 
-/** Show the neighbor in direction `by` for a full period from now */
+/** Show the neighbor peek card in direction `by` and reset its hide timer. */
 function showPeek(by: Direction) {
   clearTimeout(peekTimer)
   peekExpired.value = false
@@ -116,19 +106,19 @@ export function closePeek() {
   peek.value = null
 }
 
-/** The pointer has come over the neighbor shown, or has left it */
+/** Pause or resume peek auto-hide on pointer hover. */
 export function holdPeek(held: boolean) {
   peekHeld = held
   if (peek.value) showPeek(peek.value)
 }
 
 effect(() => {
-  // A step has arrived, and the peek ends with the thread page
+  // Clear stepping state on route change; dismiss peek when returning to a list.
   if (threadId.value === null) closePeek()
   stepping.value = null
 })
 
-// The thread the peek shows is the one j or k goes to, so its content is fetched
+// Prefetch the peeked neighbor so the second j/k opens it immediately.
 effect(() => {
   const by = peek.value
   const n = neighbors.value
@@ -136,21 +126,18 @@ effect(() => {
   if (row) void fetchAhead(row)
 })
 
-/** j or k on a thread page: show the neighbor in that direction, or once it
- *  shows, go to it, leaving its own neighbor in that direction shown. The
- *  neighbor goes away by itself a while after the last of these. At
- *  phone width, where the page has both neighbors at its end, go at once. */
+/** Handle `j`/`k` on a thread page: peek first, then step on repeat press.
+ *  Steps immediately at phone width, where neighbors are shown inline at the bottom. */
 export function peekOrStep(by: Direction) {
-  // A thread opened from its address may not be in the list
+  // Direct-linked threads may not appear in the current list.
   if (!neighbors.value) return
   if (peek.value === by || matchMedia("(max-width: 699px)").matches) step(by)
   else showPeek(by)
 }
 
-/** Show the neighbor in direction `by`, with its row highlighted for when
- *  the list is back */
+/** Navigate to the neighbor in direction `by` and sync the list highlight. */
 export function step(by: Direction) {
-  // A neighbor that is shown stays up, whether or not there is one to go to
+  // Keep the peek card alive even when already at an end of the list.
   if (peek.value) showPeek(peek.value)
   const n = neighbors.value
   const row = n && (by > 0 ? n.next : n.prev)
@@ -160,8 +147,7 @@ export function step(by: Direction) {
   toSibling(row.id, fetchAhead(row))
 }
 
-/** Hide a thread until the server drops it at `arrived` or something new
- *  arrives on it, or show it again when `arrived` is null */
+/** Optimistically hide a thread until `arrived` is superseded, or unhide it with null. */
 export function setGone(id: number, arrived: number | null) {
   const next = new Map(gone.value)
   if (arrived === null) next.delete(id)
@@ -175,23 +161,19 @@ export const seenQueue = new SeenQueue(async ({ id, arrived }, items, keepalive)
   return res.status
 })
 
-/** Fetch a list's rows ahead of showing it. Only Done needs a fetch, since the
- *  inbox is kept current. */
+/** Prefetch a list before switching to it (no-op for Inbox, which stays live). */
 export const fetchListAhead = (name: List) =>
   name === "done" ? freshDone() : Promise.resolve()
 
-/** Go to a list. The view on screen stays up briefly while the list's rows
- *  load. */
+/** Navigate to a list, prefetching its rows first. */
 export const showList = (name: List) => toList(name, fetchListAhead(name))
 
-/** Open a thread from its row. The list stays up briefly while the thread's
- *  content loads. */
+/** Navigate to a thread, prefetching its content first. */
 export const openThread = (row: ThreadRow) => toThread(row.id, fetchAhead(row))
 
-/** Reload onto a build of the page other than this one once no toast is up
- *  and no action can still be undone. In development the page has no build,
- *  and never reloads. */
 let reloading = false
+/** Reload onto a new frontend build once no toast or undoable action is active.
+ *  No-op in development builds. */
 function reloadOnNewBuild(build: string | null) {
   const own = document
     .querySelector('script[type="module"][src^="/assets/"]')
@@ -209,8 +191,7 @@ function apply(next: InboxView) {
   reloadOnNewBuild(next.build)
   view.value = next
   loadError.value = ""
-  // A thread stays hidden while nothing has arrived on it since the page acted
-  // on it. A view without it, or with something new, ends the hiding.
+  // Keep threads hidden until dropped from the inbox or updated with a newer sighting.
   const listed = new Map(next.rows.map((r) => [r.id, r.arrived]))
   const kept = [...gone.value].filter(([id, at]) => {
     const now = listed.get(id)
@@ -219,7 +200,7 @@ function apply(next: InboxView) {
   if (kept.length < gone.value.size) gone.value = new Map(kept)
 }
 
-/** Show the inbox view the server put in the page, if it is there and parses */
+/** Hydrate initial inbox state from the server-embedded JSON block, if present. */
 export function applyPageView() {
   const page = pageData<InboxView>("inbox-view", (s) => s.InboxView)
   if (page) apply(page)
@@ -228,7 +209,7 @@ export function applyPageView() {
 export async function load(since: number | null = null) {
   const query = {
     ...(since !== null && { since: String(since) }),
-    // The server syncs less often while no page is in view
+    // Tell the server this tab is backgrounded so it can use its idle sync interval.
     ...(document.visibilityState !== "visible" && { hidden: "1" }),
   }
   const res = await api.inbox.$get({ query }, { init: { cache: "no-store" } })
@@ -236,16 +217,14 @@ export async function load(since: number | null = null) {
   apply(checked((s) => s.InboxView, await res.json()))
 }
 
-/** Long-poll the inbox for as long as the page is open */
+/** Long-poll `/api/inbox` for the lifetime of the page. */
 export async function watch() {
-  // A reload or navigation cuts the open request off, which is not an error
+  // Ignore fetch aborts caused by page navigation or reload.
   let leaving = false
   addEventListener("beforeunload", () => (leaving = true))
   addEventListener("pagehide", () => (leaving = true))
   addEventListener("pageshow", () => (leaving = false))
-  // A page that comes back into view asks for a sync, which the server runs
-  // at once unless one ran within GitHub's poll interval. A failure can wait
-  // for the next sync.
+  // Wake the server on focus or visibility so it syncs if the poll interval has elapsed.
   const sync = () => {
     if (document.visibilityState === "visible") api.sync.$post().catch(() => {})
   }
@@ -254,11 +233,11 @@ export async function watch() {
   let failures = 0
   for (;;) {
     try {
-      // After a failure, the view comes back at once instead of at the next change
+      // After a failure, request an immediate snapshot instead of long-polling.
       await load(view.value && !failures ? view.value.version : null)
       failures = 0
     } catch (e) {
-      // A single failure is retried quietly: it is usually a network blip
+      // Retry the first failure quietly to absorb transient network blips.
       if (++failures > 1 && !leaving) loadError.value = `Can't reach inbox: ${errorText(e)}`
       await new Promise((r) => setTimeout(r, failures > 1 ? 2000 : 500))
     }
@@ -267,8 +246,7 @@ export async function watch() {
 
 const DONE_PAGE = 50
 
-/** Reload the rows the Done list shows, or with `more`, load the next page
- *  after them */
+/** Refresh the Done list, or append the next page when `more` is true. */
 export async function loadDone(more = false) {
   const shown = doneList.value?.rows ?? []
   const query = more
@@ -285,17 +263,16 @@ export async function loadDone(more = false) {
   }
 }
 
-/** The Done list's latest load, and the inbox version it was for */
+/** Deduplication handle for the latest Done fetch, keyed by inbox version. */
 let doneLoad: { version: number | null; loading: Promise<void> } | null = null
 
-/** Load the Done list, unless a load for the inbox's current version is in
- *  flight or has succeeded. The Done list changes only when the inbox does. */
+/** Load the Done list if not already loaded or in flight for the current inbox version. */
 export function freshDone(): Promise<void> {
   const version = view.value?.version ?? null
   if (doneLoad?.version !== version) {
     const load = { version, loading: loadDone() }
     doneLoad = load
-    // A load that failed is tried again the next time
+    // Clear failed loads so the next call retries.
     void load.loading.then(() => {
       if (doneError.value && doneLoad === load) doneLoad = null
     })
@@ -312,7 +289,7 @@ export async function refresh() {
   }
 }
 
-/** Dismiss a thread's failed-action error on every open page */
+/** Dismiss a failed-action error banner across all open tabs. */
 export async function dismiss(thread: number) {
   try {
     const res = await serial(() => api.dismiss.$post({ json: { thread } }))
@@ -327,8 +304,7 @@ export const ACT_LABELS: Record<UserAct, { name: string; past: string; verb: str
   unsubscribe: { name: "Unsubscribe", past: "Unsubscribed", verb: "unsubscribe" },
 }
 
-/** An action the server holds until `deadline`, when the page stops offering
- *  to undo it */
+/** Action held on the server until `deadline`, available for Undo. */
 interface HeldAction {
   batch: string
   deadline: number
@@ -336,17 +312,17 @@ interface HeldAction {
   act: UserAct
 }
 
-/** Held actions from this page, newest first */
+/** Undoable actions from this tab, newest first. */
 const heldActions = signal<HeldAction[]>([])
 
-/** Remove Undo for `batch`, even on a toast held up by a finger */
+/** Remove Undo eligibility for `batch`, including on a held toast. */
 function forget(batch: string) {
   heldActions.value = heldActions.value.filter((a) => a.batch !== batch)
   const t = toast.peek()
   if (t?.batch === batch) toast.value = { ...t, batch: null }
 }
 
-/** Acts and undos from this page still waiting for a response */
+/** Count of pending act/undo requests from this tab. */
 let inFlight = 0
 async function send<T>(request: () => Promise<T>) {
   inFlight++
@@ -357,15 +333,12 @@ async function send<T>(request: () => Promise<T>) {
   }
 }
 
-/** The action Undo and `z` undo: the newest held one, which is the toast's
- *  while it offers Undo. None while a request is in flight, since `z` then
- *  means the act just taken. */
+/** Return the newest held action eligible for Undo, or undefined while an act/undo is in flight. */
 export const undoable = () =>
   inFlight ? undefined : heldActions.value.find((a) => a.deadline > Date.now())
 
-/** Act on a thread as the page showed it. The server refuses the act when the
- *  thread has changed since `shown`. Each toast starts with `note` when there
- *  is one, such as what came before the act. */
+/** Optimistically hide `shown` and send a Done or Unsubscribe action.
+ *  On 409 (newer activity arrived), restores the thread instead. `note` prefixes the toast. */
 export async function commitAction(
   shown: ThreadRow,
   act: UserAct,
@@ -387,8 +360,7 @@ export async function commitAction(
       if (!res.ok) throw await httpError(res)
       return checked((s) => s.Acted, await res.json())
     })
-    // Offer Undo until the server's deadline, less the round trip and 300 ms
-    // for an undo request to arrive
+    // Subtract round-trip time plus a 300ms margin so late Undo clicks still arrive in time.
     const deadline = started + undoMs - 300
     const ms = deadline - Date.now()
     if (ms > 0) {
@@ -402,14 +374,14 @@ export async function commitAction(
       showToast(`${lead}Couldn't ${verb}: ${errorText(e)}`, { ms: 5000 })
       return
     }
-    // The thread changed since it was shown: show it again instead of acting
+    // Newer activity arrived; refresh and restore the thread.
     await load().catch(() => {})
     if (fromThread) replaceWithThread(id)
     showToast(`${lead}New activity, not changed: ${title}`, { ms: 5000 })
   }
 }
 
-/** Undo the newest held action, if there is one */
+/** Undo the newest held action, if any. */
 export async function undo() {
   const action = undoable()
   if (!action) return

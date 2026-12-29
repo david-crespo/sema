@@ -1,7 +1,7 @@
 import { expect, test, vi } from "vitest"
 import { log, logError } from "./log.ts"
 
-test("each line starts with a UTC timestamp, and an event stays one line", () => {
+test("prefixes each log line with a UTC timestamp and escapes newlines", () => {
   const out = vi.spyOn(console, "log").mockImplementation(() => {})
   const err = vi.spyOn(console, "error").mockImplementation(() => {})
   try {

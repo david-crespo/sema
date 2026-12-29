@@ -1,6 +1,5 @@
-// A pull request's API tab: what the pull request changes in the TypeScript
-// client of the Nexus API. It is fetched when the page opens, whichever tab is
-// on screen, so that the tab has its size and opens with the diff in place.
+// Pull request API tab showing Nexus TypeScript client diffs.
+// Prefetched on page open so the tab badge has a line count immediately.
 
 import { useEffect, useState } from "preact/hooks"
 import { match, P } from "ts-pattern"
@@ -24,9 +23,7 @@ async function fetchApiDiff(id: number) {
 
 export type LoadedApiDiff = { diff: ApiDiff } | { error: string } | "loading"
 
-/** The API diff of the pull request with the content `data`, or null when it
- *  has none, and whether one is `expected` from its files. It is fetched again
- *  when the content changes, and the last one shows until then. */
+/** Load the PR's API diff, refetching when thread content changes while keeping the previous diff visible. */
 export function useApiDiff(data: ThreadContent | null) {
   const [loaded, setLoaded] = useState<LoadedApiDiff | null>("loading")
   const [attempt, setAttempt] = useState(0)
@@ -56,7 +53,7 @@ export function useApiDiff(data: ThreadContent | null) {
 const count = ({ hunks }: ApiDiff, sign: "+" | "-") =>
   hunks.flatMap((h) => h.lines).filter((l) => l.startsWith(sign)).length
 
-/** How many lines a diff adds and removes, or null when there is none yet */
+/** Total added and removed lines in a loaded diff, or null if unavailable. */
 export const changedLines = (loaded: LoadedApiDiff | null) =>
   loaded && loaded !== "loading" && "diff" in loaded
     ? count(loaded.diff, "+") + count(loaded.diff, "-")
@@ -77,8 +74,7 @@ export function ApiDiffPanel(props: { apiDiff: LoadedApiDiff; retry: () => void 
     .exhaustive()
 }
 
-/** A diff as a code block to paste into a comment on GitHub, which colors it.
- *  A line between hunks says what the next one is in. */
+/** Format the diff as a fenced Markdown code block for pasting into GitHub comments. */
 function markdown({ hunks }: ApiDiff) {
   const text = hunks
     .flatMap(({ within, lines }, i) => [
@@ -86,7 +82,7 @@ function markdown({ hunks }: ApiDiff) {
       ...lines,
     ])
     .join("\n")
-  // Longer than any run of backticks in the diff, so none of them ends the block
+  // Use a fence longer than any backtick run in the diff.
   const runs = text.match(/`{3,}/g) ?? []
   const fence = "`".repeat(Math.max(3, ...runs.map((r) => r.length + 1)))
   return `${fence}diff\n${text}\n${fence}\n`
@@ -121,6 +117,5 @@ function Diff({ diff }: { diff: ApiDiff }) {
   )
 }
 
-/** How far to indent the rest of a line that wraps: to where its code starts,
- *  or the text of a comment */
+/** Hanging-indent width in characters for wrapped diff lines, aligned to code or comment text. */
 const hang = (line: string) => /^. *(?:\/\*\* |\* )?/.exec(line)![0].length

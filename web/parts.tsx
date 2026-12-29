@@ -1,6 +1,4 @@
-// Presentation shared by the list and thread views: times, a thread's kind
-// and state, who marked it done, what a thread's row says, icons, the mode
-// pill, and status messages.
+// Shared UI helpers and components: timestamps, thread metadata, row summaries, icons, and status boxes.
 
 import { match } from "ts-pattern"
 import { ICONS, type IconName } from "./icons.ts"
@@ -28,8 +26,7 @@ export function ago(iso: string | null): string {
 
 const recent = (iso: string) => Date.now() - Date.parse(iso) < 24 * 60 * 60_000
 
-/** The local date of a time more than a day ago, like "Nov 19" (with the year
- *  when it isn't this one), and "" for a later time */
+/** Local date (e.g. "Nov 19", plus year if not current) for timestamps older than 24h, or "". */
 export function dayOf(iso: string | null | undefined): string {
   if (!iso || recent(iso)) return ""
   const date = new Date(iso)
@@ -41,8 +38,7 @@ export function dayOf(iso: string | null | undefined): string {
   })
 }
 
-/** How long ago within the last day, and after that the local time of day,
- *  like "2:30pm" */
+/** Relative age within 24h, or local time of day (e.g. "2:30pm") for older timestamps. */
 export function timeOf(iso: string | null): string {
   if (!iso || recent(iso)) return ago(iso)
   return new Date(iso)
@@ -51,7 +47,7 @@ export function timeOf(iso: string | null): string {
     .toLowerCase()
 }
 
-/** The date and time together, like "Nov 19, 2:30pm" */
+/** Combined date and time (e.g. "Nov 19, 2:30pm"). */
 export const when = (iso: string | null) =>
   [dayOf(iso), timeOf(iso)].filter(Boolean).join(", ")
 
@@ -77,7 +73,7 @@ const STATES: Record<
 }
 const NO_STATE = { color: "gray", word: "", pr: "pr-open", issue: "issue-open" } as const
 
-/** Icon, color, and words for a thread's kind and state */
+/** Icon, color token, and labels for a thread's kind and state. */
 export function kindInfo(row: Pick<ThreadRow, "kind" | "state">) {
   const s = row.state ? STATES[row.state] : NO_STATE
   const icon = match<string, IconName | null>(row.kind)
@@ -102,8 +98,7 @@ const RULES: Record<RuleActor, string> = {
   filter: "Filter",
 }
 
-/** Who marked a thread done and why, such as `You · unsubscribed` or
- *  `Filter "omicron: internals" · title has "wicket"` */
+/** Format who marked a thread done and why (e.g. `You · unsubscribed` or `Filter "..." · ...`). */
 export function doneBy({ actor, unsubscribed, why }: Done): string {
   if (actor === "user") return unsubscribed ? "You · unsubscribed" : "You"
   if (!why) return RULES[actor]
@@ -125,7 +120,6 @@ export function doneBy({ actor, unsubscribed, why }: Done): string {
   return `${who} · ${what}`
 }
 
-/** A badge with a check mark and who marked a thread done and why */
 export function DoneBadge({ done }: { done: Done }) {
   return (
     <span class="done-badge row">
@@ -135,8 +129,7 @@ export function DoneBadge({ done }: { done: Done }) {
   )
 }
 
-/** A red cross beside a pull request's number when the newest completed run
- *  of a workflow for it failed */
+/** Red cross badge shown when a PR's latest completed workflow run failed. */
 export function FailedMark({ row }: { row: ThreadRow }) {
   const label = `CI failed: ${row.failedRuns.map((r) => r.name).join(", ")}`
   return (
@@ -146,8 +139,7 @@ export function FailedMark({ row }: { row: ThreadRow }) {
   )
 }
 
-/** What happened in a thread, on one line: who did what, the start of its
- *  text, and how much else is unseen */
+/** Single-line activity preview under an inbox row's title. */
 function NewsLine({ news }: { news: RowNews }) {
   return (
     <div class="row-news muted">
@@ -160,18 +152,11 @@ function NewsLine({ news }: { news: RowNews }) {
   )
 }
 
-/** What a thread's row in a list says: its kind, repo, and number, a red
- *  cross when the newest completed run of a workflow for it failed, when it
- *  was opened, a dot
- *  before its time when it has activity the user hasn't seen, its title, and
- *  in the inbox, what happened (see NewsLine).
- *  A done thread's row has the time it was marked done in place of its latest
- *  activity, and a badge with who and why unless it was a plain Done by the
- *  user. */
+/** Shared content of an inbox or done list row (icon, metadata, title, and news or done badge). */
 export function RowSummary({ row }: { row: InboxRow | DoneRow }) {
   const k = kindInfo(row)
   const done = "done" in row ? row.done : null
-  // A done row's time is when it was marked done, which the list is ordered by
+  // Done rows display and sort by the done timestamp rather than latest activity.
   const at = done?.at ?? row.updatedAt
   return (
     <>
@@ -210,7 +195,7 @@ export function RowSummary({ row }: { row: InboxRow | DoneRow }) {
   )
 }
 
-/** An icon in the text's color, or in a state's color */
+/** Inline Octicon SVG tinted by currentColor or an optional state color. */
 export function Icon(props: { name: IconName; color?: string; title?: string }) {
   return (
     <svg

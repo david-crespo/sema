@@ -1,5 +1,4 @@
-// Threads' timelines: fetched from GitHub with a pull request's review
-// comments, and stored for the sighting they are fresh for.
+// Fetches and caches thread timelines (including PR review comments and resolved states).
 
 import type { Context } from "./context.ts"
 import { hasLatestComment } from "./judge.ts"
@@ -9,15 +8,14 @@ import { nameOf, type ThreadRef, type TimelineEvent } from "./types.ts"
 
 export class Timelines {
   #ctx: Context
-  /** Timeline fetches for display in flight, by `id@updatedAt` */
+  /** In-flight display timeline fetches keyed by `id@updatedAt`. */
   #fetching = new Map<string, Promise<TimelineEvent[]>>()
   constructor(ctx: Context) {
     this.#ctx = ctx
   }
 
-  /** Fetch a thread's timeline and PR review comments from GitHub. With a
-   *  `latestCommentUrl`, rejects a timeline that doesn't include that comment
-   *  yet, since it is behind the notification. */
+  /** Fetch a thread's timeline and PR review comments from GitHub.
+   *  When `latestCommentUrl` is given, throws if that comment is missing (lagging timeline). */
   async fetch(
     t: ThreadRef & { kind: string; number: number },
     latestCommentUrl: string | null = null,
@@ -33,10 +31,8 @@ export class Timelines {
     return events
   }
 
-  /** A pull request's review comments, with `resolved` on the first comment of
-   *  each review thread: true when GitHub has the thread resolved, and false
-   *  otherwise. The resolved threads are asked for only when there are
-   *  comments. When they can't be read, no comment has `resolved`. */
+  /** Fetch PR review comments and annotate thread roots with `resolved` when available.
+   *  Skips the resolved-threads query if there are no comments and leaves `resolved` unset on error. */
   async #reviewComments(t: ThreadRef & { number: number }): Promise<TimelineEvent[]> {
     const comments = await this.#ctx.github.getReviewComments(t.repo, t.number)
     if (!comments.length) return comments
@@ -55,11 +51,9 @@ export class Timelines {
     )
   }
 
-  /** A thread's timeline for display: stored when fresh for `t.updatedAt`,
-   *  otherwise fetched, sharing a fetch already in flight. A fetched timeline
-   *  is stored as fresh only when it has the latest comment of the sighting
-   *  at `t.updatedAt`, as on arrival, which changes the inbox view; one behind
-   *  it is fetched again next time. */
+  /** Return the timeline for display, using the store when fresh for `t.updatedAt` or
+   *  deduplicating an in-flight fetch. Persists only if the fetched timeline includes
+   *  the sighting's latest comment so lagging timelines are retried next time. */
   events(t: TimelineTarget): Promise<TimelineEvent[]> {
     const stored = this.#ctx.closed ? null : this.#ctx.store.timeline(t.id, t.updatedAt)
     if (stored) return Promise.resolve(stored)

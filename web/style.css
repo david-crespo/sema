@@ -1,21 +1,20 @@
-/* GitHub's Markdown styles, in a layer under all of these */
+/* Load GitHub Markdown styles in a lower cascade layer */
 @import "./github-markdown.min.css" layer(github);
 
 :root {
   color-scheme: light dark;
   --page-bg: light-dark(#ffffff, #0d1117);
-  /* Filled bars, code blocks, and hovered rows and buttons */
+  /* Bars, code blocks, and hover states */
   --surface: light-dark(#f6f8fa, #161b22);
-  /* A card above the page, such as a menu or the thread shown at the bottom */
+  /* Elevated surfaces such as popovers and peek cards */
   --card: light-dark(#ffffff, #1c222b);
   --card-border: light-dark(#d0d7de, #3d444d);
-  /* A hovered item on a card, or a button with no fill of its own */
+  /* Hover fill for menu items and borderless buttons */
   --hover-tint: light-dark(rgba(31, 35, 40, 0.06), rgba(240, 246, 252, 0.08));
   --avatar-bg: light-dark(#e4e8ec, #2a313c);
   --ink: light-dark(#1f2328, #d1d7e0);
   --ink-strong: light-dark(#1f2328, #f0f6fc);
-  /* A fill that stands out from the page, and the text on it. In dark mode it
-     is a raised gray, since a fill in the ink's color is too bright. */
+  /* High-contrast fill and text; dark mode uses a raised gray because full ink is too bright */
   --inverse: light-dark(#1f2328, #353c47);
   --inverse-ink: light-dark(#ffffff, #f0f6fc);
   --muted: light-dark(#59636e, #8b949e);
@@ -27,7 +26,7 @@
   --state-gray: light-dark(#656d76, #8b949e);
   --danger: light-dark(#cf222e, #f85149);
   --mode-ink: light-dark(#9a6700, #e3b341);
-  /* What needs a look before going on, such as a merge GitHub may refuse */
+  /* Warning accent for states that need attention, such as a blocked merge */
   --attention: light-dark(#9a6700, #d29922);
   --mode-bg: light-dark(#fff8c5, rgba(187, 128, 9, 0.15));
   --mode-border: light-dark(#d4a72c, rgba(210, 153, 34, 0.5));
@@ -37,10 +36,8 @@
   --swipe-unsub-soft: light-dark(#fff1e5, #3b1d12);
   --swipe-unsub-soft-ink: light-dark(#9a3412, #f0883e);
   --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
-  /* The space at the left and right of every view */
   --gutter: 14px;
-  /* The space at the left and right inside a timeline card, tighter on a
-     phone. A card reaches past the timeline's edges by this much. */
+  /* Horizontal card padding; timeline cards bleed outside the column by this amount */
   --card-pad: 12px;
 }
 
@@ -48,11 +45,10 @@
   :root {
     --gutter: 16px;
     --card-pad: 8px;
-    /* The height of a thread page's action bar, without the safe area */
+    /* Mobile thread action bar height, excluding the safe-area inset */
     --bar: 65px;
-    /* Room under a thread page's content for the action bar fixed at the
-       bottom, or a gap when the neighbors' lines come after the content and
-       leave the room themselves */
+    /* Bottom clearance for the fixed mobile action bar (reduced when .strip
+       provides its own bottom margin) */
     --bar-room: 76px;
     &:has(.strip) {
       --bar-room: 28px;
@@ -60,8 +56,7 @@
   }
 }
 
-/* The scrollbar's space is kept when a view is too short to scroll, so the
-   column doesn't move as a view loads or gives way to another */
+/* Reserve scrollbar space so the column doesn't shift between views */
 html {
   scrollbar-gutter: stable;
 }
@@ -107,7 +102,7 @@ button {
   touch-action: manipulation;
 }
 
-/* Layout and text helpers, applied in the markup */
+/* Utility classes */
 .row {
   display: flex;
   align-items: center;
@@ -158,7 +153,7 @@ button {
   font-weight: 400;
 }
 
-/* The Inbox and Done tabs: the list on screen is the heading, and the other a link */
+/* Inbox and Done tabs; the active view is a heading and the other is a link */
 .tabs {
   gap: 14px;
 }
@@ -167,8 +162,7 @@ a.topbar-title {
   position: relative;
   color: var(--muted);
   text-decoration: none;
-  /* A target as tall as the bar's buttons on a phone, and up to halfway to the
-     other tab */
+  /* Expand the tap target to match button height and half the tab gap */
   &::before {
     content: "";
     position: absolute;
@@ -209,8 +203,7 @@ a.topbar-title {
   border: 1px solid var(--border);
   border-radius: 6px;
   font-weight: 500;
-  /* A whole number, so the space over the text and under it are the same.
-     With a fraction, Chromium puts the odd part of a pixel under it. */
+  /* Integer line-height prevents Chromium from placing a subpixel remainder below the text */
   line-height: 20px;
   white-space: nowrap;
   touch-action: manipulation;
@@ -246,7 +239,7 @@ a.btn {
   min-height: 44px;
   border: 0;
   padding: 0 10px 0 0;
-  /* A 44px tap target that takes 36px of the bar, the height of the list's controls */
+  /* Keep a 44px tap target while occupying 36px in the bar */
   margin: -4px 0;
   background: transparent;
   font-weight: 500;
@@ -257,7 +250,7 @@ a.btn {
   padding: 8px var(--gutter);
   overflow-wrap: anywhere;
   font-size: 13px;
-  /* Red softened toward the text color, to read on the tint */
+  /* Mix danger toward ink-strong for contrast on the tinted background */
   color: color-mix(in srgb, var(--danger) 70%, var(--ink-strong));
   background: color-mix(in srgb, var(--danger) 16%, var(--page-bg));
   justify-content: space-between;
@@ -388,20 +381,19 @@ a.btn {
   &:hover {
     background: var(--surface);
   }
-  /* Keep the keyboard focus ring inside the row's clipped edges. */
+  /* Inset focus ring so it isn't clipped by .row-wrap */
   &:focus-visible {
     outline: 2px solid var(--link);
     outline-offset: -2px;
   }
-  /* The row highlighted from the keyboard */
+  /* Keyboard-selected row */
   &.is-current {
     background: var(--surface);
     box-shadow: inset 3px 0 0 var(--link);
   }
 }
 
-/* The GitHub link and the Unsubscribe and Done buttons over the right end of
-   a hovered row. A touch screen has the swipe gestures instead. */
+/* Hover action overlay for pointer devices; touch devices use swipe gestures */
 .row-actions {
   display: none;
   position: absolute;
@@ -414,7 +406,7 @@ a.btn {
     .row-wrap:hover:not(.committing) & {
       display: flex;
     }
-    /* The row stays highlighted while the mouse is over a button */
+    /* Keep row highlight while hovering the action buttons */
     .row-wrap:hover:has(&) .thread-row {
       background: var(--surface);
     }
@@ -489,7 +481,6 @@ a.btn {
   font-size: 12px;
 }
 
-/* A dot just before the time when the thread has activity the user hasn't seen */
 .row-unseen {
   align-self: center;
   width: 7px;
@@ -500,8 +491,7 @@ a.btn {
   + .row-time {
     margin-left: 0;
   }
-  /* In a row's top line, level with the middle of the digits and the ✕
-     there, which is above the middle of the line */
+  /* Align with the vertical center of the digits and ✕ in .row-top */
   .row-top > & {
     align-self: baseline;
     translate: 0 -1px;
@@ -517,11 +507,10 @@ a.btn {
   overflow-wrap: anywhere;
 }
 
-/* What happened in an inbox thread, under its title */
+/* Activity summary line under an inbox row title */
 .row-news {
   display: flex;
   gap: 8px;
-  /* The same as above the title */
   margin-top: 3px;
   font-size: 13px;
   line-height: 18px;
@@ -532,14 +521,12 @@ a.btn {
   color: var(--ink);
 }
 
-/* The cross for failed workflow runs, beside a pull request's number and
-   on its page */
 .ci-cross {
   color: var(--state-closed);
   font-weight: 600;
 }
 
-/* Who marked a thread done and why, as a badge */
+/* Actor and reason badge on done rows */
 .done-badge {
   display: inline-flex;
   align-items: baseline;
@@ -551,7 +538,7 @@ a.btn {
   color: var(--muted);
   background: var(--surface);
   border: 1px solid var(--border);
-  /* Half the height of one line, so a badge that wraps is a rounded box */
+  /* Fixed radius rather than 999px so multi-line badges stay gently rounded */
   border-radius: 11px;
   overflow-wrap: anywhere;
   .icon {
@@ -562,7 +549,7 @@ a.btn {
   }
 }
 
-/* On a wide page, the badge is in the row's top line, after the repo and number */
+/* Place the done badge inline in the top metadata row on wide viewports */
 @media (min-width: 700px) {
   .row-main:has(> .done-badge) {
     display: flex;
@@ -592,7 +579,6 @@ a.btn {
   margin: 14px auto;
 }
 
-/* Under a pull request's title: the workflows whose newest run failed */
 .ci-failed {
   display: flex;
   align-items: baseline;
@@ -601,7 +587,6 @@ a.btn {
   font-size: 13.5px;
 }
 
-/* The box under a done thread's title, with "Done", who and why, and the time */
 .done-callout {
   display: grid;
   grid-template-columns: auto auto 1fr auto;
@@ -626,7 +611,7 @@ a.btn {
   time {
     color: var(--muted);
   }
-  /* On a phone, who and why are on their own line, under "Done" and the time */
+  /* Stack the actor and reason onto a second line on narrow viewports */
   @media (max-width: 699px) {
     grid-template-columns: auto 1fr auto;
     .done-callout-by {
@@ -659,7 +644,7 @@ a.btn {
   }
 }
 
-/* A pull request's tabs take the place of the head's rule */
+/* Tabs provide the bottom border when present */
 .thread-head.has-tabs {
   padding-bottom: 4px;
   border-bottom: 0;
@@ -674,7 +659,6 @@ a.btn {
   display: none;
 }
 
-/* Under the title: the state, the author, and the time */
 .thread-meta {
   flex-wrap: wrap;
   gap: 4px 10px;
@@ -692,7 +676,6 @@ a.btn {
   }
 }
 
-/* The repo and number, over the title */
 .thread-ref {
   display: block;
   width: fit-content;
@@ -711,8 +694,6 @@ a.btn {
   font-weight: 600;
 }
 
-/* An issue's or pull request's state, as GitHub has it: a pill filled with
-   the state's color, with the kind's icon and the state in white */
 .state-pill {
   gap: 5px;
   padding: 4px 11px 4px 9px;
@@ -740,8 +721,7 @@ a.btn {
   }
 }
 
-/* An open pull request's state pill as a button, with a caret, that opens
-   its merge menu. The caret turns over while the menu is open. */
+/* Interactive state pill button that opens the PR merge menu */
 .pill-menu {
   border: 0;
   padding-right: 8px;
@@ -766,7 +746,7 @@ a.btn {
       transform: rotate(180deg);
     }
   }
-  /* While auto-merge is enabled: a hairline, then a bolt close to the caret */
+  /* Auto-merge divider and bolt indicator inside the state pill */
   .pill-auto {
     gap: 7px;
     margin: 0 -2px 0 2px;
@@ -780,8 +760,7 @@ a.btn {
   }
 }
 
-/* A popover is a card above the page, like the thread shown at the bottom,
-   that grows from the corner of what opened it */
+/* Shared card and transition styles for anchored popovers */
 :is(.merge-menu, .reactors) {
   --menu-shadow: light-dark(rgba(31, 35, 40, 0.12), rgba(1, 4, 9, 0.55));
   inset: auto;
@@ -814,8 +793,6 @@ a.btn {
   }
 }
 
-/* The menu under the pill: Merge, and Enable or Disable auto-merge, each with
-   an icon and, on a wide screen, its key */
 .merge-menu {
   position-anchor: --merge-pill;
   position-area: bottom span-right;
@@ -858,7 +835,6 @@ a.btn {
   button + button {
     margin-top: 2px;
   }
-  /* The key, quiet beside its label */
   kbd {
     min-width: 0;
     padding: 0;
@@ -883,7 +859,6 @@ a.btn {
   }
 }
 
-/* The thread's kind and title, with its actions to their right */
 .thread-top {
   display: flex;
   align-items: flex-start;
@@ -895,8 +870,7 @@ a.btn {
   min-width: 0;
 }
 
-/* A thread's actions, as icon buttons like a hovered row's. On a phone they
-   are in a bar at the bottom, as taller buttons with words. */
+/* Thread action buttons: icon buttons on desktop, fixed bottom bar on mobile */
 .thread-actions {
   flex-shrink: 0;
   @media (min-width: 700px) {
@@ -916,7 +890,7 @@ a.btn {
         color: var(--ink-strong);
       }
     }
-    /* Done is a step darker than the rest, not the full inverse fill */
+    /* Emphasize Done slightly more than other icons without using the full inverse fill */
     .btn-primary {
       background: color-mix(in srgb, var(--ink) 20%, transparent);
       color: var(--ink-strong);
@@ -958,8 +932,7 @@ a.btn {
     .btn:has(.btn-label) .icon {
       display: none;
     }
-    /* GitHub, Copy, and the preview link are on the left. Unsubscribe and
-       Done are on the right. */
+    /* Push Unsubscribe and Done to the right, keeping link/copy/preview buttons on the left */
     .btn-group:not(:has(+ .btn-preview)),
     .btn-preview {
       margin-right: auto;
@@ -967,8 +940,6 @@ a.btn {
   }
 }
 
-/* The link to a Vercel preview, dim while the preview is deploying and red
-   when the deploy failed */
 .thread-actions .btn-preview {
   &.is-pending .icon {
     opacity: 0.4;
@@ -979,7 +950,7 @@ a.btn {
   }
 }
 
-/* Two buttons joined into one, with a line between them */
+/* Segmented button pair */
 .btn-group {
   gap: 0;
   .btn:first-child {
@@ -991,7 +962,6 @@ a.btn {
   }
 }
 
-/* The check shown for a moment after a copy, which is green and pops in */
 .btn-copy.is-copied .icon {
   color: var(--state-open);
   animation: copied 220ms ease-out;
@@ -1004,8 +974,6 @@ a.btn {
   }
 }
 
-/* The opening post, cut off at 96px on a phone and 200px on a wider screen
-   until it is expanded */
 .body-preview {
   min-width: 0;
   &.is-clamped .event-body {
@@ -1037,8 +1005,7 @@ a.btn {
 
 .timeline {
   padding: 0 var(--gutter);
-  /* The page keeps the rows on screen in place itself when new ones arrive
-     (useKeepPosition), so the browser's scroll anchoring would move them twice */
+  /* Disable browser scroll anchoring because useKeepPosition preserves scroll offset manually */
   overflow-anchor: none;
   @media (max-width: 699px) {
     padding-bottom: calc(var(--bar-room) + env(safe-area-inset-bottom));
@@ -1064,8 +1031,7 @@ a.btn {
   color: var(--ink-strong);
 }
 
-/* A pull request's tabs, with the size of the pull request at their right. A
-   tab has a dot for new activity or a count. */
+/* Pull request tabs */
 .thread-tabs {
   gap: 20px;
   padding: 0 var(--gutter);
@@ -1110,7 +1076,6 @@ a.btn {
   margin-left: auto;
 }
 
-/* Lines added and removed, as +12 −3 */
 .lines {
   font: 12px/18px var(--mono);
   font-variant-numeric: tabular-nums;
@@ -1126,13 +1091,11 @@ a.btn {
   color: var(--state-closed);
 }
 
-/* Under the tabs, the first row is a little further from the rule */
 .timeline.is-tabbed {
   padding-top: 4px;
 }
 
-/* The Files and API tabs: each has one box, which reaches past the edges as a
-   timeline's box does, so its text or its squares line up with the markers. */
+/* Files and API tab panels; inner frames bleed by --card-pad to align with timeline content */
 .tab-panel {
   padding: 12px var(--gutter) 0;
   @media (max-width: 699px) {
@@ -1152,9 +1115,7 @@ a.btn {
   padding: 4px 0;
 }
 
-/* The rows share one grid, so the badges and the lines line up. A row is a
-   link to the file on GitHub, with its review threads' badge over it in the
-   badge column. */
+/* Shared grid aligns thread badges and line counts across rows; badges overlay the row link */
 .file-list {
   display: grid;
   grid-template-columns: calc(16px + var(--card-pad)) minmax(0, 1fr) auto auto;
@@ -1184,10 +1145,8 @@ a.btn {
   }
 }
 
-/* GitHub's diff squares, a little smaller than the page's other icons, so the
-   square is as tall as the path's ascenders. Raised half a pixel, they center
-   on the text from its ascenders to its baseline. On a dark page, green and
-   red look heavier than gray, so they are a little fainter. */
+/* Diff status icons: sized to match path ascenders, nudged up 0.5px to
+   optically center, and slightly dimmed in dark mode to balance visual weight */
 .file-status {
   justify-content: center;
   .icon {
@@ -1243,7 +1202,7 @@ a.btn {
     width: 12px;
     height: 12px;
   }
-  /* A taller target than the badge */
+  /* Expand tap target beyond the pill */
   &::before {
     content: "";
     position: absolute;
@@ -1269,7 +1228,6 @@ a.btn {
   overflow: clip;
 }
 
-/* The copy button is as tall as the row, and a square at its end */
 .api-diff-head {
   padding-left: var(--card-pad);
   font-size: 13px;
@@ -1301,13 +1259,13 @@ a.btn {
   border-top: 1px solid var(--border);
 }
 
-/* The type or method a hunk is in */
+/* Enclosing type or method header above an API diff hunk */
 .api-diff-within {
   padding: 4px var(--card-pad) 0;
   font: 12px/18px var(--mono);
 }
 
-/* A review thread that a file's badge went to */
+/* Highlight animation when jumping to a review thread from the Files tab */
 .review-thread.is-target {
   animation: target 1.2s ease-out;
 }
@@ -1318,7 +1276,6 @@ a.btn {
   }
 }
 
-/* The date over a day's rows, with a rule from it to the edge */
 .timeline-day {
   margin: 20px 0 8px;
   font-size: 12px;
@@ -1329,8 +1286,7 @@ a.btn {
   }
 }
 
-/* Every row is the same grid: a marker, the text, the time, and a caret
-   column that only a row that opens fills */
+/* Shared timeline row grid: marker, description, timestamp, and optional chevron */
 .event-line,
 .event-card-head,
 .event-card-toggle {
@@ -1365,9 +1321,8 @@ a.btn {
   color: var(--ink-strong);
 }
 
-/* The start of a collapsed comment's text: after its verb, or on a phone on a
-   line of its own under it, as a review thread's summary is. Its reactions
-   stay beside the verb there, and are after the text on a wide screen. */
+/* Collapsed comment preview: inline before reactions on desktop, wrapped onto
+   its own line below the verb and reactions on mobile */
 .event-desc:has(> .event-preview) {
   display: flex;
   align-items: baseline;
@@ -1391,13 +1346,13 @@ a.btn {
   }
 }
 
-/* The assignee, label, or milestone a one-line item is about */
+/* Highlighted target (assignee, label, or milestone) in a one-line event */
 .event-subject {
   color: var(--ink);
 }
 
-/* A label is a pill. The extra padding below centers the lowercase letters.
-   Without a color (see labelTint), the pill is one of the page's own grays. */
+/* Label pill; extra bottom padding optically centers lowercase text, defaulting
+   to gray when labelTint omits --label */
 .event-subject.is-tag {
   display: inline-block;
   padding: 0 8px 1px;
@@ -1409,8 +1364,7 @@ a.btn {
   white-space: nowrap;
 }
 
-/* With a color on GitHub that isn't a gray, the pill has that hue at fixed
-   lightnesses, so a light color such as yellow is as readable as a dark one */
+/* Derive tinted pill colors in OKLCH at fixed lightness so light hues stay legible */
 .event-subject.is-tag[style] {
   background: light-dark(
     oklch(from var(--label) 0.92 calc(c * 0.3) h),
@@ -1453,7 +1407,7 @@ a.btn {
 
 .event-line {
   padding: 10px 0;
-  /* Bookkeeping: small quiet lines with a small icon, tight together in a run */
+  /* Compact styling for low-signal bookkeeping events */
   &.is-book {
     padding: 2px 0;
     font-size: 13px;
@@ -1470,7 +1424,6 @@ a.btn {
   color: var(--ink);
 }
 
-/* A decision has a round badge in its state color, and its verb in the same */
 .is-decision {
   .event-mark .icon {
     width: 24px;
@@ -1485,7 +1438,6 @@ a.btn {
   }
 }
 
-/* A person's avatar is round */
 .avatar {
   justify-content: center;
   width: 24px;
@@ -1497,11 +1449,9 @@ a.btn {
   line-height: 1;
 }
 
-/* What opens is a box: a filled bar to tap, and under it when open the
-   content on the page's background. The box reaches past the timeline's
-   edges by its padding, so its marker and text line up with the lines
-   outside it. Only the timeline's own boxes have this frame, not the
-   comment cards in a review thread. */
+/* Top-level expandable cards bleed outside the timeline column by --card-pad
+   so inner markers and text align with plain event lines. Nested review
+   thread cards omit this outer frame. */
 .timeline > .event-card {
   margin-inline: calc(-1px - var(--card-pad));
   border: 1px solid var(--border);
@@ -1519,9 +1469,8 @@ a.btn {
   padding: 10px var(--card-pad);
 }
 
-/* The content has one child without padding, and opens and closes by
-   animating the height of its row. Closed, it is out of the tab order and
-   the accessibility tree. A review thread's summary line does the reverse. */
+/* Animate collapse with grid-template-rows; visibility: hidden removes
+   collapsed content from tab order and the accessibility tree */
 .event-card-content,
 .event-summary {
   display: grid;
@@ -1543,8 +1492,7 @@ a.btn {
   border-top-width: 0;
 }
 
-/* The bar is one button from edge to edge. The time, when it links to
-   GitHub, lies over the button in the time column. */
+/* Full-width header toggle button; linked timestamps overlay column 3 above it */
 .event-card-toggle {
   grid-column: 1 / -1;
   grid-row: 1;
@@ -1556,14 +1504,13 @@ a.btn {
   text-align: left;
 }
 
-/* A verb that links to GitHub is underlined in the button, and the link
-   itself is an unseen copy of the text that lies over it */
+/* Linked verbs are underlined inside the toggle button, with a transparent <a> overlaid via .event-over */
 .event-action.is-link {
   text-decoration: underline color-mix(in srgb, currentColor 45%, transparent);
   text-underline-offset: 3px;
 }
 
-/* A one-line item's verb is the link itself, in the line's own color */
+/* Keep non-status link verbs muted on one-line events */
 .event-line a.event-action:not([class*="state-"]) {
   color: inherit;
 }
@@ -1581,8 +1528,7 @@ a.btn {
   }
 }
 
-/* On a touch screen, a tap anywhere on a collapsed card's bar opens it. The
-   verb is a link once the card is open. */
+/* On touch devices, disable the overlaid verb link while collapsed so tapping anywhere expands the card */
 @media (hover: none) {
   .is-collapsed > .event-card-head {
     .event-over > a {
@@ -1608,9 +1554,6 @@ a.btn {
   padding: 12px var(--card-pad);
 }
 
-/* A comment's reactions: each emoji with its count in the muted color, with
-   no pill around it. They follow the text in a bar and sit under the text in
-   an open card. */
 .reactions {
   display: inline-flex;
   gap: 10px;
@@ -1631,11 +1574,9 @@ a.btn {
   margin-left: 8px;
 }
 
-/* Under an open comment, the reactions are a button for the popover of who
-   reacted. The button's margins keep the reactions where they would be
-   without it: 8px under the text, at the card's padding. With a mouse, a tint
-   on hover and while the popover is open reaches 8px past them. On a phone,
-   that tint would reach the card's edge, so there is none. */
+/* Negative margins keep reaction text aligned to --card-pad while giving the
+   hover pill 8px of horizontal padding; hover tint is pointer-only so it
+   doesn't collide with the card edge on narrow screens */
 .event-card-content .reactions {
   display: flex;
   width: fit-content;
@@ -1658,12 +1599,8 @@ a.btn {
   }
 }
 
-/* Who reacted: a row for each reaction, with its emoji, then the logins,
-   wrapping under the first. Each row's emoji lines up with the comment's
-   text and the button's reactions. With a mouse, the popover is 4px under
-   the button's hover tint, with its left edge at the tint's. On a phone, it
-   is where a card after the comment's would start, 8px under it, with its left edge at the card's, and
-   no wider than the card. */
+/* Reactors popover: aligned to the reaction button on desktop and to the card's
+   left edge and width below the card on mobile */
 .reactors {
   position-area: bottom span-right;
   position-try-fallbacks: flip-block;
@@ -1673,7 +1610,7 @@ a.btn {
   padding: 0;
   overflow: clip;
   @media (max-width: 699px) {
-    /* The button's 6px margin, the card's border, and the 8px between cards */
+    /* 6px button margin + 1px card border + 8px card gap */
     margin: 15px 0 0 -1px;
   }
   font-size: 13px;
@@ -1683,8 +1620,7 @@ a.btn {
   }
 }
 
-/* A long list scrolls. While there is more below, a gradient that sticks to
-   the bottom fades the lower edge. */
+/* Scrollable reactor list with a scroll-driven bottom fade */
 .reactors-list {
   --pad-left: 7px;
   max-height: min(266px, 50vh);
@@ -1718,12 +1654,9 @@ a.btn {
   }
 }
 
-/* The space between reactions is more than twice that between the lines of
-   one reaction's logins */
 .reactors-row {
   display: grid;
-  /* An emoji is drawn 14px wide, with space after it that the column leaves
-     out */
+  /* Match rendered emoji glyph width so logins align cleanly */
   grid-template-columns: 14px 1fr;
   gap: 8px;
   & + & {
@@ -1735,9 +1668,7 @@ a.btn {
   font-size: 14px;
 }
 
-/* A placeholder for a login while who reacted loads, about as wide as one
-   with its comma. Placeholders wrap at the spaces between them, as logins
-   do. */
+/* Loading skeleton bars for reactor logins */
 .reactors-bar {
   display: inline-block;
   width: 32px;
@@ -1757,7 +1688,6 @@ a.btn {
   }
 }
 
-/* What failed, then GitHub's message */
 .reactors-error {
   max-width: 260px;
   line-height: 18px;
@@ -1769,9 +1699,7 @@ a.btn {
   }
 }
 
-/* A review thread: its location in the bar, then its diff and its comments,
-   each under a rule. The location is one line cut from the left, which keeps
-   the file name and line. Folded, the summary has a second line. */
+/* Review thread file path; RTL direction truncates from the left to keep the filename visible */
 .file-ref {
   display: block;
   padding: 3px 0;
@@ -1794,7 +1722,6 @@ a.btn {
     font-size: 13px;
     line-height: 18px;
   }
-  /* The summary is cut to keep the last comment's reactions after it */
   .event-summary .reactions {
     flex-shrink: 0;
   }
@@ -1824,8 +1751,7 @@ a.btn {
   }
 }
 
-/* The API diff's lines. The long ones are comments, so they wrap, with the
-   rest of a line under where its text starts. */
+/* Wrapped API diff lines with hanging indent via --hang */
 .diff-hunk.is-wrapped {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1880,7 +1806,7 @@ a.btn {
     border-left: 3px solid var(--border);
     color: var(--muted);
   }
-  /* GitHub's suggested change: the old text and the new, each on its diff color */
+  /* GitHub suggested change blocks */
   .js-suggested-changes-blob {
     margin: 8px 0;
     border: 1px solid var(--border);
@@ -1905,8 +1831,6 @@ a.btn {
   .blob-num {
     display: none;
   }
-  /* A line of a suggested change, like a line of a diff hunk: marked with
-     its sign, unwrapped, and scrolled sideways with the rest */
   .blob-code-inner {
     padding: 0 8px;
     border: 0;
@@ -1943,7 +1867,7 @@ a.btn {
   }
 }
 
-/* Undo bar on the list after Done / Unsubscribe */
+/* Undo toast */
 #undo-bar {
   position: fixed;
   left: 16px;
@@ -1977,7 +1901,7 @@ a.btn {
   &[hidden] {
     display: none;
   }
-  /* As far above a thread page's action bar as it is from the window's edge */
+  /* Clear the fixed mobile action bar on thread pages */
   @media (max-width: 699px) {
     body:has(.thread-actions) & {
       bottom: calc(var(--bar) + 16px + env(safe-area-inset-bottom));
@@ -2002,7 +1926,7 @@ a.btn {
   }
 }
 
-/* A dialog over the page: the keyboard shortcuts, and the merge */
+/* Modal dialogs (keyboard shortcuts and PR merge) */
 .dialog {
   max-width: calc(100vw - 32px);
   padding: 0;
@@ -2011,7 +1935,7 @@ a.btn {
   border: 1px solid var(--border);
   border-radius: 10px;
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
-  /* The dialog takes focus itself until there is something to choose in it */
+  /* Hide focus ring on the dialog container itself when it receives initial focus */
   &:focus-visible {
     outline: none;
   }
@@ -2040,7 +1964,7 @@ a.btn {
   margin-top: 18px;
 }
 
-/* The keyboard shortcuts, opened with ? */
+/* Keyboard shortcuts dialog */
 .keys {
   width: 320px;
   dl {
@@ -2061,7 +1985,7 @@ a.btn {
   }
 }
 
-/* The merge of a pull request, opened with Merge or m */
+/* Pull request merge dialog */
 .merge {
   width: 420px;
   h2 {
@@ -2145,18 +2069,16 @@ kbd {
   border-radius: 5px;
 }
 
-/* The thread j or k goes to, docked at the bottom of the window at the
-   column's right edge */
+/* Keyboard navigation (j/k) peek card, anchored to the column's bottom-right edge */
 .peek-dock {
   position: fixed;
   z-index: 14;
   bottom: calc(16px + env(safe-area-inset-bottom));
-  /* On a whole pixel at any window width, so its edges are sharp */
+  /* Snap to whole pixels to keep borders crisp at odd viewport widths */
   right: max(var(--gutter), round(down, (100% - 760px) / 2, 1px) + var(--gutter));
 }
 
-/* One card. The dock is the size of the one that is up, and a card that
-   another takes the place of leaves from the same corner. */
+/* Replaced cards animate out absolutely from the same corner while the incoming card sizes the dock */
 .peek {
   position: relative;
   display: flex;
@@ -2169,18 +2091,18 @@ kbd {
     0 8px 24px rgba(0, 0, 0, 0.14);
   overflow: clip;
   animation: peek-first 160ms ease-out;
-  /* In place of another card, up from below and over it */
+  /* Forward swap: new card slides up over the outgoing card */
   &.is-swap {
     animation: peek-in 300ms cubic-bezier(0.2, 0.8, 0.2, 1);
   }
-  /* On its way out, quickly when closed and a little slower by itself */
+  /* Dismiss faster on explicit close than on auto-expiry */
   &.is-leaving {
     pointer-events: none;
     animation: peek-out 110ms ease-in forwards;
     &.is-expired {
       animation-duration: 150ms;
     }
-    /* Under the card that takes its place, to the back of the stack */
+    /* Outgoing card recedes behind its replacement */
     &.is-replaced {
       position: absolute;
       right: 0;
@@ -2189,8 +2111,7 @@ kbd {
       animation: peek-back 300ms ease-out forwards;
     }
   }
-  /* After k, both go the other way: the card comes forward from behind, and
-     the one it takes the place of slides away below */
+  /* Backward swap (k): incoming card emerges from behind as the outgoing card drops down */
   &.is-backward.is-swap:not(.is-leaving) {
     transform-origin: 50% 0;
     animation: peek-forward 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -2210,7 +2131,6 @@ kbd {
   }
 }
 
-/* The thread's row */
 .peek-row {
   flex: 1 1 auto;
   display: flex;
@@ -2223,7 +2143,6 @@ kbd {
   text-decoration: none;
 }
 
-/* At an end of the list, a notice as wide as its words */
 .peek.is-end {
   width: auto;
   border-radius: 8px;
@@ -2239,8 +2158,6 @@ kbd {
   white-space: nowrap;
 }
 
-/* The card slides up from below. One that another takes the place of steps
-   back and up, as the card behind in a stack does, and then fades. */
 @keyframes peek-first {
   from {
     opacity: 0;
@@ -2293,16 +2210,15 @@ kbd {
   }
 }
 
-/* At phone width, in place of the card, the threads before and after the
-   open one as links at the end of the page, against the action bar. On
-   a page shorter than the window they are at the bottom of the window. */
+/* Mobile prev/next thread strip pinned above the action bar (anchored to the
+   bottom of the viewport on short pages) */
 @media (max-width: 699px) {
   #view-root:has(.strip) {
     display: flex;
     flex-direction: column;
     min-height: 100dvh;
   }
-  /* The lines leave the room under them */
+  /* .strip adds its own bottom margin above the action bar */
   #inbox-app:has(.strip) {
     padding-bottom: 0;
   }
@@ -2345,9 +2261,9 @@ kbd {
   color: var(--ink-strong);
 }
 
-/* After every transition above, so it wins over each */
+/* Placed last so reduced-motion rules override earlier transitions and animations */
 @media (prefers-reduced-motion: reduce) {
-  /* With no fade to end, the card on its way out goes at once */
+  /* Hide leaving peek cards immediately instead of fading out */
   .peek.is-leaving {
     display: none;
   }
@@ -2356,7 +2272,7 @@ kbd {
   .btn-copy .icon {
     animation: none;
   }
-  /* Over each of the card's ways in */
+  /* Override directional peek entry animations */
   .peek {
     animation: none !important;
   }

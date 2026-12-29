@@ -1,6 +1,4 @@
-// Browser client for sema: renders the list or thread view for the current
-// route, the toast, and the shortcuts dialog, starting from the inbox view in
-// the page, listens for keys, and keeps the inbox current with a long-poll.
+// Client entrypoint: mounts the app, restores scroll, binds global listeners, and starts long-polling.
 
 import { render } from "preact"
 import { useLayoutEffect } from "preact/hooks"
@@ -14,7 +12,7 @@ import { UndoBar } from "./toast.tsx"
 
 function App() {
   useLayoutEffect(() => {
-    // The Done list does it once its rows load
+    // DoneList applies its own scroll once rows finish loading.
     if (threadId.value !== null || list.value !== "done" || doneList.value) applyScroll()
   })
   return (
@@ -34,19 +32,18 @@ if (root) {
   root.addEventListener("pointerdown", resetClickSuppression)
   render(<App />, root)
 }
-// The page sets the scroll position at each load and route change itself. Left to the
-// browser, going back from Files to Activity would restore Activity's earlier
-// position after a file's badge had scrolled to its review thread.
+// Manage scroll restoration manually so returning from Files to Activity
+// doesn't clobber a jump to a review thread.
 history.scrollRestoration = "manual"
 addEventListener("popstate", onPopState)
 document.addEventListener("keydown", onKey)
-// A click or touch ends the keyboard's highlight
+// Pointer interaction clears the keyboard highlight.
 document.addEventListener("pointerdown", () => (current.value = null))
 addEventListener("pagehide", () => {
   seenQueue.flush(true)
   saveScroll()
 })
-// A phone can discard a tab in the background without a pagehide
+// Mobile browsers may discard background tabs without firing pagehide.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") saveScroll()
 })

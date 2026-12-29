@@ -30,7 +30,7 @@ import {
 
 const SHA = "0123456789abcdef0123456789abcdef01234567"
 
-// A stand-in for the built page
+/** Minimal built static directory used by server tests. */
 const STATIC_DIR = mkdtempSync(join(tmpdir(), "sema-page-"))
 writeFileSync(
   join(STATIC_DIR, "index.html"),
@@ -47,7 +47,7 @@ writeFileSync(
 writeFileSync(join(STATIC_DIR, "assets", "index-C5d6E7f8.css"), "body {}\n".repeat(200))
 const T0 = "2026-11-20T10:00:00.000Z"
 
-/** The inbox view in a page, as the page reads it */
+/** Extracts the embedded inbox-view JSON script payload from rendered HTML. */
 function pageView(html: string) {
   const block = /<script type="application\/json" id="inbox-view">(.*?)<\/script>/s.exec(
     html,
@@ -55,7 +55,7 @@ function pageView(html: string) {
   return { raw: block?.[1] ?? "", view: JSON.parse(block?.[1] ?? "null") as InboxView }
 }
 
-/** The thread content in a page, as the page reads it, or null when there is none */
+/** Extracts the embedded thread-content JSON script payload from rendered HTML, or null if absent. */
 function pageThread(html: string) {
   const raw = /<script type="application\/json" id="thread-content">(.*?)<\/script>/s.exec(
     html,
@@ -216,7 +216,7 @@ const JSON_HEADERS = { "content-type": "application/json", "sec-fetch-site": "sa
 const postJson = (url: string, body: unknown) =>
   fetch(url, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body) })
 
-/** The server tests' undo window: the page is told a second less */
+/** Server undo window; clients receive one second less to account for transit. */
 const UNDO_MS = 1100
 
 describe("HTTP server", () => {
@@ -320,7 +320,7 @@ describe("HTTP server", () => {
     expect(wake).not.toHaveBeenCalled()
   })
 
-  test("accepts writes from the loopback and proxied HTTPS pages only with same-origin metadata", async () => {
+  test("accepts writes from loopback and allowed HTTPS origins only with same-origin Sec-Fetch-Site", async () => {
     const { port } = await start(["sema.tail123.ts.net"])
     for (const origin of [
       `http://127.0.0.1:${port}`,
@@ -353,7 +353,7 @@ describe("HTTP server", () => {
     expect(css.status).toBe(200)
     expect(css.headers.get("content-type")).toContain("text/css")
 
-    // Initial inbox load triggers sync; wait for idle and inspect
+    // Initial inbox load triggers a background sync.
     await fetch(`${base}/api/inbox`)
     await inbox!.idle()
     const viewRes = await fetch(`${base}/api/inbox`)
@@ -364,7 +364,6 @@ describe("HTTP server", () => {
     const unseen = async () =>
       ((await (await fetch(`${base}/api/inbox`)).json()) as InboxView).rows[0]?.unseen
 
-    // Single thread route returns body + bodyHtml + items
     const threadRes = await fetch(`${base}/api/thread?id=1`)
     expect(threadRes.status).toBe(200)
     const thread = (await threadRes.json()) as {
@@ -376,10 +375,9 @@ describe("HTTP server", () => {
     expect(thread.body).toBe("Body **md**")
     expect(thread.bodyHtml).toBe("<p>Body <strong>md</strong></p>")
     expect(thread.items[0]).toMatchObject({ key: "commented:77", seen: false })
-    // Fetching a thread's content isn't opening it, since the list fetches ahead
+    // Fetching thread content does not mark it seen because the inbox prefetches threads.
     expect(await unseen()).toBe(true)
 
-    // Mark seen, with the thread open at the sighting its content is for
     const seen = (body: object) => postJson(`${base}/api/seen`, { thread: 1, ...body })
     expect((await seen({ arrived: 1, items: ["commented:77"] })).status).toBe(200)
     expect(store.seenKeys(1)).toEqual(new Set(["commented:77"]))
@@ -390,7 +388,7 @@ describe("HTTP server", () => {
     const dismissed = await postJson(`${base}/api/dismiss`, { thread: 1 })
     expect([dismissed.status, await dismissed.json()]).toEqual([200, { ok: true }])
 
-    // An act on a sighting other than the one that arrived last is refused
+    // Reject an action targeting a stale sighting.
     const act = (arrived: unknown) =>
       postJson(`${base}/api/act`, { threads: [{ id: 1, arrived }], act: "done" })
     const staleRes = await act(99)
@@ -398,13 +396,11 @@ describe("HTTP server", () => {
     expect(await staleRes.json()).toEqual({ ok: false, stale: [1] })
     expect(store.actionsFor(1)).toEqual([])
 
-    // An act on a sighting that isn't an id is refused
     const badRes = await act("yesterday-ish")
     expect(badRes.status).toBe(400)
     expect(await badRes.text()).toBe("threads must be an array of { id, arrived }")
     expect(store.actionsFor(1)).toEqual([])
 
-    // Act (done) on the current sighting, and undo
     const actRes = await act(1)
     expect(actRes.status).toBe(200)
     const { batch, undoMs } = (await actRes.json()) as { batch: string; undoMs: number }
@@ -417,7 +413,7 @@ describe("HTTP server", () => {
     const undoRes = await undo()
     expect(undoRes.status).toBe(200)
     expect(await undoRes.json()).toEqual({ ok: true, threads: [1] })
-    // A second undo of the batch finds nothing held, as after its deadline
+    // Undoing the same batch twice fails with 409, just as after the deadline.
     const again = await undo()
     expect([again.status, await again.text()]).toEqual([
       409,
@@ -430,12 +426,12 @@ describe("HTTP server", () => {
     ).toEqual([1])
   })
 
-  test("serves the page with the current inbox view in it, escaped and uncached", async () => {
+  test("embeds an escaped inbox view in the uncached HTML shell", async () => {
     const title = "</script><!-- <script>alert(1)</script> & \u2028\u2029 -->"
     const { port } = await start([], title)
     const base = `http://127.0.0.1:${port}`
 
-    // The page counts as asking for the inbox: it starts a sync and doesn't wait for it
+    // Loading the page starts a sync without waiting for it to finish.
     const first = await fetch(`${base}/`)
     expect(first.status).toBe(200)
     expect(first.headers.get("cache-control")).toBe("no-store")
@@ -456,7 +452,7 @@ describe("HTTP server", () => {
     expect(await head.text()).toBe("")
   })
 
-  test("puts the build of the page it serves in the inbox view, and a new build's once it is built", async () => {
+  test("includes the active frontend build asset in the inbox view and updates on rebuild", async () => {
     await start()
     const dir = mkdtempSync(join(tmpdir(), "sema-build-"))
     const build = (entry: string) =>
@@ -480,7 +476,7 @@ describe("HTTP server", () => {
     }
   })
 
-  test("serves the page at the inbox and thread paths, and nothing else", async () => {
+  test("serves the HTML shell only on valid inbox and thread routes", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`
     await (await fetch(`${base}/api/inbox`)).text()
@@ -527,7 +523,7 @@ describe("HTTP server", () => {
     }
   })
 
-  test("serves a thread's page with its stored content in it, escaped, and with no side effects", async () => {
+  test("embeds escaped stored thread content on thread routes with no side effects", async () => {
     const hostile = "</script><!-- <script>alert(1)</script> & \u2028\u2029 -->"
     const { port, store, github } = await start([], hostile, hostile)
     const base = `http://127.0.0.1:${port}`
@@ -553,8 +549,7 @@ describe("HTTP server", () => {
     for (const path of ["/", "/thread/nope"]) {
       expect(pageThread(await (await fetch(`${base}${path}`)).text()), path).toBeNull()
     }
-    // A thread whose timeline or changed files aren't stored yet comes without
-    // its content
+    // Omit embedded thread content when the timeline or changed files are not stored yet.
     for (const method of ["timeline", "files"] as const) {
       const stored = vi
         .spyOn(store, method)
@@ -567,7 +562,7 @@ describe("HTTP server", () => {
     expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=1`)).json())
   })
 
-  test("sends a thread's activity when its files fail to load, and the files on their own when asked again", async () => {
+  test("returns thread activity when files fail to load and serves /api/files on retry", async () => {
     const { port, github } = await start()
     const base = `http://127.0.0.1:${port}`
     let error: Error | null = new Error("GitHub 502")
@@ -598,7 +593,7 @@ describe("HTTP server", () => {
     })
   })
 
-  test("puts replacement patterns in a thread's text into the page as they are", async () => {
+  test("preserves String.replace special patterns ($&, $$, etc.) in embedded thread HTML", async () => {
     const text = "a $& b $$ c $` d $' e $1 f"
     const { port } = await start([], text, text)
     const base = `http://127.0.0.1:${port}`
@@ -614,7 +609,7 @@ describe("HTTP server", () => {
     expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=1`)).json())
   })
 
-  test("refuses an action naming an unknown thread and records nothing, and acts once on a repeated one", async () => {
+  test("rejects actions with unknown thread IDs and deduplicates repeated IDs", async () => {
     const { port, store } = await start()
     const base = `http://127.0.0.1:${port}`
     await (await fetch(`${base}/api/inbox`)).text()
@@ -641,7 +636,7 @@ describe("HTTP server", () => {
       .toEqual(["unsubscribe", "done"])
   })
 
-  test("merges a pull request, with what the merge needs first, and answers GitHub's refusal with a 502 and its message", async () => {
+  test("fetches merge info, merges a PR, validates inputs, and forwards GitHub errors as 502", async () => {
     const merges: string[] = []
     let refusal: Error | null = null
     const client = makeClient()
@@ -722,7 +717,7 @@ describe("HTTP server", () => {
     expect(merges).toHaveLength(2)
   })
 
-  test("reads who reacted to a comment from GitHub at each request, and answers GitHub's error with a 502", async () => {
+  test("fetches comment reactors on demand, validates inputs, and forwards GitHub errors as 502", async () => {
     const reads: string[] = []
     let error: Error | null = null
     const github: GitHubClient = {
@@ -760,7 +755,7 @@ describe("HTTP server", () => {
     expect(reads).toHaveLength(3)
   })
 
-  test("enables auto-merge with the method the server picks, disables it, and answers a refusal with a 400 and GitHub's with a 502", async () => {
+  test("enables and disables auto-merge, returning 400 on validation/conflict and 502 on GitHub errors", async () => {
     const sent: string[] = []
     let info: Partial<PullMergeInfo> = {}
     let refusal: Error | null = null
@@ -796,7 +791,7 @@ describe("HTTP server", () => {
 
     const thread = (await (await fetch(`${base}/api/thread?id=1`)).json()) as ThreadContent
     expect(thread.pull!.autoMerge).toBe(false)
-    // Blocked by a required review, so that there is something to wait for
+    // Mark the PR blocked so auto-merge has a condition to wait on.
     info = { methods: ["merge", "rebase"], state: "blocked" }
     for (const sha of [null, "a".repeat(40)]) {
       expect(await autoMerge({ thread: 1, enable: true, sha })).toEqual([
@@ -840,7 +835,7 @@ describe("HTTP server", () => {
     expect(sent).toHaveLength(3)
   })
 
-  test("refuses a merge or auto-merge without a fine-grained token for the owner, and doesn't offer one", async () => {
+  test("disables and rejects merge and auto-merge without a fine-grained token for the repo owner", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`
     await (await fetch(`${base}/api/inbox`)).text()
@@ -862,7 +857,7 @@ describe("HTTP server", () => {
     }
   })
 
-  test("lists done threads with who marked them done, a page at a time", async () => {
+  test("paginates done threads with actor metadata and rejects invalid query params", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`
     await (await fetch(`${base}/api/inbox`)).text()
@@ -901,11 +896,11 @@ describe("HTTP server", () => {
     }
   })
 
-  test("refuses a body over 1 MiB with 413, with or without a length, and records nothing", async () => {
+  test("rejects request bodies over 1 MiB with 413 for both fixed-length and streamed requests", async () => {
     const { store } = await start()
     await inbox!.view()
     await inbox!.idle()
-    // In process, so the refusal can't race the client still sending the body
+    // Call app.request in-process so the 413 response cannot race the client still writing the body.
     const app = createApp({ inbox: inbox!, staticDir: STATIC_DIR })
     const body = (padding: number) =>
       JSON.stringify({
@@ -940,14 +935,14 @@ describe("HTTP server", () => {
     }
     expect(store.actionsFor(1)).toEqual([])
 
-    // A body just under the limit is read
+    // A body at the exact 1 MiB limit succeeds.
     const fits = body(1024 * 1024 - body(0).length)
     expect(fits.length).toBe(1024 * 1024)
     expect((await post(fits, fits.length)).status).toBe(200)
     expect((await inbox!.view()).rows).toEqual([])
   })
 
-  test("refuses bad input with 400 and a message, and sets cache headers", async () => {
+  test("validates API query and body parameters and sets cache headers on API and static responses", async () => {
     const { port } = await start()
     const base = `http://127.0.0.1:${port}`
     const post = (path: string, body: string) =>
@@ -1030,7 +1025,7 @@ describe("HTTP server", () => {
     )
   })
 
-  test("answers /api/health with the last sync's time and error, and starts no sync", async () => {
+  test("reports sync status and errors on /api/health without triggering a sync", async () => {
     captureLog()
     const { port, github } = await start()
     const listInbox = vi.spyOn(github, "listInbox")
@@ -1060,7 +1055,7 @@ describe("HTTP server", () => {
     expect(synced.uptimeSeconds).toBeGreaterThanOrEqual(0)
   })
 
-  test("logs each request once it is answered, refused ones and a long-poll included", async () => {
+  test("logs every completed request with status and duration, including errors and long-polls", async () => {
     const log = captureLog()
     inbox = new Inbox({
       store: new Store(":memory:", "simulate"),
@@ -1098,11 +1093,11 @@ describe("HTTP server", () => {
         "POST /api/act 413",
       ].map((line) => expect.stringMatching(new RegExp(`^${line} \\d+ms$`))),
     )
-    // The long-poll's line has its whole wait
+    // The logged duration for the long-poll includes its full wait time.
     expect(Number(log[0]!.match(/(\d+)ms$/)![1])).toBeGreaterThanOrEqual(190)
   })
 
-  test("compresses responses when the client accepts it, including the long-poll", async () => {
+  test("gzip-compresses responses when accepted, including long-polls", async () => {
     const { port } = await start()
     await inbox!.idle()
     const get = (path: string, encoding?: string, method = "GET") =>
@@ -1131,7 +1126,7 @@ describe("HTTP server", () => {
     expect(head.status).toBe(200)
     expect(head.body).toBe("")
 
-    // A long-poll answers, compressed, once the inbox changes
+    // A long-poll responds with gzip once the inbox changes.
     const { version } = JSON.parse((await get("/api/inbox")).body) as InboxView
     const poll = get(`/api/inbox?since=${version}`, "gzip")
     await new Promise((r) => setTimeout(r, 50))
@@ -1143,7 +1138,7 @@ describe("HTTP server", () => {
 })
 
 describe("shutdown", () => {
-  /** A script that serves the app over the fake client and exits on signals as main does */
+  /** Generates a child script that runs the server with the fake GitHub client and exits on signals. */
   const script = () => {
     const src = (file: string) => JSON.stringify(new URL(file, import.meta.url).href)
     const hono = pathToFileURL(createRequire(import.meta.url).resolve("@hono/node-server"))
@@ -1188,8 +1183,7 @@ describe("shutdown", () => {
         })
         const first = await rawRequest(port, { path: "/api/inbox", agent: idle })
         let since = (JSON.parse(first.body) as InboxView).version
-        // Like a proxy, the long-poll is sent again over the same connection as
-        // soon as it is answered
+        // Re-issue the long-poll immediately on the same keep-alive socket, mimicking a reverse proxy.
         void (async () => {
           while (polling) {
             const res = await rawRequest(port, {

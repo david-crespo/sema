@@ -1,7 +1,5 @@
-// Process entry point for sema.
-// Loads config and the GitHub tokens, opens the local SQLite store, starts the
-// HTTP server bound to 127.0.0.1, and logs on startup one line with the port,
-// mode, state directory, and database, followed by the setup details.
+// Server entry point: loads config and tokens, opens the SQLite store, starts
+// the HTTP server on 127.0.0.1, and logs startup settings.
 
 import { serve } from "@hono/node-server"
 import { match } from "ts-pattern"

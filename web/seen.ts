@@ -1,11 +1,7 @@
-// Seen tracking: a thread's page reports that it is open with the content for
-// its sightings up to one that arrived on screen. An item counts as seen once
-// its end has been in or above the window for SEEN_DWELL_MS while the page is
-// visible, so an item scrolled past counts, at any speed. An item whose end
-// was above the window when the page jumped or its content changed, such as
-// an item added above the reader, counts only once its end has been in the
-// window. Reports are sent in batches and kept until the server acknowledges
-// them.
+// Seen tracking for thread timelines.
+// Items with text count as seen once their end stays in or above the viewport for
+// SEEN_DWELL_MS while visible. Items already above the viewport after a jump or
+// live update must enter the viewport to count. Reports batch and retry on 5xx/network errors.
 
 import type { ShownThread } from "../src/types.ts"
 
@@ -13,8 +9,7 @@ const SEEN_DWELL_MS = 500
 export const SEEN_BATCH_MS = 1500
 export const SEEN_RETRY_MS = 10_000
 
-/** Sends one thread's report, the last sighting to arrive that its page
- *  shows and the keys seen on it, and resolves to the response status */
+/** POST one thread's seen report and return the HTTP status code. */
 export type SendSeen = (
   thread: ShownThread,
   items: string[],
@@ -22,8 +17,7 @@ export type SendSeen = (
 ) => Promise<number>
 
 export class SeenQueue {
-  /** Each thread's report: the last sighting to arrive that its page has
-   *  shown, and the keys seen */
+  /** Queued reports by thread ID: newest `arrived` shown and unacknowledged seen keys. */
   readonly pending = new Map<number, { arrived: number; keys: Set<string> }>()
   #timer: ReturnType<typeof setTimeout> | null = null
   #send: SendSeen
@@ -32,8 +26,7 @@ export class SeenQueue {
     this.#send = send
   }
 
-  /** Queue a report that the thread's page shows its content for when its
-   *  sighting `arrived` had arrived last, with `keys` seen */
+  /** Queue an open/seen report for `thread` and schedule a batched flush. */
   add({ id, arrived }: ShownThread, keys: string[] = []) {
     const report = this.pending.get(id) ?? { arrived, keys: new Set() }
     if (arrived > report.arrived) report.arrived = arrived
@@ -42,10 +35,8 @@ export class SeenQueue {
     this.#timer ??= setTimeout(() => this.flush(false), SEEN_BATCH_MS)
   }
 
-  /** Send pending reports, keeping each until the server acknowledges it. An
-   *  acknowledgement removes only the keys it was for, and the report once
-   *  nothing newer was added to it. A 4xx can never succeed, so it is logged
-   *  and dropped, and only a server error or no response is retried. */
+  /** Flush pending reports. Retries 5xx and network failures; logs and drops 4xx.
+   *  Only removes keys included in the acknowledged request. */
   flush(keepalive: boolean) {
     if (this.#timer) clearTimeout(this.#timer)
     this.#timer = null
@@ -70,16 +61,11 @@ export class SeenQueue {
   }
 }
 
-/** How much of the bottom of the window is covered: at phone width, the
- *  action bar */
+/** Bottom viewport inset in pixels (height of the fixed phone action bar). */
 const covered = () => (window.innerWidth >= 700 ? 0 : 66)
 
-/** Watch the `.item-end[data-seen-key]` markers on a thread's page for the
- *  whole visit and queue each key as seen after its dwell time, and tell
- *  `onSeen`. Returns `scan`, to call each time the content changes with the
- *  element the markers are under and the thread the page shows, `jumped`, to
- *  call after the page jumps past items without showing them, and `stop`,
- *  which stops watching. */
+/** Observe `.item-end[data-seen-key]` markers and report each key after SEEN_DWELL_MS.
+ *  Call `scan` after DOM updates, `jumped` after programmatic scrolls, and `stop` on unmount. */
 export function watchSeen(
   queue: SeenQueue,
   onSeen: (key: string) => void,
@@ -95,8 +81,7 @@ export function watchSeen(
   const intersecting = new Set<string>()
   const dwell = new Map<string, ReturnType<typeof setTimeout>>()
   const marked = new Set<string>()
-  /** The keys of the markers that were above the window, and not yet
-   *  counted, when the page jumped or its content changed */
+  /** Keys above the viewport on jump or content change; must intersect the viewport directly. */
   const skipped = new Set<string>()
   let stopped = false
   const visible = () => document.visibilityState === "visible"
@@ -125,7 +110,7 @@ export function watchSeen(
     for (const entry of entries) {
       const key = entry.target instanceof HTMLElement ? entry.target.dataset.seenKey : null
       if (stopped || !key || marked.has(key) || elements.get(key) !== entry.target) continue
-      // An entry that `passed` queued before the marker moved to `onScreen`
+      // Ignore entries queued by `passed` before the marker moved to `onScreen`.
       if (observer === passed && skipped.has(key)) continue
       if (entry.isIntersecting) {
         intersecting.add(key)
@@ -134,16 +119,14 @@ export function watchSeen(
     }
   }
   const bottom = `-${covered()}px 0px`
-  /** Has a marker intersect while it is in or above the window. A hidden
-   *  marker has no box, so it never intersects. */
+  /** Matches markers in or above the viewport (hidden markers have no box and never intersect). */
   const passed = new IntersectionObserver(onEntries, {
     rootMargin: `1000000px 0px ${bottom}`,
   })
-  /** Has a marker intersect only while it is in the window */
+  /** Matches markers strictly inside the viewport. */
   const onScreen = new IntersectionObserver(onEntries, { rootMargin: `0px 0px ${bottom}` })
 
-  // The reader didn't scroll past the items above the window, so for the
-  // rest of the visit the end of each must be in the window to count
+  /** Move uncounted markers above the viewport to `onScreen` so jumping past them doesn't mark them seen. */
   const skipAbove = () => {
     for (const [key, el] of elements) {
       if (marked.has(key) || skipped.has(key) || el.getBoundingClientRect().bottom >= 0)

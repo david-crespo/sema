@@ -1,7 +1,4 @@
-// What a thread's page shows: the thread, the items of its activity with
-// what the user has seen, a pull request's changed files, Vercel preview, and
-// merge settings, and whether its row in the inbox has a dot. Uploads get
-// addresses that load.
+// Builds thread page content, PR file lists, Vercel previews, and inbox row status.
 
 import { createHash } from "node:crypto"
 import { z } from "zod"
@@ -42,20 +39,17 @@ import {
   type TimelineEvent,
 } from "./types.ts"
 
-/** A file's place in a pull request's diff on GitHub, whose anchor is the
- *  SHA-256 of the file's path */
+/** GitHub PR diff anchor URL for `path` (keyed by SHA-256 of the path). */
 const diffUrl = (pullUrl: string, path: string) =>
   `${pullUrl}/files#diff-${createHash("sha256").update(path).digest("hex")}`
 
-/** The address GitHub renders for an uploaded image or video, with the
- *  upload's id. It is signed and stops working within minutes. */
+/** Ephemeral signed GitHub upload URL; expires within minutes. */
 const SIGNED_UPLOAD =
   /https:\/\/private-user-images\.githubusercontent\.com\/\d+\/\d+-([0-9a-f-]{36})\.\w+\?jwt=[\w.-]+/g
 
 const hasSignedUpload = (html: string | null) => !!html && html.search(SIGNED_UPLOAD) >= 0
 
-/** HTML with each upload at its permanent address, which loads without
- *  signing in when the repo is public */
+/** Rewrite signed upload URLs to permanent asset URLs (public repos only). */
 const permanentUploads = (html: string | null) =>
   html && html.replace(SIGNED_UPLOAD, "https://github.com/user-attachments/assets/$1")
 
@@ -66,9 +60,7 @@ const withPermanentUploads = (c: ThreadContent): ThreadContent => ({
   items: c.items.map((e) => ({ ...e, bodyHtml: permanentUploads(e.bodyHtml) })),
 })
 
-/** The fields sema needs from the JSON in the first line of a comment by
- *  Vercel's bot. A project's `previewUrl` is a host, empty when the project
- *  has no deployment. Its `inspectorUrl` is the deployment's page on Vercel. */
+/** Schema for the base64 JSON payload in vercel[bot] comments. */
 const VercelDeployments = z.object({
   projects: z.array(
     z.object({
@@ -79,19 +71,14 @@ const VercelDeployments = z.object({
   ),
 })
 
-/** The newest comment by Vercel's bot. Its first line is
- *  `[vc]: #<hash>:<base64 JSON>`, where the JSON has each project's
- *  deployment. */
+/** Find the newest vercel[bot] comment carrying a `[vc]: #<hash>:<base64>` header. */
 const vercelComment = (events: TimelineEvent[]) =>
   events.findLast(
     (e) =>
       e.event === "commented" && e.who === "vercel[bot]" && e.body?.startsWith("[vc]:"),
   )
 
-/** A pull request's Vercel preview, from the Markdown of a comment by
- *  Vercel's bot (see vercelComment), or null when its JSON isn't as expected
- *  or has no project. The preview is of the first project with a preview
- *  host, or else of the first project. */
+/** Parse a Vercel preview link and status from a vercel[bot] comment body. */
 function previewOf(body: string | null | undefined): Preview | null {
   const encoded = body?.match(/^\[vc\]: #[^:\s]*:(\S+)/)?.[1]
   if (!encoded) return null
@@ -114,17 +101,12 @@ function previewOf(body: string | null | undefined): Preview | null {
   }
 }
 
-/** How many of the newest items a thread page lists: NEWS_FIRST until the
- *  thread's first clear, and NEWS_MAX after it */
+/** Max timeline items shown on a thread page before and after the first clear. */
 export const NEWS_FIRST = 20
 export const NEWS_MAX = 50
 
-/** The items a thread view gets: the newest of `items` up to the cap, and every
- *  other comment of each review thread a kept comment is in, from `items` or
- *  else from `timeline` (the whole stored timeline's news, oldest first). The
- *  added comments come as seen, since they are context for the kept ones. A
- *  comment's thread is that of the oldest comment its reply links reach in
- *  `timeline`. */
+/** Slice `items` to the display cap, pulling in earlier comments from any kept
+ *  review thread as seen context so threads stay intact. */
 export function threadViewItems(
   items: ThreadItem[],
   cleared: boolean,
@@ -147,7 +129,7 @@ export function threadViewItems(
   return [...kept, ...added].sort((a, b) => order.get(a.key)! - order.get(b.key)!)
 }
 
-/** Build an explicit API ThreadItem without leaking internal event fields */
+/** Project a NewsItem into the public ThreadItem API shape. */
 export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
   const preview = hasTextToRead(e) && previewText(e)
   return {
@@ -178,7 +160,7 @@ export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
   }
 }
 
-/** Derive the same activity window for a stored inbox dot and a full page. */
+/** Compute the thread's activity list and seen flags shared by inbox rows and thread pages. */
 function activityOf(
   t: StoredThread,
   events: TimelineEvent[],
@@ -187,9 +169,7 @@ function activityOf(
 ) {
   const d = t.detail
   const { cleared, items: news } = newItems(events, d, t.clearedSince, t.clearedActor, me)
-  // All the activity, with the user's own, what came before the last clear,
-  // and what the user read on GitHub (see readByOwn) treated as seen
-  // without being stored
+  // Treat own items, pre-clear items, and items read on GitHub as seen without storing them.
   const all = newsOf(events, null, me.login)
   const { at: readAt, read } = readByOwn(events, me)
   const fresh = new Set(news.map(itemKey))
@@ -200,8 +180,7 @@ function activityOf(
   return { cleared, listed, all, readAt, fresh }
 }
 
-/** A visit counts for the opening post even on a page with no items to mark
- *  seen. An edit can mention the user without adding a timeline item. */
+/** Build row news for a thread, treating a page visit as seeing the opening post. */
 function newsFor(
   t: StoredThread,
   activity: ReturnType<typeof activityOf> | null,
@@ -225,7 +204,7 @@ function newsFor(
     opened,
     mentioned: t.mentioned && isIssueOrPr(d) ? { seen: read } : null,
     failed: d.reason === "ci_activity" ? d.failedRuns.map((r) => r.name) : [],
-    // The page shows it when there is no timeline, as for a discussion
+    // Show the latest comment snippet only when no timeline exists (e.g., Discussions).
     comment: activity || d.comment?.author === me.login ? null : d.comment,
   })
 }
@@ -235,8 +214,7 @@ export class Pages {
   #timelines: Timelines
   #pulls: Pulls
   #apiDiffs: ApiDiffs
-  /** What each inbox thread's row says of its activity (see row), for the
-   *  inbox at #rowsVersion */
+  /** Cached inbox row summaries for `#rowsVersion`. */
   #rows = new Map<number, Pick<InboxRow, "unseen" | "news">>()
   #rowsVersion = -1
 
@@ -247,18 +225,9 @@ export class Pages {
     this.#apiDiffs = apiDiffs
   }
 
-  /** What an inbox thread's row says of its activity: what happened (see
-   *  rowNews), and whether the user hasn't seen some of it. It is all seen
-   *  only when two things hold. Its page was `opened` at or after the
-   *  sighting it needs to be opened at, or the user was on its page on
-   *  GitHub more than READ_MARGIN_MS after `shownAt`, the time of the
-   *  sighting its row shows (see readByOwn). That sighting is the newest, in
-   *  time order, of those the opening is judged by. The margin keeps the dot
-   *  for a failed run or an edit that mentions the user, neither of which
-   *  adds an item to the page. And every item on its page is seen, other than a label or
-   *  milestone change (see UNNOTIFIED_EVENTS). When what is stored isn't
-   *  enough for the page, or the thread isn't an issue or pull request,
-   *  opening it is enough. */
+  /** Return inbox row news and unseen-dot state for thread `id`, cached per context version.
+   *  A thread is seen only when opened (or read on GitHub more than READ_MARGIN_MS after
+   *  `shownAt`) and every listed non-label/milestone item is seen. */
   row(id: number, opened: boolean, shownAt: string): Pick<InboxRow, "unseen" | "news"> {
     const version = this.#ctx.version
     if (this.#rowsVersion !== version) {
@@ -283,15 +252,9 @@ export class Pages {
     return row
   }
 
-  /** Full thread content for the thread detail view in one call, or null for
-   *  an unknown thread. With `storedOnly`, the content comes from what is
-   *  already known, without asking GitHub, and is null when that isn't enough.
-   *  Uploads in a public repo are at their permanent addresses. In any other
-   *  repo, an upload loads only from the signed address GitHub renders, so
-   *  the opening post and each listed item of an issue or pull request whose
-   *  stored HTML has a signed address gets fresh HTML (see #freshHtml). With
-   *  `storedOnly`, stored HTML with a signed address isn't enough. Neither is
-   *  a stored Vercel preview that isn't ready (see #preview). */
+  /** Build full thread page content, or null if unknown. With `storedOnly`, avoids GitHub
+   *  requests and returns null when stored data is incomplete (missing timeline or files,
+   *  stale private uploads, or a non-ready Vercel preview). */
   async thread(id: number, { storedOnly = false } = {}): Promise<ThreadContent | null> {
     this.#ctx.open()
     const t = this.#ctx.store.threadData(id)
@@ -318,10 +281,8 @@ export class Pages {
     return storedOnly && refreshable && stale ? null : content
   }
 
-  /** `html` as it is, or when it has a signed upload address, as GitHub
-   *  renders it now for the opening post of the issue or pull request `t`, or
-   *  for its `item`. Nothing is stored. It stays as it is during a throttle
-   *  or when the fetch fails. A failed fetch is logged. */
+  /** Re-fetch rendered HTML when `html` contains expiring signed upload URLs.
+   *  Returns `html` unchanged if throttled or if the fetch fails; never persists. */
   async #freshHtml(
     t: ThreadRef & { number: number },
     html: string | null,
@@ -337,14 +298,8 @@ export class Pages {
     }
   }
 
-  /** The Vercel preview of the pull request `t`, whose timeline is `events`,
-   *  or null when it has none. The preview's address is for the branch, so it
-   *  has the newest deploy even when the stored comment is out of date.
-   *  GitHub sends no notification when Vercel's bot edits its comment, so
-   *  with `fetch`, a stored preview that isn't ready is replaced by the one
-   *  from the comment as GitHub has it now. Nothing is stored. The stored one
-   *  stays during a throttle or when the fetch fails. A failed fetch is
-   *  logged. */
+  /** Extract a PR's Vercel preview. When `fetch` is true and the stored status is not
+   *  ready, re-fetches the bot comment (GitHub doesn't notify on comment edits). */
   async #preview(
     t: ThreadRef,
     events: TimelineEvent[],
@@ -363,29 +318,22 @@ export class Pages {
     }
   }
 
-  /** A pull request's changed files for its page (see #pageFiles), or null
-   *  for an unknown thread or anything but a pull request */
+  /** Return changed files with GitHub diff URLs for PR `id`, or null. */
   async files(id: number): Promise<PullFiles | null> {
     this.#ctx.open()
     const t = this.#ctx.store.threadData(id)
     return t && ((await this.#pageFiles(t, false)) ?? null)
   }
 
-  /** Who reacted to `comment` in the thread `id`, as GitHub has it now, or
-   *  null when the thread is unknown or isn't an issue or pull request.
-   *  Nothing is stored. Throws GitHub's error. */
+  /** Fetch current reactors for a comment on thread `id` without storing them. */
   async reactors(id: number, comment: CommentRef): Promise<Reactors | null> {
     this.#ctx.open()
     const t = this.#ctx.store.threadData(id)?.detail
     return t && isIssueOrPr(t) ? this.#ctx.github.getReactors(t.repo, comment) : null
   }
 
-  /** Whether the user has cleared a thread, the items its page lists, its
-   *  Vercel preview (see #preview), and when the user was last on its page
-   *  on GitHub (see readByOwn).
-   *  With `storedOnly`, they come from what is already known, and are null
-   *  when that isn't enough. Private uploads on a full fetch get fresh HTML (see
-   *  #freshHtml). */
+  /** Load activity items, seen state, Vercel preview, and auto-merge status for `t`.
+   *  Returns null under `storedOnly` if required data is not cached. */
   async #activity(
     t: StoredThread,
     storedOnly: boolean,
@@ -447,11 +395,8 @@ export class Pages {
     }
   }
 
-  /** A pull request's changed files for its page, each with its place in the
-   *  diff on GitHub: stored for the current head commit, or
-   *  else fetched and stored, or the error from fetching them. Null for
-   *  anything but a pull request. With `storedOnly`, undefined when none are
-   *  stored. */
+  /** Return PR changed files with diff URLs (from store or fetched and cached).
+   *  Returns null for non-PRs and undefined under `storedOnly` when uncached. */
   async #pageFiles(
     t: StoredThread,
     storedOnly: boolean,

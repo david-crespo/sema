@@ -17,7 +17,7 @@ import {
   type WorkflowRun,
 } from "./types.ts"
 
-/** The pull request of each notification id, so that each is about its own */
+/** Maps each notification ID to a distinct PR number. */
 const pulls = new Map<string, number>()
 
 const makeNotification = (
@@ -47,7 +47,6 @@ const makeSighting = (
 ): FetchedSighting => ({
   repo: n.repo,
   kind: n.subject.kind,
-  // The number in the subject's URL, as GitHub has it
   number: Number(n.subject.url?.match(/\/(\d+)$/)?.[1] ?? 42),
   url: "https://github.com/acme/core/pull/42",
   title: n.subject.title,
@@ -68,36 +67,29 @@ const makeSighting = (
 const at = (h: number) => `2026-11-20T${h}:00:00.000Z`
 const T0 = at(10)
 
-/** The schema versions that have a file of their tables (src/schema-N.sql):
- *  the oldest that MIGRATIONS has a step from */
+/** Schema versions that have a snapshot file (`src/schema-N.sql`). */
 const readdirSchemas = () =>
   readdirSync(import.meta.dirname).flatMap((f) => {
     const version = f.match(/^schema-(\d+)\.sql$/)?.[1]
     return version ? [Number(version)] : []
   })
 
-/** The store the last test store was made with */
+/** Most recently created test store, used by helper lookups. */
 let lastStore: Store | null = null
 
-/** Sema's id for the thread of the notification with GitHub's id
- *  `notification`, in the last store made, or 0 when there is none */
+/** Thread ID for GitHub notification `notification` in `lastStore`, or 0 if absent. */
 const id = (notification: string) => lastStore?.threadOf(notification) ?? 0
 
-/** What the rules judge on the thread of the notification with GitHub's id
- *  `notification` (see Store.judged), in the last store made, or undefined
- *  when the thread isn't in the inbox */
+/** Rule-judging input for `notification` in `lastStore` (see `Store.judged`), or undefined if not in the inbox. */
 const judged = (notification: string) =>
   lastStore?.judged().find((t) => t.id === id(notification))
 
-/** The facts the rules decide by that an inbox gets from a thread's timeline
- *  and from filters.json, which the store doesn't have */
+/** External rule inputs supplied from timelines or `filters.json` rather than the store. */
 type Supplied = Partial<Pick<Facts, "closedOwn" | "news" | "filter" | "readText">>
 
-/** Record a sighting, then judge its thread by the rules and write the done
- *  they decide, as a simulate inbox does at each sync. The rules decide by
- *  the store's facts (see Store.judged), the `supplied` ones, and what the
- *  sighting found when it is the one they judge. Returns the actor of the
- *  rule that wrote a done, or null when none did. */
+/** Records a sighting, evaluates rules against stored and `supplied` facts, and
+ *  writes any resulting done action (mirroring simulate mode). Returns the winning
+ *  rule actor, or null if no rule acted. */
 const record = (
   store: Store,
   n: ThreadNotification,
@@ -115,15 +107,13 @@ const record = (
   return store.write({ actor: done.actor, id, arrived: t.arrived, why }) ? done.actor : null
 }
 
-/** Write the user's actions on a thread as the page showed it at its
- *  sighting at `updatedAt`, as an inbox does once GitHub accepts them */
+/** Records user actions for thread `id` at the sighting from `updatedAt`. */
 const write = (store: Store, id: number, kinds: ActionKind[], updatedAt = T0) =>
   kinds.map((kind) =>
     store.write({ actor: "user", id, arrived: store.sightingAt(id, updatedAt) ?? 0, kind }),
   )
 
-/** The notification with GitHub's id `id` at hour `h` with `reason`, and what
- *  sema fetched for it, as Store.record takes them */
+/** Builds a `(notification, sighting)` pair for `Store.record` at hour `h`. */
 const sightingOf = (
   id: string,
   h: number,
@@ -134,9 +124,7 @@ const sightingOf = (
   return [n, makeSighting(n, overrides)] as const
 }
 
-/** Record thread `id`'s sighting at hour `h` with `reason`, and judge the
- *  thread as `record` does. Returns the actor of the rule that wrote a done,
- *  or null when none did. */
+/** Records a sighting at hour `h` and runs rules via `record`. Returns the rule actor or null. */
 const sight = (
   store: Store,
   id: string,
@@ -182,7 +170,7 @@ describe("Store", () => {
     ])
   })
 
-  test("lists the threads out of the inbox by their latest done, newest first, a page at a time", () => {
+  test("paginates done threads newest-first by latest done action", () => {
     const store = makeStore()
     for (const id of ["own", "done", "unsub", "back"]) {
       const n = makeNotification({ id })
@@ -191,7 +179,7 @@ describe("Store", () => {
     write(store, id("done"), ["done"])
     write(store, id("unsub"), ["unsubscribe", "done"])
     write(store, id("back"), ["done"])
-    // A thread that comes back leaves the list until it is done again
+    // A resurfaced thread drops out of doneRows until marked done again.
     const T1 = "2026-11-20T11:00:00.000Z"
     const back = makeNotification({ id: "back", updatedAt: T1 })
     record(store, back, makeSighting(back))
@@ -225,7 +213,7 @@ describe("Store", () => {
     expect(second.more).toBe(false)
   })
 
-  test("keys a thread by its issue or pull request, by its release, or else by its notification", () => {
+  test("subjectKey keys threads by issue/PR, release, or notification ID", () => {
     const keyOf = (url: string | null, kind = "PullRequest") => {
       const n = makeNotification({ id: "7" })
       return subjectKey({ ...n, subject: { ...n.subject, kind, url } })
@@ -238,7 +226,7 @@ describe("Store", () => {
     expect(keyOf(null, "CheckSuite")).toBe("notification/7")
   })
 
-  test("a thread's notifications each need their own done, and the thread is in the inbox until each has one", () => {
+  test("keeps a thread in the inbox until every notification on it is marked done", () => {
     const store = makeStore()
     const a = makeNotification({ id: "a" })
     const b = { ...makeNotification({ id: "b", updatedAt: at(11) }), subject: a.subject }
@@ -252,7 +240,7 @@ describe("Store", () => {
     ]
     expect(store.pending(id("a"), ["done"])).toEqual(both)
 
-    // GitHub accepted only b's
+    // Simulate partial acceptance: only notification b succeeded.
     const arrived = store.sightingAt(id("a"), at(11))!
     const done = { actor: "user", id: id("a"), arrived, kind: "done" } as const
     expect(store.write(done, ["b"])).toBe(true)
@@ -274,7 +262,7 @@ describe("Store", () => {
     expect(store.pending(id("a"), ["done"])).toEqual([{ notification: "a", kind: "done" }])
   })
 
-  test("writes an action only while its sighting is the thread's newest", () => {
+  test("rejects actions against stale sightings", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "1" })
     record(store, n1, makeSighting(n1))
@@ -286,7 +274,7 @@ describe("Store", () => {
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("1")])
   })
 
-  test("a rule's done is written only while nothing has arrived on its thread since the rules judged it", () => {
+  test("rejects rule dones once a newer sighting arrives on the thread", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "own" })
     const { sighting } = store.record(n1, makeSighting(n1, { found: "own" }))
@@ -306,25 +294,24 @@ describe("Store", () => {
       arrived: t.arrived,
       why: whyOf(OWN, t, []),
     } as const
-    // Judging writes nothing
+    // Judging is read-only.
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("own")])
     expect(store.unchanged(done.id, done.arrived)).toBe(true)
 
-    // A newer sighting arrives before the done is written
+    // A newer sighting arrives before the done is written.
     const n2 = makeNotification({ id: "own", updatedAt: "2026-11-20T11:00:00.000Z" })
     store.record(n2, makeSighting(n2))
     expect(store.unchanged(done.id, done.arrived)).toBe(false)
     expect(store.write(done)).toBe(false)
     expect(store.actionsFor(id("own"))).toEqual([])
 
-    // The rules judge the newest sighting, which isn't the thread's sole
-    // unresolved one
+    // With an earlier unresolved sighting still open, the newest sighting is not sole.
     const n3 = makeNotification({ id: "own", updatedAt: "2026-11-20T12:00:00.000Z" })
     const later = store.record(n3, makeSighting(n3, { found: "own" })).sighting
     expect(judged("own")).toMatchObject({ sighting: later, arrived: later, sole: false })
   })
 
-  test("a sighting with only changes adds nothing, unless it newly addresses the user", () => {
+  test("treats changed-only sightings as adding nothing unless they newly address the user", () => {
     const store = makeStore()
     const T1 = "2026-11-20T11:00:00.000Z"
     const T2 = "2026-11-20T12:00:00.000Z"
@@ -337,14 +324,14 @@ describe("Store", () => {
     record(store, n1, makeSighting(n1, { found: "changed" }))
     expect(shown()).toEqual([[[id("1"), T0]], []])
     expect(store.threadData(id("1"))?.newestUpdatedAt).toBe(T1)
-    // The rules still judge the earlier sighting, as the only unresolved one
+    // Rules still judge the earlier sighting as the sole unresolved one.
     expect(judged("1")).toMatchObject({
       sighting: sightingId(T0),
       arrived: sightingId(T1),
       sole: true,
     })
 
-    // Done, it stays done, and no rule judges it
+    // Once done, another changed-only sighting keeps the thread out of the inbox.
     write(store, id("1"), ["done"], T1)
     const n2 = makeNotification({ id: "1", updatedAt: T2 })
     record(store, n2, makeSighting(n2, { found: "changed" }))
@@ -367,8 +354,8 @@ describe("Store", () => {
       addressed: true,
     })
 
-    // A later edit with the same reason doesn't address the user again, so the
-    // row keeps the mention's sighting, and the rules still judge it
+    // Repeating the same mention reason does not newly address the user, so the
+    // row and judged sighting stay on n3.
     const n4 = makeNotification({
       id: "1",
       updatedAt: "2026-11-20T14:00:00.000Z",
@@ -384,7 +371,7 @@ describe("Store", () => {
     })
   })
 
-  test("the merged rule's close stays handled through changes that add nothing, and not through changes that newly address the user", () => {
+  test("keeps closeHandled true across non-adding changes and resets it on newly addressing changes", () => {
     const store = makeStore()
     const merged = (h: number, reason: string, overrides: Partial<FetchedSighting> = {}) =>
       sight(
@@ -397,12 +384,11 @@ describe("Store", () => {
       )
     expect(merged(10, "author")).toBe("merged")
     expect(judged("m")).toBeUndefined()
-    // Only the user's activity, at a new mention, brings the thread back, and
-    // the close is still handled
+    // Own activity with a new mention resurfaces the thread while keeping closeHandled true.
     expect(merged(11, "mention", { found: "own" })).toBeNull()
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("m")])
     expect(judged("m")?.closeHandled).toBe(true)
-    // An edit at the same reason, and then one that requests the user's review
+    // Same-reason edit preserves closeHandled; a new review_requested clears it.
     merged(12, "mention", { found: "changed" })
     expect(judged("m")?.closeHandled).toBe(true)
     merged(13, "review_requested", { found: "changed" })
@@ -410,7 +396,7 @@ describe("Store", () => {
     expect(store.actionsFor(id("m")).map((a) => a.actor)).toEqual(["merged"])
   })
 
-  test("a sighting newly addresses the user when its reason is a direct one that its notification's previous sighting didn't have", () => {
+  test("marks a sighting as newly addressing only when a direct reason differs from the previous sighting", () => {
     const store = makeStore()
     const rows: [before: string | null, reason: string, addressed: boolean][] = [
       [null, "review_requested", true],
@@ -418,13 +404,13 @@ describe("Store", () => {
       ["author", "review_requested", true],
       ["author", "mention", true],
       ["author", "team_mention", true],
-      // GitHub repeats a direct reason, which doesn't address the user again
+      // Repeated direct reasons do not count as newly addressing.
       ["review_requested", "review_requested", false],
       ["mention", "mention", false],
       [null, "author", false],
       ["mention", "author", false],
     ]
-    // Whatever sema found at the sighting, including when it couldn't judge it
+    // Applies regardless of found status, including null.
     for (const found of ["activity", "own", null] as const)
       for (const [before, reason, addressed] of rows) {
         const name = `${before} ${reason} ${found}`
@@ -436,7 +422,7 @@ describe("Store", () => {
       }
   })
 
-  test("the rules judge a closed thread at a sighting that sema couldn't judge on arrival", () => {
+  test("includes unjudged closed sightings in judged()", () => {
     const store = makeStore()
     const { sighting: recorded } = store.record(
       ...sightingOf("unjudged", 10, "subscribed", { state: "completed", found: null }),
@@ -450,25 +436,24 @@ describe("Store", () => {
     })
   })
 
-  test("the merged rule marks done the user's close again after someone else acted", () => {
+  test("resets closeHandled when a thread reopens so the merged rule can clear a later close", () => {
     const store = makeStore()
     const closed = { state: "completed" } as const
     const byUser = { closedOwn: { match: CLOSED, at: at(10) } }
     expect(sight(store, "c", 10, "subscribed", closed, byUser)).toBe("merged")
-    // Someone else reopens the thread, and the user closes it again
+    // Someone else reopens the thread; the user closes it again.
     expect(sight(store, "c", 11, "subscribed", { state: "open" })).toBeNull()
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("c")])
     expect(judged("c")).toMatchObject({ state: "open", closeHandled: false })
     const again = { ...closed, found: "own" } as const
     expect(sight(store, "c", 12, "subscribed", again, byUser)).toBe("merged")
-    // The done covers the reopen's sighting too
+    // The merged done also covers the reopen sighting.
     expect(store.inboxRows()).toEqual([])
-    // The merged rule has acted on that close, so the own rule marks done the
-    // user's later activity
+    // Once that close is handled, later own activity falls through to the own rule.
     expect(sight(store, "c", 13, "subscribed", again, byUser)).toBe("own")
   })
 
-  test("the rules judge a thread's newest unresolved sighting in time order, which is its sole one only when it has no other", () => {
+  test("judged() picks the newest unresolved sighting in time order and sets sole accordingly", () => {
     const store = makeStore()
     const sightingId = (name: string, h: number) => store.sightingAt(id(name), at(h))
     // Two threads the user unsubscribed from and marked done
@@ -477,7 +462,7 @@ describe("Store", () => {
       write(store, id(name), ["unsubscribe", "done"])
       expect(judged(name)).toBeUndefined()
     }
-    // A mention, and then quiet news while the mention is still in the inbox
+    // A mention followed by a subscribed sighting leaves two unresolved sightings.
     expect(sight(store, "after", 11, "mention")).toBeNull()
     expect(judged("after")).toMatchObject({
       sighting: sightingId("after", 11),
@@ -493,7 +478,7 @@ describe("Store", () => {
       sole: false,
       unsubscribed: true,
     })
-    // Quiet news that arrives after a mention newer than it
+    // An older subscribed sighting arriving after a newer mention still leaves the mention as the judged sighting.
     sight(store, "older", 12, "mention")
     expect(sight(store, "older", 11)).toBeNull()
     expect(judged("older")).toMatchObject({
@@ -504,7 +489,7 @@ describe("Store", () => {
     })
   })
 
-  test("a filter marks done only a thread's sole unresolved sighting", () => {
+  test("filter rules only clear a thread when it has a single unresolved sighting", () => {
     const store = makeStore()
     const filter = { rule: "filter", name: "everything", condition: "repo" }
     sight(store, "1", 10)
@@ -513,7 +498,7 @@ describe("Store", () => {
     expect(sight(store, "1", 12, "subscribed", {}, { filter })).toBe("filter")
   })
 
-  test("current tells a thread's shown sighting from a stale or unknown one", () => {
+  test("current() classifies shown sightings as current, stale, or unknown", () => {
     const store = makeStore()
     for (const id of ["1", "2"]) {
       const n = makeNotification({ id })
@@ -576,7 +561,7 @@ describe("Store", () => {
     expect(store.threadData(id("u-1"))?.clearedSince).toBe(T0)
   })
 
-  test("the user's last clear follows user, own, and merged dones", () => {
+  test("tracks clearedSince and clearedActor across user, own, and merged dones", () => {
     const store = makeStore()
     const cleared = () => {
       const t = store.threadData(id("c"))!
@@ -599,7 +584,7 @@ describe("Store", () => {
     expect(cleared()).toEqual([at(12), "merged"])
   })
 
-  test("a new sighting under another repo name, or after the repo turned private, updates the thread", () => {
+  test("updates repo name and privacy flag on newer sightings", () => {
     const store = makeStore()
     const n1 = makeNotification({ id: "1" })
     record(store, n1, makeSighting(n1))
@@ -615,7 +600,7 @@ describe("Store", () => {
     expect(store.threadData(id("1"))?.privateRepo).toBe(true)
   })
 
-  test("thread data comes from the newest sighting, and a number once it is known", () => {
+  test("uses the newest sighting for thread metadata and retains a known issue/PR number", () => {
     const store = makeStore()
     const sighting = (hour: number, title: string, number: number | null) => {
       const n = makeNotification({ id: "1", updatedAt: at(hour) })
@@ -633,9 +618,8 @@ describe("Store", () => {
     expect(detail()).toEqual(["Latest", 42])
   })
 
-  describe("the schema refuses", () => {
-    /** A store with two threads, thread 1 marked done, and a raw connection
-     *  to its file */
+  describe("schema constraints", () => {
+    /** Creates a file-backed store with two threads (thread 1 done) and a raw SQLite handle. */
     const setup = () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
       const dbPath = join(tmp, "sema.db")
@@ -655,7 +639,7 @@ describe("Store", () => {
       for (const raw of openRaw.splice(0)) raw.close()
     })
 
-    test("changing or deleting an action", () => {
+    test("blocks updating or deleting actions", () => {
       const { raw } = setup()
       expect(() => raw.exec("UPDATE actions SET kind = 'unsubscribe'")).toThrow(
         "An action is never changed",
@@ -663,7 +647,7 @@ describe("Store", () => {
       expect(() => raw.exec("DELETE FROM actions")).toThrow("An action is never deleted")
     })
 
-    test("an action on another thread's sighting, a second action of a kind on a sighting, and other invalid actions", () => {
+    test("enforces foreign keys, uniqueness, and actor/kind/why checks on actions", () => {
       const { store, raw, now } = setup()
       const [done] = store.actionsFor(id("1"))
       const insert = (columns: string) =>
@@ -680,7 +664,7 @@ describe("Store", () => {
       )
       const thread = id("2")
       const sighting = store.sightingAt(thread, T0)
-      // A rule that unsubscribes, a rule with no why, and a user with one
+      // Rule unsubscribe, rule without why, and user action with why.
       expect(() =>
         insert(`${thread}, ${sighting}, '${now}', 'filter', 'unsubscribe', '{}'`),
       ).toThrow(/CHECK constraint failed/)
@@ -690,7 +674,7 @@ describe("Store", () => {
       expect(() =>
         insert(`${thread}, ${sighting}, '${now}', 'user', 'done', '{}'`),
       ).toThrow(/CHECK constraint failed/)
-      // An actor or kind sema doesn't know, and a missing kind
+      // Unknown actor, unknown kind, and NULL kind.
       expect(() => insert(`${thread}, ${sighting}, '${now}', 'bot', 'done', '{}'`)).toThrow(
         /CHECK constraint failed/,
       )
@@ -722,7 +706,7 @@ describe("Store", () => {
     ).toBe(false)
     expect(store.seenKeys(id("t-1"))).toEqual(new Set(["commented:1", "commented:2"]))
 
-    // The rules have the timeline once it is stored for the sighting they judge
+    // judged() includes timeline events only while they match the judged sighting.
     expect(judged("t-1")?.events).toBeNull()
     store.saveTimeline(id("t-1"), "2026-11-20T10:00:00.000Z", [
       { event: "commented", id: 1, who: "bob", at: "2026-11-20T10:00:00.000Z", body: "hi" },
@@ -735,7 +719,7 @@ describe("Store", () => {
     expect(judged("t-1")?.events).toBeNull()
   })
 
-  test("keeps a pull request's changed files for one head commit at a time", () => {
+  test("stores changed files for only the latest head commit", () => {
     const store = makeStore()
     const n = makeNotification({ id: "1" })
     const files: ChangedFile[] = [
@@ -750,12 +734,12 @@ describe("Store", () => {
     store.saveFiles(id("1"), "beef", null)
     expect(store.files(id("1"), "beef")).toBeNull()
     expect(store.files(id("1"), "c0ffee")).toBeUndefined()
-    // A subject without a head, such as one GitHub can't return, has files too
+    // Subjects without a head SHA (e.g., 422 PRs) can still cache files under null.
     store.saveFiles(id("1"), null, [])
     expect(store.files(id("1"), null)).toEqual([])
   })
 
-  test("a pull request's row shows each workflow whose newest completed run for it failed, by its number or its head commit", () => {
+  test("attaches latest failed workflow runs to PR rows by PR number or head SHA", () => {
     const store = makeStore()
     const n = makeNotification({ id: "1" })
     record(store, n, makeSighting(n, { headSha: "c0ffee" }))
@@ -784,13 +768,13 @@ describe("Store", () => {
     })
     const shown = () => store.inboxRows()[0]!.failedRuns.map((r) => [r.name, r.url])
 
-    // By the pull request's number, or else by its head commit, as for a fork
+    // Match by PR number, falling back to head SHA for fork runs.
     store.saveRuns("acme/core", [
       run(1),
       run(2, { name: "Lint", pull: null, headSha: "c0ffee" }),
       run(3, { name: "Docs", pull: null }),
       run(4, { name: "Other", pull: 7 }),
-      // Another pull request's run at the same head is that pull request's
+      // Runs tagged with a different PR number do not match even at the same head SHA.
       run(8, { name: "Theirs", pull: 9, headSha: "c0ffee" }),
     ])
     expect(shown()).toEqual([
@@ -800,8 +784,7 @@ describe("Store", () => {
     expect(store.threadData(id("1"))?.detail.failedRuns).toEqual(
       store.inboxRows()[0]!.failedRuns,
     )
-    // Only each workflow's newest completed run counts, so a re-run that
-    // passed clears an earlier failure
+    // Only each workflow's newest completed run counts, so a passing re-run clears a failure.
     store.saveRuns("acme/core", [run(5), run(2, { name: "Lint", conclusion: "success" })])
     expect(shown()).toEqual([["CI", url(5)]])
     store.saveRuns("acme/core", [run(6, { conclusion: "success" })])
@@ -809,8 +792,8 @@ describe("Store", () => {
     expect(shown()).toEqual([])
   })
 
-  test("finds the failed run that ended nearest before a time, and a stored pull request by a head commit", () => {
-    // The store drops old runs by the clock (see Store.saveRuns)
+  test("failedRunAt finds the nearest prior failed run and pullAt resolves open PRs by head SHA", () => {
+    // Store.saveRuns prunes old runs against Date.now().
     vi.useFakeTimers({ toFake: ["Date"], now: new Date(at(20)) })
     onTestFinished(() => void vi.useRealTimers())
     const store = makeStore()
@@ -844,7 +827,7 @@ describe("Store", () => {
     expect(store.pullAt("acme/core", "c0ffee")).toBe(42)
     expect(store.pullAt("acme/core", "beef")).toBeNull()
     expect(store.pullAt("acme/other", "c0ffee")).toBeNull()
-    // A head from before a push still finds it, unless it is another's head now
+    // Previous head SHAs still match unless another PR now uses that head.
     const pushed = makeNotification({ id: "1", updatedAt: at(11) })
     record(store, pushed, makeSighting(pushed, { headSha: "beef" }))
     expect(store.pullAt("acme/core", "c0ffee")).toBe(42)
@@ -852,13 +835,13 @@ describe("Store", () => {
     const stacked = makeNotification({ id: "3", updatedAt: T0 })
     record(store, stacked, makeSighting(stacked, { headSha: "c0ffee" }))
     expect(store.pullAt("acme/core", "c0ffee")).toBe(pulls.get("3"))
-    // A pull request that isn't open has no new runs
+    // Closed or merged PRs are ignored by pullAt.
     const merged = makeNotification({ id: "2" })
     record(store, merged, makeSighting(merged, { headSha: "dead", state: "merged" }))
     expect(store.pullAt("acme/core", "dead")).toBeNull()
   })
 
-  test("drops runs that ended over four weeks ago, except those of inbox pull requests", () => {
+  test("prunes runs older than four weeks unless they belong to an inbox PR", () => {
     const store = makeStore()
     const n = makeNotification({ id: "1" })
     record(store, n, makeSighting(n, { headSha: "c0ffee" }))
@@ -882,7 +865,7 @@ describe("Store", () => {
     expect([kept(1)?.id, kept(2)]).toEqual([1, null])
   })
 
-  test("gives each thread another revision when its subject changes, and after a restart", () => {
+  test("changes thread revision on subject updates and across restarts", () => {
     const n = makeNotification({ id: "1" })
     const revision = (opened: string) => {
       vi.useFakeTimers({ toFake: ["Date"], now: new Date(opened) })
@@ -899,7 +882,7 @@ describe("Store", () => {
     expect([first, second]).not.toContain(revision(at(12)).now())
   })
 
-  test("records the sighting a thread was last opened at, and never an older one", () => {
+  test("tracks the latest opened sighting and ignores older opens", () => {
     const store = makeStore()
     const T1 = "2026-11-20T11:00:00.000Z"
     const opened = () => store.inboxRows().map((r) => r.opened)
@@ -910,8 +893,7 @@ describe("Store", () => {
     expect(opened()).toEqual([true])
     expect(store.markSeen(id("1"), store.sightingAt(id("1"), T0) ?? 0, [])).toBe(false)
 
-    // A newer sighting hasn't been opened, and an open at the older one
-    // doesn't replace the newer one's
+    // A newer sighting resets opened; an older sighting cannot overwrite a newer open.
     const n1 = makeNotification({ id: "1", updatedAt: T1 })
     record(store, n1, makeSighting(n1))
     expect(opened()).toEqual([false])
@@ -932,7 +914,7 @@ describe("Store", () => {
     ).toBeNull()
   })
 
-  test("a database records the mode it was created in and reopens in that mode", () => {
+  test("records creation mode in meta and allows reopening in the same mode", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     for (const mode of ["simulate", "live"] as const) {
       const dbPath = join(tmp, `${mode}.db`)
@@ -946,7 +928,7 @@ describe("Store", () => {
     }
   })
 
-  test("refuses a database created in the other mode and changes nothing in it", () => {
+  test("refuses to open a database in the wrong mode without modifying it", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     for (const [created, opened] of [
       ["simulate", "live"],
@@ -987,7 +969,7 @@ describe("Store", () => {
     )
   })
 
-  test("migrates a database at the oldest schema to the schema a new database has, and keeps its rows", () => {
+  test("migrates from the oldest schema to match a fresh database while preserving rows and a backup", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const oldest = Math.min(...readdirSchemas())
     const oldPath = join(tmp, "old.db")
@@ -1009,7 +991,7 @@ describe("Store", () => {
     const store = makeStore(oldPath)
     expect(store.threadData(1)?.detail.headSha).toBe("c0ffee")
     makeStore(newPath)
-    // Each table, index, and trigger, without comments or layout
+    // Normalize schema SQL (tables, indexes, and triggers) for structural comparison.
     const schema = (path: string) => {
       const raw = new DatabaseSync(path, { readOnly: true })
       const rows = raw
@@ -1027,7 +1009,7 @@ describe("Store", () => {
     expect(store.doneRows(null, 10).rows.map((r) => r.title)).toEqual(["Fix widget"])
     expect(store.actionsFor(1)).toMatchObject([{ actor: "user", kind: "done" }])
 
-    // The copy to put back when rolling back to the older release
+    // Verify the pre-migration rollback backup.
     const copy = new DatabaseSync(`${oldPath}.v${oldest}`, { readOnly: true })
     expect(copy.prepare("PRAGMA user_version").get()?.user_version).toBe(oldest)
     expect(copy.prepare("SELECT title FROM threads").all()).toEqual([
@@ -1039,7 +1021,7 @@ describe("Store", () => {
     copy.close()
   })
 
-  test("refuses a database that another store has open, until that one closes", () => {
+  test("locks the database against concurrent Store instances until closed", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
     const first = makeStore(dbPath)
@@ -1049,7 +1031,7 @@ describe("Store", () => {
     expect(makeStore(dbPath).inboxRows()).toEqual([])
   })
 
-  test("a write that fails partway leaves nothing behind, and the next one works", () => {
+  test("rolls back failed writes atomically so later writes succeed", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     const dbPath = join(tmp, "sema.db")
     const store = makeStore(dbPath)
@@ -1057,7 +1039,7 @@ describe("Store", () => {
     onTestFinished(() => raw.close())
     const count = (table: string) =>
       raw.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n
-    // The thread's row is written before its sighting
+    // Threads are inserted before sightings, so aborting on sightings tests rollback.
     raw.exec(`CREATE TRIGGER refuse BEFORE INSERT ON sightings
       BEGIN SELECT RAISE(ABORT, 'refused'); END`)
     const n = makeNotification({ id: "1" })
@@ -1069,7 +1051,7 @@ describe("Store", () => {
     expect(store.inboxRows().map((r) => r.title)).toEqual(["Fix widget"])
   })
 
-  test("refuses a database with a schema version it can't migrate and leaves it as it is", () => {
+  test("refuses unmigratable schema versions without altering the database", () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-store-"))
     for (const version of [6, SCHEMA_VERSION + 1]) {
       const dbPath = join(tmp, `${version}.db`)

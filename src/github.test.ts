@@ -16,7 +16,7 @@ import { captureLog } from "./test-log.ts"
 import type { ActionKind } from "./types.ts"
 
 const ONE_TOKEN: Tokens = { notifications: "tok", fineGrained: new Map() }
-/** One token, and a fine-grained token for the owner `o` */
+/** Notifications token plus a fine-grained token for owner `o`. */
 const O_TOKENS: Tokens = { notifications: "tok", fineGrained: new Map([["o", "o-tok"]]) }
 const API = "https://api.github.com"
 const GRAPHQL = `${API}/graphql`
@@ -48,8 +48,7 @@ const FALLBACK_ENV = {
   SEMA_FG_TOKEN_OXIDECOMPUTER: OXIDE,
 }
 
-/** The review-thread query's body as the client writes it, for a pull
- *  request of `owner` */
+/** Builds the GraphQL review-thread request body for a PR owned by `owner`. */
 async function reviewThreadsBody(owner: string) {
   const bodies: string[] = []
   const client = createGitHubClient(TOKENS, async (_input, init) => {
@@ -60,8 +59,7 @@ async function reviewThreadsBody(owner: string) {
   return bodies[0]!
 }
 
-/** The bodies of the mutations that enable auto-merge, by squash, and
- *  disable it, as the client writes them */
+/** Captures the request bodies for enabling (by squash) and disabling auto-merge. */
 async function autoMergeBodies() {
   const bodies: string[] = []
   const client = createGitHubClient(O_TOKENS, async (_input, init) => {
@@ -73,8 +71,7 @@ async function autoMergeBodies() {
   return bodies as [string, string]
 }
 
-/** A pull request as GitHub returns it, open and clean unless `fields` say
- *  otherwise */
+/** Builds a GitHub PR payload, defaulting to open and mergeable. */
 const openPull = (fields: Record<string, unknown>) => ({
   node_id: "PR_kwDOAbc123",
   auto_merge: null,
@@ -87,7 +84,7 @@ const openPull = (fields: Record<string, unknown>) => ({
   ...fields,
 })
 
-/** The promise's error message, or "started" when it resolves */
+/** Returns the rejection string, or `"started"` if the promise resolves. */
 const refusal = (p: Promise<unknown>) => p.then(() => "started", String)
 
 const noFetch: typeof fetch = async () => {
@@ -109,7 +106,7 @@ function scopesFetch(scopes: string | null, ownerResponse?: () => Response) {
   return { fetchImpl, sent }
 }
 
-/** Client whose fetch records the method, path, and token of every request */
+/** Client that records each request's method, path, and Authorization header. */
 function tokenClient(tokens: Tokens, respond = (_url: string) => new Response("{}")) {
   const sent: string[] = []
   const client = createGitHubClient(tokens, async (input, init) => {
@@ -121,7 +118,7 @@ function tokenClient(tokens: Tokens, respond = (_url: string) => new Response("{
   return { client, sent }
 }
 
-/** Client whose fetch records every request and answers 204 */
+/** Client that records each request and responds with `status` (default 204). */
 function recordingClient(
   status = 204,
   headers: Record<string, string> = {},
@@ -141,7 +138,7 @@ function recordingClient(
 }
 
 describe("github client", () => {
-  test("lists a repo's completed runs, each with the pull request in the repo that GitHub lists it for", async () => {
+  test("listRuns returns completed runs with matching same-repo PR numbers", async () => {
     const run = (id: number, pulls: string[], conclusion: string | null = "failure") => ({
       id,
       name: "CI",
@@ -214,7 +211,7 @@ describe("github client", () => {
     ])
   })
 
-  test("handles 304 Not Modified and pagination on listInbox, with whether each repo is private", async () => {
+  test("listInbox handles pagination, repo privacy flags, and 304 Not Modified", async () => {
     let calls = 0
     const client = createGitHubClient(ONE_TOKEN, async (input, init) => {
       calls++
@@ -283,7 +280,7 @@ describe("github client", () => {
     expect(calls).toBe(3)
   })
 
-  test("asks for a pull request with If-None-Match, and has GitHub's ETag, or null at a 304, also through the issue of a pull request too large for GitHub to return", async () => {
+  test("getPull sends If-None-Match, handles 304, and falls back to the issue endpoint on 422", async () => {
     const asked: [string, string | null][] = []
     const client = createGitHubClient(ONE_TOKEN, async (input, init) => {
       const { pathname } = new URL(String(input))
@@ -317,7 +314,7 @@ describe("github client", () => {
     ])
   })
 
-  test("attaches rateLimit metadata on 429, and no error or log line has a token", async () => {
+  test("attaches rateLimit metadata on 429 and never leaks tokens into errors or logs", async () => {
     const secret = "ghp_super_secret_token_value"
     const log = captureLog()
     const client = createGitHubClient(
@@ -344,8 +341,7 @@ describe("github client", () => {
     expect(log).toHaveLength(4)
     expect(log.join()).not.toContain(secret)
 
-    // A run of the inbox and the server with fine-grained tokens set too, over a fetch
-    // that answers the listing and the subject and refuses everything else
+    // Exercise Inbox and server together with fine-grained tokens when later requests return 401.
     log.length = 0
     const PR = "https://api.github.com/repos/oxidecomputer/omicron/pulls/5"
     const github = createGitHubClient(TOKENS, async (input) => {
@@ -405,11 +401,11 @@ describe("github client", () => {
       expect(log.join("\n")).not.toContain(secret)
   })
 
-  describe("a failed response", () => {
+  describe("failed responses", () => {
     const SAML =
       "Resource protected by organization SAML enforcement. You must grant your Personal Access token access to this organization."
 
-    /** The error message of a timeline read answered with `res`, and the log */
+    /** Runs a failing `getTimeline` call with `res` and returns the error message and logs. */
     const fail = async (res: () => Response, tokens = TOKENS) => {
       const log = captureLog()
       const client = createGitHubClient(tokens, async () => res())
@@ -440,7 +436,7 @@ describe("github client", () => {
       for (const secret of SECRETS) expect([message, ...log].join()).not.toContain(secret)
     })
 
-    test("has only the status for a body that isn't JSON or is empty", async () => {
+    test("falls back to status only when the error body is empty, non-JSON, or lacks a message", async () => {
       const html = "<html><body>" + "x".repeat(500) + "</body></html>"
       expect((await fail(() => new Response(html, { status: 502 }))).message).toBe(
         "GitHub 502",
@@ -515,14 +511,14 @@ describe("github client", () => {
       ])
     })
 
-    test("cuts a long message", async () => {
+    test("truncates long error messages", async () => {
       const long = "word ".repeat(100)
       const body = JSON.stringify({ message: long })
       const { message } = await fail(() => new Response(body, { status: 403 }))
       expect(message).toBe(`GitHub 403: ${long.slice(0, 200)}…`)
     })
 
-    test("says what failed for a listing, and keeps a write's metadata", async () => {
+    test("includes the operation name for listings and status/message for writes", async () => {
       const body = JSON.stringify({ message: "Bad credentials" })
       const log = captureLog()
       const listing = createGitHubClient(
@@ -546,7 +542,7 @@ describe("github client", () => {
     })
   })
 
-  test("a rate-limited listing has the time GitHub says to retry after", async () => {
+  test("parses retry-after and x-ratelimit-reset headers on rate-limited listings", async () => {
     const reset = Math.ceil(Date.now() / 1000) + 600
     const responses = [
       new Response("slow down", { status: 429, headers: { "retry-after": "120" } }),
@@ -570,7 +566,7 @@ describe("github client", () => {
     expect(await retryAfterMs()).toBeUndefined()
   })
 
-  test("a listing throttle with no usable time has no retry time, and any other has one", async () => {
+  test("sets retryAfterMs to null when a throttle lacks a usable retry header", async () => {
     const responses = [
       new Response("slow down", { status: 429 }),
       new Response("slow down", { status: 429, headers: { "retry-after": "soon" } }),
@@ -590,7 +586,7 @@ describe("github client", () => {
     expect(await rateLimit()).toBeUndefined()
   })
 
-  test("rejects a listing or a timeline with a timestamp that isn't a date", async () => {
+  test("rejects non-ISO timestamps in listings and timelines", async () => {
     const respond = (body: unknown) =>
       createGitHubClient(ONE_TOKEN, async () => new Response(JSON.stringify(body)))
     const listing = respond([
@@ -711,11 +707,9 @@ describe("github client", () => {
     ])
   })
 
-  // github-payloads.json has events, review comments, and a pull request that
-  // GitHub returned for public pull requests, with names and text replaced.
-  // Unlike the payloads written by hand here, they have the fields GitHub
-  // sends and not only the ones this client reads.
-  test("reads a recorded timeline, where each kind of event has its author and time in fields of its own", async () => {
+  // github-payloads.json holds sanitized real GitHub responses, exercising extra
+  // fields that hand-written test fixtures omit.
+  test("parses a recorded timeline across event types", async () => {
     const client = createGitHubClient(ONE_TOKEN, async () =>
       Response.json(payloads.timeline),
     )
@@ -748,7 +742,7 @@ describe("github client", () => {
     expect(events[6]?.requested).toBe("bob")
   })
 
-  test("reads recorded review comments, with an outdated one at its original line", async () => {
+  test("parses recorded review comments, including outdated lines", async () => {
     const client = createGitHubClient(ONE_TOKEN, async () =>
       Response.json(payloads.reviewComments),
     )
@@ -756,7 +750,7 @@ describe("github client", () => {
     expect(comments.map((c) => [c.id, c.who, c.line, c.reviewId, c.inReplyTo])).toEqual([
       [2195432178, "alice", 480, 3002194741, undefined],
       [2195580277, "bob", 480, 3002411607, 2195432178],
-      // Moved since: it was on line 495
+      // Outdated comment: moved from line 495 to 492.
       [2198736753, "alice", 492, 3007362465, undefined],
     ])
     expect(comments[0]).toMatchObject({
@@ -767,7 +761,7 @@ describe("github client", () => {
     })
   })
 
-  test("reads a recorded merged pull request", async () => {
+  test("parses a recorded merged pull request", async () => {
     const client = createGitHubClient(ONE_TOKEN, async () => Response.json(payloads.pull))
     expect(await client.getSubject(`${API}/repos/acme/core/pulls/7`)).toMatchObject({
       state: "closed",
@@ -779,7 +773,7 @@ describe("github client", () => {
     })
   })
 
-  test("keeps the review and the replied-to comment of review comments", async () => {
+  test("preserves reviewId and inReplyTo on review comments", async () => {
     const client = createGitHubClient(
       ONE_TOKEN,
       async () =>
@@ -804,7 +798,7 @@ describe("github client", () => {
     ])
   })
 
-  test("reads who reacted to a comment or review comment a page at a time, grouped in GitHub's order of reactions", async () => {
+  test("getReactors paginates reactions and groups users in standard reaction order", async () => {
     const reaction = (content: string, login: string | null) => ({
       id: 1,
       content,
@@ -826,8 +820,7 @@ describe("github client", () => {
         headers: page < pages.length ? { link: next } : {},
       })
     })
-    // A deleted account is GitHub's ghost, and a reaction sema doesn't know
-    // is left out
+    // Deleted accounts map to "ghost"; unknown reaction types are ignored.
     expect(await client.getReactors("acme/core", { event: "commented", id: 5 })).toEqual({
       "+1": ["carol", "dave"],
       heart: ["bob", "ghost"],
@@ -842,7 +835,7 @@ describe("github client", () => {
     ])
   })
 
-  test("keeps the reactions a comment or review comment has, and none for one without", async () => {
+  test("keeps non-zero reaction counts on comments and omits empty reaction objects", async () => {
     const reactions = (counts: Record<string, number>) => ({
       url: "https://api.github.com/repos/acme/core/issues/comments/1/reactions",
       total_count: Object.values(counts).reduce((a, b) => a + b, 0),
@@ -874,7 +867,7 @@ describe("github client", () => {
     ])
   })
 
-  test("reads the first comment ids of resolved review threads a page at a time, with the owner's fine-grained token", async () => {
+  test("getResolvedThreads paginates resolved thread comment IDs with the owner's fine-grained token", async () => {
     const thread = (isResolved: boolean, databaseId: number | null) => ({
       isResolved,
       comments: { nodes: [{ databaseId }] },
@@ -913,7 +906,7 @@ describe("github client", () => {
     )
   })
 
-  test("asks nothing for resolved review threads without a fine-grained token, and fails on a GraphQL error", async () => {
+  test("getResolvedThreads skips requests without a fine-grained token and throws on GraphQL errors", async () => {
     const { client, sent } = tokenClient(TOKENS)
     expect(await client.getResolvedThreads("rust-lang/rust", 1)).toBeNull()
     const fallback = tokenClient({ notifications: FALLBACK, fineGrained: new Map() })
@@ -937,7 +930,7 @@ describe("github client", () => {
     ).rejects.toMatchObject({ rateLimit: { retryAfterMs: null } })
   })
 
-  test("lists a pull request's changed files with their status and lines, and none for 3000 or a 422", async () => {
+  test("getFiles paginates changed files and returns null at the 3000-file limit or on 422", async () => {
     const file = (filename: string, status: string, extra = {}) => ({
       filename,
       status,
@@ -965,7 +958,7 @@ describe("github client", () => {
       })
     })
     const lines = { additions: 2, deletions: 1 }
-    // The patch is left out, and a copy is a new file
+    // Patches are omitted; copied files are normalized to "added".
     expect(await client.getFiles("acme/core", 7)).toEqual([
       { path: "a.ts", status: "modified", ...lines },
       { path: "b/new.ts", previousPath: "b/old.ts", status: "renamed", ...lines },
@@ -1012,7 +1005,7 @@ describe("github client", () => {
   })
 
   test.each(["done", "unsubscribe"] as const)(
-    "a rate-limited %s has GitHub's retry time, and one refused for another reason has no rateLimit",
+    "attaches rateLimit metadata on throttled %s writes but not on other errors",
     async (op) => {
       captureLog()
       const reset = Math.ceil(Date.now() / 1000) + 600
@@ -1043,7 +1036,7 @@ describe("github client", () => {
     },
   )
 
-  test("write refuses thread IDs that are not ASCII digits and unknown operations", async () => {
+  test("write rejects non-digit thread IDs and unknown operations", async () => {
     const { client, sent } = recordingClient()
     const badIds = [
       "",
@@ -1080,7 +1073,7 @@ describe("github client", () => {
     expect(sent).toEqual([])
   })
 
-  test("a redirect on a write is a failure, not a request elsewhere", async () => {
+  test("fails on redirects during writes without following them", async () => {
     const { client, sent } = recordingClient(307, {
       location: "https://api.github.com/repos/o/r",
     })
@@ -1150,7 +1143,7 @@ describe("github client", () => {
     }
   })
 
-  test("checkRequest allows only the review-thread query, as the client writes it, to /graphql", async () => {
+  test("checkRequest allows only the exact review-thread GraphQL query", async () => {
     const bodies: string[] = []
     const client = createGitHubClient(TOKENS, async (_input, init) => {
       bodies.push(String(init?.body))
@@ -1204,7 +1197,7 @@ describe("github client", () => {
     }
   })
 
-  test("checkRequest allows only a pull request's merge, as the client writes it, with PUT", () => {
+  test("checkRequest allows only exact PR merge PUT requests", () => {
     const merge = `${API}/repos/o/r/pulls/7/merge`
     const ok = [
       MERGE_BODY,
@@ -1266,8 +1259,7 @@ describe("github client", () => {
   })
 
   describe("getMergeInfo", () => {
-    /** A client whose pull request is each of `pulls` in turn, the last one
-     *  from then on, in a repo with `repo`. Records each path asked for. */
+    /** Client that returns successive PR payloads from `pulls` (repeating the last) alongside `repo`. */
     function mergeClient(pulls: Record<string, unknown>[], repo: Record<string, unknown>) {
       const paths: string[] = []
       const client = createGitHubClient(ONE_TOKEN, async (input) => {
@@ -1286,7 +1278,7 @@ describe("github client", () => {
       allow_rebase_merge: true,
     }
 
-    test("has the head commit, what the merge would meet, and the repo's methods in the order squash, merge, rebase", async () => {
+    test("maps PR mergeability state, auto-merge info, and allowed repo methods", async () => {
       const cases: [Record<string, unknown>, string][] = [
         [{}, "clean"],
         [{ mergeable_state: "has_hooks" }, "clean"],
@@ -1323,7 +1315,7 @@ describe("github client", () => {
         true,
       ])
       expect(await auto({}, { ...ALL, allow_auto_merge: false })).toEqual([null, false])
-      // GitHub leaves it out for a token that can't push to the repo
+      // GitHub omits allow_auto_merge for tokens without push access.
       expect(await auto({}, ALL)).toEqual([null, true])
       const methods = async (repo: Record<string, unknown>) =>
         (await mergeClient([openPull({})], repo).client.getMergeInfo("o/r", 7)).methods
@@ -1334,7 +1326,7 @@ describe("github client", () => {
       expect(
         await methods({ ...ALL, allow_merge_commit: false, allow_rebase_merge: false }),
       ).toEqual(["squash"])
-      // GitHub leaves them out for a token that can't push to the repo
+      // GitHub omits merge method flags for tokens without push access.
       expect(await methods({})).toEqual(["squash", "merge", "rebase"])
       expect(
         await methods({
@@ -1345,7 +1337,7 @@ describe("github client", () => {
       ).toEqual(["squash", "merge", "rebase"])
     })
 
-    test("reads the pull request again about a second apart while GitHub hasn't worked out whether it can merge, a few times at most", async () => {
+    test("retries while mergeability is unknown, up to a limit", async () => {
       vi.useFakeTimers()
       try {
         const unknown = openPull({ mergeable: null, mergeable_state: "unknown" })
@@ -1369,7 +1361,7 @@ describe("github client", () => {
         expect((await unsure).state).toBe("unknown")
         expect(never.paths.filter((p) => p.includes("/pulls/"))).toHaveLength(4)
 
-        // Nor is a closed pull request or a draft
+        // Closed and draft PRs do not retry.
         for (const fields of [{ state: "closed" }, { draft: true }]) {
           const c = mergeClient([{ ...unknown, ...fields }], ALL)
           expect((await c.client.getMergeInfo("o/r", 7)).state).toBe(
@@ -1382,7 +1374,7 @@ describe("github client", () => {
       }
     })
 
-    test("reads the pull request no more once reading the repo has failed", async () => {
+    test("stops retrying PR reads once the repo request fails", async () => {
       vi.useFakeTimers()
       captureLog()
       try {
@@ -1418,7 +1410,7 @@ describe("github client", () => {
     })
   })
 
-  test("reads a directory's files at a commit, a file by its blob sha, and a merge base, each with one GET", async () => {
+  test("listFiles, getBlob, and getMergeBase each issue a single GET", async () => {
     const urls: string[] = []
     const client = createGitHubClient(ONE_TOKEN, async (input) => {
       const url = String(input)
@@ -1440,7 +1432,7 @@ describe("github client", () => {
     await expect(client.getBlob("o/r", SHA, 4)).rejects.toThrow("over 4 bytes")
   })
 
-  test("getRepoMerge reads the repo's merge methods and whether it allows auto-merge, with one GET", async () => {
+  test("getRepoMerge reads allowed merge methods and auto-merge setting in one GET", async () => {
     const paths: string[] = []
     const client = createGitHubClient(ONE_TOKEN, async (input) => {
       paths.push(new URL(String(input)).pathname)
@@ -1453,7 +1445,7 @@ describe("github client", () => {
     expect(paths).toEqual(["/repos/o/r"])
   })
 
-  test("getAutoMerge reads the pull request's node id and auto-merge once, even while GitHub hasn't worked out whether it can merge", async () => {
+  test("getAutoMerge reads node ID and auto-merge state in one GET even when mergeability is unknown", async () => {
     const paths: string[] = []
     const pull = (fields: Record<string, unknown>) =>
       createGitHubClient(ONE_TOKEN, async (input) => {
@@ -1472,7 +1464,7 @@ describe("github client", () => {
     expect(paths).toEqual(["/repos/o/r/pulls/7", "/repos/o/r/pulls/7"])
   })
 
-  test("merge sends the head commit and the method and nothing else, without following redirects", async () => {
+  test("merge sends only sha and merge_method without following redirects", async () => {
     const { client, sent } = recordingClient(200, {}, O_TOKENS)
     await client.merge("o/r", 7, SHA, "rebase")
     expect(sent).toEqual([
@@ -1483,13 +1475,13 @@ describe("github client", () => {
         redirect: "manual",
       },
     ])
-    // The client refuses a body checkRequest would
+    // Rejects invalid arguments before sending.
     await expect(client.merge("o/r", 7, "main", "merge")).rejects.toThrow(/Refusing/)
     await expect(client.merge("o/r/x", 7, SHA, "merge")).rejects.toThrow(/Refusing/)
     expect(sent).toHaveLength(1)
   })
 
-  test("a refused merge fails with GitHub's status and message, and only a throttle that refused it has a rateLimit", async () => {
+  test("merge surfaces GitHub's status and message and attaches rateLimit only on throttles", async () => {
     captureLog()
     const refuse = (status: number, message: string, headers = {}) =>
       createGitHubClient(O_TOKENS, async () =>
@@ -1521,27 +1513,27 @@ describe("github client", () => {
   })
 
   describe("auto-merge", () => {
-    test("checkRequest allows only the two auto-merge mutations as the client writes them, with POST to /graphql", async () => {
+    test("checkRequest allows only the exact enable and disable auto-merge mutations", async () => {
       const [enable, disable] = await autoMergeBodies()
       expect(() => checkRequest("POST", GRAPHQL, enable)).not.toThrow()
       expect(() => checkRequest("POST", GRAPHQL, disable)).not.toThrow()
       const e = JSON.parse(enable) as { query: string; variables: Record<string, unknown> }
       const d = JSON.parse(disable) as { query: string; variables: Record<string, unknown> }
       const near = [
-        // Another order, extra space, or another variable
+        // Wrong key order, extra whitespace, or unexpected fields
         JSON.stringify({ variables: e.variables, query: e.query }),
         `${enable} `,
         JSON.stringify({ ...e, variables: { ...e.variables, owner: "o" } }),
         JSON.stringify({ ...d, variables: { ...d.variables, includeStack: true } }),
         JSON.stringify({ ...e, operationName: "x" }),
-        // A variable missing, or of another kind
+        // Missing or mistyped variables
         JSON.stringify({ ...e, variables: { ...e.variables, expectedHeadOid: undefined } }),
         JSON.stringify({ ...e, variables: { ...e.variables, mergeMethod: "squash" } }),
         JSON.stringify({ ...e, variables: { ...e.variables, mergeMethod: "MERGE_QUEUE" } }),
         JSON.stringify({ ...e, variables: { ...e.variables, expectedHeadOid: "main" } }),
         JSON.stringify({ ...d, variables: { pullRequestId: "PR_1 } x" } }),
         JSON.stringify({ ...d, variables: { pullRequestId: 7 } }),
-        // The enable's variables with the disable's query, and another query
+        // Mismatched query/variables or disallowed mutations
         JSON.stringify({ query: d.query, variables: e.variables }),
         JSON.stringify({ ...d, query: d.query.replace("disable", "enable") }),
         JSON.stringify({ ...d, query: `${d.query} ` }),
@@ -1565,7 +1557,7 @@ describe("github client", () => {
       }
     })
 
-    test("enabling and disabling send the node id, and the head commit and method to enable, with the owner's fine-grained token", async () => {
+    test("enableAutoMerge and disableAutoMerge send the expected variables with the owner's fine-grained token", async () => {
       const { client, sent } = tokenClient(TOKENS, () => Response.json({ data: {} }))
       const bodies: unknown[] = []
       const recording = createGitHubClient(TOKENS, async (_input, init) => {
@@ -1586,7 +1578,7 @@ describe("github client", () => {
         { pullRequestId: "PR_1", mergeMethod: "SQUASH", expectedHeadOid: SHA },
         { pullRequestId: "PR_1" },
       ])
-      // No fine-grained token for the owner, so none is sent
+      // Rejects repos without a fine-grained token.
       await expect(
         client.enableAutoMerge("rust-lang/rust", "PR_3", SHA, "merge"),
       ).rejects.toThrow(/Refusing a token other than a fine-grained token/)
@@ -1596,7 +1588,7 @@ describe("github client", () => {
       expect(sent).toHaveLength(2)
     })
 
-    test("GitHub's refusal fails with its message, from GraphQL errors in a 200 too, and a rate limit has a rateLimit", async () => {
+    test("surfaces HTTP and GraphQL errors and attaches rateLimit on RATE_LIMITED responses", async () => {
       captureLog()
       const answer = (res: Response) => createGitHubClient(O_TOKENS, async () => res)
       const enable = (res: Response) =>
@@ -1664,7 +1656,7 @@ describe("github client", () => {
   })
 })
 
-test("a pull request that GitHub can't return, for too many changed files, comes from its issue", async () => {
+test("getSubject falls back to the issue endpoint when a PR returns 422", async () => {
   const paths: string[] = []
   const client = createGitHubClient(ONE_TOKEN, async (input) => {
     const { pathname } = new URL(String(input))
@@ -1687,7 +1679,7 @@ test("a pull request that GitHub can't return, for too many changed files, comes
   expect(paths).toEqual(["/repos/o/r/pulls/7", "/repos/o/r/issues/7"])
 })
 
-test("getComment gets the Markdown a comment has now, or null when it is gone", async () => {
+test("getComment returns the comment body or null on 404", async () => {
   const sent: string[] = []
   const client = createGitHubClient(TOKENS, async (input) => {
     const { pathname } = new URL(String(input))
@@ -1704,7 +1696,7 @@ test("getComment gets the Markdown a comment has now, or null when it is gone", 
   ])
 })
 
-test("getBodyHtml gets the HTML of an opening post or of one comment, review comment, or review, with the owner's fine-grained token", async () => {
+test("getBodyHtml fetches rendered HTML for issues, comments, review comments, and reviews with the owner's token", async () => {
   const sent: string[] = []
   const client = createGitHubClient(TOKENS, async (input, init) => {
     const { pathname } = new URL(String(input))
@@ -1727,7 +1719,7 @@ test("getBodyHtml gets the HTML of an opening post or of one comment, review com
     await client.getBodyHtml(repo, 7, { event: "review_comment", id: 2 }),
     await client.getBodyHtml(repo, 7, { event: "reviewed", id: 3 }),
   ]).toEqual(paths.map((p) => `<p>${p}</p>`))
-  // A comment that is gone, and an event with no body of its own
+  // Missing comments and bodyless events return null.
   expect(await client.getBodyHtml(repo, 7, { event: "commented", id: 9 })).toBeNull()
   expect(await client.getBodyHtml(repo, 7, { event: "committed", id: 4 })).toBeNull()
   expect(sent).toEqual(
@@ -1738,7 +1730,7 @@ test("getBodyHtml gets the HTML of an opening post or of one comment, review com
 })
 
 describe("tokens", () => {
-  test("writes use the notifications token, also for a thread in a repo with a fine-grained token", async () => {
+  test("notification writes always use the notifications token even when a fine-grained token exists", async () => {
     const { client, sent } = tokenClient(TOKENS)
     await client.getSubject("https://api.github.com/repos/oxidecomputer/omicron/issues/1")
     await client.write("done", "42")
@@ -1750,7 +1742,7 @@ describe("tokens", () => {
     ])
   })
 
-  test("checkToken lets a fine-grained token carry only a GET, and the review-thread query and a merge for its own owner", async () => {
+  test("checkToken limits fine-grained tokens to GETs and owner-matched review-thread queries or merges", async () => {
     const query = await reviewThreadsBody("oxidecomputer")
     const done = `${API}/notifications/threads/1`
     const subscription = `${done}/subscription`
@@ -1792,7 +1784,7 @@ describe("tokens", () => {
     )
   })
 
-  test("checkToken lets only a fine-grained token, of any owner, carry an auto-merge mutation", async () => {
+  test("checkToken requires a fine-grained token for auto-merge mutations", async () => {
     const [enable, disable] = await autoMergeBodies()
     for (const body of [enable, disable]) {
       for (const token of [OXIDE, DAVID]) {
@@ -1803,7 +1795,7 @@ describe("tokens", () => {
           /^Refusing a token other than a fine-grained token on a POST request$/,
         )
       }
-      // A fine-grained token that is the notifications token too
+      // A token shared with SEMA_NOTIFICATIONS_TOKEN is not accepted as fine-grained.
       const same: Tokens = {
         notifications: OXIDE,
         fineGrained: new Map([["oxidecomputer", OXIDE]]),
@@ -1814,7 +1806,7 @@ describe("tokens", () => {
     }
   })
 
-  test("the notifications token never carries a POST to /graphql or a merge, even when it is a fine-grained token too", async () => {
+  test("blocks the notifications token from GraphQL and merge requests even if reused as a fine-grained token", async () => {
     const query = await reviewThreadsBody("oxidecomputer")
     for (const token of [NOTIFICATIONS, "some-other-token"]) {
       expect(() => checkToken("POST", GRAPHQL, query, token, TOKENS)).toThrow(
@@ -1824,7 +1816,7 @@ describe("tokens", () => {
         /other than oxidecomputer's fine-grained token/,
       )
     }
-    // A fine-grained token that is the notifications token too is refused
+    // Reusing the notifications token as a fine-grained token is still refused.
     const same: Tokens = {
       notifications: OXIDE,
       fineGrained: new Map([["oxidecomputer", OXIDE]]),
@@ -1835,7 +1827,7 @@ describe("tokens", () => {
     expect(() => checkToken("PUT", OXIDE_MERGE, MERGE_BODY, OXIDE, same)).toThrow(
       /fine-grained token/,
     )
-    // It counts as the notifications token, which marks a thread done
+    // That token still works for notification writes.
     const done = `${API}/notifications/threads/1`
     expect(() => checkToken("DELETE", done, undefined, OXIDE, same)).not.toThrow()
     const { client, sent } = tokenClient(same)
@@ -1850,7 +1842,7 @@ describe("tokens", () => {
     expect(sent).toEqual([])
   })
 
-  test("a merge and the reads before it use the owner's fine-grained token, and a merge without one sends nothing", async () => {
+  test("merge and getMergeInfo use the owner's fine-grained token and refuse repos without one", async () => {
     const { client, sent } = tokenClient(TOKENS, (url) =>
       Response.json(url.includes("/pulls/") ? openPull({}) : {}),
     )
@@ -1866,7 +1858,7 @@ describe("tokens", () => {
     ])
   })
 
-  test("GETs under /repos/{owner}/ use the owner's fine-grained token, others the notifications token", async () => {
+  test("routes /repos/{owner}/ GETs to the owner's fine-grained token and other GETs to the notifications token", async () => {
     const { client, sent } = tokenClient(TOKENS, (url) =>
       url.includes("/notifications") ? new Response("[]") : new Response("{}"),
     )
@@ -1885,7 +1877,7 @@ describe("tokens", () => {
   })
 
   test("later pages of a repo listing keep the owner's fine-grained token", async () => {
-    // GitHub's link to the next page has the repo's id, not its owner and name
+    // Next-page Link headers use numeric repository IDs instead of owner/name.
     const next =
       "https://api.github.com/repositories/249571104/issues/1/timeline?per_page=100&page=2"
     const { client, sent } = tokenClient(TOKENS, (url) =>
@@ -1900,7 +1892,7 @@ describe("tokens", () => {
     ])
   })
 
-  test("resolveTokens reads every SEMA_FG_TOKEN_{OWNER} with the suffix rule", async () => {
+  test("resolveTokens parses SEMA_FG_TOKEN_{OWNER} entries and normalizes owner names", async () => {
     const { tokens, summary } = await resolveTokens("simulate", ENV, noFetch)
     expect(tokens).toEqual(TOKENS)
     expect(summary).toBe(
@@ -1909,7 +1901,7 @@ describe("tokens", () => {
     for (const secret of SECRETS) expect(summary).not.toContain(secret)
   })
 
-  test("simulate mode falls back to SEMA_GITHUB_TOKEN for the notifications token, with a warning, and keeps the fine-grained tokens", async () => {
+  test("simulate mode falls back to SEMA_GITHUB_TOKEN with a warning while keeping fine-grained tokens", async () => {
     const { tokens, summary } = await resolveTokens("simulate", FALLBACK_ENV, noFetch)
     expect(tokens).toEqual({
       notifications: FALLBACK,
@@ -1926,7 +1918,7 @@ describe("tokens", () => {
     for (const secret of [...SECRETS, FALLBACK]) expect(error).not.toContain(secret)
   })
 
-  test("live mode refuses a notifications token with any scopes but exactly notifications", async () => {
+  test("live mode requires the notifications token to have only the notifications scope", async () => {
     for (const scopes of ["notifications, repo", "repo", "", null]) {
       const { fetchImpl, sent } = scopesFetch(scopes)
       const error = await refusal(resolveTokens("live", ENV, fetchImpl))
@@ -1973,14 +1965,14 @@ describe("tokens", () => {
     expect(log).toEqual([])
   })
 
-  test("live mode refuses two settings for the same owner", async () => {
+  test("live mode rejects duplicate tokens for the same owner", async () => {
     const env = { ...ENV, SEMA_FG_TOKEN_oxidecomputer: DAVID }
     const error = await refusal(resolveTokens("live", env, noFetch))
     expect(error).toContain("more than one token configured for oxidecomputer")
     for (const secret of SECRETS) expect(error).not.toContain(secret)
   })
 
-  test("live mode starts with an owner token that GitHub refuses, and keeps and logs it by name", async () => {
+  test("live mode logs and tolerates an owner token that GitHub rejects with 401", async () => {
     const log = captureLog()
     const refused = () => Response.json({ message: OXIDE }, { status: 401 })
     const { fetchImpl } = scopesFetch("notifications", refused)

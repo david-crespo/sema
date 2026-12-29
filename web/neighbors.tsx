@@ -1,6 +1,4 @@
-// The threads before and after the open one in its list: a card at the
-// bottom of the window that j and k bring up, and at phone width a line for
-// each at the end of the page.
+// Adjacent thread navigation: desktop peek card (`j`/`k`) and phone bottom strip.
 
 import type { ComponentChildren } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
@@ -19,7 +17,6 @@ import {
 } from "./state.ts"
 import type { DoneRow, InboxRow } from "../src/types.ts"
 
-/** A link to the neighbor in direction `by` that moves to it */
 function ToNeighbor(props: {
   row: InboxRow | DoneRow
   by: Direction
@@ -42,9 +39,7 @@ function ToNeighbor(props: {
   )
 }
 
-/** At phone width, the threads before and after the open one in its list,
- *  each a line that goes to it. They are at the end of the page, or at the
- *  bottom of the window when the page is shorter. */
+/** Phone-width footer listing the previous and next threads in the current list. */
 export function Strip() {
   const n = neighbors.value
   if (!n?.prev && !n?.next) return null
@@ -71,14 +66,10 @@ export function Strip() {
   )
 }
 
-/** A card at the bottom of the window with the thread that j or k goes to
- *  next, as its row in the list has it. Cards swap as in a stack: after j
- *  the old one steps back and the new one comes up over it, and after k the
- *  reverse. At an end of the list it is a short notice. A
- *  scroll or a click anywhere else closes it, and it stays up while the
- *  pointer is over it. */
+/** Floating card showing the previous or next thread on `j`/`k`.
+ *  Keeps the outgoing card mounted during swap transitions; dismisses on scroll or outside click. */
 export function Peek() {
-  // The direction last shown, which the card keeps while it fades out
+  // Retain the last direction so the card stays rendered while fading out.
   const last = useRef<Direction | null>(null)
   const [, redraw] = useState(0)
   const dock = useRef<HTMLDivElement>(null)
@@ -108,10 +99,10 @@ export function Peek() {
     row: (by > 0 ? neighbors.value?.next : neighbors.value?.prev) ?? null,
     swap: false,
   }
-  // A card keeps how it came in, so that its animation doesn't start again
+  // Preserve the card's entry mode across re-renders so its animation doesn't restart.
   if (shown.current)
     now.swap = keyOf(shown.current) === keyOf(now) ? shown.current.swap : true
-  // The card that this one takes the place of leaves as this one comes in
+  // Hold the outgoing card so it can animate out behind the incoming one.
   if (shown.current && keyOf(shown.current) !== keyOf(now)) replaced.current = shown.current
   if (replaced.current && keyOf(replaced.current) === keyOf(now)) replaced.current = null
   shown.current = now
@@ -158,9 +149,9 @@ export function Peek() {
 interface PeekCard {
   by: Direction
   row: InboxRow | DoneRow | null
-  /** Whether it came in place of another card */
+  /** True when this card replaced another visible card. */
   swap: boolean
 }
 
-/** A key for each thread a card shows, so that each is a new element */
+/** Stable key per direction and thread so swapping mounts a new card element. */
 const keyOf = (c: PeekCard) => `${c.by}:${c.row?.id ?? "end"}`

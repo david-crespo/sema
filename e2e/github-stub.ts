@@ -1,7 +1,5 @@
-// Preloaded into main.ts by startup.e2e.ts, in place of the network: answers
-// the few GETs that sema makes of GitHub, and refuses any other request. Logs
-// the path of each, and each timer of over a minute, such as the one for the
-// next sync with no page in view.
+// Preloaded into src/main.ts by startup.e2e.ts to stub GitHub API calls without
+// touching the network. Logs each request path and any timer longer than one minute.
 
 // Start with a permissive mask even if the test runner has a private one.
 process.umask(0o022)
@@ -41,7 +39,7 @@ globalThis.fetch = async (input, init) => {
   const { origin, pathname } = new URL(input instanceof Request ? input.url : input)
   const method = init?.method ?? "GET"
   console.log(`github ${method} ${pathname}`)
-  // The review-thread query, the one read that is a POST
+  // GraphQL review-thread query is the only read sent via POST.
   if (pathname === "/graphql")
     return Response.json({ errors: [{ message: "not stubbed" }] })
   const answer = answers.find(([path]) => path.test(pathname))

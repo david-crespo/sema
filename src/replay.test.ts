@@ -1,6 +1,5 @@
-// A scripted history in live mode against the fake GitHub client, recording
-// every outbound write attempt in order and every action written. Its expected
-// output stays the same across refactors of the store and the inbox.
+// Golden-output replay test in live mode against the fake GitHub client.
+// Records every outbound write attempt and stored action to catch regressions across refactors.
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -32,7 +31,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-test("a scripted history sends exactly these requests and writes exactly these actions", async () => {
+test("replays a scripted history with the expected GitHub writes and stored actions", async () => {
   const { state, client } = makeFakeGitHub()
   const prUrl = (n: number) => `https://api.github.com/repos/o/r/pulls/${n}`
   const sighting = (
@@ -65,7 +64,7 @@ test("a scripted history sends exactly these requests and writes exactly these a
   timeline("merged").push({ event: "merged", id: 2, who: "me", at: T0 })
   list()
 
-  // Write attempts in order, and errors to throw for a request's next attempt
+  // Recorded write attempts and one-shot errors injected per request key.
   const attempts: string[] = []
   const failures = new Map<string, Error>()
   const github: GitHubClient = {
@@ -101,7 +100,7 @@ test("a scripted history sends exactly these requests and writes exactly these a
   }
   const batch = (acted: ReturnType<Inbox["act"]>) => acted.batch!
 
-  // The own, merged, and filter rules act on the first sync
+  // Automatic rules (own, merged, and filter) act during the initial sync.
   await inbox.sync()
   await settle()
 
@@ -154,7 +153,7 @@ test("a scripted history sends exactly these requests and writes exactly these a
   )
   await settle()
 
-  // Newer activity on GitHub before the done goes out
+  // Simulate newer GitHub activity arriving before the queued done is sent.
   inbox.act(
     [
       {
@@ -168,7 +167,7 @@ test("a scripted history sends exactly these requests and writes exactly these a
   list()
   await settle()
 
-  // The unsubscribed rule clears quiet activity on a muted thread
+  // Unsubscribe first, then verify the unsubscribed rule clears later quiet activity.
   inbox.act(
     [
       {
@@ -185,7 +184,7 @@ test("a scripted history sends exactly these requests and writes exactly these a
   await inbox.sync()
   await settle()
 
-  // Unsubscribe and undo before anything is sent
+  // Undo an unsubscribe within the undo window so nothing is sent.
   inbox.undo(
     batch(
       inbox.act(

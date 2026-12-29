@@ -1,16 +1,13 @@
-// What a pull request in Omicron changes in the TypeScript client of the
-// Nexus external API: a diff of the clients generated from two versions of the
-// API's schema, made for the pull request's head commit as GitHub has it now.
+// Generates TypeScript client diffs for Nexus external API schema changes in
+// Omicron pull requests.
 //
-// Omicron keeps every version of the schema in openapi/nexus/. The latest is
-// a whole file, and an older one is usually a gitstub, a file whose content is
-// `<commit>:<path>`, which is where the whole file is.
+// Omicron stores versioned schemas under openapi/nexus/. The latest is a full
+// file; older versions are usually gitstubs (`<commit>:<path>`).
 //
-// Anyone can open a pull request, so what is read from one isn't trusted.
-// Files are read only from Omicron, and only from openapi/nexus/. The
-// generator writes only files with fixed names, and it and the formatter run
-// as processes with no environment, limits on time and memory, and a new
-// directory. What they generate is never run.
+// PR contents are untrusted. Reads are restricted to Omicron's openapi/nexus/
+// directory. The generator and formatter run in an isolated temp directory
+// with an empty environment and strict time and memory limits. Generated code
+// is never executed.
 
 import { structuredPatch } from "diff"
 import { execFile } from "node:child_process"
@@ -36,19 +33,16 @@ import {
 export const API_REPO = "oxidecomputer/omicron"
 export const SCHEMA_DIR = "openapi/nexus"
 
-/** How long each step of making a diff can take, in place of well under a
- *  second */
+/** Timeout per codegen or format child process (normally well under 1s). */
 const STEP_MS = 20_000
-/** How long comparing two clients can take, which holds up everything else.
- *  It takes a few milliseconds. */
+/** Timeout for synchronous diffing (normally a few milliseconds). */
 const DIFF_MS = 1000
-/** How many diffs to keep in memory. Most are a few KB. */
+/** Max cached diffs in memory (most are a few KB). */
 const DIFFS = 50
-/** How often to look for schema files to delete */
+/** Minimum interval between schema cache sweeps. */
 const SWEEP_MS = 60 * 60_000
 
-/** A version of the schema, by its file's name, such as
- *  `nexus-2026121600.0.0-a7509a.json`, or with `.gitstub` after it */
+/** Parsed Nexus schema filename, e.g., `nexus-2026121600.0.0-a7509a.json[.gitstub]`. */
 interface Schema {
   name: string
   version: string
@@ -62,7 +56,7 @@ function schemaOf(name: string): Schema | null {
 
 const inSchemaDir = (path: string) => path.startsWith(`${SCHEMA_DIR}/`)
 
-/** The schema a changed file's path is for, unless it is a gitstub */
+/** Parse a schema path under SCHEMA_DIR, excluding gitstubs. */
 function wholeSchemaAt(path: string | undefined): Schema | null {
   const s = path && inSchemaDir(path) ? schemaOf(path.slice(SCHEMA_DIR.length + 1)) : null
   return s?.stub ? null : s
@@ -73,9 +67,9 @@ const compareVersions = (a: string, b: string) => {
   return x!.map((n, i) => n - y![i]!).find((d) => d !== 0) ?? 0
 }
 
-/** The latest version of the schema among the files of SCHEMA_DIR, and the
- *  version before it. nexus-latest.json is a link to the latest, but GitHub
- *  cuts a file read through a link off at 1 MB. */
+/** Return the latest and previous schema versions from SCHEMA_DIR filenames.
+ *  Uses versioned files rather than the nexus-latest.json symlink, which GitHub
+ *  truncates at 1 MB. */
 export function pickSchemas(names: string[]) {
   const schemas = names
     .flatMap((n) => schemaOf(n) ?? [])
@@ -87,9 +81,8 @@ export function pickSchemas(names: string[]) {
   return { latest, previous }
 }
 
-/** What a pull request that changes `files` does to the `latest` version of
- *  the schema: adds it, edits it in place, when `before` is the name of the
- *  file it replaces, or neither */
+/** Determine whether `files` added `latest`, edited it in place (returning the
+ *  prior filename in `before`), or left it untouched. */
 export function changeTo(latest: Schema, files: ChangedFile[]) {
   const is = (path: string | undefined) => {
     const s = wholeSchemaAt(path)
@@ -108,8 +101,7 @@ export function changeTo(latest: Schema, files: ChangedFile[]) {
   return files.some((f) => is(f.path)) ? "added" : "none"
 }
 
-/** Where the schema that a gitstub is for is: a commit, and a file's name in
- *  SCHEMA_DIR. Throws for anything else. */
+/** Parse a `<commit>:<path>` gitstub into a commit SHA and schema filename, or throw. */
 export function parseGitstub(text: string): { commit: string; name: string } {
   const [commit = "", path = "", ...rest] = text.trim().split(":")
   const schema = wholeSchemaAt(path)
@@ -118,25 +110,24 @@ export function parseGitstub(text: string): { commit: string; name: string } {
   return { commit, name: schema.name }
 }
 
-/** A line that starts a type or a method in the client */
+/** Matches top-level type/class declarations or API methods in generated client code. */
 const DECLARATION = /^export (?:type|interface|class) (\w+)|^ {4}(\w+): \(/
-/** The start of a comment on one, unlike a field's, which is `/** text` */
+/** Matches standalone JSDoc opening lines (`/**`), excluding inline field docs. */
 const DOC_START = /^(?: {4})?\/\*\*$/
 
-/** The line in `lines` that declares what line `at` is part of */
+/** Find the enclosing type or method declaration for line `at`. */
 function declarationOf(lines: string[], at: number) {
   let i = at
   while (i >= 0 && !DOC_START.test(lines[i]!) && !DECLARATION.test(lines[i]!)) i--
-  // A comment comes before what it is on
+  // A JSDoc block precedes the declaration it belongs to.
   if (DOC_START.test(lines[i] ?? ""))
     i = lines.findIndex((l, j) => j > i && DECLARATION.test(l))
   const m = DECLARATION.exec(lines[i] ?? "")
   return m && { line: i, name: m[1] ?? m[2]! }
 }
 
-/** `lines` with each added or removed declaration starting at its own comment.
- *  The lines between two comments' starts are the same change with the first
- *  start in it or the second, and a diff can pick the second. */
+/** Shift added/removed JSDoc boundaries so each declaration starts at its own
+ *  comment instead of borrowing the next declaration's opening `/**`. */
 function withOwnComment(lines: string[]): string[] {
   const out = [...lines]
   out.forEach((line, i) => {
@@ -152,8 +143,8 @@ function withOwnComment(lines: string[]): string[] {
   return out
 }
 
-/** The changes from the client `before` to the client `after`, each hunk with
- *  the type or method its first change is in when its lines don't show it */
+/** Compute diff hunks between two generated clients, annotating each hunk with
+ *  its enclosing declaration when not already visible in the hunk. */
 export function hunksOf(before: string, after: string): ApiHunk[] {
   const patch = structuredPatch("", "", before, after, "", "", {
     context: 3,
@@ -163,8 +154,7 @@ export function hunksOf(before: string, after: string): ApiHunk[] {
   const sides = { "-": before.split("\n"), "+": after.split("\n") }
   return patch.hunks.map(({ oldStart, newStart, lines: raw }) => {
     const lines = withOwnComment(raw)
-    // Past a blank line or a closing brace, which can be the end of what
-    // comes before the change
+    // Skip leading blank lines or closing braces from the preceding declaration.
     const first = lines.findIndex((l) => /^[-+].*[\w*]/.test(l))
     const sign = lines[first]?.[0] === "-" ? "-" : "+"
     const own = (l: string) => l[0] === " " || l[0] === sign
@@ -182,7 +172,7 @@ const require = createRequire(import.meta.url)
 const GENERATOR = require.resolve("@oxide/openapi-gen-ts")
 const FORMATTER = join(dirname(require.resolve("oxfmt/package.json")), "bin", "oxfmt")
 
-/** Run a Node script in `dir`, without sema's environment, which has the tokens */
+/** Run a Node script in `dir` with an empty environment so GitHub tokens are never exposed. */
 async function runNode(dir: string, script: string, ...args: string[]) {
   try {
     await execFileAsync(process.execPath, ["--max-old-space-size=512", script, ...args], {
@@ -198,12 +188,12 @@ async function runNode(dir: string, script: string, ...args: string[]) {
   }
 }
 
-/** The client generated from `schema` in `dir`, a new directory. Its version is
- *  blank, so that it is never a change. */
+/** Generate and format `Api.ts` from `schema` in a fresh directory, blanking
+ *  `apiVersion` so version bumps don't clutter the diff. */
 async function generate(schema: string, dir: string): Promise<string> {
   await mkdir(dir)
   await writeFile(join(dir, "schema.json"), schema)
-  // Without a config, the formatter looks for one in the directories above
+  // Empty config prevents oxfmt from searching parent directories.
   await writeFile(join(dir, "oxfmt.json"), "{}")
   await runNode(dir, GENERATOR, "schema.json", ".")
   await runNode(dir, FORMATTER, "--config", "oxfmt.json", "Api.ts")
@@ -211,11 +201,11 @@ async function generate(schema: string, dir: string): Promise<string> {
   return client.replace(/^( *apiVersion = )".*";$/m, '$1"";')
 }
 
-/** The changes from the client generated from one schema to that from another */
+/** Generate clients from two schemas and return their diff hunks. */
 export async function diffClients(before: string, after: string): Promise<ApiHunk[]> {
   const dir = await mkdtemp(join(tmpdir(), "sema-api-diff-"))
   try {
-    // One at a time, to use half the memory
+    // Generate sequentially to halve peak memory usage.
     const a = await generate(before, join(dir, "a"))
     return hunksOf(a, await generate(after, join(dir, "b")))
   } finally {
@@ -223,8 +213,7 @@ export async function diffClients(before: string, after: string): Promise<ApiHun
   }
 }
 
-/** A diff, or null for a pull request that doesn't change the schemas, and
- *  the blob shas of the files it is made from */
+/** Computed diff (null if no schema changed) and the git blob SHAs it used. */
 interface Made {
   diff: ApiDiff | null
   files: string[]
@@ -232,13 +221,11 @@ interface Made {
 
 export class ApiDiffs {
   #ctx: Context
-  /** Null when there is nowhere to keep schema files, as in most tests, and
-   *  no pull request has a diff */
+  /** Null when no cache directory is configured (disables API diffs). */
   #cache: SchemaCache | null
-  /** The newest diffs asked for, by the commits they are for, which decide
-   *  what is in them */
+  /** LRU cache of in-flight and completed diffs, keyed by `base...head`. */
   #made = new Map<string, Promise<Made>>()
-  /** The end of the queue of clients to generate, one diff's at a time */
+  /** Serializes client generation one diff at a time. */
   #queue: Promise<unknown> = Promise.resolve()
   #sweptAt = 0
 
@@ -247,24 +234,21 @@ export class ApiDiffs {
     this.#cache = cacheDir === null ? null : new SchemaCache(cacheDir)
   }
 
-  /** Whether the page of a pull request in `repo` asks for a diff, going by
-   *  its stored `files` (see PullContent) */
+  /** Predict whether a PR in `repo` may have an API diff based on stored `files`. */
   outlook(repo: string, files: ChangedFile[] | null): PullContent["apiDiff"] {
     if (!this.#cache || repo !== API_REPO || this.#ctx.skips(repo)) return null
     return files?.some((f) => inSchemaDir(f.path)) ? "expected" : "possible"
   }
 
-  /** The diff for the pull request `id` at its head commit on GitHub now, or
-   *  null when it has none. A failure isn't kept, so asking again tries
-   *  again. Throws GitHub's error, or why there is no diff. */
+  /** Return the API diff for PR `id` at its current GitHub head, or null if none.
+   *  Failed diffs are evicted so subsequent requests retry. */
   async diff(id: number): Promise<ApiDiff | null> {
     this.#ctx.open()
     const d = this.#ctx.store.threadData(id)?.detail
     const cache = this.#cache
     if (!cache || !d || !isPull(d) || !this.outlook(d.repo, null)) return null
     if (this.#ctx.throttled) throw new Error("GitHub is limiting requests")
-    // The stored head commit can be behind, since GitHub doesn't always update
-    // a notification at a push
+    // Fetch the live PR because GitHub doesn't always emit a notification on push.
     const pull = (await this.#ctx.github.getPull(d.repo, d.number, null))?.subject
     const [base, head] = [pull?.base?.sha, pull?.head?.sha]
     if (!base || !head) return null
@@ -284,7 +268,7 @@ export class ApiDiffs {
         },
       )
     }
-    // Put it last, and drop the first when there are too many
+    // Refresh LRU order and evict the oldest entries.
     this.#made.delete(key)
     this.#made.set(key, making)
     for (const old of this.#made.keys()) if (this.#made.size > DIFFS) this.#made.delete(old)
@@ -309,7 +293,7 @@ export class ApiDiffs {
       return cache.get(sha, () => github.getBlob(API_REPO, sha, MAX_FILE_BYTES))
     }
     const atHead = await github.listFiles(API_REPO, SCHEMA_DIR, head)
-    /** The whole schema in the file `name` of SCHEMA_DIR at `commit` */
+    /** Resolve schema `name` at `commit`, following gitstubs. */
     const readSchema = async (commit: string, name: string): Promise<string> => {
       const shas =
         commit === head ? atHead : await github.listFiles(API_REPO, SCHEMA_DIR, commit)
@@ -344,8 +328,7 @@ export class ApiDiffs {
     }
   }
 
-  /** Delete old schema files that no pull request in the inbox uses, at most
-   *  once an hour (see SchemaCache.sweep) */
+  /** Delete unused schema files older than a week, at most once per hour. */
   async sweep() {
     if (!this.#cache || Date.now() - this.#sweptAt < SWEEP_MS) return
     this.#sweptAt = Date.now()

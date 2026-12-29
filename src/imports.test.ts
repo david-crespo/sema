@@ -2,10 +2,10 @@ import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { expect, test } from "vitest"
 
-/** The server modules, lowest first, each with the server modules it
- *  imports. A module imports only modules listed before it, so the graph has
- *  no cycles and its direction is the order here. A new module, or a new
- *  import between modules, needs a change to this table. */
+/**
+ * Allowed server module imports, ordered lowest-first.
+ * Each module may only import modules listed before it, keeping the dependency graph acyclic.
+ */
 const IMPORTS: Record<string, string[]> = {
   types: [],
   log: ["types"],
@@ -52,21 +52,20 @@ const IMPORTS: Record<string, string[]> = {
   main: ["config", "github", "inbox", "log", "server", "store"],
 }
 
-/** Modules that only tests import */
+/** Test-only helpers excluded from the server dependency table. */
 const TEST_ONLY = new Set(["fake-github", "test-log", "test-setup"])
 
-/** Each relative specifier in `source`: of a static import or export, a
- *  side-effect import, or a dynamic import */
+/** Extracts all relative import/export specifiers (static, side-effect, and dynamic) from `source`. */
 const relativeImports = (source: string) =>
   [...source.matchAll(/\b(?:from|import)\s*\(?\s*(["'])(\.\.?\/.*?)\1/g)].map((m) => m[2]!)
 
-test("each server module imports only the modules in src/ that IMPORTS lists for it, all of them lower", () => {
+test("server modules only import lower modules listed in IMPORTS", () => {
   const dir = import.meta.dirname
   const modules = readdirSync(dir)
     .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
     .map((f) => f.slice(0, -3))
     .filter((m) => !TEST_ONLY.has(m))
-  // Relative imports of anything but a module in src/, such as one in web/
+  // Track relative imports pointing outside src/ (such as web/).
   const others: string[] = []
   const actual = Object.fromEntries(
     modules.map((m) => {

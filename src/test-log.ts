@@ -1,6 +1,4 @@
-// The server log as a test sees it: each line logged until the test ends,
-// without its timestamp, and with "stderr: " in front of a line written to
-// standard error.
+// Captures console.log/error output for a test, stripping timestamps and prefixing stderr lines.
 
 import { onTestFinished, vi } from "vitest"
 

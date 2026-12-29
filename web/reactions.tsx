@@ -1,6 +1,4 @@
-// A comment's reactions and, under an open comment, a popover that lists who
-// reacted with each. Sema stores only how many of each reaction a comment
-// has, so the popover fetches who reacted from GitHub the first time it opens.
+// Comment reaction chips and lazy-loaded popover listing who reacted.
 
 import { Fragment, type ComponentChildren } from "preact"
 import { useEffect, useRef, useState } from "preact/hooks"
@@ -9,13 +7,11 @@ import { threadId } from "./route.ts"
 import { REACTION_LOOKS, reactionChips } from "./timeline.ts"
 import type { Reactors, ThreadItem } from "../src/types.ts"
 
-/** The most placeholders a row has while who reacted loads */
+/** Maximum skeleton bars per reaction row while loading reactors. */
 const PLACEHOLDERS = 12
-/** How long a mouse pointer must stay on the reactions before the popover
- *  opens, so that passing over them fetches nothing */
+/** Hover delay before opening the popover, avoiding fetches on pass-through. */
 const OPEN_MS = 200
-/** How long the pointer may be off both the reactions and the popover before
- *  it closes, which is time to move from one to the other */
+/** Grace period after pointer leave so the user can move into the popover. */
 const CLOSE_MS = 150
 
 async function fetchReactors(item: string): Promise<Reactors> {
@@ -27,9 +23,7 @@ async function fetchReactors(item: string): Promise<Reactors> {
   return checked((s) => s.Reactors, await res.json())
 }
 
-/** A comment's reactions, each as its emoji and count, or nothing when it
- *  has none. With `who`, they are a button for a popover under them that
- *  lists who reacted (see WhoReacted). */
+/** Reaction chips with emoji and count; when `who` is true, wraps them in a reactors popover trigger. */
 export function Reactions({ of, who }: { of: ThreadItem; who?: boolean }) {
   const { chips, label } = reactionChips(of.reactions)
   if (!chips.length) return null
@@ -52,17 +46,8 @@ export function Reactions({ of, who }: { of: ThreadItem; who?: boolean }) {
   )
 }
 
-/** A button around `children`, the reactions of the comment with the key
- *  `item`, and the popover it opens, with a row for each reaction: its
- *  emoji, then the logins of those who reacted with it. With a mouse, the
- *  pointer staying on the button for OPEN_MS opens the popover. The pointer
- *  being off both for CLOSE_MS closes it. A click opens it too. Keyboard
- *  focus opens it, and blur closes it unless the pointer is over it. On a
- *  touch screen, a tap on the button opens or closes it. Opening it closes
- *  any other popover. A press outside both closes it, as do Escape and any
- *  page shortcut (see web/keys.tsx). Who reacted is fetched the first time
- *  it opens, and again after a failure. While it loads, each row has as many
- *  placeholders as its stored count, up to PLACEHOLDERS. */
+/** Button and popover listing who reacted to `item`.
+ *  Fetches reactors on first open (and retries after errors), showing count-sized placeholders while loading. */
 function WhoReacted(props: {
   item: string
   chips: ReturnType<typeof reactionChips>["chips"]
@@ -98,7 +83,7 @@ function WhoReacted(props: {
     clearTimeout(timer.current)
     timer.current = setTimeout(run, ms)
   }
-  /** `run`, for a mouse's pointer only */
+  /** Run `run` only for mouse pointers (touch uses click/tap). */
   const mouse = (run: () => void) => (e: PointerEvent) => e.pointerType === "mouse" && run()
   useEffect(() => () => clearTimeout(timer.current), [])
   useEffect(() => {
@@ -112,7 +97,7 @@ function WhoReacted(props: {
     document.addEventListener("pointerdown", outside)
     return () => document.removeEventListener("pointerdown", outside)
   }, [open])
-  // A dashed ident, which a key's colon isn't part of
+  // CSS anchor names must be dashed idents; strip colons and other punctuation.
   const anchor = `--reactions-${props.item.replace(/\W/g, "-")}`
   const id = `reactors-${props.item}`
   const rows =
@@ -135,7 +120,7 @@ function WhoReacted(props: {
         onPointerLeave={mouse(() => later(hide, CLOSE_MS))}
         onFocus={(e) => e.currentTarget.matches(":focus-visible") && show()}
         onBlur={() => !pop.current?.matches(":hover") && hide()}
-        // On a device with hover, a click never closes the popover
+        // On hover-capable devices, clicking keeps the popover open rather than toggling it closed.
         onClick={() => (open && !matchMedia("(hover: hover)").matches ? hide() : show())}
       >
         {props.children}
@@ -171,7 +156,7 @@ function WhoReacted(props: {
                 <span>
                   {r.logins
                     ? r.logins.map((login, i, all) => (
-                        // A line breaks only at the space after a comma
+                        // Wrap only after commas, never inside a login or before its trailing comma.
                         <Fragment key={i}>
                           {i > 0 && " "}
                           <span class="nowrap">

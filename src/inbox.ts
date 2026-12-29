@@ -1,15 +1,7 @@
-// Inbox coordinator: syncs GitHub notifications into Store, with each pull
-// request's changed files and the workflow runs of each repo with a new
-// workflow run notification or a failed run on an inbox pull request. It puts
-// each failed run's notification in its pull request's thread or a thread for
-// its workflow and branch, stores what it found at each sighting, and checks
-// the inbox pull requests with only failed-run notifications for changes (see
-// RunOnlyPulls). Then at each sync it judges every inbox thread by the
-// automatic rules (see rules.ts), marks done what they decide, and holds each
-// user action in memory until its undo window ends. One queue runs the syncs
-// and the sends of held actions one at a time, and in live mode a request is
-// written as an action only once GitHub accepts it. A thread's page is in
-// page.ts, and what the user asks of a pull request is in pulls.ts.
+// Coordinates inbox syncs, automatic rules, and user actions.
+//
+// Syncs and action sends share a single queue so they never overlap. In live
+// mode, an action is recorded in Store only after GitHub accepts the request.
 
 import { stat } from "node:fs/promises"
 import { match } from "ts-pattern"
@@ -64,55 +56,45 @@ import {
   type WorkflowRun,
 } from "./types.ts"
 
-/** How long after a user action its requests are sent */
+/** Delay before sending a user action, giving the UI time to offer Undo. */
 export const UNDO_MS = 15_000
-/** How long before the send the page stops offering Undo, so that a tap on a
- *  visible Undo arrives in time */
+/** Stop offering Undo slightly before sending so a late tap still arrives in time. */
 const UNDO_GRACE_MS = 1000
-/** How often to sync while a page is in view, unless GitHub's X-Poll-Interval is longer */
+/** Sync interval while a page is open (floor: GitHub's X-Poll-Interval). */
 export const POLL_MS = 60_000
 const OPEN_MS = 90_000
 const WAIT_MS = 25_000
-/** How long before a workflow run notification its run can have ended. GitHub
- *  lists the notification about 25 seconds after the run. */
+/** Look back this far for a matching completed run; GitHub typically lists the
+ *  notification ~25 seconds after the run ends. */
 const RUN_MATCH_MS = 5 * 60_000
-/** How many times sema tries a fetch that keeps failing, or looks for a
- *  workflow run notification's run, before it gives up */
 const TRIES = 3
 
-/** Counts tries by key, such as failed fetches by sighting, up to TRIES for
- *  each key */
 class Tries<K> {
   #used = new Map<K, number>()
-  /** Whether `key` has no tries left */
   spent(key: K): boolean {
     return (this.#used.get(key) ?? 0) >= TRIES
   }
-  /** Count a try for `key` and return whether it was the last */
+  /** Record an attempt; returns true when `key` hits the retry limit. */
   use(key: K): boolean {
     this.#used.set(key, (this.#used.get(key) ?? 0) + 1)
     return this.spent(key)
   }
-  /** Forget the tries of `key`, or of every key when none is given */
   reset(key?: K) {
     if (key === undefined) this.#used.clear()
     else this.#used.delete(key)
   }
 }
-/** How long to wait for a lagging timeline before storing a sighting anyway
- *  (see #settled) */
+/** Wait this long for a lagging timeline before storing a sighting anyway (see #settled). */
 const JUDGE_AGAIN_MS = 30_000
 
-/** The workflow and branch from a workflow run notification's title (such
- *  as "CI workflow run failed for main branch"), or null */
+/** Parse workflow and branch from titles like "CI workflow run failed for main branch". */
 export function failedRunTitle(title: string): { workflow: string; branch: string } | null {
   const [, workflow, branch] =
     title.match(/^(.+) workflow run failed for (.+) branch$/) ?? []
   return workflow && branch ? { workflow, branch } : null
 }
 
-/** What sema keeps about a failed `run` that is for no pull request, the
- *  subject of the notification `n` */
+/** Subject record for a failed workflow run not tied to a PR. */
 const runSubject = (n: ThreadNotification, run: WorkflowRun) => ({
   repo: n.repo,
   kind: n.subject.kind,
@@ -130,39 +112,29 @@ const runSubject = (n: ThreadNotification, run: WorkflowRun) => ({
   headSha: run.headSha,
 })
 
-/** A pull request whose changed files to get, at the head commit `headSha` */
 type FilesTarget = ThreadRef & { number: number; headSha: string | null }
 
-/** The new items of a thread with no timeline to judge: none for a release,
- *  which has no comments, and unknown (null) for any other kind, such as a
- *  Discussion or an issue without a number, whose comments sema can't list */
+/** Releases have no comments (empty news). Other timeline-less kinds (e.g., Discussions) are unknown. */
 const newsWithoutTimeline = (kind: string): NewsItem[] | null =>
   kind === "Release" ? [] : null
 
 export interface InboxOptions {
-  /** The store, whose mode is the inbox's */
   store: Store
   github: GitHubClient
   skipRepos?: string[]
   filtersPath?: string | null
-  /** The directory for the schema files that API diffs are made from (see
-   *  SchemaCache). Without it, no pull request has an API diff. */
+  /** Directory for cached API schema files; omit to disable API diffs. */
   schemaCacheDir?: string
-  /** How long after a user action its requests are sent. The page offers
-   *  Undo until UNDO_GRACE_MS before then. */
+  /** Delay before sending user actions (Undo hides UNDO_GRACE_MS earlier). */
   undoMs?: number
   waitMs?: number
-  /** How often to sync while no page has requested the inbox recently. With 0,
-   *  the default, the inbox syncs only while a page is in view. */
+  /** Sync interval when no page is open (0 disables idle syncing). */
   idleSyncMs?: number
-  /** The owners with a fine-grained token, which a merge needs */
+  /** Owners with a fine-grained token (required for PR merges). */
   fineGrainedOwners?: Iterable<string>
 }
 
-/** What a sync fetched for a thread at the last of its notifications to
- *  arrive in it: the id of the sighting it stored, if it stored one, the
- *  timeline (null when it couldn't be fetched or the thread has none), what
- *  sema found, and a pull request's changed files (see #changedFiles) */
+/** Data fetched for a thread's latest arriving notification during a sync. */
 interface Arrival {
   sighting: number | null
   events: TimelineEvent[] | null
@@ -171,92 +143,71 @@ interface Arrival {
   files: ChangedFile[] | null | undefined
 }
 
-/** A user action held in memory until its requests are sent: the threads not
- *  yet sent, each with the sighting it was made for (its newest when the user
- *  acted), and its timer */
+/** User action held in memory during its undo window. */
 interface Held {
   act: UserAct
   threads: ShownThread[]
-  /** Whether Undo can still drop it, which ends at its deadline */
   undoable: boolean
-  /** When it was past its deadline, by Date.now() */
+  /** Timestamp (Date.now()) when the undo window closed. */
   dueAt: number
   timer: ReturnType<typeof setTimeout> | undefined
 }
 
 export class Inbox {
   readonly mode: Mode
-  /** A thread's page, a pull request's API diff, and what the user asks of a
-   *  pull request */
   readonly pages: Pages
   readonly apiDiffs: ApiDiffs
   readonly pulls: Pulls
   #ctx: Context
   #store: Store
   #github: GitHubReads
-  /** The writes to notifications, which only #request sends */
+  /** Notification writes; only #request calls these. */
   #writes: NotificationWrites
   #timelines: Timelines
   #runOnlyPulls: RunOnlyPulls
   #filtersPath: string | null
   #filters: LoadedFilters = { rules: [], error: null }
-  /** filters.json's modification time when it was loaded, null when it was
-   *  absent, and undefined before the first load */
+  /** Last loaded mtime of filters.json (null if missing, undefined if not loaded yet). */
   #filtersMtime: number | null | undefined
   #undoMs: number
   #waitMs: number
   #idleSyncMs: number
-  /** The end of the queue, which runs syncs and the sends of held actions one
-   *  at a time */
+  /** Serializes syncs and action sends. */
   #queue: Promise<void> = Promise.resolve()
-  /** A sync that sync() queued and that hasn't started */
   #nextSync: Promise<boolean> | null = null
-  /** Whether the queued sync bypasses If-Modified-Since, as asked by any of
-   *  the callers it is for */
+  /** Whether the queued sync bypasses If-Modified-Since. */
   #nextForce = false
-  /** Whether a sync is running */
   #syncing = false
-  /** Whether a sync the user asked for is queued or running */
+  /** True while a user-triggered sync is queued or running. */
   #asked = false
   #syncTimer: ReturnType<typeof setTimeout> | undefined
   #pollMs = POLL_MS
   #lastAsked = 0
   #syncedAt = 0
-  /** When the last sync that listed the inbox started, and whether it
-   *  fetched everything */
+  /** Start time and completeness of the last sync. */
   #pulled = { at: -1, complete: false }
   #error: string | null = null
-  /** Held actions, by a random id that the page has for Undo */
+  /** Pending user actions keyed by Undo batch ID. */
   #held = new Map<string, Held>()
-  /** Whether flush() has started, after which Undo and new actions are refused */
+  /** Set by flush(); blocks new actions and Undo during shutdown. */
   #flushing = false
-  /** Each thread's last failed user request, until the user acts on it again,
-   *  the user dismisses the error, or the thread leaves the inbox */
+  /** Last failed user action per thread; cleared on retry, dismiss, or inbox exit. */
   #errors = new Map<number, SendError>()
   #boot = `${Date.now()}`
-  /** Failed timeline fetches, by sighting */
+  /** Keyed by sighting ID. */
   #timelineFailures = new Tries<number>()
-  /** Failed fetches of pull requests' changed files, by `owner/repo#number@headSha` */
+  /** Keyed by owner/repo#number@headSha. */
   #fileFailures = new Tries<string>()
-  /** How many syncs have found no run for a workflow run notification, by
-   *  `notification@updatedAt` */
+  /** Keyed by notification@updatedAt. */
   #runTries = new Tries<string>()
-  /** Unstored sightings whose timelines may be lagging, keyed by notification
-   *  id, with the sighting's `updatedAt` and the `Date.now()` timestamp when
-   *  sema first judged it (see #settled) */
+  /** Lagging sightings deferred for re-judging, keyed by notification ID. */
   #unsettled = new Map<string, { updatedAt: string; at: number }>()
-  /** The sighting at which each notification was last logged as kept */
+  /** Last updatedAt logged as kept, keyed by notification ID. */
   #keptAt = new Map<string, string>()
-  /** Rules' dones that GitHub accepted only some requests of, or that a held
-   *  action, a throttle, or a sync without a listing kept from being sent, by
-   *  thread, to send at the next sync that lists the inbox. A done that
-   *  waited for a held action is dropped once that action's requests are
-   *  sent, in full or in part (see #send). One for a pull request is also
-   *  dropped once RunOnlyPulls stores a change to it, since no sighting
-   *  records that change. */
+  /** Rule dones deferred by partial delivery, throttling, a held user action, or a 304 sync.
+   *  Retried on the next full listing; dropped if a user action sends or RunOnlyPulls updates the PR. */
   #unfinished = new Map<number, RuleDone>()
-  /** The time of each notification in GitHub's latest listing, by GitHub's
-   *  id, including those in skipped repos */
+  /** Notification updatedAt values from the latest GitHub listing (including skipped repos). */
   #listed: Map<string, string> | null = null
   constructor(options: InboxOptions) {
     const ctx = new Context(options.store, options.github, options.skipRepos)
@@ -276,13 +227,11 @@ export class Inbox {
     this.#undoMs = options.undoMs ?? UNDO_MS
     this.#waitMs = options.waitMs ?? WAIT_MS
     this.#idleSyncMs = options.idleSyncMs ?? 0
-    // Fetch the viewer now, since the rows' dots depend on it and a sync that
-    // finds nothing new doesn't fetch it
+    // Warm the viewer login so row dots have it even after a 304 sync.
     this.#ctx.who().catch(() => {})
     this.#scheduleSync()
   }
 
-  /** Load filters.json when it is new or its modification time changed */
   async #loadFilters() {
     if (!this.#filtersPath) return
     const mtime = await stat(this.#filtersPath).then(
@@ -294,10 +243,8 @@ export class Inbox {
     this.#filters = await readFiltersFile(this.#filtersPath)
   }
 
-  /** Return the current inbox view. When `since` matches the current version,
-   *  waits up to `waitMs` for the next state change before responding. A
-   *  request from a page `inBackground`, such as one in a background tab,
-   *  doesn't count as a page asking, so it leaves syncs at the idle interval. */
+  /** Return the inbox view, long-polling up to `waitMs` when `since` matches the current version.
+   *  Background-tab polls don't count as active viewing, so syncing stays on the idle interval. */
   async view(
     since: number | null = null,
     inBackground = false,
@@ -314,7 +261,7 @@ export class Inbox {
 
     const hidden = this.#hidden()
     const inbox = this.#store.inboxRows()
-    // A thread that left the inbox some other way has nothing left to retry
+    // Clear stale send errors for threads no longer in the inbox.
     const present = new Set(inbox.map((r) => r.id))
     for (const id of this.#errors.keys()) if (!present.has(id)) this.#errors.delete(id)
     const rows = inbox
@@ -329,7 +276,7 @@ export class Inbox {
       version: this.#ctx.version,
       mode: this.#ctx.mode,
       rows,
-      // Only a sync the user asked for, or the first one, is the page's business
+      // Show the syncing indicator only for manual refreshes and the initial sync.
       syncing:
         (this.#syncing || this.#nextSync !== null) &&
         (this.#asked || this.#store.meta("synced_at") === null),
@@ -340,8 +287,7 @@ export class Inbox {
     }
   }
 
-  /** The sync status for GET /api/health. Unlike view, it doesn't count as a
-   *  page asking, so the sync interval stays the idle one. */
+  /** Sync status for GET /api/health (does not count as active viewing). */
   health(): Omit<Health, "uptimeSeconds"> {
     return {
       mode: this.#ctx.mode,
@@ -351,13 +297,11 @@ export class Inbox {
     }
   }
 
-  /** The threads of held actions, each with the sighting it was made for */
   #heldThreads(): ShownThread[] {
     return [...this.#held.values()].flatMap((h) => h.threads)
   }
 
-  /** The threads of held actions on which nothing has arrived since the
-   *  page showed them (see Store.unchanged), which the view leaves out */
+  /** Held-action threads with no newer arrivals, hidden from the inbox view. */
   #hidden(): Set<number> {
     return new Set(
       this.#heldThreads().flatMap((t) =>
@@ -366,23 +310,20 @@ export class Inbox {
     )
   }
 
-  /** A page of the threads that aren't in the inbox (see Store.doneRows) */
   done(before: number | null, limit: number): DoneView {
     this.#ctx.open()
     return this.#store.doneRows(before, limit)
   }
 
-  /** Note that a page came back into view, so that syncs are at the poll
-   *  interval again, and sync now if one is due (see #scheduleSync) */
+  /** Resume active polling when a page becomes visible and sync if one is due. */
   wake() {
     if (this.#ctx.closed) return
     this.#lastAsked = Date.now()
     this.#scheduleSync()
   }
 
-  /** Queue a GitHub inbox sync, unless one is queued and hasn't started.
-   *  `force` bypasses If-Modified-Since, also for a queued sync it joins.
-   *  Resolves to whether the sync fetched everything. */
+  /** Queue an inbox sync, coalescing with any sync already queued.
+   *  With `force`, bypasses If-Modified-Since. Resolves to whether the sync completed cleanly. */
   sync(force = false): Promise<boolean> {
     if (this.#ctx.closed) return Promise.resolve(false)
     if (force) this.#timelineFailures.reset()
@@ -399,10 +340,7 @@ export class Inbox {
     return this.#nextSync
   }
 
-  /** Sync, as a task in the queue, and resolve to whether it fetched
-   *  everything. A failure is the view's error. During a throttle or after
-   *  close, it requests nothing and resolves to false, and a throttle's sync
-   *  is scheduled for GitHub's retry time. */
+  /** Runs on #queue; resolves to whether every changed notification was fetched. */
   #sync(force = false): Promise<boolean> {
     if (this.#ctx.closed) return Promise.resolve(false)
     if (this.#ctx.throttled) {
@@ -435,10 +373,7 @@ export class Inbox {
       })
   }
 
-  /** Sync now if a sync is due, or set the timer for when it will be. A sync
-   *  is due a poll interval after the last one ended while a page in view has
-   *  requested the inbox recently, or an idle interval after it otherwise. It
-   *  is never due before GitHub's poll interval or a rate limit's retry time. */
+  /** Run or schedule the next sync, respecting GitHub's poll interval and rate-limit backoff. */
   #scheduleSync() {
     clearTimeout(this.#syncTimer)
     if (this.#ctx.closed || this.#syncing || this.#nextSync) return
@@ -450,16 +385,13 @@ export class Inbox {
     else this.#syncTimer = setTimeout(() => this.#scheduleSync(), at - Date.now())
   }
 
-  /** List and record the inbox, mark done what the rules decide (see #decide
-   *  and #markDone), and log what the sync did: how many notifications GitHub
-   *  listed and how many were new sightings, what the rules marked done, and
-   *  how long it took since `started` */
+  /** Fetch new notifications, update Store, and apply automatic rules. */
   async #pull(force: boolean, started: number): Promise<boolean> {
     const db = this.#store
     await this.#loadFilters()
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: string[] = []
-    // Notifications left for a later sync by a throttle, also in `failed`
+    // Subset of `failed` deferred by rate limiting.
     let held = 0
     let newSightings = 0
     const arrivals = new Map<number, Arrival>()
@@ -468,22 +400,19 @@ export class Inbox {
       this.#pollMs = listing.pollSeconds * 1000
       this.#listed = new Map(listing.threads.map((n) => [n.id, n.updatedAt]))
       if (this.#ctx.closed) return false
-      // Every listed thread, including those in skipped repos, so that a
-      // request for a thread now listed in a skipped repo is not sent
+      // Record repos for all listed threads (including skipped ones) so pending sends respect skipRepos.
       db.setListedRepos(listing.threads)
     }
     const known = db.notificationsAt()
     const changed = threads.filter((n) => known.get(n.id) !== n.updatedAt)
     const runs = await this.#listRuns(changed)
-    // Workflow run notifications whose run this sync didn't find
+    // Workflow run notifications still waiting for a matching run.
     let waiting = 0
-    // Sightings to judge again with a later timeline (see #settled)
+    // Lagging sightings deferred for re-judging.
     let judgeAgain = 0
 
-    // Workflow run notifications go after the others, so that a pull request
-    // in the same listing has its head commit stored. Notifications about the
-    // same subject go one after another, so that each is judged with the one
-    // before it stored.
+    // Process workflow runs second so PRs in the same listing already have headSha stored.
+    // Run notifications for the same subject sequentially so each builds on the previous sighting.
     const isRun = (n: ThreadNotification) => n.subject.kind === "CheckSuite"
     const batches = [changed.filter((n) => !isRun(n)), changed.filter(isRun)]
     for (const batch of listing ? batches : []) {
@@ -528,8 +457,7 @@ export class Inbox {
               }),
               isPull(t) ? this.#changedFiles(t) : undefined,
             ])
-            // A failed run is activity by someone other than the user,
-            // whatever else the timeline has
+            // A failed CI run always counts as external activity, regardless of the timeline.
             const found = n.reason === "ci_activity" ? "activity" : judged.found
             if ((found === "same" || judged.behind) && !this.#settled(n)) {
               judgeAgain++
@@ -555,7 +483,7 @@ export class Inbox {
     if (this.#ctx.closed) return false
     const checked = await this.#runOnlyPulls.check(new Set(arrivals.keys()))
     if (this.#ctx.closed) return false
-    // Drop a waiting rule done whose pull request changed since
+    // Drop deferred rule dones for PRs that changed outside notifications.
     for (const id of checked.updated) this.#unfinished.delete(id)
     const marked = await this.#markDone(
       await this.#decide(arrivals, checked.errors),
@@ -564,18 +492,14 @@ export class Inbox {
     )
 
     if (this.#ctx.closed) return false
-    // A full listing at the next sync while a notification has no run yet, a
-    // sighting is to be judged again, or a rule's done is left to send
+    // Force a full listing next sync while runs, unsettled sightings, or deferred dones remain.
     if (waiting || judgeAgain || this.#unfinished.size) db.setMeta("last_modified", null)
     else if (listing && !failed.length) db.setMeta("last_modified", listing.lastModified)
-    // A delayed filter needs a full listing, but both the rules and the
-    // matching text may change before then. Judge it anew on the next sync.
+    // Re-evaluate delayed filter rules on the next sync since filters or thread text may change.
     for (const [id, d] of this.#unfinished)
       if (d.actor === "filter") this.#unfinished.delete(id)
     db.setMeta("synced_at", new Date().toISOString())
-    // A failed listing of runs or check of a pull request is shown, but the
-    // sync still counts as complete, since it has every notification it could
-    // have
+    // Surface run-listing and PR-check errors, but still treat the sync as complete.
     const fetchError =
       failed.length &&
       `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
@@ -602,15 +526,9 @@ export class Inbox {
     return !failed.length
   }
 
-  /** Whether nothing has arrived on the thread `id` since the sighting
-   *  `arrived`, when given: sema stored none since (see Store.unchanged), and
-   *  GitHub's latest listing has none that sema couldn't store, since it
-   *  lists each of the thread's notifications at most at the time stored. A
-   *  thread in a skipped repo never is. A request sent for it then covers
-   *  only what sema has. With `listed`, the listing must also have each
-   *  notification that a done would be for (see Store.pending), once sema
-   *  has had a listing: GitHub drops a notification marked done elsewhere,
-   *  and a rule leaves those. */
+  /** True if the thread is not skipped, has no newer stored or unstored GitHub arrivals
+   *  since `arrived`, and (with `listed`) every pending notification is still in GitHub's
+   *  latest listing. GitHub omits notifications marked done elsewhere, which rules leave alone. */
   #unchanged(id: number, { arrived, listed }: { arrived?: number; listed?: boolean } = {}) {
     const t = this.#store.threadData(id)
     if (!t || this.#ctx.skips(t.detail.repo)) return false
@@ -623,16 +541,9 @@ export class Inbox {
     return pending.every((p) => this.#listed!.has(p.notification))
   }
 
-  /** Mark done what the rules decided, and the unfinished dones of earlier
-   *  syncs, one thread at a time: send each done on whose thread nothing has
-   *  arrived since it was decided (see #unchanged and #deliver). A done that
-   *  a held action, a failed request, or a throttle keeps from being sent in
-   *  full is sent at the next sync, while nothing arrives on its thread. A
-   *  throttle stops the rest. A thread that something arrived on is judged
-   *  again by the next sync. Nothing is sent in a sync that got no `listed`
-   *  inbox, since only a listing shows which notifications were marked done
-   *  elsewhere: its dones wait for the next sync, which lists in full (see
-   *  #pull). Returns the dones sent in full. */
+  /** Send new and previously deferred rule dones, returning those delivered in full.
+   *  Defers everything when `listed` is false (304), since only a full listing shows
+   *  notifications already marked done elsewhere. */
   async #markDone(
     decided: RuleDone[],
     listed: boolean,
@@ -653,7 +564,7 @@ export class Inbox {
       if (!this.#unchanged(d.id, { arrived: d.arrived, listed: true })) continue
       const t = this.#store.threadData(d.id)!.detail
       const held = this.#heldThreads().some((h) => h.id === d.id)
-      // Another done, such as the user's, covered it
+      // Already covered by another done (e.g., from the user).
       if (!held && !this.#store.pending(d.id, ["done"]).length) continue
       if (failedChecks.has(d.id) || held || (await this.#deliver(d, ["done"], t)) !== null)
         this.#unfinished.set(d.id, d)
@@ -665,26 +576,13 @@ export class Inbox {
     return marked
   }
 
-  /** The dones the rules decide (see decide), one for each inbox thread that
-   *  a rule marks done. A thread is judged at the sighting Store.judged has
-   *  for it, and only when sema has stored everything GitHub lists for it
-   *  (see #unchanged) and it has no done waiting to be sent that still
-   *  stands: nothing arrived on the thread since that done was decided (see
-   *  Store.unchanged). A done that no longer stands is dropped, so that the
-   *  thread is judged at what arrived, in the sync that stored it.
-   *
-   *  A rule that depends on an issue's or pull request's timeline decides
-   *  only from one fetched in this sync that has the sighting's latest
-   *  comment, so that a reply whose notification GitHub hasn't listed yet
-   *  keeps the thread in the inbox. For a thread with a notification in this
-   *  sync's `arrivals`, that is the timeline fetched for the arrival. When
-   *  that fetch failed, the news and the user's close are unknown, so only a
-   *  filter rule that needs neither can act. For any other thread, the stored
-   *  timeline is used only to tell whether to fetch. Sema fetches and stores
-   *  the timeline when none is stored for the sighting, or when a rule would
-   *  mark the thread done going by the stored one, as after a change to
-   *  filters.json. It then decides from the fetched one. When that fetch
-   *  fails, no rule acts. */
+  /** Evaluate automatic rules across inbox threads and return any resulting dones.
+   *  Timeline-dependent rules only act on a timeline fetched in this sync that
+   *  includes the sighting's latest comment, so an unnotified reply keeps the thread
+   *  in the inbox. On an arrival, a failed timeline fetch still lets timeline-independent
+   *  filters run; on a sweep of non-arriving threads, the stored timeline only gates
+   *  whether to refetch (e.g., after editing filters.json), and a failed refetch skips
+   *  all rules for that thread. */
   async #decide(
     arrivals: ReadonlyMap<number, Arrival>,
     failedChecks: ReadonlyMap<number, string>,
@@ -742,11 +640,7 @@ export class Inbox {
     return decided
   }
 
-  /** Fetch the timeline of an inbox issue or pull request for the sighting
-   *  the rules judge, and store it as fresh for the thread's newest sighting,
-   *  since it was fetched after every stored sighting arrived. Null
-   *  during a throttle, when the fetch fails, and once three fetches for the
-   *  sighting have failed in a row (see #timelineFailed). */
+  /** Fetch a fresh timeline for rule evaluation and store it against the thread's newest sighting. */
   async #refetch(
     t: ThreadRef & {
       id: number
@@ -770,10 +664,6 @@ export class Inbox {
     }
   }
 
-  /** Count a failed timeline fetch for the `sighting` of `t`. After the
-   *  third in a row, no sync fetches the timeline for that sighting again until a
-   *  Refresh. The thread stays in the inbox unless a later sighting is
-   *  judged. Returns null. */
   #timelineFailed(t: ThreadRef, sighting: number, error: unknown): null {
     if (this.#timelineFailures.use(sighting))
       logError(
@@ -783,10 +673,8 @@ export class Inbox {
     return null
   }
 
-  /** The filter rules' done for a sighting, or null. When the rules need a
-   *  pull request's changed files, they come from `files` (see #changedFiles),
-   *  where a renamed file has its old path too. A keep is logged once per
-   *  sighting, once no later fetch can change it. */
+  /** Evaluate filter rules, lazily loading PR changed files (including previous paths
+   *  for renames) only if a rule needs them. Logs a keep once per sighting. */
   async #filter(
     thread: Omit<FilterInput, "files" | "items"> &
       ThreadRef & {
@@ -826,12 +714,10 @@ export class Inbox {
     return result.done
   }
 
-  /** A pull request's changed files at the head commit `t.headSha` (see
-   *  Store.files): stored, or else fetched, and stored once the thread is.
-   *  They are undefined after a failed fetch or during a throttle, and a
-   *  later sync tries again. After the third failed fetch at the same head,
-   *  they are null, as when GitHub gives no list, and no sync fetches them
-   *  again. Nothing is stored, so the page still fetches them. */
+  /** Return cached or freshly fetched PR changed files at `t.headSha`.
+   *  Returns `undefined` on transient failures or throttling (retry next sync),
+   *  `null` when GitHub has no list (persisted), or `null` after TRIES failures
+   *  (not persisted so the thread page can still try). */
   async #changedFiles(t: FilesTarget): Promise<ChangedFile[] | null | undefined> {
     const stored = t.id === null ? undefined : this.#store.files(t.id, t.headSha)
     if (stored !== undefined) return stored
@@ -854,12 +740,8 @@ export class Inbox {
     return files
   }
 
-  /** List and store the workflow runs of each repo with a workflow run
-   *  notification in `changed` or an inbox pull request that shows a failed
-   *  run, so that a re-run that passed clears it. Each repo is listed once,
-   *  except during a throttle. A failed listing leaves the stored runs as
-   *  they were. Returns the repos it tried to list, which a throttle leaves
-   *  out, and an error for each failed listing. */
+  /** Refresh completed workflow runs for repos with new run notifications or inbox PRs
+   *  currently showing failed runs (so passing re-runs clear them). */
   async #listRuns(
     changed: readonly ThreadNotification[],
   ): Promise<{ tried: Set<string>; errors: string[] }> {
@@ -885,16 +767,9 @@ export class Inbox {
     return { tried, errors }
   }
 
-  /** What the workflow run notification `n` is about: the pull request whose
-   *  thread has it already, or else the pull request its failed run is for,
-   *  as a notification of that pull request, or else the run (see
-   *  subjectKey). The pull request is the one GitHub lists for the run, or
-   *  else a stored open one with the run's head commit. A notification in a
-   *  thread that isn't a pull request's stays there. It is null while no
-   *  stored run matches, so that a later sync looks again, and a try counts
-   *  only when this sync `tried` to list the repo's runs, which a throttle
-   *  prevents. After TRIES tries, or with a title that has no workflow
-   *  and branch, the notification is about itself. */
+  /** Resolve a workflow run notification to its PR (rewriting subject to PullRequest),
+   *  its standalone failed run, or null to retry next sync while waiting for the run to appear.
+   *  Falls back to the raw notification after TRIES attempts or an unrecognized title. */
   #runOf(
     n: ThreadNotification,
     tried: boolean,
@@ -927,14 +802,8 @@ export class Inbox {
     return pull === null ? { n, run } : asPull(pull)
   }
 
-  /** What sema found at a new sighting of an issue or pull request, from a
-   *  freshly fetched timeline (see foundSince, which compares it with the
-   *  stored timeline and `previousBody`, the opening post at the previous
-   *  sighting). What sema found at a later sighting is logged, with the new
-   *  items when it is `activity`. When the timeline can't be fetched or is
-   *  behind the notification, `found` is null and `failure` has why. A
-   *  thread with no timeline has `found` null too. A thread not stored yet
-   *  (`id` null) has no previous sighting. `readText` is foundSince's. */
+  /** Fetch a fresh timeline for an arriving issue/PR sighting and classify what changed
+   *  since the previous sighting (see foundSince). */
   async #judge(t: {
     id: number | null
     repo: string
@@ -951,7 +820,7 @@ export class Inbox {
   }): Promise<{
     found: Found | null
     readText: boolean
-    /** Whether the timeline lacks a new head commit (see lacksHead) */
+    /** True when the timeline does not yet include the PR's new head commit. */
     behind?: boolean
     events?: TimelineEvent[]
     failure?: unknown
@@ -972,7 +841,7 @@ export class Inbox {
         me,
       )
       const on = `${nameOf(t)} at ${t.updatedAt}`
-      // A failed run is activity whatever the timeline has (see #pull)
+      // Failed CI runs are overridden to "activity" in #pull, so skip timeline logging.
       if (previous && t.reason !== "ci_activity")
         match(found)
           .with("activity", () => {
@@ -989,14 +858,8 @@ export class Inbox {
     }
   }
 
-  /** Whether to store the sighting of `n` when its timeline may be lagging (sema
-   *  found `same`, or the timeline lacks the new head commit). The first call for
-   *  an `updatedAt` records the time and returns false, so a later sync judges the
-   *  sighting again with a fresh timeline that may have the missing comment or
-   *  commit. Returns true once JUDGE_AGAIN_MS has passed since that call. Until
-   *  the sighting is stored, GitHub lists the notification at a time sema hasn't
-   *  stored, so no done is sent for the thread (see #unchanged). The time is only
-   *  in memory, so a restart starts the wait over. */
+  /** Hold off storing a sighting whose timeline looks behind GitHub's notification
+   *  until JUDGE_AGAIN_MS has elapsed, giving the timeline API time to catch up. */
   #settled(n: ThreadNotification): boolean {
     const first = this.#unsettled.get(n.id)
     if (first?.updatedAt === n.updatedAt) return Date.now() - first.at >= JUDGE_AGAIN_MS
@@ -1004,10 +867,8 @@ export class Inbox {
     return false
   }
 
-  /** Hold a user action on threads as the page showed them, to be sent at
-   *  its deadline unless it is undone first. Refuses it when a thread is
-   *  unknown, or stale: something arrived on it since the page showed it, or
-   *  a held action on it has nothing newer. */
+  /** Hold a user action for the undo window before sending.
+   *  Refuses if any thread is unknown, has newer arrivals, or already has a held action. */
   act(shown: ShownThread[], act: UserAct) {
     this.#ctx.open()
     if (this.#flushing) throw new Error("sema is shutting down")
@@ -1025,8 +886,7 @@ export class Inbox {
     return { batch, undoMs: Math.max(0, this.#undoMs - UNDO_GRACE_MS) }
   }
 
-  /** Drop a held action before its deadline. Returns its threads, or null
-   *  when it is past its deadline or unknown. */
+  /** Cancel a held action before its undo deadline, returning its thread IDs or null. */
   undo(batch: string): number[] | null {
     this.#ctx.open()
     const held = this.#held.get(batch)
@@ -1037,22 +897,18 @@ export class Inbox {
     return held.threads.map((t) => t.id)
   }
 
-  /** Drop the error from a thread's last failed user request, if any */
   dismiss(threadId: number) {
     if (this.#errors.delete(threadId)) this.#ctx.changed()
   }
 
-  /** Record that the user has the thread's page open with its content for
-   *  when its sighting `arrived` had arrived last, and has seen the items
-   *  `keys`. Returns false for an unknown thread or sighting. */
+  /** Record that the user opened a thread at `arrived` and saw `keys`. Returns false if unknown. */
   markSeen(threadId: number, arrived: number, keys: string[]): boolean {
     const changed = this.#store.markSeen(threadId, arrived, keys)
     if (changed) this.#ctx.changed()
     return changed !== null
   }
 
-  /** Run `task` once every task queued before it has ended, so that no sync
-   *  and send overlap */
+  /** Enqueue a task on #queue so syncs and sends never overlap. */
   #run<T>(task: () => Promise<T>): Promise<T> {
     const run = this.#queue.then(task)
     this.#queue = run.then(
@@ -1062,8 +918,7 @@ export class Inbox {
     return run
   }
 
-  /** At a held action's deadline, queue its send, or wait until GitHub's
-   *  throttle ends. During a flush, drop it instead if throttled. */
+  /** Enqueue a held action once its undo window closes, or delay/drop if throttled. */
   #due(batch: string, held: Held) {
     if (held.undoable) held.dueAt = Date.now()
     held.undoable = false
@@ -1088,23 +943,13 @@ export class Inbox {
     })
   }
 
-  /** Send a held action's requests after a sync that started at or after
-   *  its deadline, thread by thread. A thread's requests are sent only while
-   *  nothing has arrived on it since the page showed it (see #unchanged and
-   *  #deliver; for Unsubscribe, a notification's `unsubscribe` goes before
-   *  its `done`). A thread whose requests GitHub only partly accepted stays
-   *  in the inbox, so the user's next action on it sends only the rest. A
-   *  rule's done that waited for the action is dropped once the action's
-   *  requests are sent (see #unfinished), since the rule judged a sighting
-   *  that the action may have resolved. A failed request or write gives the thread the error. So does dropping a
-   *  thread for a failed sync or a skipped repo. A throttle holds the threads
-   *  not yet sent until GitHub's time. In simulate, nothing is synced. */
+  /** Deliver a held user action thread by thread after a fresh sync (live mode only).
+   *  Skips threads with newer arrivals and pauses remaining threads if throttled. */
   async #send(batch: string, held: Held) {
     if (this.#ctx.closed) return
     if (this.#ctx.throttled) return this.#due(batch, held)
     const live = this.#ctx.mode === "live"
-    // A complete sync that started after the deadline, such as one for
-    // another held action due at the same time, will do
+    // Reuse a complete sync that already started after the deadline.
     const synced =
       !live ||
       (this.#pulled.complete && this.#pulled.at >= held.dueAt) ||
@@ -1134,10 +979,9 @@ export class Inbox {
         ? null
         : await this.#deliver({ actor: "user", ...next }, kinds, detail)
       if (stopped?.error !== undefined) fail(stopped.kind, stopped.error)
-      // A throttle that began between a thread's requests holds the rest
+      // Throttled mid-batch; reschedule the remaining threads.
       else if (stopped && !this.#ctx.closed) return this.#due(batch, held)
-      // A rule's done that was decided while this action was held is from
-      // before these requests. The next sync judges the thread as they left it.
+      // Drop any rule done decided before these requests; the next sync will re-evaluate.
       if (!drop) this.#unfinished.delete(next.id)
       held.threads.shift()
       this.#ctx.changed()
@@ -1146,18 +990,9 @@ export class Inbox {
     this.#ctx.changed()
   }
 
-  /** Send the requests that an action on the thread `t` still needs, and
-   *  record each as an action once GitHub accepts it: one request for each
-   *  notification with no action of that kind at its newest sighting (see
-   *  Store.pending), in the order of `kinds`. This is the only code that
-   *  sends or records a done or an unsubscribe, for a rule and for the user.
-   *  The caller has checked that nothing arrived on the thread since the rule
-   *  decided or the page showed the thread (see #unchanged). Nothing arrives
-   *  while the requests are sent, since a sync and a send never overlap. A
-   *  failed request, a failed write to the store, a throttle, or the inbox
-   *  closing stops the rest. A later call sends only what is left. Returns
-   *  null when nothing is left to send, and otherwise the kind it stopped at,
-   *  with the error when one stopped it. */
+  /** Sole chokepoint for sending and recording done/unsubscribe actions.
+   *  Callers must verify #unchanged first; #queue guarantees no sync overlaps delivery.
+   *  Returns null if every pending notification succeeded, or where delivery stopped. */
   async #deliver(
     a: { actor: "user"; id: number; arrived: number } | RuleDone,
     kinds: readonly ActionKind[],
@@ -1181,10 +1016,7 @@ export class Inbox {
     return null
   }
 
-  /** Send one request for a notification of `thread`, log how it ended, and
-   *  hold back every later sync and send for a throttle. Returns its error,
-   *  or null when GitHub accepted it. In simulate, nothing is sent, and it
-   *  returns null. */
+  /** Send one notification write in live mode (no-op in simulate). Returns an error string or null. */
   async #request(
     kind: ActionKind,
     notification: string,
@@ -1202,7 +1034,6 @@ export class Inbox {
     }
   }
 
-  /** Wait until the queue is empty */
   async idle(): Promise<void> {
     for (let tail; tail !== this.#queue;) {
       tail = this.#queue
@@ -1210,13 +1041,11 @@ export class Inbox {
     }
   }
 
-  /** Send every held action now, as at its deadline, and resolve once the
-   *  queue is empty. From then on, Undo and new actions are refused. A held
-   *  action blocked by GitHub's throttle is dropped. */
+  /** Flush all held actions immediately for shutdown, dropping any blocked by throttling. */
   async flush() {
     if (this.#flushing || this.#ctx.closed) return
     this.#flushing = true
-    // A held action with no timer is already queued to be sent
+    // Skip actions without a timer; they are already queued.
     for (const [batch, held] of this.#held) {
       if (held.timer === undefined) continue
       clearTimeout(held.timer)
@@ -1225,9 +1054,7 @@ export class Inbox {
     await this.idle()
   }
 
-  /** Stop syncing and sending, drop the held actions, wait for a request in
-   *  flight to be written, and close the store. A shutdown calls flush() first
-   *  so that the held actions are sent. */
+  /** Stop syncing, drop remaining held actions, wait for in-flight work, and close the store. */
   async close() {
     if (this.#ctx.closed) return
     this.#ctx.close()

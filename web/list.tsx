@@ -1,6 +1,4 @@
-// The inbox and Done lists, under their tabs. An inbox row swipes right for
-// Done and left for Unsubscribe. Under a mouse, it has buttons for the same
-// actions and a link to the thread on GitHub.
+// Inbox and Done list views with touch swipe actions and desktop hover controls.
 
 import { signal } from "@preact/signals"
 import type { ComponentChildren } from "preact"
@@ -38,12 +36,12 @@ import { applyScroll, LIST_PATHS, list, threadPath, type List } from "./route.ts
 import { Icon, ModePill, RowSummary, Status } from "./parts.tsx"
 import type { DoneRow, InboxRow, ThreadRow, UserAct } from "../src/types.ts"
 
-/** Touches this close to the screen edge are left to the browser's gestures */
+/** Margin from screen edges reserved for browser navigation gestures. */
 const SWIPE_EDGE_PX = 22
-/** Fraction of the row width past which a swipe acts */
+/** Fraction of row width required to trigger a swipe action. */
 const SWIPE_THRESHOLD = 0.35
 
-/** Rows mid-swipe or animating out; the list holds still while any are */
+/** Count of rows mid-swipe or animating out; freezes list updates while nonzero. */
 const busy = signal(0)
 
 export function ListView() {
@@ -131,8 +129,7 @@ export function ListView() {
   )
 }
 
-/** A list's tab: the page's heading when the list is on screen, and a link
- *  to it otherwise */
+/** List navigation tab: heading when active, link otherwise. */
 function Tab({ name, children }: { name: List; children: ComponentChildren }) {
   if (name === list.value) return <h1 class="topbar-title">{children}</h1>
   return (
@@ -152,8 +149,7 @@ function Tab({ name, children }: { name: List; children: ComponentChildren }) {
   )
 }
 
-/** The threads that aren't in the inbox, latest done first, loaded again
- *  whenever the inbox changes */
+/** Done threads ordered newest first, reloaded whenever the inbox version changes. */
 function DoneList() {
   const d = doneList.value
   const version = view.value?.version
@@ -193,9 +189,7 @@ function DoneList() {
   )
 }
 
-/** Follow a touch drag on a row: past SWIPE_THRESHOLD of its width, or on a
- *  flick, it slides out and collapses, then the act is sent for `thread` as
- *  the row showed it when the drag began */
+/** Track a horizontal touch swipe on an inbox row, committing Done (right) or Unsubscribe (left) past threshold or on flick. */
 function swipe(e: PointerEvent, row: HTMLElement, thread: ThreadRow) {
   const wrap = row.parentElement
   if (!wrap || wrap.classList.contains("committing")) return
@@ -212,8 +206,7 @@ function swipe(e: PointerEvent, row: HTMLElement, thread: ThreadRow) {
       return "x"
     },
     move(_, x) {
-      // A row with nothing to unsubscribe from, such as a release's, only
-      // swipes to Done
+      // Non-unsubscribable rows (such as releases) only swipe right for Done.
       dx = Math.max(thread.unsubscribable ? -width : 0, Math.min(width, x))
       row.style.transform = `translate3d(${dx}px, 0, 0)`
       wrap.classList.toggle("swiping-right", dx > 0)
@@ -240,13 +233,12 @@ function swipe(e: PointerEvent, row: HTMLElement, thread: ThreadRow) {
   })
 }
 
-/** Slide a thread's row out, right for Done and left for Unsubscribe, and
- *  collapse it, then send the act for `thread` as the row showed it */
+/** Animate a row out (right for Done, left for Unsubscribe), collapse it, and commit the action. */
 export async function leave(thread: ThreadRow, act: UserAct) {
   const wrap = document.querySelector(`.row-wrap[data-thread="${thread.id}"]`)
   const row = wrap?.querySelector(".thread-row")
   busy.value++
-  // Its row stays up while `busy`, but the highlight can't go back to it
+  // Row stays mounted while `busy`, but mark it gone so keyboard focus skips it.
   setGone(thread.id, thread.arrived)
   if (
     wrap instanceof HTMLElement &&
@@ -268,7 +260,7 @@ export async function leave(thread: ThreadRow, act: UserAct) {
   void commitAction(thread, act, false)
 }
 
-/** A thread's row, which has only the link to GitHub when the thread is done */
+/** Thread list row; done rows omit swipe backgrounds and Done/Unsubscribe buttons. */
 function Row({ row, highlighted }: { row: InboxRow | DoneRow; highlighted: boolean }) {
   const done = "done" in row ? row.done : null
   return (

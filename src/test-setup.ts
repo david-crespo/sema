@@ -1,5 +1,4 @@
-// Audits each store a test closes (see Store.check), and fails the test when
-// one breaks an invariant.
+// Runs Store.check() whenever a test closes a Store and fails the test on any invariant violation.
 
 import { afterEach, expect } from "vitest"
 import { Store } from "./store.ts"

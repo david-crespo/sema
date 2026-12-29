@@ -1,6 +1,6 @@
-// Drives the inbox through failed requests, closes mid-sync, and random
-// interleavings of sightings, actions, and restarts, and checks the store's
-// invariants (see Store.check) and what the user sees after each step.
+// Fuzzes Inbox against failed requests, mid-sync closes, and random interleavings
+// of sightings, actions, and restarts. Verifies Store.check() and protocol
+// invariants after every step.
 
 import {
   mkdtempSync,
@@ -28,8 +28,8 @@ import {
   type WorkflowRun,
 } from "./types.ts"
 
-// Sema reads filters.json in every sync. The interleavings' fake clock would
-// run on during a real read, so that a sync took a random time.
+// Make filters.json reads synchronous so fake timers in interleaving tests stay
+// deterministic.
 vi.mock("node:fs/promises", async (original) => ({
   ...(await original<typeof import("node:fs/promises")>()),
   stat: async (path: string) => statSync(path),
@@ -40,13 +40,13 @@ vi.mock("node:fs/promises", async (original) => ({
 const at = (minute: number, second = 0) =>
   `2026-11-20T10:${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}.000Z`
 
-/** A notification of pull request `number` of o/r, judged from its timeline */
+/** Notification for PR `number` in `o/r`, judged from its timeline. */
 const pull = (id: string, when: string, number = 7, reason = "subscribed") => {
   const n = makeNotification(id, when, reason, "o/r", number)
   return { ...n, subject: { ...n.subject, latestCommentUrl: null } }
 }
 
-/** The notification of a failed CI run on `branch` that ended at `when` */
+/** Notification for a failed CI run on `branch` ending at `when`. */
 const checkSuite = (id: string, when: string, branch: string): ThreadNotification => ({
   ...makeNotification(id, when, "ci_activity"),
   subject: {
@@ -57,7 +57,7 @@ const checkSuite = (id: string, when: string, branch: string): ThreadNotificatio
   },
 })
 
-/** A failed CI run on `branch` at `headSha` that ended at `when` */
+/** Failed CI workflow run on `branch` at `headSha` ending at `when`. */
 const failedRun = (
   id: number,
   when: string,
@@ -79,8 +79,7 @@ const failedRun = (
   updatedAt: when,
 })
 
-/** `client`, calling `before` with each request's number, from 1, and name
- *  before making it. A request fails when `before` throws. */
+/** Wraps `client` to call `before(n, method)` (1-indexed) before each request; throwing fails the request. */
 function counted(client: GitHubClient, before: (n: number, name: string) => void) {
   let n = 0
   return Object.fromEntries(
@@ -98,7 +97,7 @@ function counted(client: GitHubClient, before: (n: number, name: string) => void
   ) as unknown as GitHubClient
 }
 
-/** A thread as the page shows it, to act on */
+/** Thread reference passed to `inbox.act` from a visible row. */
 const shownOf = (row: ThreadRow) => ({ id: row.id, arrived: row.arrived })
 
 interface Sighting {
@@ -111,7 +110,7 @@ interface Sighting {
   found: string | null
 }
 
-/** What a test database has, read from its own connection */
+/** Read-only SQLite handle for inspecting sightings and actions in a test DB. */
 function reader(path: string) {
   const db = new DatabaseSync(path, { readOnly: true })
   return {
@@ -145,8 +144,7 @@ function reader(path: string) {
 }
 type Reader = ReturnType<typeof reader>
 
-/** Every request GitHub accepted, as "kind notification", less those with a
- *  stored action: each accepted request should have one */
+/** Accepted GitHub writes (`"kind notification"`) that do not have a matching stored action. */
 function unrecorded(writes: readonly string[], db: Reader): string[] {
   const left = [...writes]
   for (const a of db.actions()) {
@@ -167,12 +165,10 @@ const dbPath = () => {
 }
 
 describe("fault sweep", () => {
-  /** Sync once with pull request 7 in the inbox, then make the sync under
-   *  test: a new sighting of 7 that merges it, a failed run that joins 7 by
-   *  its pull request number, a new pull request 8, and a failed run that
-   *  joins 8 by its head commit. `during` is called before each request of
-   *  the sync under test. Returns the inbox after that sync, and the number
-   *  of requests it made. */
+  /** Seeds PR 7 in the inbox, then runs a second sync that exercises merging PR 7,
+   *  a failed run matched to PR 7 by number, a new PR 8, and a failed run matched to
+   *  PR 8 by head SHA. Invokes `during(n, inbox)` before each request in the second
+   *  sync and returns the resulting state and request count. */
   async function representative(path: string, during: (n: number, inbox: Inbox) => void) {
     const { state, client } = makeFakeGitHub()
     // The number of requests before the sync under test
@@ -216,10 +212,9 @@ describe("fault sweep", () => {
     return { inbox, store, state, client, listings: [...first, ...state.inbox], requests }
   }
 
-  /** Mark each inbox thread done, and check that each leaves the inbox and
-   *  that each request GitHub accepted has a stored action. GitHub lists
-   *  each of the `listings` that sema stored, and no other, as if those it
-   *  didn't store were marked done elsewhere. */
+  /** Marks every remaining inbox thread done and verifies the inbox empties with no
+   *  unrecorded GitHub writes. Restricts GitHub's listing to sightings already stored,
+   *  simulating unstored ones having been marked done elsewhere. */
   async function doneWorks(
     inbox: Inbox,
     store: Store,
@@ -288,7 +283,7 @@ describe("fault sweep", () => {
   })
 })
 
-/** A random number generator for `seed`: mulberry32 */
+/** Deterministic PRNG (mulberry32) for `seed`. */
 function random(seed: number) {
   let a = seed
   return () => {
@@ -302,13 +297,12 @@ function random(seed: number) {
 describe("interleavings", () => {
   const UNDO_MS = 1000
   const POLL_MS = 60_000
-  /** How many syncs a failed run's notification waits for its run */
+  /** Syncs a failed-run notification waits for its workflow run before becoming standalone. */
   const RUN_TRIES = 3
   afterEach(() => vi.useRealTimers())
 
-  /** What filters.json can have: a rule that needs the timeline and leaves
-   *  what addresses the user, one that matches every thread without it, and
-   *  one that keeps every thread from both */
+  // Filter fixtures for filters.json: timeline-based (skipping addressed threads),
+  // match-all without timeline, and a keep rule that overrides both.
   const BOBS = { id: "bobs", name: "bobs", itemActors: ["bob"], skipIfAddressed: true }
   const ALL = { id: "all", name: "all", repo: "o/r" }
   const KEEP = { id: "keep", name: "keep", repo: "o/r", keep: true }
@@ -318,12 +312,10 @@ describe("interleavings", () => {
   const tick = (k: number) =>
     new Date(Date.parse("2026-11-20T10:00:00.000Z") + k * 10_000).toISOString()
 
-  /** Run `steps` random steps for `seed` on pull request 7, with two of its
-   *  notifications, a failed run's notification on its branch, and one on
-   *  main, and on pull request 9, whose only notification is a failed run's,
-   *  so that GitHub lists nothing when it is merged or reopened, checking the
-   *  invariants after each. Then check that quiet syncs store what GitHub
-   *  lists, and that a filter that matches all of it marks it done. */
+  /** Runs `steps` seeded random operations across PR 7 (two notifications plus a
+   *  failed-run notification), a standalone failed run on `main`, and PR 9 (tracked
+   *  only via failed runs). Checks all invariants after each step, then verifies quiet
+   *  syncs converge and a match-all filter clears eligible threads. */
   async function interleave(seed: number, steps: number, lines: string[]) {
     const rand = random(seed)
     const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)]!
@@ -342,8 +334,7 @@ describe("interleavings", () => {
     state.subjects["https://api.github.com/repos/o/r/pulls/9"] = pr9
     const timeline9: TimelineEvent[] = []
     state.timelines["o/r#9"] = timeline9
-    /** The time of the user's last close or merge of the pull request that
-     *  the notification `id` is about, or "" */
+    /** Timestamp of the user's last close or merge on the PR for notification `id`, or `""`. */
     const lastClose = (id: string) =>
       (id === "f" ? timeline9 : timeline)
         .flatMap((e) =>
@@ -353,47 +344,35 @@ describe("interleavings", () => {
         .at(-1) ?? ""
     state.runs["o/r"] = []
 
-    // What GitHub lists now: each notification at its latest time, until it
-    // is marked done
+    // Current GitHub notification list (each notification at its latest timestamp until marked done).
     const truth = new Map<string, ThreadNotification>()
     const ticks = new Map<string, number>()
     const publish = () => void (state.inbox = [...truth.values()])
     const fail = { subject: false, writes: false }
     const violations: string[] = []
     let store = new Store(path, "live")
-    // When each held act is due to be sent, and whether a refresh is running:
-    // the listings that may come sooner than GitHub's poll interval, since
-    // sema lists the inbox before it sends an act, and when the user asks
+    // Track due actions and manual refreshes, which are exempt from GitHub's poll interval.
     let sends: { batch: string; at: number }[] = []
     let refreshing = false
-    // Whether the inbox restarted since the last listing, which it then
-    // lists at once, as it doesn't keep GitHub's poll interval
+    // Restarts don't persist the poll interval, so the first listing after a restart is exempt.
     let restarted = false
-    // Sends due with the last listing's that may list again, after an
-    // incomplete sync, which a failed subject fetch makes
+    // Extra poll-exempt listings allowed when a failed subject fetch forces a retry for co-due actions.
     let owed = 0
     let incomplete = false
-    // How many times a notification has arrived, which is GitHub's
-    // Last-Modified for the listing, and whether GitHub answers a listing
-    // with If-Modified-Since at that as not modified, even when a
-    // notification was marked done since
+    // Monotonic Last-Modified token and toggle for simulating 304 responses even after external dones.
     let version = 0
     let notModified = rand() < 0.5
-    // Notifications marked done on GitHub from elsewhere, which only the
-    // user's own Done may send a request for
+    // Notifications marked done outside sema; automatic rules must not send writes for these.
     const elsewhere = new Set<string>()
-    // For each request GitHub accepted, in order, the newest sighting sema
-    // had stored
+    // Newest stored sighting ID at the moment each GitHub write was accepted.
     const accepted: number[] = []
-    // The newest sighting sema had stored when the last sync that fetched a
-    // timeline ended, or Infinity while it runs, and what that was at each
-    // accepted request
+    // Newest sighting ID covered by the last timeline fetch (Infinity while in flight), recorded per accepted write.
     let fetchedThrough = -1
     let fetching = false
     const fresh: number[] = []
-    // The user's last close of the pull request at each accepted request
+    // User's last close/merge timestamp on the PR at each accepted write.
     const closes: string[] = []
-    // The rules filters.json had at each accepted request
+    // Active filters.json rules at each accepted write.
     const inForce: FilterRule[][] = []
     const github: GitHubClient = {
       ...client,
@@ -429,7 +408,7 @@ describe("interleavings", () => {
       },
       async write(op, id) {
         if (fail.writes && rand() < 0.5) throw new Error("GitHub 502 on a write")
-        // A request covers what GitHub has, so sema must have it all
+        // Never send a write for a notification newer than what is stored.
         const listed = truth.get(id)?.updatedAt
         const stored = store.notificationsAt().get(id)
         if (listed && (!stored || listed > stored))
@@ -454,10 +433,10 @@ describe("interleavings", () => {
     const saveFilters = (rules: FilterRule[]) => {
       filters = rules
       writeFileSync(filtersPath, JSON.stringify({ rules }))
-      // Sema reads the file again when its time changes
+      // Bump mtime so Inbox reloads filters.json.
       utimesSync(filtersPath, ++saves, saves)
     }
-    // With a fine-grained token for o, so that sema could merge o/r#7
+    // Enable fine-grained token for owner "o" to ensure background syncs never send merges.
     const start = () =>
       new Inbox({
         store,
@@ -471,13 +450,13 @@ describe("interleavings", () => {
     const reasons: Record<string, string> = { p: "subscribed", q: "mention" }
     let eventId = 1
     let runId = 100
-    /** The branch of each failed run's notification */
+    /** Branch name for each failed-run notification ID. */
     const branches: Record<string, string> = { c: "fix", e: "main", f: "feat" }
     const notificationOf = (id: string, k: number) =>
       branches[id]
         ? checkSuite(id, tick(k), branches[id])
         : pull(id, tick(k), 7, reasons[id])
-    /** A later listing of notification `id`, with a comment by `who` */
+    /** Advances notification `id` to a new timestamp, optionally adding a comment by `who`. */
     const arrive = (id: string, who: string | null) => {
       const k = (ticks.get(id) ?? 0) + 1 + Math.floor(rand() * 3)
       ticks.set(id, k)
@@ -493,9 +472,8 @@ describe("interleavings", () => {
           at: tick(k),
           body: `Comment ${eventId}`,
         })
-      // A failed run ends just before its notification, unless GitHub hasn't
-      // listed it yet. On pull request 7's branch, it is for the pull request
-      // by its number or only by its head commit.
+      // Usually record a completed run ending 5s before the CheckSuite notification.
+      // For PR 7's branch, randomly match by PR number or only by head SHA.
       const branch = branches[id]
       if (branch && rand() < 0.8) {
         const ended = new Date(Date.parse(tick(k)) - 5000).toISOString()
@@ -512,12 +490,12 @@ describe("interleavings", () => {
       await vi.advanceTimersByTimeAsync(ms)
       await inbox.idle()
     }
-    /** The page's view: its rows, and the newest sighting it has */
+    /** Last rendered inbox view and the newest sighting ID stored when it was fetched. */
     let page = { rows: [] as { id: number; arrived: number }[], through: 0 }
     const newest = () => db.sightings().at(-1)?.id ?? 0
-    /** Held acts, each with the newest sighting the page had */
+    /** In-flight user actions held in the undo window, with the sighting bound shown on the page. */
     const acts: { batch: string; thread: number; through: number }[] = []
-    /** The sighting each thread's page was last opened at */
+    /** Newest sighting ID at which each thread was opened. */
     const opened = new Map<number, number>()
     const log: string[] = []
 
@@ -553,8 +531,7 @@ describe("interleavings", () => {
           return `${merging ? "merged" : "reopened"} at ${k}`
         },
         async () => {
-          // Pull request 9 changes after every notification so far, and
-          // GitHub lists nothing for it
+          // Mutate PR 9 without emitting a GitHub notification (run-only PR check).
           const merging = pr9.state === "open"
           const who = merging ? pick(["me", "bob"]) : "bob"
           const when = tick(Math.max(0, ...ticks.values()) + 1)
@@ -609,8 +586,7 @@ describe("interleavings", () => {
         },
         async () => {
           page = { rows: (await inbox.view()).rows, through: newest() }
-          // A sync the view started ends before GitHub changes again, since
-          // a done can't help covering what arrives during it
+          // Let any sync triggered by view() finish before further GitHub changes.
           await inbox.idle()
           return `view through ${page.through}`
         },
@@ -638,9 +614,7 @@ describe("interleavings", () => {
           const through = Math.max(0, ...acts.map((a) => a.through))
           await advance(UNDO_MS + 1)
           acts.length = 0
-          // A user's done covers only what the page had: each sighting of
-          // its notification arrived by then, or found only the user's own
-          // activity
+          // A user done must only cover sightings already shown on the page (or own-only sightings).
           for (const a of db.actions()) {
             if (before.has(a.id) || a.actor !== "user" || a.kind !== "done") continue
             const covered = db
@@ -689,8 +663,7 @@ describe("interleavings", () => {
     /** Whether the sighting `s` adds nothing (see Store) */
     const addsNothing = (s: Sighting, all: readonly Sighting[]) =>
       (s.found === "changed" || s.found === "same") && !addressed(s, all)
-    /** The unresolved sightings: those after their notification's last done, by
-     *  default of all the `actions`, that add something */
+    /** Sightings after their notification's last done in `actions` that add something. */
     const unresolvedOf = (all: readonly Sighting[], actions = db.actions()) => {
       const done = new Map<string, string>()
       for (const a of actions)
@@ -707,18 +680,13 @@ describe("interleavings", () => {
       if (state.pollViolations.length)
         throw new Error(`a listing too soon: ${state.pollViolations}`)
       expect(unrecorded(state.writes, db), "requests without an action").toEqual([])
-      // Only the user merges or sets auto-merge, through the page, which this
-      // test never does
+      // Syncs and rules must never issue merge or auto-merge requests.
       expect([...state.merges, ...state.autoMerges], "merge requests").toEqual([])
       const all = db.sightings()
       const unresolved = unresolvedOf(all)
-      // The merged, own, and unsubscribed rules never act on a sighting that
-      // newly addresses the user, nor a filter with skipIfAddressed on one
-      // that addresses the user at all, except that the merged rule acts on a
-      // failed run's from before the user's close: the newest unresolved one
-      // of the thread when they decide, which is what sema had stored when it
-      // sent the request, since nothing on the thread arrived after. A done is
-      // sent when they decide, or resent with nothing arrived since.
+      // Audit every accepted write against rule invariants: active filters, single
+      // unresolved sighting (except merged), fresh timeline, and no clearing of
+      // sightings that address the user (except failed runs from before the user's close).
       const actions = db.actions()
       expect(actions.length, "an action for each accepted request").toBe(accepted.length)
       for (const [i, a] of actions.entries()) {
@@ -741,7 +709,7 @@ describe("interleavings", () => {
           throw new Error(
             `${a.actor} marked thread ${a.thread_id} done with sightings ${left.map((s) => s.id)} unresolved`,
           )
-        // This filter needs no timeline and marks done what addresses the user
+        // ALL needs no timeline and intentionally matches addressed threads.
         if (a.rule === ALL.id) continue
         const resent = earlier.some(
           (b) =>
@@ -750,9 +718,7 @@ describe("interleavings", () => {
             !thread.some((s) => s.id > accepted[actions.indexOf(b)]! && s.id <= bound),
         )
         if (resent) continue
-        // A rule decides from a timeline fetched in the same sync, and its
-        // done is sent then, or later with nothing arrived since but the
-        // user's own activity
+        // Rule writes require a timeline fetched since the last non-own sighting arrived.
         const since = thread.filter(
           (s) => s.id > fresh[i]! && s.id <= bound && s.found !== "own",
         )
@@ -791,7 +757,7 @@ describe("interleavings", () => {
           ).toBe(false)
       }
     }
-    /** Sync a few times with a page in view, as quiet time passes */
+    /** Runs `syncs` quiet poll cycles with a page in view and checks invariants after each. */
     const quiet = async (syncs: number) => {
       for (let i = 0; i < syncs; i++) {
         await inbox.view()
@@ -799,7 +765,7 @@ describe("interleavings", () => {
         check()
       }
     }
-    /** The notifications GitHub lists that sema hasn't stored as listed */
+    /** Listed GitHub notifications not yet stored at their current `updatedAt`. */
     const unstored = (only: (n: ThreadNotification) => boolean = () => true) => {
       const stored = store.notificationsAt()
       return [...truth.values()]
@@ -816,8 +782,7 @@ describe("interleavings", () => {
         log.push(await step())
         check()
       }
-      // While runs can't be listed, a failed run's notification has a thread
-      // of its own after RUN_TRIES syncs
+      // Even when workflow runs return 403, failed-run notifications become standalone threads after RUN_TRIES syncs.
       Object.assign(fail, { subject: false, writes: false })
       state.timelineError = null
       state.runsError = new Error("GitHub 403")
@@ -826,17 +791,15 @@ describe("interleavings", () => {
         unstored((n) => n.subject.kind === "CheckSuite"),
         "failed runs not stored",
       ).toEqual([])
-      // With nothing failing, every notification is stored, or the view says
-      // why not
+      // With no active errors, quiet syncs store every listed notification (or surface a view error).
       state.runsError = null
       await quiet(RUN_TRIES + 1)
       const { error } = await inbox.view()
       if (!error) expect(unstored(), "notifications not stored").toEqual([])
 
-      // A filter that matches every thread then leaves only those with more
-      // than one unresolved sighting, or with a notification marked done
-      // elsewhere. The refresh makes up for timeline fetches that sema gave
-      // up on.
+      // Enabling the match-all filter clears every eligible single-sighting thread
+      // that was not marked done elsewhere. Force a refresh to recover any abandoned
+      // timeline fetches.
       saveFilters([ALL])
       notModified = false
       refreshing = true
@@ -857,7 +820,7 @@ describe("interleavings", () => {
       ).toEqual([])
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e)
-      // A replay shows sema's log too
+      // Include captured logs when replaying a specific seed.
       const replay = process.env.SEED ? `\n${lines.join("\n")}` : ""
       throw new Error(
         `seed ${seed} failed after: ${log.join("; ")}\n${message}\nReplay it with SEED=${seed}${replay}`,
@@ -870,7 +833,7 @@ describe("interleavings", () => {
     }
   }
 
-  test("keep the invariants for every seed", async () => {
+  test("holds all invariants across seeded interleavings", async () => {
     const lines = captureLog()
     const seeds = process.env.SEED
       ? [Number(process.env.SEED)]

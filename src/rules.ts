@@ -1,6 +1,4 @@
-// The automatic rules: which rule, if any, marks a thread done, as a pure
-// function of what sema knows about the sighting the rules judge. The inbox
-// gathers the facts and sends the done (see Inbox.#decide).
+// Pure automatic rule evaluation; Inbox.#decide gathers inputs and delivers resulting dones.
 
 import {
   ClosedState,
@@ -14,56 +12,37 @@ import {
   type ThreadState,
 } from "./types.ts"
 
-/** The facts the rules decide by, for one inbox thread. They are about the
- *  thread's newest unresolved sighting, so that a done covers what was
- *  judged. */
+/** Rule inputs for an inbox thread's newest unresolved sighting. */
 export interface Facts {
   state: ThreadState | null
   reason: string
-  /** The sighting's time */
   updatedAt: string
-  /** What sema found at the sighting and whether the user read someone
-   *  else's new text on GitHub then (see foundSince), when this sync stored
-   *  the sighting. Otherwise `found` is null: what an earlier sync found may
-   *  no longer hold. */
+  /** Result of `foundSince` when this sync stored the sighting, else null
+   *  (earlier findings may no longer hold). */
   found: Found | null
+  /** True if the user read new external text on GitHub at this sighting. */
   readText: boolean
-  /** Whether it is the thread's only unresolved sighting */
+  /** True if this is the thread's only unresolved sighting. */
   sole: boolean
-  /** Whether it newly addresses the user */
+  /** True if this sighting newly addresses the user. */
   addressed: boolean
-  /** Whether the merged rule has marked the thread done since someone else
-   *  last acted on it */
+  /** True if the `merged` rule already cleared the thread since the last external action. */
   closeHandled: boolean
-  /** Whether the user has unsubscribed from the thread */
   unsubscribed: boolean
-  /** The user's close of the thread that nobody has acted after, with its
-   *  time (see closedByOwn), or null when there is none or the thread has no
-   *  timeline */
+  /** User's latest close or merge with no later external activity (see closedByOwn). */
   closedOwn: { match: RuleMatch; at: string } | null
-  /** The news since the previous sighting, or null when unknown */
+  /** News since the previous sighting, or null if unknown. */
   news: readonly NewsItem[] | null
-  /** The filter rules' match */
+  /** Matching filters.json rule, if any. */
   filter: RuleMatch | null
 }
 
-/** The rule that marks the thread done, with what matched, or null. The
- *  first of these that holds:
+/** Pick the first automatic rule (`merged`, `unsubscribed`, `own`, or `filter`) that
+ *  marks the thread done, or null.
  *
- *  - `merged`: the user merged or closed the thread and nobody has acted
- *    since. It acts once per close, and never on a sighting that newly
- *    addresses the user, except one for a failed run from before the close,
- *    since the user was on the page at the close. For the same reason it
- *    clears earlier unresolved sightings too.
- *  - `unsubscribed`: the user unsubscribed, the sighting's reason doesn't
- *    address the user, and no news mentions the user.
- *  - `own`: the sighting found only the user's own activity, with no text by
- *    someone else that the user read on GitHub, since the user may reply
- *    again.
- *  - `filter`: a rule in filters.json matches.
- *
- *  The last three act only on a thread's sole unresolved sighting, so they
- *  never clear an earlier one. */
+ *  `merged` can clear earlier unresolved sightings (and pre-close failed CI runs) because
+ *  the user visited the thread to close it. The other rules require `sole` so they never
+ *  clear an earlier unresolved sighting. */
 export function decide(f: Facts): { actor: RuleActor; match: RuleMatch } | null {
   const close = f.closedOwn
   if (

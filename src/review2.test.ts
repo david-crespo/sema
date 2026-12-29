@@ -1,6 +1,5 @@
-// Findings of a second outside review. Each test drives the sequence through
-// the real Inbox and Store with the fake GitHub client. Unresolved findings
-// use `test.fails`.
+// Regression tests for findings from the second outside review.
+// Each test runs the real Inbox and Store against the fake GitHub client; unresolved gaps use `test.fails`.
 
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -40,8 +39,7 @@ afterEach(async () => {
   rmSync(tmp, { recursive: true, force: true })
 })
 
-/** A live inbox over the fake client with thread "t" on PR 7 and these
- *  filter rules, whose writes the test can hold or fail through `hooks` */
+/** Sets up a live inbox with thread "t" (PR #7), filter rules, and write hooks for blocking or failing requests. */
 function setup(rules: unknown[] = []) {
   captureLog()
   const { state, client } = makeFakeGitHub()
@@ -51,7 +49,7 @@ function setup(rules: unknown[] = []) {
   writeFileSync(filtersPath, JSON.stringify({ rules }))
   utimesSync(filtersPath, (mtime += 10), mtime)
   const hooks = {
-    /** Thrown by the next writes, in order */
+    /** Errors shifted and thrown on subsequent writes. */
     writeErrors: [] as Error[],
     writeGate: null as Promise<void> | null,
   }
@@ -72,7 +70,7 @@ function setup(rules: unknown[] = []) {
     const n = makeNotification("t", at(minute), reason)
     state.inbox = [{ ...n, subject: { ...n.subject, title, latestCommentUrl: null } }]
   }
-  /** The rows, with thread t's as "t" */
+  /** Returns visible inbox row IDs, mapping thread t's numeric ID to "t". */
   const visible = async () =>
     (await inbox.view()).rows.map((r) => (r.id === store.threadOf("t") ? "t" : r.id))
   const settle = async () => {
@@ -85,7 +83,7 @@ function setup(rules: unknown[] = []) {
     timeline.push(...events)
     return settle()
   }
-  /** Done on the sighting at `minute`, and wait until past its deadline and send */
+  /** Marks the sighting at `minute` done and waits for the undo window and write to finish. */
   const done = async (minute: number) => {
     inbox.act(
       [
@@ -103,19 +101,18 @@ function setup(rules: unknown[] = []) {
 }
 
 describe("second review", () => {
-  // Finding 3, a repeated direct reason. Known: GitHub repeats a direct
-  // reason, so treating every repeat as a new address would disable the own rule.
-  test.fails("3: the own rule keeps a repeated mention, which may be a new one outside the timeline", async () => {
+  // Known gap (finding 3): GitHub repeats direct reasons on later notifications, so
+  // treating every repeat as a new address would disable the own rule.
+  test.fails("3: keeps a repeated mention when the own rule runs, in case of a new non-timeline mention", async () => {
     const h = setup()
     expect(await h.sight(0, [comment(1, "bob", 0, "@me look")], "mention")).toEqual(["t"])
     await h.done(0)
-    // bob mentions the user again in a description edit, which has no
-    // timeline item, and the user comments
+    // Bob mentions the user again in a description edit (no timeline item), then the user comments.
     expect(await h.sight(5, [comment(2, "me", 5)], "mention")).toEqual(["t"])
   })
 
   test.each(["Me Myself", "me", "ci[bot]"])(
-    "4: a Git author named %s cannot trigger Own or itemActors",
+    "4: does not let a Git author named %s trigger the own or itemActors rule",
     async (who) => {
       const h = setup([{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }])
       expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
@@ -128,7 +125,7 @@ describe("second review", () => {
     },
   )
 
-  test("4: an itemActors filter leaves out the commits the user opened the pull request with, but not a later push", async () => {
+  test("4: ignores initial PR commits in itemActors filters, but not later pushes", async () => {
     const h = setup([{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }])
     const subject = (sha: string) =>
       (h.state.subjects[PR_URL] = {
@@ -146,13 +143,13 @@ describe("second review", () => {
     subject("abc")
     expect(await h.sight(2, [commit("abc", 0), comment(1, "ci[bot]", 2)])).toEqual([])
     expect(h.state.writes).toEqual(["done t"])
-    // Written before the opening, but pushed after the first notification
+    // Authored before the PR opened, but pushed after the first notification.
     subject("def")
     expect(await h.sight(5, [commit("def", 0), comment(2, "ci[bot]", 5)])).toEqual(["t"])
     expect(h.state.writes).toEqual(["done t"])
   })
 
-  test("4: the user's force push is marked done, and a push after it comes back", async () => {
+  test("4: clears the user's force push via the own rule, then reopens the thread on a later push", async () => {
     const h = setup()
     await h.sight(0, [comment(1, "bob", 0)])
     await h.done(0)
@@ -179,7 +176,7 @@ describe("second review", () => {
     expect(h.state.writes).toEqual(["done t", "done t"])
   })
 
-  test("4: a bot comment cannot hide a push dated before the previous notification", async () => {
+  test("4: does not let a bot comment hide a push backdated before the previous notification", async () => {
     const h = setup([{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }])
     await h.sight(1, [comment(1, "bob", 1)])
     await h.done(1)
@@ -189,17 +186,17 @@ describe("second review", () => {
     expect(h.state.writes).toEqual(["done t"])
   })
 
-  // Finding 6. Known: GitHub dates every comment, so the undated one can't
-  // happen; event kinds outside NewsEventKind are dropped the same way.
-  test.fails("6: an itemActors rule keeps a thread whose undated new comment mentions the user", async () => {
+  // Known gap (finding 6): GitHub always dates comments, so undated ones shouldn't occur.
+  // Event kinds outside NewsEventKind are dropped the same way.
+  test.fails("6: keeps a thread under itemActors when an undated new comment mentions the user", async () => {
     const h = setup([{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }])
     const undated = { ...comment(2, "bob", 0, "@me can you look"), at: null }
     expect(await h.sight(0, [comment(1, "ci[bot]", 0), undated])).toEqual(["t"])
   })
 
-  // Finding 15, the view during a rule's done. Known: the row shows for the
-  // length of one request, and stays when the request fails.
-  test.fails("15: a thread a filter is clearing isn't shown while its done is in flight", async () => {
+  // Known gap (finding 15): a filtered row stays visible while its done request is in flight.
+  // It also remains visible if that request fails.
+  test.fails("15: hides a filtered thread while its done request is in flight", async () => {
     const h = setup([{ id: "bumps", name: "bumps", title: ["bump"] }])
     const gate = Promise.withResolvers<void>()
     h.hooks.writeGate = gate.promise
@@ -212,10 +209,9 @@ describe("second review", () => {
     expect(shown).toEqual([])
   })
 
-  // Finding 15, two unresolved sightings after a failed done. Known: a filter
-  // acts only on a thread's sole unresolved sighting, so the thread stays
-  // until the user clears it.
-  test.fails("15: a repo filter clears a thread whose done failed before another matching sighting", async () => {
+  // Known gap (finding 15): filters only act on a thread's sole unresolved sighting, so
+  // a failed done followed by another sighting leaves the thread in the inbox.
+  test.fails("15: clears a thread under a repo filter after a failed done and a second matching sighting", async () => {
     const h = setup([{ id: "all", name: "all", repo: "o/r" }])
     h.hooks.writeErrors.push(new Error("GitHub 502"))
     expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])

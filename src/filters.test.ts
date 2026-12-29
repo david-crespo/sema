@@ -25,7 +25,7 @@ const baseInput = (overrides: Partial<FilterInput> = {}): FilterInput => ({
   ...overrides,
 })
 
-/** The done of the first ordinary rule that matches, when no keep rule does */
+/** Returns the matching filter result, or null when no rule matches or a keep rule blocks it. */
 const done = (rules: CompiledRule[], input: FilterInput) =>
   evaluateFilters(rules, input).done
 
@@ -63,7 +63,7 @@ describe("evaluateFilters", () => {
   ])
   const byInternals = { rule: "internals", name: "core: internals", condition: "title" }
 
-  test("a title rule that skips addressed threads matches only unaddressed ones", () => {
+  test("matches unaddressed threads by title and skips addressed ones", () => {
     expect(done(internals, baseInput({ title: "Refactor planner loop" }))).toEqual({
       ...byInternals,
       term: "planner",
@@ -87,12 +87,12 @@ describe("evaluateFilters", () => {
     }
   })
 
-  test("a new item that mentions the user is an address", () => {
+  test("treats a new item mentioning the user as addressed", () => {
     const items = [{ event: "commented", who: "bob", body: "@me look", mentionsYou: true }]
     expect(done(internals, baseInput({ title: "Fix planner", items }))).toBeNull()
   })
 
-  test("pushes alone match a repeated author or comment reason, but never a direct address", () => {
+  test("allows push-only updates on repeated author or comment reasons, but not direct addresses", () => {
     const pushes = [
       { event: "committed", who: "bob", body: "wip" },
       { event: "head_ref_force_pushed", who: "bob" },
@@ -111,7 +111,7 @@ describe("evaluateFilters", () => {
     expect(done(internals, input("comment", [pushes[0]!, reply]))).toBeNull()
   })
 
-  test("a rule that looks at new items doesn't match without them, and one that doesn't can", () => {
+  test("skips item-inspecting rules when items are unavailable, while still matching title-only rules", () => {
     const title = compileRules([{ id: "t", name: "T", title: ["bump"] }])
     expect(done(title, baseInput({ title: "Bump foo", items: null }))).toEqual({
       rule: "t",
@@ -130,7 +130,7 @@ describe("evaluateFilters", () => {
     }
   })
 
-  test("a rule that looks at the message text doesn't match an unknown opening body, unless the thread was cleared", () => {
+  test("skips body-inspecting rules when the opening body is unknown unless the thread was cleared", () => {
     const rules = compileRules([
       { id: "x", name: "X", title: ["bump"], excludeBody: ["security"] },
       { id: "b", name: "B", body: ["bump"] },
@@ -145,7 +145,7 @@ describe("evaluateFilters", () => {
     ).toMatchObject({ rule: "x" })
   })
 
-  test("excludeBody checks review comment file paths and opening body only when never cleared", () => {
+  test("excludeBody checks review comment paths, and checks the opening body only before clearing", () => {
     const rules = compileRules([
       {
         id: "internals",
@@ -175,7 +175,7 @@ describe("evaluateFilters", () => {
     })
   })
 
-  test("a body rule checks the opening body when never cleared and the new items", () => {
+  test("body rule checks new items, and checks the opening body only before clearing", () => {
     const rules = compileRules([
       {
         id: "series",
@@ -213,7 +213,7 @@ describe("evaluateFilters", () => {
     ).toEqual({ ...bySeries, term: "quorum_state" })
   })
 
-  test("an itemActors rule matches when every new item is by one of its actors", () => {
+  test("itemActors rule matches only when every new item is by a listed actor", () => {
     const rules = compileRules([
       { id: "bots", name: "bots", itemActors: ["Preview[bot]", "ci[bot]"] },
     ])
@@ -235,7 +235,7 @@ describe("evaluateFilters", () => {
     expect(done(rules, baseInput({ items: null }))).toBeNull()
   })
 
-  test("an authors rule matches only its authors, and respects the addressed exception and title exclusion", () => {
+  test("authors rule matches listed authors case-insensitively and respects skipIfAddressed and excludeTitle", () => {
     const rules = compileRules([
       {
         id: "bot-prs",
@@ -281,7 +281,7 @@ describe("evaluateFilters", () => {
     ).toEqual(byBotPrs)
   })
 
-  test("a repo-only rule matches on the repo, and the first matching rule wins", () => {
+  test("matches repo-only rules case-insensitively and picks the first matching rule", () => {
     const rules = compileRules([
       { id: "none", name: "None", title: ["nothing here"] },
       { id: "repo", name: "Repo", repo: ["acme/other", "ACME/core"] },
@@ -297,13 +297,13 @@ describe("evaluateFilters", () => {
   })
 })
 
-describe("a files condition", () => {
+describe("files condition", () => {
   const files = (...files: string[]) => baseInput({ files })
   const openapi = compileRules([
     { id: "api", name: "API", files: ["openapi/nexus/*", "**/*.proto"] },
   ])
 
-  test("a pattern's * matches within a path segment and ** across segments", () => {
+  test("matches * within one path segment and ** across segments", () => {
     const matches = (path: string) => done(openapi, files("README.md", path))?.term
     expect(matches("openapi/nexus/nexus-1.0.json")).toBe("openapi/nexus/nexus-1.0.json")
     expect(matches("openapi/nexus/v1/nexus.json")).toBeUndefined()
@@ -314,7 +314,7 @@ describe("a files condition", () => {
     expect(done(openapi, files())).toBeNull()
   })
 
-  test("needs the changed files of a pull request, and never matches another kind", () => {
+  test("requests changed files for PRs and ignores other thread kinds", () => {
     expect(evaluateFilters(openapi, baseInput())).toEqual({
       done: null,
       kept: null,
@@ -334,7 +334,7 @@ describe("a files condition", () => {
     }
   })
 
-  test("an ordinary rule needs the files only once every other condition matched", () => {
+  test("requests files only after all other conditions on the rule match", () => {
     const rules = compileRules([
       { id: "docs", name: "docs", repo: "acme/core", title: ["docs"], files: ["docs/**"] },
       { id: "bumps", name: "bumps", title: ["bump"] },
@@ -352,7 +352,7 @@ describe("a files condition", () => {
     })
     expect(done(rules, input("Fix docs", ["docs/a/b.md"]))).toMatchObject({ rule: "docs" })
     expect(done(rules, input("Fix docs", ["src/main.rs"]))).toBeNull()
-    // While the files are unknown, the rule doesn't match, and a later one can
+    // Unknown files prevent this rule from matching, so a later rule can still match.
     expect(evaluateFilters(rules, input("Bump docs"))).toMatchObject({
       done: { rule: "bumps" },
       needsFiles: true,
@@ -360,7 +360,7 @@ describe("a files condition", () => {
   })
 })
 
-describe("an excludeFiles condition", () => {
+describe("excludeFiles condition", () => {
   const db = ["db/**", "models/*"]
   const rules = compileRules([
     { id: "planner", name: "planner", title: ["planner"], excludeFiles: db },
@@ -370,25 +370,25 @@ describe("an excludeFiles condition", () => {
   const byFile = { rule: "agent", name: "agent", condition: "files", term: "agent/a.rs" }
   const changes = (title: string, ...files: string[]) => baseInput({ title, files })
 
-  test("excludes a pull request that changes any matching path", () => {
+  test("excludes a PR when any changed file matches", () => {
     expect(done(rules, changes("Fix planner", "docs/a.md"))).toEqual(byTitle)
     expect(done(rules, changes("Fix planner", "docs/a.md", "db/q/a.rs"))).toBeNull()
     expect(done(rules, changes("Fix agent", "agent/a.rs", "models/q/a.rs"))).toEqual(byFile)
     expect(done(rules, changes("Fix agent", "agent/a.rs", "models/a.rs"))).toBeNull()
   })
 
-  test("doesn't match while the pull request's files are unknown, and asks for them", () => {
+  test("defers matching and requests files when PR files are unknown", () => {
     const unknown = { done: null, kept: null, needsFiles: true }
     expect(evaluateFilters(rules, baseInput({ title: "Fix planner" }))).toEqual(unknown)
   })
 
-  test("doesn't exclude an issue, which has no files to ask for", () => {
+  test("does not exclude issues or request files for them", () => {
     expect(
       evaluateFilters(rules, baseInput({ title: "Fix planner", kind: "Issue" })),
     ).toEqual({ done: byTitle, kept: null, needsFiles: false })
   })
 
-  test("on a keep rule, lets an ordinary rule act, once the files are known", () => {
+  test("lets an ordinary rule match once a keep rule's excludeFiles rejects the PR", () => {
     const kept = compileRules([
       { id: "planner", name: "planner", title: ["planner"] },
       {
@@ -406,14 +406,14 @@ describe("an excludeFiles condition", () => {
     expect(result(null)).toEqual({ done: null, kept: "alice", needsFiles: true })
   })
 
-  test("isn't a matcher on its own", () => {
+  test("cannot be the sole matcher on a rule", () => {
     expect(() =>
       parseFiltersFile('{"rules": [{"id": "a", "name": "A", "excludeFiles": ["x"]}]}'),
     ).toThrow("needs at least one matcher")
   })
 })
 
-describe("a keep rule", () => {
+describe("keep rules", () => {
   const rules = compileRules([
     { id: "bundles", name: "support bundles", title: ["support bundle"] },
     {
@@ -428,7 +428,7 @@ describe("a keep rule", () => {
   const input = (title: string, overrides: Partial<FilterInput> = {}) =>
     baseInput({ title, ...overrides })
 
-  test("keeps a thread that an ordinary rule matches", () => {
+  test("blocks an ordinary rule when a keep rule matches", () => {
     const changes = (files: string[]) => input("Support bundle fix", { files })
     expect(evaluateFilters(rules, changes(["openapi/nexus/a.json"]))).toEqual({
       done: null,
@@ -436,7 +436,7 @@ describe("a keep rule", () => {
       needsFiles: false,
     })
     expect(done(rules, changes(["src/bundle.rs"]))).toMatchObject({ rule: "bundles" })
-    // Its conditions that need no files come first, so no files are needed
+    // A keep rule that matches without files short-circuits before requesting files.
     expect(evaluateFilters(rules, input("Support bundle fix, pinned"))).toEqual({
       done: null,
       kept: "pinned",
@@ -444,7 +444,7 @@ describe("a keep rule", () => {
     })
   })
 
-  test("is looked at only when an ordinary rule matches", () => {
+  test("is ignored when no ordinary rule matches", () => {
     expect(evaluateFilters(rules, input("Pinned: unrelated"))).toEqual({
       done: null,
       kept: null,
@@ -452,7 +452,7 @@ describe("a keep rule", () => {
     })
   })
 
-  test("that needs unknown files matches, and asks for them", () => {
+  test("keeps a thread and requests files when a file-based keep rule might match", () => {
     expect(evaluateFilters(rules, input("Support bundle fix"))).toEqual({
       done: null,
       kept: "nexus",
@@ -460,7 +460,7 @@ describe("a keep rule", () => {
     })
   })
 
-  test("whose other conditions fail needs no files", () => {
+  test("does not request files when the keep rule fails another condition", () => {
     for (const overrides of [{ repo: "acme/other" }, { kind: "Issue" }]) {
       expect(evaluateFilters(rules, input("Support bundle fix", overrides))).toEqual({
         done: {
@@ -513,7 +513,7 @@ describe("parseFiltersFile and readFiltersFile", () => {
     )
   })
 
-  test("absent file returns empty rules without error; invalid JSON returns error and empty rules", async () => {
+  test("returns empty rules for a missing file and an error for invalid JSON", async () => {
     tmp = mkdtempSync(join(tmpdir(), "sema-filters-"))
     const filePath = join(tmp, "filters.json")
 

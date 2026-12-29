@@ -1,5 +1,4 @@
-// A pull request's Files tab: its changed files, each with its status, its
-// lines added and removed, and a badge for its review threads.
+// Pull request Files tab: changed files, line stats, and review-thread jump badges.
 
 import type { Signal } from "@preact/signals"
 import { useState } from "preact/hooks"
@@ -9,7 +8,7 @@ import { Icon, Status } from "./parts.tsx"
 import { fileLabel, fileThreads, type TimelineUnit } from "./timeline.ts"
 import type { ChangedFile, PullFiles } from "../src/types.ts"
 
-/** Lines added and removed, as `+12 −3`, without a side that is 0 unless both are */
+/** Line diff counts as `+N −M`, omitting a zero side unless both are zero. */
 export const Lines = (props: { class: string; additions: number; deletions: number }) => (
   <span class={`lines ${props.class}`}>
     {(props.additions > 0 || !props.deletions) && (
@@ -21,12 +20,10 @@ export const Lines = (props: { class: string; additions: number; deletions: numb
   </span>
 )
 
-/** How many files the Files tab lists before "Show all" */
+/** Number of files shown before the "Show all" button. */
 const FILES_FIRST = 30
 
-/** A pull request's changed files, each a link to it in the diff on GitHub,
- *  with a badge for its review threads that goes to the first unseen one, or the first when all are seen. Files
- *  that failed to load have a retry, which fetches them again. */
+/** Changed file list with GitHub diff links, review-thread jump badges, and retry on load error. */
 export function Files(props: {
   id: number
   url: string
@@ -36,9 +33,7 @@ export function Files(props: {
   onJump: (root: string) => void
 }) {
   const [all, setAll] = useState(false)
-  /** A retry after `props.files` failed to load: the `props.files` it was
-   *  for, and its result, null while it loads. It no longer applies once the
-   *  page has fetched the content again. */
+  // Retry result scoped to the failed `props.files` reference; cleared when thread content reloads.
   const [retried, setRetried] = useState<{
     of: PullFiles | null
     files: PullFiles | null
@@ -118,7 +113,6 @@ const STATUS_ICONS = {
   renamed: { name: "diff-renamed", color: "gray" },
 } as const
 
-/** A square that says whether a file was added, removed, modified, or renamed */
 const FileStatus = ({ status }: { status: ChangedFile["status"] }) => (
   <span class="file-status row">
     <Icon {...STATUS_ICONS[status]} title={status} />

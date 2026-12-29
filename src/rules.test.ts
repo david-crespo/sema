@@ -10,9 +10,7 @@ import {
   type ThreadState,
 } from "./types.ts"
 
-/** Facts that no rule acts on: someone else's activity at the sole unresolved
- *  sighting of an open thread, with a reason that doesn't address the user.
- *  A test overrides the ones its rule decides by. */
+/** Baseline facts that match no rule: external activity on an open, unaddressed thread. */
 const facts = (overrides: Partial<Facts> = {}): Facts => ({
   state: "open",
   reason: "subscribed",
@@ -29,10 +27,10 @@ const facts = (overrides: Partial<Facts> = {}): Facts => ({
   ...overrides,
 })
 
-/** The actor of the rule that marks the thread done, or null */
+/** Returns the winning rule's actor for `overrides`, or null if no rule applies. */
 const actor = (overrides: Partial<Facts> = {}) => decide(facts(overrides))?.actor ?? null
 
-/** A comment by someone else */
+/** Builds a comment by another user. */
 const comment = (body: string, mentionsYou = false): NewsItem => ({
   event: "commented",
   who: "bob",
@@ -41,24 +39,23 @@ const comment = (body: string, mentionsYou = false): NewsItem => ({
   mentionsYou,
 })
 
-/** A filter rule's match */
+/** Sample filter match. */
 const filter = { rule: "filter", name: "everything", condition: "repo" }
 
-/** When the user closed the thread, after the sighting's time */
+/** Close timestamp later than the default sighting's updatedAt. */
 const CLOSED_AT = "2026-11-20T10:05:00.000Z"
 
-/** The facts that the merged, unsubscribed, and own rules each act on, over
- *  the defaults */
+// Fact overrides that satisfy the merged, unsubscribed, and own rules respectively.
 const merged = { state: "merged", closedOwn: { match: MERGED, at: CLOSED_AT } } as const
 const unsubscribed = { unsubscribed: true, news: [comment("looks good")] }
 const own = { found: "own" } as const
 
 describe("decide", () => {
-  test("no rule marks done someone else's activity on an open thread that the user is subscribed to and no filter matches", () => {
+  test("returns null for unaddressed activity on an open subscribed thread with no filter match", () => {
     expect(decide(facts())).toBeNull()
   })
 
-  test("the rules come in order: merged, unsubscribed, own, and then filters", () => {
+  test("evaluates rules in priority order: merged, unsubscribed, own, then filter", () => {
     const all = { ...merged, ...unsubscribed, ...own, filter }
     expect([
       decide(facts(all)),
@@ -73,9 +70,9 @@ describe("decide", () => {
     ])
   })
 
-  test("the merged rule acts only on a closed thread, with the user's close as its match", () => {
+  test("merged rule acts only when the thread is closed by the user", () => {
     const rows: [ThreadState | null, RuleActor | null][] = [
-      // GitHub can have the thread open again before its timeline has the reopen
+      // GitHub can report the thread open again before the reopen event reaches the timeline.
       ["open", null],
       ["draft", null],
       [null, null],
@@ -94,22 +91,22 @@ describe("decide", () => {
       closedOwn: { match: CLOSED, at: CLOSED_AT },
     } as const
     expect(decide(facts(closed))?.match).toBe(CLOSED)
-    // A closed thread that the user didn't close, or that someone acted on since
+    // Closed by someone else, or with activity after the user's close.
     expect(actor({ state: "merged" })).toBeNull()
   })
 
-  test("the merged rule passes over a sighting that newly addresses the user, unless it is a failed run before the close", () => {
+  test("merged rule skips newly addressed sightings except failed runs from before the close", () => {
     const failed = { ...merged, reason: "ci_activity", addressed: true }
     expect(actor({ ...merged, reason: "mention", addressed: true })).toBeNull()
     expect(actor({ ...merged, reason: "review_requested", addressed: true })).toBeNull()
     expect(actor({ ...failed, updatedAt: CLOSED_AT })).toBeNull()
-    // The user saw the failure on the page at the close
+    // Failed run before the close: the user already saw it when closing.
     expect(actor(failed)).toBe("merged")
-    // A direct reason alone doesn't keep the thread, as when GitHub repeats it
+    // A repeated direct reason without addressed=true does not block the merged rule.
     expect(actor({ ...merged, reason: "review_requested" })).toBe("merged")
   })
 
-  test("the merged rule acts once per close, and the other rules judge the thread after that", () => {
+  test("merged rule fires once per close, then falls through to later rules", () => {
     const handled = { ...merged, closeHandled: true }
     expect([
       actor(handled),
@@ -119,7 +116,7 @@ describe("decide", () => {
     ]).toEqual([null, "unsubscribed", "own", "filter"])
   })
 
-  test("only the merged rule acts on a sighting that isn't the thread's sole unresolved one", () => {
+  test("restricts non-merged rules to the thread's sole unresolved sighting", () => {
     const several = { sole: false }
     expect([
       actor({ ...several, ...merged }),
@@ -130,35 +127,33 @@ describe("decide", () => {
     ]).toEqual(["merged", null, null, null, null])
   })
 
-  test("the unsubscribed rule marks done only quiet news: a reason that doesn't address the user and no news that mentions them", () => {
+  test("unsubscribed rule clears only quiet, non-mentioning activity", () => {
     expect(actor(unsubscribed)).toBe("unsubscribed")
     expect(actor({ ...unsubscribed, reason: "state_change" })).toBe("unsubscribed")
     expect(actor({ ...unsubscribed, news: [] })).toBe("unsubscribed")
-    // The user hasn't unsubscribed
     expect(actor({ ...unsubscribed, unsubscribed: false })).toBeNull()
-    // Reasons where someone else's activity is still relevant, a reason the
-    // rule doesn't know, and reasons that address the user
+    // Participating, unknown, and addressing reasons keep the thread in the inbox.
     for (const reason of ["author", "comment", "new_reason", "mention", "team_mention"])
       expect(actor({ ...unsubscribed, reason }), reason).toBeNull()
-    // A comment that mentions the user, among others, and news sema couldn't get
+    // A mention in new items or unavailable news blocks the unsubscribed rule.
     const ping = [comment("looks good"), comment("@me look", true)]
     expect(actor({ ...unsubscribed, news: ping })).toBeNull()
     expect(actor({ ...unsubscribed, news: null })).toBeNull()
   })
 
-  test("the own rule marks done a sighting that found only the user's own activity, unless it newly addresses the user or the user read someone else's text", () => {
+  test("own rule clears own-only sightings unless newly addressed or the user read others' text", () => {
     expect(actor(own)).toBe("own")
-    // The reason alone doesn't keep the thread, as with a repeated mention
+    // A repeated mention reason without addressed=true still clears.
     expect(actor({ ...own, reason: "mention" })).toBe("own")
     expect(actor({ ...own, addressed: true })).toBeNull()
-    // The user may reply again
+    // Reading others' text keeps the thread in case the user wants to reply again.
     expect(actor({ ...own, readText: true })).toBeNull()
-    // Anything else sema found, and a sighting that an earlier sync stored
+    // Any other found value (including null from an earlier sync) blocks the own rule.
     for (const found of ["activity", "changed", "same", null] as const)
       expect(actor({ found }), `${found}`).toBeNull()
   })
 
-  test("every rule but own acts on a sighting that an earlier sync stored", () => {
+  test("allows every rule except own to act on sightings from earlier syncs", () => {
     const earlier = { found: null }
     expect([
       actor({ ...earlier, ...merged }),

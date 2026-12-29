@@ -1,7 +1,4 @@
-// Filter rules: the parser and compiler for the user-editable filters.json,
-// and the evaluation of the rules against one notification. A matching rule
-// is the filter rule among the automatic rules, which marks the notification
-// done, unless a keep rule matches too.
+// Parser, compiler, and evaluator for user-defined filter rules in filters.json.
 
 import { readFile } from "node:fs/promises"
 import { matchesGlob } from "node:path"
@@ -23,8 +20,7 @@ const TERMS_ERROR = "must be an array of non-empty strings"
 const terms = z.array(z.string(TERMS_ERROR).min(1, TERMS_ERROR), TERMS_ERROR).optional()
 const REPO_ERROR = "must be a non-empty string or non-empty array of strings"
 
-/** A single rule from filters.json. Schema messages are completed with the
- *  rule's label by `issueText`. */
+/** Schema for a single filters.json rule. `issueText` prefixes validation errors with the rule label. */
 const Rule = z
   .strictObject(
     {
@@ -34,7 +30,7 @@ const Rule = z
       name: z
         .string("must be a non-empty string")
         .refine(hasText, "must be a non-empty string"),
-      /** Repository full name ("owner/repo") or list of repo names */
+      /** Repo full name ("owner/repo") or list of repo names. */
       repo: z
         .union(
           [
@@ -44,33 +40,26 @@ const Rule = z
           REPO_ERROR,
         )
         .nullish(),
-      /** When true, do not match a notification where the user is addressed:
-       *  by its reason or by a mention in a new item. A reason of `author` or
-       *  `comment`, which GitHub repeats, still matches when every new item is
-       *  a push. */
+      /** Skip when the user is addressed by reason or a mention in a new item.
+       *  Repeated `author`/`comment` reasons still match if every new item is a push. */
       skipIfAddressed: z.boolean("must be a boolean").optional(),
-      /** Match thread author login (case-insensitive; any login matches) */
+      /** Match thread author login (case-insensitive; any login matches). */
       authors: terms,
-      /** Match when there is at least one new item and every new item is by
-       *  one of these logins (case-insensitive) */
+      /** Match when there is at least one new item and all are by these logins (case-insensitive). */
       itemActors: terms,
-      /** Match thread title (word-boundary, case-insensitive; any term matches) */
+      /** Match thread title (word-boundary, case-insensitive; any term matches). */
       title: terms,
-      /** Match message text anywhere: title, opening body when never cleared,
-       *  and every new item's body and file path */
+      /** Match title, opening body (before first clear), and new item bodies/paths. */
       body: terms,
-      /** Exclude when thread title matches any term */
+      /** Exclude if thread title matches any term. */
       excludeTitle: terms,
-      /** Exclude when message text anywhere matches any term */
+      /** Exclude if message text matches any term. */
       excludeBody: terms,
-      /** Match a pull request that changes a path matching any of these globs,
-       *  with a renamed file at its old or new path */
+      /** Match a PR touching any matching glob (checking both old and new paths on renames). */
       files: terms,
-      /** Exclude a pull request that changes a path matching any of these globs,
-       *  as `files` matches them. Anything else has no changed files, so this
-       *  doesn't exclude it. */
+      /** Exclude a PR touching any matching glob. Non-PRs are never excluded. */
       excludeFiles: terms,
-      /** When true, a match keeps the thread from every other rule's done */
+      /** Prevent any other filter rule from marking a matching thread done. */
       keep: z.boolean("must be a boolean").optional(),
     },
     {
@@ -111,7 +100,6 @@ const FiltersFile = z.strictObject(
 
 export type FilterRule = z.infer<typeof Rule>
 
-/** A search term and its compiled pattern */
 interface Term {
   term: string
   re: RegExp
@@ -139,7 +127,7 @@ export interface FilterItem {
   body?: string | null
   path?: string
   mentionsYou?: boolean
-  /** Whether the user did it */
+  /** Whether the viewer performed this item. */
   own?: boolean
 }
 
@@ -149,37 +137,36 @@ export interface FilterInput {
   reason: string
   title: string
   author: string | null
-  /** The opening body, or null when unknown */
+  /** Opening body, or null if unknown. */
   body: string | null
-  /** Whether the user has cleared the thread before */
+  /** Whether the user has cleared the thread before. */
   cleared: boolean
-  /** New items since the previous sighting, or null without a complete timeline */
+  /** New items since the previous sighting, or null without a complete timeline. */
   items: FilterItem[] | null
-  /** Whether a push arrived that can't be attributed to the user. Its commits
-   *  may be missing from `items` because commit timestamps are author dates. */
+  /** True when an unattributed push arrived (its commits may be absent from `items`
+   *  because commit timestamps use author dates). */
   unknownPush?: boolean
-  /** A numbered issue or PR whose current timeline could not be read */
+  /** True for an issue or PR whose current timeline could not be fetched. */
   timelineMissing?: boolean
-  /** The paths a pull request changes, or null when unknown */
+  /** Changed PR file paths, or null if not yet loaded. */
   files: readonly string[] | null
 }
 
-/** What the filter rules decide for a notification */
 export interface FilterResult {
-  /** The first ordinary rule that matches, when no keep rule does */
+  /** First matching done rule, unless blocked by a keep rule. */
   done: RuleMatch | null
-  /** The keep rule that matches when an ordinary rule does */
+  /** ID of the keep rule that blocked a matching done rule. */
   kept: string | null
-  /** Whether the result may change once the unknown files are known */
+  /** True if loading PR changed files could change the outcome. */
   needsFiles: boolean
 }
 
-/** Timeline events that represent pushes rather than direct replies */
+/** Timeline events representing pushes rather than replies. */
 const PUSH_EVENTS = new Set(["committed", "head_ref_force_pushed"])
 const isPush = (item: FilterItem) => PUSH_EVENTS.has(item.event)
 
-/** Compile a plain search term into a case-insensitive regex with word
- *  boundaries on sides that begin or end with a word character */
+/** Compile a search term to a case-insensitive regex with word boundaries on
+ *  sides starting or ending with a word character. */
 export function compileTerm(term: string): RegExp {
   const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+")
   const start = /^\w/.test(term) ? "(?<!\\w)" : ""
@@ -187,8 +174,7 @@ export function compileTerm(term: string): RegExp {
   return new RegExp(`${start}${escaped}${end}`, "i")
 }
 
-/** An issue's message, led by the rule it is about: `rule "id"` when the rule
- *  has an ID, otherwise its index */
+/** Format a Zod validation issue prefixed with its rule ID or index. */
 function issueText(issue: z.core.$ZodIssue, data: unknown): string {
   const [, index, field] = issue.path
   if (typeof index !== "number") return issue.message
@@ -203,7 +189,7 @@ function issueText(issue: z.core.$ZodIssue, data: unknown): string {
     : `${label}.${String(field)} ${issue.message}`
 }
 
-/** Parse and validate the text of a filters.json file */
+/** Parse and validate raw filters.json content. */
 export function parseFiltersFile(text: string): FilterRule[] {
   const data: unknown = JSON.parse(text)
   const result = FiltersFile.safeParse(data)
@@ -236,9 +222,8 @@ export function compileRules(rules: readonly FilterRule[]): CompiledRule[] {
   })
 }
 
-/** Read and compile filters.json at `filePath`. An absent file has no rules
- *  and no error. An unreadable or invalid one has no rules and an error, so
- *  that no rule acts rather than some. */
+/** Read and compile filters.json. Missing files return empty rules with no error;
+ *  invalid or unreadable files return empty rules plus an error so no rules act. */
 export async function readFiltersFile(filePath: string): Promise<LoadedFilters> {
   try {
     return {
@@ -253,8 +238,7 @@ export async function readFiltersFile(filePath: string): Promise<LoadedFilters> 
 
 const find = (terms: readonly Term[], text: string) => terms.find((t) => t.re.test(text))
 
-/** The title, the opening body when the user has never cleared the thread, and
- *  each new item's body and file path */
+/** Combine title, opening body (if never cleared), and new item bodies and file paths. */
 function messageText(input: FilterInput): string {
   const parts = [input.title]
   if (!input.cleared && input.body) parts.push(input.body)
@@ -265,17 +249,13 @@ function messageText(input: FilterInput): string {
   return parts.join("\n")
 }
 
-/** What the filter rules decide for the notification: the first ordinary
- *  rule that matches, with what matched, unless a keep rule matches too. The
- *  keep rules are looked at only when an ordinary rule matches or may match.
- *  A rule that looks at the new items (`itemActors`, `body`, `excludeBody`,
- *  or `skipIfAddressed`) matches only when they are known, and one that looks
- *  at the message text (`body` or `excludeBody`) only when the opening body
- *  is known or isn't part of it. A rule's `files` and `excludeFiles` are
- *  checked last, and `files` match only a pull request. While its files are
- *  unknown, an ordinary rule that needs them doesn't match and a keep rule
- *  does. A possible keep also defers filtering when its timeline could not be
- *  read. */
+/** Evaluate compiled rules against `input`, returning the first matching done rule
+ *  unless a keep rule overrides it.
+ *
+ *  Rules requiring missing timeline items or opening body do not match (and a
+ *  possible keep defers filtering when `timelineMissing` is set). File globs are
+ *  checked last: while PR files are unknown, done rules needing them don't match
+ *  and keep rules needing them keep the thread while setting `needsFiles`. */
 export function evaluateFilters(
   rules: readonly CompiledRule[],
   input: FilterInput,
@@ -305,8 +285,7 @@ export function evaluateFilters(
     if (c.body.length && !body) return null
     if (find(c.excludeBody, text)) return null
 
-    // A direct address never matches. A repeated reason that addresses the
-    // user matches only when every new item is a push.
+    // Direct address reasons never match; repeated reasons only match push-only updates.
     const addressed =
       ADDRESSED_REASONS.has(input.reason) || !!items?.some((i) => i.mentionsYou)
     const pushesOnly = !!items?.length && items.every(isPush)
@@ -315,7 +294,7 @@ export function evaluateFilters(
       (DIRECT_REASONS.has(input.reason) || (addressed && !pushesOnly))
     )
       return null
-    // The user's own items don't count for or against the actors
+    // Ignore the user's own items when checking itemActors.
     const actors = c.itemActors
     const others = items?.filter((i) => !i.own) ?? []
     if (actors) {
@@ -353,8 +332,7 @@ export function evaluateFilters(
     }
   }
   if (!done && !needsFiles) return { done, kept: null, needsFiles }
-  // A keep rule that matches without the files decides; one that needs them
-  // keeps the thread until they are known
+  // A keep rule that matches without files settles immediately; one needing files keeps the thread until files load.
   let unsure: string | null = null
   for (const c of rules) {
     const m = c.rule.keep ? judge(c) : null

@@ -1,12 +1,5 @@
-// The thread view: the header, the thread's kind, title, and actions, a pull
-// request's failed workflow runs, who marked the thread done when it isn't in
-// the inbox, the opening post, and the thread's activity, with seen tracking
-// over the timeline. New activity that arrives while the page is open is
-// added in place, and the rows on screen stay where they are. A pull
-// request's page has its activity, its changed files, and in Omicron its API
-// diff under tabs. The timeline, the files, the API diff, and the threads
-// before and after this one are in activity.tsx, files.tsx, api-diff.tsx, and
-// neighbors.tsx.
+// Thread page view: header, metadata, opening post, tabs, and seen-tracked activity.
+// Live updates merge in place without shifting the reader's scroll position.
 
 import { useSignal, type Signal } from "@preact/signals"
 import { Fragment, type ComponentChildren, type Ref } from "preact"
@@ -46,8 +39,7 @@ import type {
   ThreadSize,
 } from "../src/types.ts"
 
-/** Marks every item on the open thread's page seen, once its content is on
- *  screen */
+/** Handler set by the mounted Thread to mark all items read (`r` shortcut). */
 let readAll: (() => void) | null = null
 export const markRead = () => readAll?.()
 
@@ -56,45 +48,36 @@ export function ThreadView({ id }: { id: number }) {
   return (
     <>
       <Thread key={id} id={id} row={row} />
-      {/* Outside Thread, so that they stay put while j and k move between threads */}
+      {/* Mounted outside Thread so neighbor cards survive j/k navigation. */}
       <Peek />
       <Strip />
     </>
   )
 }
 
-/** One visit to a thread's page. It stays mounted while new activity
- *  arrives, and the content fetched again replaces the old in place. */
+/** Mounted visit to a thread; stays mounted across live content refreshes. */
 function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
-  // Nothing is fetched before the inbox view arrives, which says whether the
-  // inbox lists the thread
+  // Wait for the inbox view before fetching so we know whether the thread is in the inbox.
   const { content, reload, failed: refreshFailed } = useThreadContent(id, row, view.value)
-  /** The Activity section, once it is on the page */
   const [timeline, setTimeline] = useState<HTMLElement | null>(null)
   const tabsRef = useRef<HTMLElement>(null)
-  /** The root key of a review thread to show once Activity is on screen */
+  /** Pending review-thread root key to scroll to once Activity is visible. */
   const jumpTo = useRef<string | null>(null)
-  /** What `watchSeen` returned, once the content is on screen */
   const seenWatch = useRef<ReturnType<typeof watchSeen> | null>(null)
   const data = typeof content === "string" ? null : content
-  /** Each item's `seen` when it first showed on this visit, which decides how
-   *  it is laid out: folded, collapsed, or marked new (see `seenAsShown`) */
+  /** Initial seen state per item on this visit; freezes fold/collapse layout across refreshes. */
   const shownSeen = useRef(new Map<string, boolean>())
   const items = useMemo(
     () => (data ? seenAsShown(data.items, shownSeen.current) : []),
     [data],
   )
   const units = useMemo(() => groupTimeline(items), [items])
-  /** The keys of the items seen on this visit, which clear the Activity tab's
-   *  dot and the files' badges. Which items are folded stays as it was when
-   *  the item first showed. */
+  /** Keys marked seen during this visit (clears tab dots and file badges without refolding). */
   const seenNow = useSignal<ReadonlySet<string>>(new Set())
   const see = (keys: string[]) => (seenNow.value = new Set([...seenNow.value, ...keys]))
   useKeepPosition(timeline, data, refreshFailed)
 
-  // Each time the content on screen changes, report the thread open with it,
-  // along with the items that count as seen on open, and watch its cards to
-  // report each as it is seen
+  // Record the thread open, mark seen-on-open items, and scan card markers on content updates.
   useLayoutEffect(() => {
     if (!data || !timeline) return
     const mark = (keys: string[]) => {
@@ -110,8 +93,7 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
       showToast("Marked read")
     }
   }, [data, timeline])
-  // On leaving, send any pending reports at once, so the inbox is current
-  // when it shows
+  // Flush pending seen reports on unmount so the inbox reflects them immediately.
   useEffect(
     () => () => {
       readAll = null
@@ -121,30 +103,28 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
     [],
   )
 
-  // The content once it loads, and the row until then
+  // Fall back to the inbox row while full thread content loads.
   const thread = data ?? row
   const pull = thread?.kind === "PullRequest"
   const { apiDiff, expected, retry: retryApiDiff } = useApiDiff(data)
   const onApi = threadTab.value === "api"
-  // The API tab shows once there is a diff, or before that when there should
-  // be one or a link to the tab was opened
+  // Show the API tab if a diff is expected, already loaded, or directly linked.
   const hasApi = pull && (expected || onApi || changedLines(apiDiff) !== null)
   const apiTab = hasApi ? apiDiff : null
   const noApi = onApi && !apiTab
   const tab = pull && !noApi ? threadTab.value : "activity"
-  // Before the page paints, so that a key pressed as soon as it shows works
+  // Publish tabs before paint so keyboard shortcuts work immediately.
   useLayoutEffect(() => {
     tabs.value = pull ? ["activity", "files", ...(apiTab ? (["api"] as const) : [])] : []
     return () => void (tabs.value = [])
   }, [pull, !apiTab])
-  // The address of an API tab that isn't there becomes Activity's
+  // Redirect away from `/api` once we know this thread has no API diff.
   const leaveApi = thread !== null && noApi
   useLayoutEffect(() => {
     if (leaveApi) showTab("activity")
   }, [leaveApi])
 
-  // Another tab keeps the tabs on screen. Activity from a file's badge shows
-  // the first unread review thread, or the first if all are read.
+  // Keep the tab bar in view on tab switch, or jump to a review thread from a file badge.
   const shownTab = useRef(tab)
   useLayoutEffect(() => {
     if (tab === shownTab.current) return
@@ -286,20 +266,14 @@ function Thread({ id, row }: { id: number; row: ThreadRow | null }) {
   )
 }
 
-/** Keep the rows on screen where they are when `content` changes, by
- *  scrolling as much as the row nearest the top of the window moved. A row
- *  that was replaced, such as a review thread that got a reply and is a new
- *  row at the top, has no position to keep, so the nearest row that stayed
- *  is kept instead.
- *  A reader with the start of `timeline` in the window stays put, and new
- *  rows show at the top as they would on opening the thread. */
+/** Preserve scroll position across content updates when scrolled past the timeline top.
+ *  Anchors to the topmost surviving row; stays put when the timeline start is already visible. */
 function useKeepPosition(timeline: HTMLElement | null, content: unknown, failed: boolean) {
   const banner = useRef(failed)
   const shown = useRef(content)
-  /** The rows before the content changed, with the top of each: from the top
-   *  of the window down, then those above it, nearest first */
+  /** Pre-update row positions ordered from the viewport top down, then upward above it. */
   const before = useRef<{ row: Element; top: number }[]>([])
-  // While rendering, the page still has the old rows
+  // Capture DOM positions during render before Preact commits the new rows.
   if (content !== shown.current || banner.current !== failed) {
     banner.current = failed
     shown.current = content
@@ -320,8 +294,7 @@ function useKeepPosition(timeline: HTMLElement | null, content: unknown, failed:
   }, [content, failed])
 }
 
-/** The tabs of a pull request's page, each a link to its own address, and the
- *  size of the pull request at their right */
+/** PR tab bar (Activity, Files, optional API) with diff line stats. */
 function Tabs(props: {
   navRef: Ref<HTMLElement>
   id: number
@@ -329,7 +302,6 @@ function Tabs(props: {
   items: ThreadItem[]
   seenNow: Signal<ReadonlySet<string>>
   count: number | null
-  /** Null without an API tab */
   apiDiff: LoadedApiDiff | null
   size: ThreadSize | null
 }) {
@@ -391,20 +363,17 @@ function Tabs(props: {
   )
 }
 
-/** The thread's kind and title with its actions beside them, a pull
- *  request's `failedRuns` (from the inbox row when there is one, since it
- *  can be newer than the content), who marked it done when it isn't in the
- *  inbox, and its opening post */
+/** Thread header: metadata, actions, failed CI runs, done callout, and opening post. */
 function Head(props: {
   thread: ThreadRow
   post: ThreadContent | null
   solo: boolean
-  /** Whether tabs follow, which take the place of the head's rule */
+  /** Omit the bottom divider when tabs follow immediately. */
   tabbed: boolean
   canAct: boolean
   done?: Done | null
+  /** Prefer inbox row's failed runs when available, as they can be fresher than thread content. */
   failedRuns: FailedRun[]
-  /** What only a pull request has, once its content has loaded */
   pull: PullContent | null
 }) {
   const { thread, post, solo } = props
@@ -486,19 +455,15 @@ function Head(props: {
   )
 }
 
-/** What the link to a Vercel preview says in each state */
+/** Tooltip and ARIA labels for each Vercel preview state. */
 const PREVIEW_LABELS = {
   ready: "Open Vercel preview",
   pending: "Vercel preview is deploying",
   failed: "Vercel deploy failed",
 }
 
-/** The thread's actions, with a link to its Vercel preview when it has one.
- *  The link is dim while the preview is deploying and red when the deploy
- *  failed. The actions are icon buttons on a wide screen and word buttons on
- *  a phone, except Copy and the preview link, which are icons at both widths
- *  so that the phone's bar doesn't overflow. Each has its shortcut key in
- *  `data-key`. */
+/** Thread action bar (GitHub link, copy, Vercel preview, Unsubscribe, Done).
+ *  Each control exposes its keyboard shortcut via `data-key`. */
 function Actions(props: { thread: ThreadRow; canAct: boolean; preview: Preview | null }) {
   const { thread, canAct, preview } = props
   const act = (act: "done" | "unsubscribe") => () => void commitAction(thread, act, true)

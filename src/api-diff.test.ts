@@ -31,7 +31,7 @@ const changed = (
 })
 
 describe("pickSchemas", () => {
-  test("picks the two highest versions by number, whatever else is there", () => {
+  test("picks the two highest numeric versions and ignores other files", () => {
     const { latest, previous } = pickSchemas([
       "nexus-2026121000.0.0-bbbbbb.json",
       "nexus-2026120900.10.0-aaaaaa.json.gitstub",
@@ -49,7 +49,7 @@ describe("pickSchemas", () => {
     expect(previous?.name).toBe("nexus-2026120900.10.0-aaaaaa.json.gitstub")
   })
 
-  test("the previous version isn't another file of the latest", () => {
+  test("does not pick another file of the latest version as previous", () => {
     const names = ["nexus-1.0.0-a.json.gitstub", "nexus-2.0.0-a.json", "nexus-2.0.0-b.json"]
     expect(pickSchemas(names).previous?.version).toBe("1.0.0")
     expect(pickSchemas(names.slice(1)).previous).toBeUndefined()
@@ -59,14 +59,14 @@ describe("pickSchemas", () => {
 
 describe("changeTo", () => {
   const latest = { name: "nexus-2.0.0-b.json", version: "2.0.0", stub: false }
-  test("a new version, which GitHub can list as the last one renamed, is added", () => {
+  test("treats a new version as added even when GitHub lists it as a rename of the previous version", () => {
     const stub = changed("added", "nexus-1.0.0-a.json.gitstub")
     expect(changeTo(latest, [stub, changed("added", latest.name)])).toBe("added")
     expect(
       changeTo(latest, [stub, changed("renamed", latest.name, "nexus-1.0.0-a.json")]),
     ).toBe("added")
   })
-  test("a version whose file is replaced or modified is edited in place", () => {
+  test("treats a replaced or modified file of the latest version as an in-place edit", () => {
     const before = "nexus-2.0.0-a.json"
     expect(changeTo(latest, [changed("renamed", latest.name, before)])).toEqual({ before })
     expect(
@@ -76,7 +76,7 @@ describe("changeTo", () => {
       before: latest.name,
     })
   })
-  test("changes to other versions leave it alone", () => {
+  test("returns none when only older versions change", () => {
     expect(changeTo(latest, [changed("modified", "nexus-1.0.0-a.json.gitstub")])).toBe(
       "none",
     )
@@ -84,7 +84,7 @@ describe("changeTo", () => {
 })
 
 describe("parseGitstub", () => {
-  test("has a commit and a schema's path", () => {
+  test("parses a commit SHA and schema filename", () => {
     expect(parseGitstub(`${sha("a")}:openapi/nexus/nexus-1.0.0-a1b2c3.json\n`)).toEqual({
       commit: sha("a"),
       name: "nexus-1.0.0-a1b2c3.json",
@@ -103,7 +103,7 @@ describe("parseGitstub", () => {
     `${sha("a")}:openapi/nexus/nexus-1.0.0-a.json:x`,
     `${sha("a")}:openapi/nexus/nexus-1.0.0-a.json\n${sha("b")}:x`,
     `${sha("a")}:openapi/nexus/nexus-1.0.0-a.json?ref=x`,
-  ])("refuses %j", (text) => {
+  ])("rejects %j", (text) => {
     expect(() => parseGitstub(text)).toThrow("a gitstub isn't")
   })
 })
@@ -121,7 +121,7 @@ describe("hunksOf", () => {
     ].join("\n")
   const fields = ["a", "b", "c", "d", "e", "f"]
 
-  test("a change far from the start of its type has the type's name", () => {
+  test("tags a hunk with its enclosing type when the declaration is out of context", () => {
     const before = type("Rack", ["x"]) + "\n" + type("Sled", fields)
     const after = type("Rack", ["x"]) + "\n" + type("Sled", [...fields, "g"])
     expect(hunksOf(before, after)).toEqual([
@@ -133,12 +133,12 @@ describe("hunksOf", () => {
     expect(hunksOf(after, before)[0]!.within).toBe("Sled")
   })
 
-  test("a change with the start of its type in view doesn't", () => {
+  test("omits within when the type declaration is visible in the hunk", () => {
     const [hunk] = hunksOf(type("Sled", fields), type("Sled", ["z", ...fields]))
     expect(hunk!.within).toBeNull()
   })
 
-  test("a new or deleted type starts at its own comment and isn't in the one before it", () => {
+  test("starts an added or deleted type at its doc comment with no enclosing type", () => {
     const [a, b, c] = ["A", "B", "C"].map((n) => type(n, ["x"]) + "\n")
     const added = hunksOf(a! + c!, a! + b! + c!)
     expect(added).toHaveLength(1)
@@ -150,7 +150,7 @@ describe("hunksOf", () => {
     expect(deleted[0]!.lines.filter((l) => l[0] === "-")).toEqual(block.map((l) => `-${l}`))
   })
 
-  test("a change in a long comment has the name of the type after it", () => {
+  test("tags a change in a long doc comment with the following type name", () => {
     const text = (last: string) =>
       type("Rack", ["x"]) +
       [
@@ -166,14 +166,14 @@ describe("hunksOf", () => {
 })
 
 describe("diffClients", () => {
-  test("a new version alone changes nothing", async () => {
+  test("produces no hunks when only the schema version changes", async () => {
     const types = { Sled: { rack_id: "Its rack" } }
     expect(
       await diffClients(nexusSchema("1.0.0", types), nexusSchema("2.0.0", types)),
     ).toEqual([])
   })
 
-  test("a schema that isn't one, or has a name that isn't a type's, fails", async () => {
+  test("fails on invalid JSON or an invalid type name", async () => {
     const logged = captureLog()
     const good = nexusSchema("1.0.0", {})
     await expect(diffClients(good, "{")).rejects.toThrow("couldn't generate the client")
@@ -184,7 +184,7 @@ describe("diffClients", () => {
   })
 })
 
-describe("a pull request's diff", () => {
+describe("pull request API diff", () => {
   const V1 = "nexus-1.0.0-a1.json"
   const V2 = "nexus-2.0.0-b2.json"
   const [MAIN, HEAD, NEXT] = [sha("1"), sha("a"), sha("b")]
@@ -198,7 +198,7 @@ describe("a pull request's diff", () => {
   let store: Store
   let inbox: Inbox
 
-  /** A pull request that adds version 2, at `head` */
+  /** Registers a PR notification and its changed files at `head`. */
   function putPull(number: number, head = HEAD, files: ChangedFile[] = ADDED) {
     const n = makeNotification(`${number}`, undefined, "subscribed", API_REPO, number)
     n.subject.latestCommentUrl = null
@@ -239,7 +239,7 @@ describe("a pull request's diff", () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  test("is from the previous version, through its gitstub, to the latest, and is made once", async () => {
+  test("diffs the previous version (via gitstub) against the latest and caches the result", async () => {
     putPull(7)
     await start()
     const [d, again] = await Promise.all([diff(), diff()])
@@ -249,7 +249,7 @@ describe("a pull request's diff", () => {
     expect(github.state.blobReads.sort()).toEqual([V1, `${V1}.gitstub`, V2])
   })
 
-  test("is for the head on GitHub when that is newer than the stored one, and reads only what is new", async () => {
+  test("recomputes for a newer GitHub head commit and fetches only new blobs", async () => {
     putPull(7)
     await start()
     await diff()
@@ -261,7 +261,7 @@ describe("a pull request's diff", () => {
     expect(github.state.blobReads).toEqual([V2])
   })
 
-  test("for a version edited in place, is from the version as it was where the branches meet", async () => {
+  test("diffs an in-place schema edit against the merge base", async () => {
     const old = nexusSchema("2.0.0", { Sled: { id: "Its id", rack: "Its rack" } })
     github.state.dirs[at(NEXT)] = { "nexus-2.0.0-a2.json": old }
     github.state.mergeBases[`${MAIN}...${HEAD}`] = NEXT
@@ -272,14 +272,14 @@ describe("a pull request's diff", () => {
     expect(lines(d)).toEqual(["-  rack?: string;", "+  rackId?: string;"])
   })
 
-  test("is empty when the pull request leaves the latest version alone", async () => {
+  test("returns an empty diff when the latest schema version is unchanged", async () => {
     putPull(7, HEAD, [changed("modified", `${V1}.gitstub`)])
     await start()
     expect(await diff()).toEqual({ from: "2.0.0", to: "2.0.0", hunks: [] })
     expect(github.state.blobReads).toEqual([])
   })
 
-  test("is null for a pull request with no change to the schemas, and for one in another repo", async () => {
+  test("returns null for PRs without schema changes or in other repos", async () => {
     putPull(7, HEAD, [
       { path: "README.md", status: "modified", additions: 1, deletions: 0 },
     ])
@@ -292,13 +292,13 @@ describe("a pull request's diff", () => {
     expect(github.state.pullChecks).toEqual([])
     const outlook = async (n: number) => (await inbox.pages.thread(id(n)))!.pull!.apiDiff
     expect([await outlook(7), await outlook(8)]).toEqual(["possible", null])
-    // A push that adds one gets a diff, though GitHub listed no notification
+    // A later push adding a schema produces a diff even without a new notification.
     github.state.dirs = { [at(NEXT)]: { [`${V1}`]: v1, [V2]: v2 } }
     push(7, NEXT, ADDED)
     expect(lines(await diff())).toEqual(RACK)
   })
 
-  test("is tried again after a failure, and a gitstub can't lead out of the schemas", async () => {
+  test("retries after a blob fetch error and rejects gitstubs outside the schema directory", async () => {
     putPull(7)
     await start()
     github.state.blobError = new Error("GitHub 502")
@@ -313,14 +313,13 @@ describe("a pull request's diff", () => {
     await expect(diff()).rejects.toThrow("a gitstub isn't")
   })
 
-  test("its old schema files are kept while a pull request that uses them is in the inbox", async () => {
+  test("keeps old cached schema files while an inbox PR still references them", async () => {
     putPull(7)
     putPull(8)
     await start()
     await diff(7)
     await diff(8)
-    /** Age every file, restart with a new file that nothing uses, and wait for
-     *  the sweep to delete that */
+    /** Backdates every cached file, adds an unused stray file, and waits for a sync sweep to remove it. */
     const sweep = async () => {
       const stray = `${sha("0")}.gz`
       writeFileSync(join(dir, stray), "")

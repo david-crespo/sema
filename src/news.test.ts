@@ -16,7 +16,7 @@ describe("previewText", () => {
     expect(previewText({ bodyHtml, body: "source" })).toBe(text)
   })
 
-  test("uses the Markdown when there is no HTML, on one line and cut short", () => {
+  test("falls back to single-line truncated Markdown when HTML is absent", () => {
     expect(previewText({ bodyHtml: null, body: "one\n\n  two" })).toBe("one two")
     expect(previewText({ body: "x".repeat(500) })).toHaveLength(200)
     expect(previewText({})).toBe("")
@@ -61,7 +61,7 @@ describe("rowNews", () => {
     mentionsYou: false,
   }
 
-  test("is the newest comment or decision, with how many others are unseen", () => {
+  test("picks the newest comment or decision and counts other unseen items", () => {
     const items = [
       said("bob", "one"),
       said("carol", "two"),
@@ -73,7 +73,7 @@ describe("rowNews", () => {
     expect(news(merged)).toMatchObject({ event: "merged", who: "bob", text: "", more: 2 })
   })
 
-  test("is what is addressed to the user before anything newer", () => {
+  test("prioritizes items addressed to the user over newer items", () => {
     const later = said("carol", "later")
     const asked = item("review_requested", "bob", { mentionsYou: true })
     expect(news([asked, later])).toMatchObject({ event: "review_requested", more: 1 })
@@ -83,14 +83,14 @@ describe("rowNews", () => {
     expect(news([other, later])).toMatchObject({ who: "carol", more: 0 })
   })
 
-  test("is about what is unseen until all of it is seen", () => {
+  test("prefers unseen items over seen ones until everything is seen", () => {
     const mention = said("bob", "@me?", { mentionsYou: true, seen: true })
     expect(news([said("carol", "old"), mention])).toMatchObject({ who: "carol", more: 0 })
     const seen = said("carol", "old", { seen: true })
     expect(news([seen, mention])).toMatchObject({ who: "bob", more: 0 })
   })
 
-  test("a new mention without an item takes priority over an older seen mention", () => {
+  test("prioritizes an unseen itemless mention over an older seen mention", () => {
     const old = said("bob", "@me?", { mentionsYou: true, seen: true })
     const mentioned = { seen: false }
     expect(news([old], { mentioned })).toMatchObject({ event: "mentioned", who: null })
@@ -98,7 +98,7 @@ describe("rowNews", () => {
     expect(news([old, current], { mentioned })).toMatchObject({ who: "carol", more: 0 })
   })
 
-  test("counts a review and its comments as one, and says the review unless only a comment has something to say", () => {
+  test("collapses a review with its inline comments and falls back to the latest comment when the review body is empty", () => {
     const review = (state: string, more: Partial<ThreadItem> = {}) => {
       const r = item("reviewed", "bob", { state, ...more })
       const c = (preview: string) =>
@@ -118,7 +118,7 @@ describe("rowNews", () => {
     })
   })
 
-  test("is the opening post on a new thread until someone else has something to say", () => {
+  test("shows the opening post on a new thread until another person acts or the thread closes", () => {
     const own = [item("committed", "Bob"), said("bob", "A note"), said("ci[bot]", "Built")]
     expect(news(own, { opened: post })).toMatchObject({
       event: "opened",
@@ -135,7 +135,7 @@ describe("rowNews", () => {
     })
   })
 
-  test("is otherwise the newest item, failed runs, the latest comment, or nothing", () => {
+  test("falls back to the newest item, failed runs, latest comment, or null", () => {
     const push = item("committed", "Bob", { body: "Fix it\n\nMore" })
     expect(news([said("ci[bot]", "Built"), push])).toMatchObject({
       text: "Fix it",

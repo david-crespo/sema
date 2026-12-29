@@ -1,5 +1,4 @@
-// The words sema shows for a thread's activity outside the activity itself:
-// the start of a post's text, and what an inbox row says happened.
+// Single-line text previews and inbox row activity summaries.
 
 import { match } from "ts-pattern"
 import {
@@ -10,7 +9,7 @@ import {
   type ThreadItem,
 } from "./types.ts"
 
-/** More than fits on one line at any width */
+/** Upper bound for single-line previews (exceeds any display width). */
 const PREVIEW_CHARS = 200
 
 const ENTITIES: Record<string, string> = {
@@ -29,13 +28,12 @@ const decoded = (text: string) =>
       : String.fromCodePoint(Math.min(dec ? Number(dec) : parseInt(hex, 16), 0x10ffff)),
   )
 
-/** Tags within a line of text. Any other tag separates words. */
+/** Inline HTML tags stripped without adding spaces; all other tags act as word separators. */
 const INLINE_TAG =
   /^<\/?(?:a|b|code|del|em|g-emoji|i|ins|kbd|mark|s|span|strong|sub|sup|tt)[\s>]/i
 
-/** The start of a post's text on one line, from GitHub's rendered HTML or else
- *  the Markdown. Quotes are left out unless the post is nothing else, since a
- *  reply often starts with one. */
+/** Extract a single-line preview from rendered HTML (falling back to Markdown).
+ *  Skips blockquotes unless the post contains nothing else. */
 export function previewText(e: { body?: string | null; bodyHtml?: string | null }): string {
   const line = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, PREVIEW_CHARS)
   if (!e.bodyHtml?.trim()) return line(e.body ?? "")
@@ -53,28 +51,19 @@ export function previewText(e: { body?: string | null; bodyHtml?: string | null 
   return line(unquoted) || line(all)
 }
 
-/** Whether an item is a decision rather than something to read */
+/** True for terminal or decision events (merges, closes, approvals, etc.). */
 const isDecision = (e: ThreadItem) =>
   match(e.event)
     .with("merged", "closed", "reopened", "ready_for_review", () => true)
     .with("reviewed", () => /^(approved|changes_requested)$/i.test(e.state ?? ""))
     .otherwise(() => false)
 
-/** What an inbox row says happened, or null for nothing. `items` are other
- *  people's items since the user's last clear, oldest first, including those
- *  read on GitHub. The row is about unseen activity, or all activity when
- *  everything is seen. It shows the newest match in the first group that applies:
- *
- *  1. An item addressed to the user (`login`): a mention, a review request, or
- *     an assignment
- *  2. A person's comment, review, or decision, such as a merge
- *  3. The opening post. Until the first visit it takes priority over its
- *     author's further comments.
- *  4. Anything else, such as a push or a bot's comment
- *
- *  Label and milestone changes are left out, as from the row's dot. A review
- *  and its comments are one piece of news. When workflow runs `failed` last,
- *  the row says that instead. With none of these, it has the `comment`. */
+/** Pick the headline news item for an inbox row from external items since the last clear.
+ *  Returns failed runs immediately when present; otherwise prefers unseen activity (falling
+ *  back to all items if everything is seen) in priority order: direct address or mention,
+ *  human comment/review/decision, opening post (outranking its author's follow-up comments
+ *  until first visit), other activity (pushes, bots), then fallback `comment`. Ignores
+ *  label and milestone changes and groups a review with its inline comments. */
 export function rowNews(t: {
   items: readonly ThreadItem[]
   login: string
@@ -132,7 +121,7 @@ export function rowNews(t: {
         text: previewText(t.comment),
       }
     )
-  // A review speaks for its comments when it matters as much
+  // Show the parent review instead of an inline comment when they rank equally.
   const e = from.find((r) => r.key === found.review && rank(r) === rank(found)) ?? found
   pieces.delete(pieceOf(e))
   return {

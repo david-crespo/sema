@@ -5,7 +5,7 @@ import type { Done, RuleMatch } from "../src/types.ts"
 describe("when", () => {
   afterEach(() => vi.useRealTimers())
 
-  test("is relative within a day, then a local date and time", () => {
+  test("uses relative times within a day and local dates for older timestamps", () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date(2026, 10, 22, 16, 0))
     expect(when(new Date(2026, 10, 22, 15, 30).toISOString())).toBe("30m")
@@ -19,7 +19,7 @@ describe("when", () => {
     expect(when(null)).toBe("")
   })
 
-  test("splits into a date, empty within a day, and a time of day", () => {
+  test("splits timestamps into dayOf and timeOf, omitting dayOf within a day", () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date(2026, 10, 22, 16, 0))
     const recent = new Date(2026, 10, 21, 17, 0).toISOString()
@@ -42,7 +42,7 @@ describe("doneBy", () => {
     why: null,
     ...d,
   })
-  /** A rule's done, with `news` items it judged */
+  /** Rule-generated done entry with `news` timeline items. */
   const rule = (actor: Done["actor"], match: RuleMatch, news = 0) =>
     done({
       actor,
@@ -58,7 +58,7 @@ describe("doneBy", () => {
       },
     })
 
-  test("says who marked a thread done, and for a rule, what matched", () => {
+  test("formats the actor and matching rule details", () => {
     expect(doneBy(done({}))).toBe("You")
     expect(doneBy(done({ unsubscribed: true }))).toBe("You · unsubscribed")
     expect(doneBy(rule("merged", { rule: "merged", condition: "mergedByYou" }))).toBe(
@@ -85,7 +85,7 @@ describe("doneBy", () => {
     ).toBe('Filter "omicron: internals" · activity only by listed people (1 item)')
   })
 
-  test("names only the rule when its why can't be read", () => {
+  test("falls back to the rule name when why is null", () => {
     expect(doneBy(done({ actor: "own" }))).toBe("Own rule")
     expect(doneBy(done({ actor: "filter" }))).toBe("Filter")
   })

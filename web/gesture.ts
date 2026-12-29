@@ -1,33 +1,30 @@
-// Touch drags for row and toast swipes: one at a time, locked to an axis once
-// the pointer has moved LOCK_PX, with a smoothed velocity. And whether a
-// click on a link is for the page.
+// Single-touch axis-locked drag tracking and click/transition helpers.
 
-/** Movement before a drag locks to an axis */
+/** Pointer travel in pixels before locking a drag to an axis. */
 const LOCK_PX = 10
 
 export type Axis = "x" | "y"
 
 export interface Drag {
   locked: Axis | null
-  /** Smoothed velocity in px/ms */
+  /** Smoothed velocity in px/ms. */
   vx: number
   vy: number
 }
 
 interface Handlers {
-  /** The axis to lock to for this movement, or null to wait for more */
+  /** Return the axis to lock to, or null to wait for more movement. */
   lock(dx: number, dy: number): Axis | null
   move(drag: Drag, dx: number, dy: number): void
   end(drag: Drag, cancelled: boolean): void
-  /** Leave vertical drags to page scrolling: no capture and no more events */
+  /** Release vertical drags to native page scrolling without pointer capture. */
   scrollsY?: boolean
 }
 
 let active = false
 let suppressUntil = 0
 
-/** Track a touch drag from this pointerdown, unless another one is under way.
- *  Returns whether it started one. */
+/** Start tracking a touch drag from pointerdown if none is active. Returns whether tracking started. */
 export function drag(e: PointerEvent, el: Element, h: Handlers): boolean {
   if (e.pointerType === "mouse" || !e.isPrimary || active) return false
   active = true
@@ -62,7 +59,7 @@ export function drag(e: PointerEvent, el: Element, h: Handlers): boolean {
     removeEventListener("pointermove", move)
     removeEventListener("pointerup", up)
     removeEventListener("pointercancel", cancel)
-    // The click that follows a swipe isn't a tap
+    // Suppress the synthetic click that follows a completed swipe.
     if (d.locked && !scrolling()) suppressUntil = Date.now() + 400
     h.end(d, cancelled)
   }
@@ -76,7 +73,7 @@ export function drag(e: PointerEvent, el: Element, h: Handlers): boolean {
 
 export const resetClickSuppression = () => (suppressUntil = 0)
 
-/** Swallow the click that ends a swipe; returns whether it did */
+/** Suppress the post-swipe click during the cooldown window. Returns whether it was swallowed. */
 export function swallowSwipeClick(e: MouseEvent): boolean {
   if (Date.now() >= suppressUntil) return false
   e.preventDefault()
@@ -84,20 +81,20 @@ export function swallowSwipeClick(e: MouseEvent): boolean {
   return true
 }
 
-/** Whether a release far and fast enough in one direction is a flick */
+/** Return whether a drag ended with enough distance and velocity in one direction to count as a flick. */
 export const isFlick = (delta: number, v: number, minPx = 48, minV = 0.55) =>
   Math.abs(delta) >= minPx && Math.abs(v) >= minV && Math.sign(v) === Math.sign(delta)
 
 export const prefersReducedMotion = () =>
   matchMedia("(prefers-reduced-motion: reduce)").matches
 
-/** Whether a click on a link is for the page, not for a new tab or window */
+/** True for an unmodified primary-button click (should navigate in-app rather than open a tab). */
 export const plainClick = (e: MouseEvent) =>
   e.button === 0 && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-/** Resolves when `el` finishes a transition, or after `ms` */
+/** Resolve on the element's next transitionend event or after `ms`, whichever comes first. */
 export const transitionEnd = (el: Element, ms: number) =>
   new Promise<void>((resolve) => {
     el.addEventListener("transitionend", () => resolve(), { once: true })

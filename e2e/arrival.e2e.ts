@@ -1,5 +1,4 @@
-// A thread's page while new activity arrives for it: the page stays as the
-// reader left it, with the new activity added in place.
+// Live updates on an open thread page: new activity is inserted in place without shifting scroll position.
 
 import type { Page, Route } from "@playwright/test"
 import {
@@ -15,14 +14,13 @@ import {
   test,
 } from "./fixtures.ts"
 
-/** A timeline item (a one-line event or a comment card) containing `text` */
+/** Timeline item (event line or comment card) containing `text`. */
 const item = (page: Page, text: string) =>
   page.locator(".timeline").locator(".event-line, .event-card").filter({ hasText: text })
 
 type Fixtures = Parameters<Parameters<typeof test>[2]>[0]
 
-/** Start sema and open a thread taller than a 500-pixel window: 17 commits, a
- *  short comment, and a tall one at the bottom */
+/** Open a thread taller than a 500px viewport (17 commits, a short comment, and a tall comment). */
 async function openTallThread({
   page,
   github,
@@ -48,7 +46,7 @@ async function openTallThread({
 }
 
 test.describe("new activity on an open thread", () => {
-  test("shows above a reader scrolled down without moving the rows on screen, and is seen only once its end has been on screen", async ({
+  test("inserts above a scrolled viewport without shifting content and stays unseen until scrolled into view", async ({
     page,
     github,
     start,
@@ -65,7 +63,7 @@ test.describe("new activity on an open thread", () => {
     await sema.sync()
     await expect(item(page, "Ready when you are")).not.toBeInViewport()
     expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(1)
-    // After the dwell time and the batch's send, the new comment is still unseen
+    // Still unseen after the dwell period and batch flush.
     await page.waitForTimeout(2500)
     expect(seen().has(`commented:${late.id}`)).toBe(false)
 
@@ -73,14 +71,14 @@ test.describe("new activity on an open thread", () => {
     await expect.poll(() => seen().has(`commented:${late.id}`)).toBe(true)
   })
 
-  test("a restart of sema fetches the thread again and leaves the reader where they were", async ({
+  test("refetches the thread after a server restart without losing scroll position", async ({
     page,
     github,
     start,
   }) => {
     const sema = await openTallThread({ page, github, start })
     await page.evaluate(() => window.scrollTo(0, 900))
-    // The server's answers as they are after a restart
+    // Simulate responses from a restarted server with a new boot ID and reset revisions.
     const restarted = async (route: Route) => {
       const response = await route.fetch({ timeout: 0 }).catch(() => null)
       if (!response) return
@@ -105,7 +103,7 @@ test.describe("new activity on an open thread", () => {
     expect(await page.evaluate(() => scrollY)).toBe(900)
   })
 
-  test("leaves a card opened by hand open, and opens a review thread that was folded to one line for its new reply", async ({
+  test("keeps manually expanded comments open and expands a collapsed review thread on a new reply", async ({
     page,
     github,
     start,
@@ -141,7 +139,7 @@ test.describe("new activity on an open thread", () => {
     await expect(page.getByRole("button", { name: /1 earlier comment/i })).toBeVisible()
   })
 
-  test("keeps the rows below in place when a review thread filling the window gets a reply and moves to the top", async ({
+  test("preserves scroll position when a tall review thread gets a reply and moves to the top", async ({
     page,
     github,
     start,
@@ -172,7 +170,7 @@ test.describe("new activity on an open thread", () => {
     expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(1)
   })
 
-  test("shows at the top for a reader at the top, without scrolling", async ({
+  test("shows new activity at the top when already scrolled to the top", async ({
     page,
     github,
     start,

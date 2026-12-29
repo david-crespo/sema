@@ -1,22 +1,17 @@
-// SQLite store (node:sqlite) for sema.
+// SQLite store (node:sqlite) for threads, sightings, actions, and cached GitHub data.
 //
-// A thread is about one subject (see subjectKey) and has an integer id of its
-// own. Each listing of one of GitHub's notifications at a new updated_at is a
-// sighting, and a notification's sightings are all in one thread, which is the
-// notification's thread. An action is a request for one notification that
-// GitHub accepted for the user or a rule (or, in a simulate database, one that
-// would have been sent), and is never changed or deleted. Thread state (inbox
-// membership, the sighting a row shows, and whether it is unsubscribed) is
-// derived into thread_state by #refresh from the sightings and actions of all
-// a thread's notifications, so threads has only the subject's fields from
-// GitHub.
+// Each thread represents one subject (see subjectKey). A sighting records one
+// notification listing at a new updated_at; all sightings for a notification
+// belong to one thread. Actions are append-only records of accepted (or
+// simulated) done/unsubscribe requests. Derived thread state (inbox membership,
+// shown sighting, unsubscribed flag) lives in thread_state and is written only
+// by #refresh.
 //
-// Sightings have two orders. Their time order, by updated_at and then id, is
-// when the activity happened on GitHub, and decides what a done covers and
-// what a row shows. Their arrival order, by id, is when sema stored them, and
-// decides whether anything is new since the page showed a thread or a rule
-// decided on it. The two differ when a sighting arrives with an earlier
-// updated_at than a stored sighting of another notification.
+// Sightings have two orders: time order (updated_at, id) determines what a done
+// covers and which sighting a row shows, while arrival order (id) determines
+// whether anything arrived since the UI displayed a thread or a rule ran. The
+// two diverge when a notification arrives with an earlier updated_at than
+// another notification already in the same thread.
 
 import { mkdirSync, rmSync } from "node:fs"
 import { dirname } from "node:path"
@@ -56,21 +51,19 @@ import {
 
 export const SCHEMA_VERSION = 19
 
-/** A list of SQL string literals */
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
 
-/** How long a workflow run stays stored after it ended, unless an inbox pull
- *  request has it */
+/** Days to keep completed workflow runs unless tied to an inbox PR. */
 const RUN_DAYS = 28
 
 const TABLES = `
-  -- What GitHub says about each thread's subject
+  -- Subject metadata from GitHub.
   CREATE TABLE threads (
     id INTEGER PRIMARY KEY,
-    -- What the thread is about (see subjectKey)
+    -- Subject identity (see subjectKey).
     subject_key TEXT NOT NULL UNIQUE,
     repo TEXT NOT NULL,
-    -- Whether the repo is private, null when no listing has said
+    -- Whether the repo is private (null if not yet listed).
     private_repo INTEGER CHECK (private_repo IN (0, 1)),
     kind TEXT NOT NULL,
     number INTEGER,
@@ -83,33 +76,23 @@ const TABLES = `
     body TEXT,
     body_html TEXT,
     comment_json TEXT,
-    -- When the subject was opened, or published for a release. Null for a
-    -- subject with no such time, such as a failed run.
+    -- Subject open time (or release publish time); null when unavailable.
     created_at TEXT,
     head_sha TEXT
   ) STRICT;
-  -- Each listing of a notification at a new updated_at. A thread's sightings
-  -- are those of its notifications. Their ids are in the order they arrived.
+  -- Notification sightings at each new updated_at; IDs reflect arrival order.
   CREATE TABLE sightings (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
-    -- GitHub's id for the notification
     notification_id TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    -- When the poller first saw the notification
+    -- When the poller first recorded this sighting.
     polled_at TEXT NOT NULL,
     reason TEXT NOT NULL,
     latest_comment_url TEXT,
-    -- What sema found since the thread's previous sighting, judged from the
-    -- items the thread page lists: 'activity' when someone other than the
-    -- user has a new item, 'own' when only the user did anything new,
-    -- 'changed' when nothing is new but a review thread was resolved, the
-    -- text of an item or the opening post was edited, or an item is gone,
-    -- 'same' when nothing the page lists differs, or null when sema couldn't
-    -- judge the sighting (see foundSince)
+    -- Change classification since the previous sighting (see foundSince), or null if unjudged.
     found TEXT CHECK (found IN (${list(Found.options)})),
-    -- A pull request's head commit when its subject was fetched; null for
-    -- anything else and when the subject couldn't be fetched
+    -- PR head SHA when fetched; null for non-PRs or fetch failures.
     head_sha TEXT,
     UNIQUE (notification_id, updated_at),
     UNIQUE (id, thread_id)
@@ -119,54 +102,43 @@ const TABLES = `
   WHEN EXISTS (SELECT 1 FROM sightings
     WHERE notification_id = NEW.notification_id AND thread_id != NEW.thread_id)
   BEGIN SELECT RAISE(ABORT, 'A notification is in one thread'); END;
-  -- Derived from sightings + actions by Store.#refresh, which alone writes it
+  -- Derived from sightings and actions; written only by Store.#refresh.
   CREATE TABLE thread_state (
     thread_id INTEGER PRIMARY KEY REFERENCES threads (id),
-    -- The sighting a row shows and its time, and the newest sighting and its
-    -- time, in time order. A row shows the newest sighting caused by someone
-    -- else among those that add something (see addsNothing), so the shown
-    -- sighting is older than the newest when the newest found only the
-    -- user's own activity or adds nothing.
+    -- Shown and newest sightings in time order. Shown prefers the newest
+    -- non-own sighting that adds something (see addsNothing).
     shown_sighting_id INTEGER NOT NULL REFERENCES sightings (id),
     shown_at TEXT NOT NULL,
     newest_sighting_id INTEGER NOT NULL REFERENCES sightings (id),
     newest_at TEXT NOT NULL,
-    -- The sighting that arrived last, which changes whenever one arrives
+    -- Latest sighting in arrival order.
     arrived_sighting_id INTEGER NOT NULL REFERENCES sightings (id),
-    -- The newest unresolved sighting, which the rules judge, or null when
-    -- none is unresolved and the thread is out of the inbox
+    -- Newest unresolved sighting for rules, or null when out of the inbox.
     judged_sighting_id INTEGER REFERENCES sightings (id),
-    -- The last to arrive of the unresolved sightings caused by someone else,
-    -- or of all of them when the user caused each. The row counts as opened
-    -- once the page was opened at it or a later arrival.
+    -- Latest arrival among unresolved non-own sightings (or all unresolved if
+    -- all are own). Opening the page at or after this sighting clears the unread dot.
     activity_sighting_id INTEGER REFERENCES sightings (id),
     inbox INTEGER NOT NULL GENERATED ALWAYS AS (judged_sighting_id IS NOT NULL) VIRTUAL,
     unsubscribed INTEGER NOT NULL CHECK (unsubscribed IN (0, 1)),
-    -- Where the user last cleared the thread: the newest sighting that a done
-    -- by the user or by a rule that clears for them covers, and its actor
+    -- Newest sighting covered by a clearing done (user, own, or merged) and its actor.
     cleared_through TEXT,
     cleared_by TEXT CHECK (cleared_by IN (${list(ClearActor.options)}))
   ) STRICT;
-  -- Requests that GitHub accepted, or that a simulate database would have
-  -- sent, never changed or deleted. Each is for the notification of its
-  -- sighting.
+  -- Immutable log of accepted (or simulated) done and unsubscribe requests.
   CREATE TABLE actions (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL,
-    -- The sighting it was made for: its notification's newest when it was
-    -- written
+    -- Notification's newest sighting at the time the action was recorded.
     sighting_id INTEGER NOT NULL,
     at TEXT NOT NULL,
     actor TEXT NOT NULL CHECK (actor IN (${list(Actor.options)})),
     kind TEXT NOT NULL CHECK (kind IN (${list(ActionKind.options)})),
-    -- For a rule's done, why it acted (a Why as JSON)
+    -- JSON-encoded Why for rule dones; null for user actions.
     why TEXT,
     FOREIGN KEY (sighting_id, thread_id) REFERENCES sightings (id, thread_id),
-    -- A rule only marks done, and says why; the user never has a why
     CHECK (iif(actor = 'user', why IS NULL, kind = 'done' AND why IS NOT NULL))
   ) STRICT;
   CREATE INDEX actions_thread ON actions (thread_id);
-  -- A sighting has at most one action of each kind
   CREATE UNIQUE INDEX actions_once ON actions (sighting_id, kind);
   CREATE TRIGGER actions_unchanged BEFORE UPDATE ON actions
   BEGIN SELECT RAISE(ABORT, 'An action is never changed'); END;
@@ -178,8 +150,7 @@ const TABLES = `
     seen_at TEXT NOT NULL,
     PRIMARY KEY (thread_id, item_key)
   ) STRICT;
-  -- The sighting that had arrived last when each thread's page was last
-  -- opened (local only)
+  -- Latest arrived sighting when the user last opened a thread page (local only).
   CREATE TABLE thread_opens (
     thread_id INTEGER PRIMARY KEY REFERENCES threads (id),
     sighting_id INTEGER NOT NULL,
@@ -191,30 +162,26 @@ const TABLES = `
     updated_at TEXT NOT NULL,
     events_json TEXT NOT NULL
   ) STRICT;
-  -- The files a pull request changes at a head commit
+  -- Cached PR changed files at a given head SHA.
   CREATE TABLE pull_files (
     thread_id INTEGER PRIMARY KEY REFERENCES threads (id),
-    -- The head commit as the sightings have it, null when they have none
+    -- Head SHA from the sighting, or null if unknown.
     head_sha TEXT,
-    -- The files (ChangedFile list as JSON) in GitHub's order, or null when
-    -- GitHub gives no list
+    -- JSON-encoded ChangedFile[], or null when GitHub returned no list.
     files_json TEXT
   ) STRICT;
-  -- The completed workflow runs GitHub listed for each repo, as GitHub has
-  -- them at the latest listing
+  -- Latest completed workflow runs listed by GitHub per repo.
   CREATE TABLE workflow_runs (
     id INTEGER PRIMARY KEY,
     repo TEXT NOT NULL,
     head_sha TEXT NOT NULL,
-    -- The workflow's name, such as 'CI'
     name TEXT NOT NULL,
     title TEXT NOT NULL,
     branch TEXT,
-    -- What started the run, such as 'pull_request' or 'push'
+    -- Trigger event (e.g., 'pull_request', 'push').
     event TEXT NOT NULL,
-    -- The pull request in the repo that GitHub lists the run for, if any
+    -- Associated PR number in this repo, if any.
     pull_number INTEGER,
-    -- How it ended, such as 'success' or 'failure'
     conclusion TEXT NOT NULL,
     attempt INTEGER NOT NULL,
     url TEXT NOT NULL,
@@ -227,11 +194,8 @@ const TABLES = `
   CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT) STRICT;
 `
 
-/** The SQL that brings a database at each schema version to the next one.
- *  A step is literal SQL that doesn't use TABLES, which is the newest schema.
- *  Steps start at the oldest schema a live database, or the copy kept for
- *  rolling it back, can have. src/schema-17.sql has the oldest schema, which
- *  a test migrates and compares with TABLES. */
+/** Per-version SQL migration steps (literal SQL; never reference TABLES).
+ *  Starts at the oldest live or rollback schema version (src/schema-17.sql). */
 const MIGRATIONS: Record<number, string> = {
   18: `ALTER TABLE threads ADD COLUMN head_sha TEXT;
        UPDATE threads SET head_sha = (SELECT head_sha FROM sightings
@@ -239,51 +203,36 @@ const MIGRATIONS: Record<number, string> = {
   17: "CREATE UNIQUE INDEX actions_once ON actions (sighting_id, kind);",
 }
 
-/** Whether the sighting `s` (an SQL alias) newly addresses the user: its
- *  reason is a direct one, and its notification has no earlier sighting or
- *  one with another reason. GitHub repeats a direct reason on later
- *  notifications, so only a first one or a change to one means a new address,
- *  which may have no timeline event. A failed run's sighting (`ci_activity`)
- *  always addresses the user, since each is of a new failure. */
+/** SQL predicate: true when sighting `s` newly addresses the user.
+ *  GitHub repeats direct reasons on subsequent updates, so only the first
+ *  occurrence or a reason change counts (`ci_activity` always counts, since
+ *  each notification is a new failure). */
 const addressed = (s: string) =>
   `(${s}.reason = 'ci_activity' OR ${s}.reason IN (${list([...DIRECT_REASONS])}) AND ${s}.reason IS NOT (
      SELECT p.reason FROM sightings p
      WHERE p.notification_id = ${s}.notification_id AND p.updated_at < ${s}.updated_at
      ORDER BY p.updated_at DESC LIMIT 1))`
 
-/** Whether the sighting `s` (an SQL alias) adds nothing to its thread's
- *  state: sema found nothing new on the thread page ('changed' or 'same')
- *  and the sighting doesn't newly address the user, such as by an edit that
- *  mentions them. Such a sighting doesn't put the thread in the inbox or
- *  change the sighting its row shows, and the rules aren't run for it. A
- *  thread's first sighting always adds something. A sighting is stored as
- *  'same' only after sema found 'same' again at a later sync, in case the
- *  timeline lagged (see Inbox.#settled). */
+/** SQL predicate: true when sighting `s` adds nothing (`changed`/`same`
+ *  without newly addressing the user). These sightings don't reopen the inbox,
+ *  change the shown sighting, or trigger rules. */
 const addsNothing = (s: string) =>
   `((${s}.found IS 'changed' OR ${s}.found IS 'same') AND NOT ${addressed(s)})`
 
-/** Whether the merged rule has marked the thread `thread` (an SQL expression)
- *  done since someone else last acted on it: at or after its newest sighting
- *  that found more than the user's own activity and adds something (see
- *  addsNothing). The rule acts once per close, and a later close by the user
- *  follows someone else's activity, such as a reopen. */
+/** SQL predicate: true if the merged rule already marked `thread` done at or
+ *  after the newest non-own sighting that adds something, so the rule fires
+ *  once per close/reopen cycle. */
 const closeHandled = (thread: string) =>
   `EXISTS (SELECT 1 FROM actions a JOIN sightings s ON s.id = a.sighting_id
      WHERE a.thread_id = ${thread} AND a.actor = 'merged'
        AND s.updated_at >= coalesce((SELECT max(n.updated_at) FROM sightings n
          WHERE n.thread_id = ${thread} AND n.found IS NOT 'own' AND NOT ${addsNothing("n")}), ''))`
 
-/** The key of a notification's subject, which decides its thread:
- *  - `owner/repo#123` for an issue or a pull request, which share numbers
- *  - `owner/repo/releases/456` for a release, by the release's id
- *  - `owner/repo/actions?workflow=CI&branch=main` for the failed `run` of a
- *    workflow run notification whose run is for no pull request, by its
- *    workflow and branch, URL-encoded
- *  - `notification/789` for anything else, by GitHub's id for the
- *    notification
- *
- *  The number or release id is parsed from the subject URL. A subject with
- *  no URL is keyed by its notification. */
+/** Stable key grouping notifications into one thread:
+ *  - `owner/repo#123` for issues and PRs (parsed from subject URL)
+ *  - `owner/repo/releases/456` for releases
+ *  - `owner/repo/actions?workflow=...&branch=...` for standalone failed workflow runs
+ *  - `notification/<id>` for anything else or subjects without a URL */
 export function subjectKey(n: ThreadNotification, run?: WorkflowRun): string {
   if (run) {
     const query = new URLSearchParams({ workflow: run.name, branch: run.branch ?? "" })
@@ -305,47 +254,43 @@ export interface FetchedSighting {
   title: string
   state: ThreadState | null
   author: string | null
-  /** When the subject was opened, or published for a release, when known */
+  /** Open time (or publish time for releases), if known. */
   createdAt: string | null
   labels: string[]
   size: ThreadSize | null
   body: string | null
   bodyHtml: string | null
   comment: ThreadComment | null
-  /** A pull request's head commit, or null for anything else and when the
-   *  subject couldn't be fetched */
+  /** PR head SHA, or null for non-PRs or fetch failures. */
   headSha: string | null
-  /** What sema found since the previous sighting (see TABLES), or null when it
-   *  couldn't judge the sighting */
+  /** Change classification since the previous sighting (see foundSince), or null if unjudged. */
   found: Found | null
-  /** The timeline fetched for the sighting, when it could be */
+  /** Timeline fetched for this sighting, if available. */
   events?: TimelineEvent[] | null
-  /** A pull request's changed files at `headSha` (see Store.files), when
-   *  fetched */
+  /** PR changed files at `headSha`, if fetched. */
   files?: ChangedFile[] | null
 }
 
 export interface StoredThread {
   detail: ThreadDetail
-  /** Whether the user has ever opened this page in sema */
+  /** Whether the user has ever opened this thread page. */
   visited: boolean
-  /** Whether the sighting the row shows newly mentions the user */
+  /** Whether the shown sighting newly mentions the user. */
   mentioned: boolean
-  /** Whether the repo is private, or null when no listing has said */
+  /** Whether the repo is private, or null if not yet listed. */
   privateRepo: boolean | null
-  /** The newest sighting, which may be newer than the one the row shows */
+  /** Timestamp of the newest sighting (may be newer than `detail.updatedAt`). */
   newestUpdatedAt: string
-  /** Where the user last cleared the thread */
+  /** Timestamp of the newest sighting covered by a clearing done. */
   clearedSince: string | null
   clearedActor: ClearActor | null
 }
 
-/** The sighting of an inbox thread that the rules judge, the newest
- *  unresolved one, with what the rules decide by */
+/** Newest unresolved sighting of an inbox thread, with the inputs rules need. */
 export interface Judged {
   id: number
   sighting: number
-  /** GitHub's id for the sighting's notification */
+  /** GitHub notification ID. */
   notification: string
   repo: string
   kind: string
@@ -354,29 +299,26 @@ export interface Judged {
   author: string | null
   createdAt: string | null
   state: ThreadState | null
-  /** The opening body, or null when its subject was never fetched */
+  /** Opening body, or null if the subject was never fetched. */
   body: string | null
-  /** Whether the user has cleared the thread before */
+  /** Whether the thread has a previous clearing done. */
   cleared: boolean
   reason: string
   updatedAt: string
   latestCommentUrl: string | null
-  /** The current head commit, for a pull request */
   headSha: string | null
-  /** Whether it is the thread's only unresolved sighting */
+  /** True if this is the thread's only unresolved sighting. */
   sole: boolean
-  /** Whether it newly addresses the user (see addressed) */
+  /** True if this sighting newly addresses the user (see addressed). */
   addressed: boolean
-  /** Whether the merged rule has handled the thread's close (see closeHandled) */
+  /** True if the merged rule already handled this close (see closeHandled). */
   closeHandled: boolean
-  /** Whether the user has unsubscribed from the thread */
   unsubscribed: boolean
-  /** The thread's sighting that arrived last */
+  /** Latest arrived sighting ID for the thread. */
   arrived: number
-  /** The time of the thread's newest sighting, which a timeline fetched now
-   *  is fresh for */
+  /** Timestamp of the thread's newest sighting (freshness baseline for timeline refetches). */
   newestAt: string
-  /** The stored timeline, when it is for this sighting or a later one */
+  /** Stored timeline if at least as fresh as `updatedAt`. */
   events: TimelineEvent[] | null
 }
 
@@ -388,8 +330,7 @@ export interface TimelineTarget {
   updatedAt: string
 }
 
-/** A rule's done of the thread `id`, decided when `arrived` was the thread's
- *  last sighting to arrive */
+/** Rule-initiated done for thread `id`, decided at arrival `arrived`. */
 export interface RuleDone {
   actor: RuleActor
   id: number
@@ -397,7 +338,6 @@ export interface RuleDone {
   why: Why
 }
 
-/** What the threads table has from a fetched subject */
 export type ThreadSubject = Pick<
   FetchedSighting,
   | "repo"
@@ -416,14 +356,12 @@ export type ThreadSubject = Pick<
   | "headSha"
 >
 
-/** An action to write: a user's request, or a rule's done */
 export type NewAction =
   | { actor: "user"; id: number; arrived: number; kind: ActionKind }
   | RuleDone
 
 type Value = SQLOutputValue | undefined
 
-/** A TEXT column's value */
 function text(v: Value): string {
   if (typeof v !== "string")
     throw new Error(`Expected text in the database, got ${typeof v}`)
@@ -437,16 +375,14 @@ const Events = z.array(TimelineEvent)
 const Files = z.array(ChangedFile)
 const Runs = z.array(FailedRun)
 
-/** Whether the run `r` (an SQL alias) is for the pull request of the thread
- *  `t`: GitHub lists it for the pull request, or for no pull request and it
- *  ran at the current head commit, as a run for a
- *  fork's pull request does */
+/** SQL predicate: true when workflow run `r` belongs to PR thread `t`
+ *  (matched by PR number, or by current head SHA when GitHub omits the PR
+ *  number, as with fork PRs). */
 const runOfPull = (r: string) => `(${r}.repo = t.repo AND (${r}.pull_number = t.number
   OR ${r}.pull_number IS NULL
     AND ${r}.head_sha = t.head_sha))`
 
-/** A thread row's failed runs: for a pull request, each workflow's newest
- *  completed run for it that failed, by name */
+/** SQL column: JSON array of workflows whose latest completed run on a PR failed. */
 const FAILED_RUNS_JSON = `(SELECT json_group_array(json_object('name', r.name, 'url', r.url)
     ORDER BY r.name)
   FROM workflow_runs r
@@ -455,34 +391,29 @@ const FAILED_RUNS_JSON = `(SELECT json_group_array(json_object('name', r.name, '
     AND NOT EXISTS (SELECT 1 FROM workflow_runs n WHERE n.name = r.name AND ${runOfPull("n")}
       AND (n.created_at, n.id) > (r.created_at, r.id))) AS failed_runs_json`
 
-/** Whether the sighting `s` (an SQL alias) is its notification's newest */
+/** SQL predicate: true when sighting `s` is its notification's newest in time order. */
 const newestOf = (s: string) => `${s}.id = (SELECT id FROM sightings
   WHERE notification_id = ${s}.notification_id ORDER BY updated_at DESC, id DESC LIMIT 1)`
 
-/** Whether Unsubscribe has a request to send for the notification of the
- *  sighting `n` (an SQL alias), its newest, in the thread `t`: the thread
- *  isn't a release, which has no subscription, and the notification isn't of
- *  a failed workflow run, since Unsubscribe is from the pull request */
+/** SQL predicate: true when sighting `n` in thread `t` can be unsubscribed
+ *  (excludes releases and `ci_activity` runs, which have no thread subscription). */
 const unsubscribable = (n: string) =>
   `(t.kind IS NOT 'Release' AND ${n}.reason IS NOT 'ci_activity')`
 
-/** A thread row's columns: the thread, the reason of the sighting it shows,
- *  and its failed runs */
+/** Common SELECT columns for ThreadRow queries. */
 const ROW_COLUMNS = `t.id, t.repo, t.kind, t.number, t.title, t.url, s.reason, ts.shown_at,
   ts.arrived_sighting_id, t.head_sha, t.state, t.author, t.created_at, t.labels_json, t.size_json, ts.unsubscribed,
   ${FAILED_RUNS_JSON}, EXISTS (SELECT 1 FROM sightings n WHERE n.thread_id = t.id
     AND ${newestOf("n")} AND ${unsubscribable("n")}) AS unsubscribable`
 
-/** Threads with their derived state */
 const THREADS = "threads t JOIN thread_state ts ON ts.thread_id = t.id"
 
-/** The thread `t`'s latest done, joined as `a`, when it isn't in the inbox */
+/** JOIN condition for thread `t`'s latest done action (`a`) when out of the inbox. */
 const LATEST_DONE = `actions a ON ts.inbox = 0
   AND a.id = (SELECT max(id) FROM actions WHERE thread_id = t.id AND kind = 'done')`
 
-/** A latest done's columns, with whether the user unsubscribed from the
- *  thread once the done's sighting had arrived, as Unsubscribe does with the
- *  thread's dones */
+/** SELECT columns for a thread's latest done, including whether the user
+ *  unsubscribed after that sighting arrived. */
 const DONE_COLUMNS = `a.id AS done_id, a.at AS done_at, a.actor AS done_actor,
   a.why AS done_why, EXISTS (SELECT 1 FROM actions u
     WHERE u.thread_id = a.thread_id AND u.kind = 'unsubscribe'
@@ -522,13 +453,12 @@ function rowOf(r: Record<string, SQLOutputValue>, revision: number): ThreadRow {
 }
 
 export class Store {
-  /** The mode the database was created in, which is the only one it opens in */
+  /** Mode the database was created in (refuses to open in any other mode). */
   readonly mode: Mode
   #db: DatabaseSync
-  // Arrival alone cannot distinguish edits fetched without a new sighting.
-  // Seen reports never advance a revision. Each thread's starts at the time
-  // the store opened, so that none is the same as before a restart and an
-  // open page fetches its thread again.
+  /** Baseline thread revision set at open time so open pages refetch after a
+   *  restart. Revisions track subject/timeline edits without a new sighting;
+   *  seen reports never advance them. */
   readonly #firstRevision = Date.now()
   #revisions = new Map<number, number>()
   #revisionOf(id: number) {
@@ -543,9 +473,8 @@ export class Store {
     this.mode = mode
     if (path !== ":memory:") {
       mkdirSync(dirname(path), { recursive: true })
-      // Hold an exclusive lock on a sibling file for the life of this store, so
-      // only one process at a time sends from this database.
-      // The OS releases it if the process dies.
+      // Hold an exclusive lock on a sibling file so only one process uses this
+      // database at a time. The OS releases it if the process dies.
       this.#lock = new DatabaseSync(`${path}.lock`)
       try {
         this.#lock.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT")
@@ -565,7 +494,6 @@ export class Store {
         this.setMeta("mode", mode)
       })
     } else if (version !== SCHEMA_VERSION) {
-      // Bring an older database up to date, one step per version, all at once
       const steps = Array.from(
         { length: SCHEMA_VERSION - version },
         (_, i) => MIGRATIONS[version + i],
@@ -575,13 +503,12 @@ export class Store {
           `${path} has schema ${version}, and this sema uses schema ${SCHEMA_VERSION}. ${moveAside}`,
         )
       }
-      // A copy as it was, to put back when rolling back to the older release
+      // Back up the pre-migration database for rollbacks.
       const copy = `${path}.v${version}`
       rmSync(copy, { force: true })
       this.#db.prepare("VACUUM INTO ?").run(copy)
       this.#tx(() => {
         this.#db.exec(`${steps.join("")} PRAGMA user_version = ${SCHEMA_VERSION};`)
-        // The steps leave the derived state to be derived again
         for (const r of this.#db.prepare("SELECT DISTINCT thread_id FROM sightings").all())
           this.#refresh(Number(r.thread_id))
       })
@@ -607,9 +534,8 @@ export class Store {
     }
   }
 
-  /** A thread's state from its sightings and actions: its unresolved
-   *  sightings (those after the last done of their notification, in time
-   *  order, less those that add nothing), and its thread_state row */
+  /** Derive a thread's unresolved sightings and `thread_state` row from its
+   *  sightings and actions. */
   #derive(threadId: number) {
     const sightings = this.#db
       .prepare(
@@ -626,13 +552,11 @@ export class Store {
       .all(threadId)
     const doneThrough = new Map(dones.map((a) => [a.notification_id, text(a.updated_at)]))
     const added = sightings.filter((n) => !n.adds_nothing)
-    // Every sighting after its notification's last done is in the inbox, own
-    // activity included: the own rule's done is what clears it.
+    // Include own sightings here; the own rule's done clears them.
     const unresolved = added.filter(
       (n) => text(n.updated_at) > (doneThrough.get(n.notification_id) ?? ""),
     )
-    // The row shows the newest sighting caused by someone else, among the
-    // unresolved ones when the thread is in the inbox.
+    // Prefer the newest non-own sighting (from unresolved sightings if in the inbox).
     const candidates = unresolved.length ? unresolved : added
     const shown = candidates.findLast((n) => n.found !== "own") ?? candidates.at(-1)!
     const newest = sightings.at(-1)!
@@ -645,7 +569,7 @@ export class Store {
       .get(threadId)
     return {
       unresolved,
-      /** The thread's thread_state row, less its generated columns */
+      /** Row for thread_state (excluding generated columns). */
       state: {
         thread_id: threadId,
         shown_sighting_id: Number(shown.id),
@@ -662,7 +586,7 @@ export class Store {
     }
   }
 
-  /** Recompute a thread's derived state into thread_state, and return it */
+  /** Recompute and write a thread's `thread_state` row. */
   #refresh(threadId: number) {
     const d = this.#derive(threadId)
     const row = d.state
@@ -675,8 +599,7 @@ export class Store {
     return d
   }
 
-  /** The invariants that the stored state breaks, each as a sentence, or none
-   *  when it is sound. It reads every thread, so only tests run it. */
+  /** Audit stored-state invariants across all threads (tests only). Returns descriptions of any violations. */
   check(): string[] {
     const all = (sql: string) => this.#db.prepare(sql).all()
     const problems = all("PRAGMA foreign_key_check").map(
@@ -694,9 +617,9 @@ export class Store {
        WHERE a.kind = 'unsubscribe' AND NOT ${unsubscribable("n")}`,
       (r) => `action ${r.id} unsubscribes from a notification that has no subscription`,
     )
-    // A thread keyed by its notification has only that notification, and is
-    // a failed run's when that is. Schema 14 keyed an issue's or pull
-    // request's thread so when an earlier thread had its number.
+    // Notification-keyed threads only contain sightings for that notification ID,
+    // and any with a ci_activity sighting must have kind = 'CheckSuite'. Schema 14
+    // could also key an issue or PR this way if an earlier thread held its number.
     each(
       `SELECT t.id, t.subject_key FROM threads t WHERE NOT CASE
          WHEN t.subject_key LIKE 'notification/%' THEN NOT EXISTS (
@@ -730,11 +653,9 @@ export class Store {
     return problems
   }
 
-  /** Whether no sighting has arrived on a thread after its sighting
-   *  `arrived`, except sightings with only the user's own activity that don't
-   *  newly address the user. When true, what was decided or shown at
-   *  `arrived` still holds, and a done covers those sightings too, such as
-   *  the one for a merge that arrives while the user's Done is held. */
+  /** True if `arrived` exists on `threadId` and no non-own (or newly
+   *  addressing) sighting has arrived since. Own sightings that arrive during
+   *  an undo window (e.g., after a merge) don't invalidate a pending done. */
   unchanged(threadId: number, arrived: number): boolean {
     const newer = this.#db
       .prepare(
@@ -758,8 +679,7 @@ export class Store {
       .run(key, value)
   }
 
-  /** A thread's sighting just before `updatedAt` in time order, or null for
-   *  its first or for no thread (null) */
+  /** Sighting immediately before `updatedAt` in time order, or null if none. */
   previousSighting(threadId: number | null, updatedAt: string): PreviousSighting | null {
     const row = this.#db
       .prepare(
@@ -776,8 +696,7 @@ export class Store {
       : null
   }
 
-  /** The latest comment URL of a thread's sightings at `updatedAt`, or null
-   *  when they have none */
+  /** Latest comment URL among sightings for `threadId` at `updatedAt`, or null. */
   latestCommentUrl(threadId: number, updatedAt: string): string | null {
     const row = this.#db
       .prepare(
@@ -789,8 +708,7 @@ export class Store {
     return str(row?.latest_comment_url)
   }
 
-  /** Newest sighting timestamp per notification, by GitHub's id, of every
-   *  thread or of the thread `threadId` */
+  /** Map each GitHub notification ID to its newest sighting timestamp (all threads or one). */
   notificationsAt(threadId: number | null = null): Map<string, string> {
     const rows = this.#db
       .prepare(
@@ -801,9 +719,7 @@ export class Store {
     return new Map(rows.map((r) => [text(r.notification_id), text(r.at)]))
   }
 
-  /** The thread of the notification with GitHub's id `notification`: the one
-   *  its sightings are in, or else the one with the subject key `key` (see
-   *  subjectKey), or null when there is none */
+  /** Look up a thread ID by notification ID, falling back to `key` (see subjectKey). */
   threadOf(notification: string, key: string | null = null): number | null {
     const row = this.#db
       .prepare(
@@ -814,12 +730,9 @@ export class Store {
     return num(row?.id)
   }
 
-  /** Record a fetched notification sighting in the thread of the
-   *  notification `n` (see threadOf), new when there is none, with the
-   *  thread's data from `fetched` unless the thread has a sighting newer
-   *  than `n`'s, and persist any timeline and files. Returns the thread's id
-   *  and the sighting's id when it is new. No rule is judged here (see
-   *  judged). */
+  /** Record a fetched sighting (creating its thread if needed), update subject
+   *  fields unless a newer sighting exists, and persist any timeline or files.
+   *  Returns the thread ID and the new sighting ID (or null if duplicate). */
   record(
     n: ThreadNotification,
     fetched: FetchedSighting,
@@ -827,7 +740,7 @@ export class Store {
   ): { id: number; sighting: number | null } {
     const { updatedAt } = n
     return this.#tx(() => {
-      // A new thread's columns are set below
+      // Subject columns are populated by #writeSubject below.
       const id =
         this.threadOf(n.id, key) ??
         Number(
@@ -864,9 +777,8 @@ export class Store {
     })
   }
 
-  /** Store a thread's subject as fetched now, with no sighting, as when
-   *  GitHub lists nothing new for a pull request that changed (see record).
-   *  Returns whether that changed the thread. */
+  /** Update subject metadata without recording a sighting (e.g., for PRs
+   *  polled directly by RunOnlyPulls). Returns true if any column changed. */
   saveSubject(threadId: number, s: ThreadSubject): boolean {
     const row = this.#db.prepare("SELECT * FROM threads WHERE id = ?")
     return this.#tx(() => {
@@ -878,9 +790,8 @@ export class Store {
     })
   }
 
-  /** Write a fetched subject to the thread's row, and whether its repo is
-   *  `privateRepo` when known. With `at`, a sighting's time, it is written
-   *  only while the thread has no newer sighting. */
+  /** Update subject columns on a thread. When `at` is given, skips the update
+   *  if a sighting with a later updated_at already exists. */
   #writeSubject(
     id: number,
     s: ThreadSubject,
@@ -928,10 +839,9 @@ export class Store {
       )
   }
 
-  /** The requests not yet sent for a thread's action of each of `kinds`,
-   *  ordered by notification and then by kind: one for each notification
-   *  with no action of that kind at its newest sighting, and for
-   *  `unsubscribe`, only those with a subscription (see unsubscribable) */
+  /** Return unsent `(notification, kind)` pairs at each notification's newest
+   *  sighting, ordered by notification then kind. Skips non-unsubscribable
+   *  notifications for `unsubscribe`. */
   pending(
     threadId: number,
     kinds: readonly ActionKind[],
@@ -953,12 +863,9 @@ export class Store {
       }))
   }
 
-  /** Write an action for each of the thread's `notifications`, by default
-   *  those that need one (see pending), at its newest sighting, for requests
-   *  that GitHub accepted, or that a simulate database would have sent. They
-   *  are written only while nothing has arrived on the thread since the
-   *  action's `arrived` (see unchanged), which is what sema checks before
-   *  sending them. Returns whether they were written. */
+  /** Record an accepted (or simulated) action for `notifications` (defaulting
+   *  to pending ones) at each notification's newest sighting. Returns false
+   *  without writing if the thread changed since `a.arrived`. */
   write(a: NewAction, notifications?: readonly string[]): boolean {
     const kind = a.actor === "user" ? a.kind : "done"
     return this.#tx(() => {
@@ -977,8 +884,8 @@ export class Store {
     })
   }
 
-  /** Set each known listed notification's thread's repo to the name in the
-   *  listing */
+  /** Sync stored repo names from the unfiltered listing so transfers or renames
+   *  into `skipRepos` update `threads.repo` before pending sends check it. */
   setListedRepos(listed: readonly ThreadNotification[]) {
     const stmt = this.#db.prepare(
       `UPDATE threads SET repo = ?1
@@ -990,10 +897,9 @@ export class Store {
     })
   }
 
-  /** Current inbox threads, newest activity first, each with whether its
-   *  page has been opened since the activity it shows arrived (see
-   *  thread_state). Its page also counts as opened when the sighting the row
-   *  shows found `own` and doesn't newly address the user. */
+  /** Inbox threads newest activity first, with whether each has been opened
+   *  since its latest non-own activity arrived (own non-addressing sightings
+   *  also count as opened). */
   inboxRows(): (ThreadRow & { opened: boolean })[] {
     return this.#db
       .prepare(
@@ -1008,9 +914,8 @@ export class Store {
       .map((r) => ({ ...rowOf(r, this.#revisionOf(Number(r.id))), opened: r.opened === 1 }))
   }
 
-  /** The inbox pull requests whose every sighting is of a failed run
-   *  (`ci_activity`). GitHub lists no notification when one of them
-   *  changes, such as when the user merges it. */
+  /** Inbox PR IDs whose sightings are all `ci_activity`. GitHub doesn't send
+   *  new notifications when these PRs change (e.g., on merge or push). */
   runOnlyPulls(): number[] {
     return this.#db
       .prepare(
@@ -1024,8 +929,7 @@ export class Store {
       .map((r) => Number(r.id))
   }
 
-  /** Threads that aren't in the inbox, latest done first, at most `limit` of
-   *  them from before the done with id `before`, and whether there are more */
+  /** Paginated done threads, newest done first, before action ID `before`. */
   doneRows(before: number | null, limit: number): { rows: DoneRow[]; more: boolean } {
     const rows = this.#db
       .prepare(
@@ -1039,7 +943,6 @@ export class Store {
     return { rows: rows.slice(0, limit), more: rows.length > limit }
   }
 
-  /** Full stored data for one thread */
   threadData(threadId: number): StoredThread | null {
     const r = this.#db
       .prepare(
@@ -1075,7 +978,7 @@ export class Store {
     return !!this.#db.prepare("SELECT 1 FROM threads WHERE id = ?").get(threadId)
   }
 
-  /** Persisted timeline events for `threadId` when fresh for `minUpdatedAt` */
+  /** Stored timeline for `threadId` if at least as fresh as `minUpdatedAt`. */
   timeline(threadId: number, minUpdatedAt: string): TimelineEvent[] | null {
     const row = this.#db
       .prepare("SELECT events_json FROM timelines WHERE thread_id = ? AND updated_at >= ?")
@@ -1083,7 +986,7 @@ export class Store {
     return row ? json(Events, row.events_json) : null
   }
 
-  /** Persist a thread's timeline snapshot for notifications through `updatedAt` */
+  /** Persist a timeline snapshot through `updatedAt` (ignores older snapshots). */
   saveTimeline(threadId: number, updatedAt: string, events: TimelineEvent[]) {
     const result = this.#db
       .prepare(
@@ -1099,9 +1002,7 @@ export class Store {
     if (result.changes) this.#revised(threadId)
   }
 
-  /** A pull request's changed files when stored for the head commit
-   *  `headSha`: the files, null when GitHub gave no list, or undefined when
-   *  none are stored for that head */
+  /** Cached PR changed files at `headSha`: list, null (GitHub had no list), or undefined (cache miss). */
   files(threadId: number, headSha: string | null): ChangedFile[] | null | undefined {
     const row = this.#db
       .prepare("SELECT files_json FROM pull_files WHERE thread_id = ? AND head_sha IS ?")
@@ -1110,8 +1011,6 @@ export class Store {
     return row.files_json === null ? null : json(Files, row.files_json)
   }
 
-  /** Store a pull request's changed files at the head commit `headSha`, in
-   *  place of any stored before */
   saveFiles(threadId: number, headSha: string | null, files: ChangedFile[] | null) {
     this.#db
       .prepare(
@@ -1123,9 +1022,8 @@ export class Store {
       .run(threadId, headSha, files && JSON.stringify(files))
   }
 
-  /** Store the runs GitHub lists for a repo, in place of what was stored for
-   *  the same runs, and drop the repo's runs that ended over RUN_DAYS ago,
-   *  except those of inbox pull requests */
+  /** Upsert completed workflow runs for `repo` and prune runs older than
+   *  RUN_DAYS unless linked to an inbox PR. */
   saveRuns(repo: string, runs: readonly WorkflowRun[]) {
     const put = this.#db.prepare(
       `INSERT OR REPLACE INTO workflow_runs (id, repo, head_sha, name, title, branch, event,
@@ -1160,8 +1058,7 @@ export class Store {
     })
   }
 
-  /** The stored run of the workflow `workflow` on `branch` that failed
-   *  nearest before `at`, within `withinMs`, or null */
+  /** Latest failed run of `workflow` on `branch` within `withinMs` before `at`, or null. */
   failedRunAt(
     repo: string,
     workflow: string,
@@ -1195,10 +1092,9 @@ export class Store {
       : null
   }
 
-  /** The number of the stored open or draft pull request in `repo` whose head
-   *  commit is `sha`, or else was at one of its sightings, since a run can
-   *  fail after a newer push. The one with the newest sighting when several
-   *  match, or null when none does. */
+  /** Find an open or draft PR in `repo` matching `sha` at its current head or
+   *  any prior sighting (a run can fail after a newer push). Prefers current
+   *  head, then newest sighting. */
   pullAt(repo: string, sha: string): number | null {
     const r = this.#db
       .prepare(
@@ -1212,8 +1108,7 @@ export class Store {
     return num(r?.number)
   }
 
-  /** The sighting that the rules judge on each inbox thread, with the
-   *  thread's stored timeline when it is for that sighting or a later one */
+  /** Return rule inputs for each inbox thread, including its stored timeline if fresh. */
   judged(): Judged[] {
     return this.#db
       .prepare(
@@ -1256,9 +1151,7 @@ export class Store {
       }))
   }
 
-  /** Check threads as the page showed them. Returns each thread on which
-   *  nothing has arrived since (see unchanged), once, and the threads that
-   *  are unknown or stale. */
+  /** Partition UI-supplied threads into deduplicated unchanged threads, stale IDs, and unknown IDs. */
   current(shown: ShownThread[]): {
     threads: ShownThread[]
     stale: number[]
@@ -1275,10 +1168,8 @@ export class Store {
     return { threads: [...threads.values()], stale, unknown }
   }
 
-  /** Record that the user opened a thread's page when its sighting `arrived`
-   *  had arrived last, unless it was opened after a later one arrived, and
-   *  has seen the timeline items `keys` (local only). Returns whether that
-   *  changed anything, or null for an unknown thread or sighting. */
+  /** Record a thread open at `arrived` (monotonically) and mark `keys` seen.
+   *  Returns whether anything changed, or null if the thread or sighting is unknown. */
   markSeen(threadId: number, arrived: number, keys: string[]): boolean | null {
     return this.#tx(() => {
       const sighting = this.#db
@@ -1303,7 +1194,6 @@ export class Store {
     })
   }
 
-  /** Seen timeline item keys for a thread */
   seenKeys(threadId: number): Set<string> {
     const rows = this.#db
       .prepare("SELECT item_key FROM seen_items WHERE thread_id = ?")
@@ -1311,8 +1201,7 @@ export class Store {
     return new Set(rows.map((r) => text(r.item_key)))
   }
 
-  /** The id of a thread's last sighting to arrive at `updatedAt`, or null,
-   *  for inspection and tests */
+  /** Latest arrived sighting ID at `updatedAt` (for inspection and tests). */
   sightingAt(threadId: number, updatedAt: string): number | null {
     const row = this.#db
       .prepare("SELECT max(id) AS id FROM sightings WHERE thread_id = ? AND updated_at = ?")
@@ -1320,7 +1209,7 @@ export class Store {
     return num(row?.id)
   }
 
-  /** A thread's actions (oldest first), for inspection and tests */
+  /** All actions on a thread, oldest first (for inspection and tests). */
   actionsFor(threadId: number): Action[] {
     return this.#db
       .prepare(

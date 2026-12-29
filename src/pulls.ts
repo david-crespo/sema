@@ -1,6 +1,4 @@
-// What the user asks of a pull request on GitHub: its merge, and enabling and
-// disabling its auto-merge, each sent at once, with the repo's merge settings
-// that its page needs.
+// Pull request merge and auto-merge actions, plus cached per-repo merge settings.
 
 import { match } from "ts-pattern"
 import type { Context } from "./context.ts"
@@ -16,7 +14,7 @@ import {
   type RepoMerge,
 } from "./types.ts"
 
-/** How long a page open goes without reading a repo's merge settings again */
+/** Cache TTL for a repository's allowed merge methods and auto-merge setting. */
 const REPO_MERGE_MS = 60 * 60_000
 type RepoMergeEntry = {
   at: number
@@ -26,16 +24,13 @@ type RepoMergeEntry = {
 
 export class Pulls {
   #ctx: Context
-  /** The only writes to pull requests that sema sends */
+  /** Pull request write client (isolated to Pulls). */
   #github: PullWrites
-  /** The lowercase owners with a fine-grained token */
+  /** Lowercase repo owners with a configured fine-grained token. */
   #fineGrainedOwners: Set<string>
-  /** Wakes the sync once GitHub accepts a request (see Inbox.wake) */
+  /** Wakes the sync loop after GitHub accepts a write (see Inbox.wake). */
   #wake: () => void
-  /** Each repo's merge settings, by its lowercase name: when they were last
-   *  read, the `value` of the last read that settled, and the read in
-   *  flight, if any. In memory only, since GitHub has them and they rarely
-   *  change. */
+  /** In-memory cache of per-repo merge settings, keyed by lowercase repo name. */
   #repoMerge = new Map<string, RepoMergeEntry>()
 
   constructor(
@@ -50,12 +45,8 @@ export class Pulls {
     this.#wake = wake
   }
 
-  /** The merge settings of `repo` for a page that offers Merge, as last read.
-   *  They are read again from GitHub when they are an hour old or were never
-   *  read, except for `storedOnly`, which never reads or waits for a read in
-   *  flight. Other pages share a read in flight. A failed read is logged,
-   *  keeps the settings as they were, or null, and isn't tried again for an
-   *  hour. */
+  /** Return cached merge settings for `repo`, refreshing after REPO_MERGE_MS and
+   *  deduplicating in-flight reads. Never fetches or waits when `storedOnly` is true. */
   async settings(repo: string, storedOnly: boolean): Promise<RepoMerge | null> {
     const key = repo.toLowerCase()
     const known = this.#repoMerge.get(key)
@@ -81,15 +72,13 @@ export class Pulls {
     return entry.pending
   }
 
-  /** Keep `repo`'s merge settings from a read of what a merge needs */
+  /** Update cached merge settings for `repo` from a merge-info response. */
   #noteRepoMerge(repo: string, { methods, autoMergeAllowed }: RepoMerge) {
     const value = { methods, autoMergeAllowed }
     this.#repoMerge.set(repo.toLowerCase(), { at: Date.now(), value, pending: null })
   }
 
-  /** Why sema can't ask GitHub to merge `t`, or null when it can: it isn't a
-   *  pull request, its repo is in skipRepos, for which nothing is sent, or
-   *  sema has no fine-grained token for its owner */
+  /** Return why `t` cannot be merged (not a PR, skipped repo, or missing token), or null. */
   refusal(t: ThreadRef & { kind: string }) {
     const owner = t.repo.split("/")[0]!
     return !isPull(t)
@@ -101,8 +90,7 @@ export class Pulls {
           : null
   }
 
-  /** The pull request `id` when sema can ask GitHub to merge it, or why it
-   *  can't (see refusal), or null for an unknown thread */
+  /** Validate thread `id` for merge actions, returning its detail, a refusal, or null if unknown. */
   #mergeable(id: number) {
     this.#ctx.open()
     const t = this.#ctx.store.threadData(id)?.detail
@@ -111,9 +99,7 @@ export class Pulls {
     return isPull(t) && !why ? t : { refused: `Can't merge ${nameOf(t)}: ${why}` }
   }
 
-  /** What the merge of the pull request `id` needs from GitHub (see
-   *  GitHubClient.getMergeInfo), why sema can't merge it, or null for an
-   *  unknown thread. Throws GitHub's error. */
+  /** Fetch live mergeability and allowed methods for PR `id`, or return a refusal or null. */
   async mergeInfo(id: number): Promise<MergeInfo | { refused: string } | null> {
     const m = this.#mergeable(id)
     if (!m || "refused" in m) return m
@@ -122,11 +108,8 @@ export class Pulls {
     return { headSha: info.headSha, state: info.state, methods: info.methods }
   }
 
-  /** Merge the pull request `id` at its head commit `sha` with `method`, and
-   *  wake the sync when GitHub accepts it (see Inbox.wake), or in simulate, only
-   *  log that it would have been sent. Nothing is stored: the merge comes in
-   *  the pull request's timeline at its next notification. Returns why sema can't merge it, or
-   *  null for an unknown thread. Throws GitHub's error. */
+  /** Merge PR `id` at `sha` using `method` and wake sync (logged only in simulate mode).
+   *  Stores nothing; the merge arrives in the next timeline sync. */
   async merge(
     id: number,
     sha: string,
@@ -141,18 +124,10 @@ export class Pulls {
     return { ok: true }
   }
 
-  /** Enable the auto-merge of the pull request `id` with the first merge
-   *  method its repo allows, or disable it, and wake the sync when GitHub
-   *  accepts it (see Inbox.wake), or in simulate, only log that it would have been
-   *  sent. If the page had no head or GitHub reports a different one, return
-   *  that head for confirmation before enabling. Refuse a pull request
-   *  that is a draft, is merged or closed, or has conflicts, or whose repo
-   *  doesn't allow auto-merge, and sends nothing when auto-merge is already
-   *  as asked. It also refuses one that can merge now, clean or unstable,
-   *  which GitHub would refuse. A refusal is in words that follow "Couldn't
-   *  enable auto-merge: ". Nothing is stored. Returns the method of the
-   *  auto-merge, null once it is disabled, why sema refused, or null for an
-   *  unknown thread. Throws GitHub's error. */
+  /** Enable auto-merge (using the repo's first allowed method) or disable it for PR `id`.
+   *  Returns `{ changed }` if `displayedSha` is null or differs from GitHub's head SHA,
+   *  no-ops if already in the requested state, and refuses states GitHub rejects (draft,
+   *  closed, conflicting, or immediately mergeable). Stores nothing and wakes sync on success. */
   async autoMerge(
     id: number,
     enable: boolean,
@@ -199,10 +174,8 @@ export class Pulls {
     return { method }
   }
 
-  /** Send a merge or auto-merge request for the user with `send` now, not
-   *  held as Done is, log it as `what` and then `how`, and wake the sync
-   *  when GitHub accepts it (see Inbox.wake), or in simulate, only log that it
-   *  would have been sent */
+  /** Send a PR mutation immediately (no undo window) and wake sync on success.
+   *  In simulate mode, only logs the action. */
   async #sendAtOnce(what: string, how: string, send: () => Promise<void>) {
     const line = `user ${what}${how && ` ${how}`}`
     if (this.#ctx.mode === "simulate") {

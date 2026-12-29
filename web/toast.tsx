@@ -1,4 +1,4 @@
-// The toast, its timer, and the swipe that dismisses it.
+// Toast notification bar with auto-dismiss timer and swipe-to-dismiss gestures.
 
 import { effect, signal } from "@preact/signals"
 import {
@@ -12,26 +12,25 @@ import { list, threadId } from "./route.ts"
 
 interface Toast {
   text: string
-  /** The batch that Undo undoes, or null when the toast has no Undo */
+  /** Undo batch ID, or null if the toast has no Undo button. */
   batch: string | null
   redo?: () => void
-  /** When the toast goes. A toast that a finger holds then goes when the
-   *  finger lifts. */
+  /** Expiration timestamp (`Date.now()`); held toasts dismiss on pointer release. */
   deadline: number
 }
 
 export const toast = signal<Toast | null>(null)
 
-/** Counts toasts shown, so stale gestures can tell theirs is gone */
+/** Incremented on each toast change so stale gesture callbacks bail out. */
 let gen = 0
 export const toastGen = () => gen
 let timer: ReturnType<typeof setTimeout> | undefined
-/** Whether a finger is on the toast */
+/** True while a pointer is holding the toast. */
 let held = false
-/** Counts motions, so a settle that ends late leaves a newer one alone */
+/** Incremented on animation changes so late settle completions don't clobber newer drags. */
 let motion = 0
 
-/** Show a toast for `ms`, or with 0 until another replaces it */
+/** Show a toast for `ms` milliseconds, or indefinitely when `ms` is 0. */
 export function showToast(
   text: string,
   {
@@ -54,21 +53,20 @@ export function hideToast() {
   still()
 }
 
-// A toast with no Undo is hidden when the user leaves the view it was shown on
+// Dismiss non-Undo toasts when navigating to another view.
 effect(() => {
   void [threadId.value, list.value]
   if (toast.peek()?.batch === null) hideToast()
 })
 
-/** At its deadline the toast goes, unless a finger is holding it. If held,
- *  it stays as it is until the finger lifts. */
+/** Hide the toast at its deadline unless a pointer is currently holding it. */
 function expire() {
   if (!held) hideToast()
 }
 
 const bar = () => document.getElementById("undo-bar")
 
-/** Drop any swipe motion from the bar */
+/** Clear swipe classes and inline transform/opacity styles from the bar. */
 function still(el = bar()) {
   motion++
   el?.classList.remove("swiping", "settling", "dismissing")
@@ -76,7 +74,6 @@ function still(el = bar()) {
   el?.style.removeProperty("opacity")
 }
 
-/** Move the bar and fade it as it goes */
 function place(el: HTMLElement, x: number, y: number, opacity: number) {
   el.style.transform = `translate3d(${x}px, ${y}px, 0)`
   el.style.opacity = String(opacity)
@@ -111,9 +108,7 @@ function grab(e: PointerEvent & { currentTarget: HTMLElement }) {
     },
     async end(d, cancelled) {
       held = false
-      // A toast whose time ran out while held goes on release. After a tap it
-      // goes a moment later, since the tap's click on Undo or Redo comes
-      // after the pointerup.
+      // Dismiss expired toasts on release; delay after a tap so Undo/Redo clicks still fire.
       if (Date.now() >= (toast.value?.deadline ?? Infinity)) {
         if (d.locked) return hideToast()
         clearTimeout(timer)

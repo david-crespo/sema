@@ -1,7 +1,5 @@
-// Starts a sema for one end-to-end test: an in-memory store, the given GitHub
-// client, simulate mode unless told otherwise, and the real server on a free
-// port on 127.0.0.1.
-// This is the one place that knows how the server is constructed.
+// Starts an isolated sema server on a random 127.0.0.1 port with an in-memory
+// store (simulate mode by default). Centralizes server wiring for e2e tests.
 
 import { serve } from "@hono/node-server"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
@@ -15,14 +13,13 @@ import { Store } from "../src/store.ts"
 import type { Mode } from "../src/types.ts"
 
 export interface SemaOptions {
-  /** Contents of filters.json */
+  /** Contents to write to filters.json. */
   filters?: unknown
-  /** How long after an action its requests are sent */
+  /** Undo window duration in milliseconds before actions are sent. */
   undoMs?: number
-  /** The write mode, which with the fake GitHub client sends nothing anywhere */
+  /** Write mode (defaults to "simulate"). */
   mode?: Mode
-  /** The owners with a fine-grained token, which a merge needs: `o` unless
-   *  given */
+  /** Repo owners configured with fine-grained tokens for merges (defaults to ["o"]). */
   fineGrainedOwners?: string[]
 }
 
@@ -41,7 +38,7 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
     undoMs,
     fineGrainedOwners,
   })
-  // When the last action was taken, for settle()
+  // Track last action time so settle() can wait out the undo window.
   let actedAt = 0
   const act = inbox.act.bind(inbox)
   inbox.act = (shown, kind) => {
@@ -51,7 +48,7 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
   await inbox.sync()
   await inbox.idle()
 
-  // The built page, from npm run build
+  // Serve static assets built by `npm run build`.
   const app = createApp({ inbox, staticDir: join(import.meta.dirname, "../dist") })
   const listening = Promise.withResolvers<AddressInfo>()
   const server = serve(
@@ -63,23 +60,21 @@ export async function startSema(github: GitHubClient, options: SemaOptions = {})
   return {
     url: `http://127.0.0.1:${port}/`,
     store,
-    /** Sema's id for the thread of the notification with GitHub's id
-     *  `notification` */
+    /** Look up the internal thread ID for a GitHub notification ID. */
     id: (notification: string) => store.threadOf(notification)!,
-    /** Wait until every action taken so far is past its deadline and sent */
+    /** Wait until all pending actions pass their undo window and finish sending. */
     async settle() {
       const wait = actedAt + undoMs + 100 - Date.now()
       await new Promise((r) => setTimeout(r, Math.max(0, wait)))
       await inbox.idle()
     },
-    /** Sync with the fake GitHub and wait for it to finish */
+    /** Trigger a sync with fake GitHub and wait until idle. */
     async sync() {
       await inbox.idle()
       await inbox.sync()
       await inbox.idle()
     },
-    /** Stop the server and the inbox. Throws when the store breaks an
-     *  invariant (see Store.check), which fails the test. */
+    /** Shut down the server and audit store invariants via Store.check(). */
     async close() {
       if ("closeAllConnections" in server) server.closeAllConnections()
       await inbox.idle()

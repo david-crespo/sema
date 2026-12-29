@@ -1,6 +1,4 @@
-// How a thread's activity is laid out, with no DOM or network access: items
-// grouped into units with review threads, the words and look of each item,
-// diff hunks, and a pull request's changed files with their review threads.
+// Pure timeline grouping, item formatting, diff hunk normalization, and file-thread aggregation.
 
 import { match, P } from "ts-pattern"
 import type { IconName } from "./icons.ts"
@@ -18,7 +16,6 @@ export function reviewStateText(state: string | undefined): string {
   return "reviewed"
 }
 
-/** What an item's words are made from */
 type Described = Pick<
   ThreadItem,
   | "who"
@@ -31,7 +28,7 @@ type Described = Pick<
   | "mentionsYou"
 > & { event: string; body?: string | null }
 
-/** The words after the actor's name for an item shown as a single line */
+/** Verb phrase following the actor's name for single-line timeline events. */
 export function oneLineDesc(e: Described): string {
   return match(e.event)
     .with("merged", "closed", "reopened", (event) => event)
@@ -68,7 +65,7 @@ export function oneLineDesc(e: Described): string {
     .otherwise((event) => event.replaceAll("_", " "))
 }
 
-/** The words after the actor's name for an inbox row's news */
+/** Verb phrase following the actor's name for an inbox row's activity preview. */
 export const newsDesc = (n: RowNews): string =>
   match(n)
     .with({ event: "opened" }, () =>
@@ -84,19 +81,17 @@ export const newsDesc = (n: RowNews): string =>
     )
     .otherwise(oneLineDesc)
 
-/** The label, milestone, or other person's login an item is about, which the
- *  page has after the item's words */
+/** Target label, milestone, or non-self assignee shown after the event verb. */
 export const descSubject = (e: Described) =>
   e.label ?? e.milestone ?? (e.assignee === e.who ? undefined : e.assignee)
 
-/** The color of a label's pill as CSS, or undefined for a label that is gray
- *  on GitHub or has no color stored, which has the page's gray */
+/** CSS hex color for sufficiently saturated GitHub labels, or undefined to use neutral gray. */
 export function labelTint(e: ThreadItem): string | undefined {
   const rgb = e.labelColor?.match(/../g)?.map((hex) => parseInt(hex, 16))
   return rgb && Math.max(...rgb) - Math.min(...rgb) >= 16 ? `#${e.labelColor}` : undefined
 }
 
-/** Each reaction's emoji and name, in the order GitHub shows them */
+/** Reaction emoji and names in GitHub's display order. */
 export const REACTION_LOOKS = [
   { key: "+1", emoji: "👍", name: "thumbs up" },
   { key: "-1", emoji: "👎", name: "thumbs down" },
@@ -108,8 +103,7 @@ export const REACTION_LOOKS = [
   { key: "eyes", emoji: "👀", name: "eyes" },
 ] satisfies { key: keyof Reactions; emoji: string; name: string }[]
 
-/** A comment's reactions in GitHub's order, each with its emoji, name, and
- *  count, and an accessible label that lists them */
+/** Non-zero reactions in GitHub's order plus an accessible summary label. */
 export function reactionChips(r: Reactions | undefined) {
   const chips = REACTION_LOOKS.flatMap(({ key, ...look }) => {
     const count = r?.[key]
@@ -119,7 +113,7 @@ export function reactionChips(r: Reactions | undefined) {
   return { chips, label }
 }
 
-/** The first line of a commit's message, cut at 100 characters */
+/** First line of a commit message, truncated to 100 characters. */
 export function commitSubject(e: Described): string {
   if (e.event !== "committed") return ""
   const line = (e.body ?? "").trim().split(/\r?\n/, 1)[0] ?? ""
@@ -155,8 +149,7 @@ const BOOK_ICONS: Partial<Record<string, IconName>> = {
   demilestoned: "milestone",
 }
 
-/** Whether an item is something a person wrote, a decision, or bookkeeping,
- *  with its icon and, for a decision, its state color */
+/** Classify a timeline item as speech, decision, or bookkeeping with its icon and optional tone. */
 export function itemLook(e: ThreadItem): Look {
   const decision = DECISIONS[e.event === "reviewed" ? reviewStateText(e.state) : e.event]
   if (decision) return decision
@@ -166,34 +159,28 @@ export function itemLook(e: ThreadItem): Look {
 
 export interface TimelineEntry {
   item: ThreadItem
-  /** Shown as a card with its message, rather than a single line */
+  /** True when rendered as a body card rather than a single line. */
   card: boolean
   collapsed: boolean
-  /** Whether the item is an unseen card, which the page reports as seen once
-   *  its end has been in or above the window for half a second. The page
-   *  reports the other unseen items when the thread opens. */
+  /** True for unseen cards tracked via viewport dwell rather than marked seen on open. */
   tracked: boolean
 }
 
-/** A review comment and its replies, oldest first */
+/** Review comment thread in chronological order. */
 export interface ReviewThread {
   comments: TimelineEntry[]
-  /** How many leading comments are seen and fold under one line.
-   *  When that is all of them, the whole thread shows as one line. */
+  /** Leading seen comments folded under a button; equals `comments.length` when the whole thread collapses. */
   folded: number
-  /** Whether GitHub has the thread resolved */
   resolved: boolean
 }
 
-/** What the timeline lists, each at the time of its newest item: an item with
- *  the review threads it opened (none for anything but a review), or a review
- *  thread on its own */
+/** Top-level timeline unit ordered by newest item: an item with hosted review threads, or a standalone thread. */
 export type TimelineUnit =
   | { kind: "item"; entry: TimelineEntry; threads: ReviewThread[] }
   | { kind: "thread"; thread: ReviewThread }
 
 function entry(item: ThreadItem): TimelineEntry {
-  // Whether `item` has text to read, a copy of hasTextToRead in src/types.ts
+  // Mirror hasTextToRead in src/types.ts.
   const card = MESSAGE_EVENTS.has(item.event) && hasText(item.bodyHtml, item.body)
   return {
     item,
@@ -203,21 +190,16 @@ function entry(item: ThreadItem): TimelineEntry {
   }
 }
 
-/** Whether an item is a review with no body or verdict, which has nothing
- *  to show beyond the threads under it */
+/** True for a comment-only review with no body or verdict. */
 const bareReview = (e: ThreadItem) =>
   e.event === "reviewed" &&
   !hasText(e.bodyHtml, e.body) &&
   reviewStateText(e.state) === "reviewed"
 
-/** Group time-ordered items into units, newest first, with units at the same
- *  time in list order. A review comment joins the thread of its earliest
- *  ancestor in the list. A thread stays under the review of its first comment
- *  while every comment in it belongs to that review. A review with no body or
- *  verdict and no thread under it is left out when some of its comments are in
- *  the list, since their threads show them elsewhere. Adjacent
- *  reviews with no body or verdict by one person are one unit at the newest
- *  review, with their threads oldest first. */
+/** Group chronological items into newest-first timeline units.
+ *  Review comments group under their earliest ancestor; threads stay under their
+ *  review while all comments share it. Adjacent bare reviews by the same author merge.
+ *  Bare reviews whose threads moved elsewhere are omitted. */
 export function timeline(items: ThreadItem[]): TimelineUnit[] {
   const index = new Map(items.map((e, i) => [e.key, i]))
   const threads = new Map<number, number[]>()
@@ -235,8 +217,7 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
     const entries = comments.map((i) => entry(items[i]!))
     const open = entries.findIndex((c) => !c.collapsed)
     return {
-      // A seen comment after an unseen one stays open. It is usually the
-      // user's own reply, which is hard to follow as a collapsed line.
+      // Keep seen comments after an unseen one expanded (usually the user's own reply).
       comments: entries.map((c, i) =>
         open >= 0 && i > open ? { ...c, collapsed: false } : c,
       ),
@@ -284,11 +265,8 @@ export function timeline(items: ThreadItem[]): TimelineUnit[] {
   return merged
 }
 
-/** The items, each with `seen` as `shown` has it: as it was when the item
- *  first showed on this visit to the page. Items new to `shown` are added
- *  with the server's value. The page lays items out from this, so an item read
- *  during the visit doesn't fold or lose its marker when the content is
- *  fetched again. */
+/** Pin each item's `seen` flag to its value when first displayed on this visit,
+ *  preventing cards from folding mid-visit on background refreshes. */
 export function seenAsShown(
   items: ThreadItem[],
   shown: Map<string, boolean>,
@@ -300,11 +278,7 @@ export function seenAsShown(
   })
 }
 
-/** The keys of the unseen items that the page reports as seen when the
- *  thread opens: those the timeline leaves out, such as a review shown only
- *  by its threads, and those with nothing to read, such as a commit or an
- *  approval with no body. A card is reported only after its end has been in
- *  or above the window for half a second. */
+/** Return keys of unseen items that count as seen immediately on open (everything not dwell-tracked). */
 export function seenOnOpen(items: ThreadItem[], units: TimelineUnit[]): string[] {
   const tracked = new Set(
     units
@@ -318,9 +292,7 @@ export function seenOnOpen(items: ThreadItem[], units: TimelineUnit[]): string[]
   return items.flatMap((e) => (e.seen || !e.key || tracked.has(e.key) ? [] : [e.key]))
 }
 
-/** The review threads on each file, by path, as the timeline groups them:
- *  how many there are, and whether one has a comment the user hasn't seen,
- *  as the item has it or in `seenNow` */
+/** Summarize review threads per file path: total count, unseen status, and jump target root key. */
 export function fileThreads(units: TimelineUnit[], seenNow: ReadonlySet<string>) {
   const files = new Map<string, { count: number; unseen: boolean; target: string }>()
   const threads = units.flatMap((u) => (u.kind === "item" ? u.threads : [u.thread]))
@@ -338,15 +310,13 @@ export function fileThreads(units: TimelineUnit[], seenNow: ReadonlySet<string>)
   return files
 }
 
-/** A path's directory, with its trailing slash, and its name */
+/** Split a path into its directory (with trailing slash) and filename. */
 const splitPath = (path: string) => {
   const i = path.lastIndexOf("/") + 1
   return { dir: path.slice(0, i), name: path.slice(i) }
 }
 
-/** A changed file's path as its row has it: the directory, and the name. A
- *  renamed file's name has the old name before it, or the directory has the
- *  old path before it when the directory changed too. */
+/** Format a file's directory and name, incorporating `previousPath` for renames. */
 export function fileLabel(f: { path: string; previousPath?: string }) {
   const { dir, name } = splitPath(f.path)
   if (!f.previousPath) return { dir, name }
@@ -356,7 +326,7 @@ export function fileLabel(f: { path: string; previousPath?: string }) {
     : { dir: `${f.previousPath} → ${dir}`, name }
 }
 
-/** Diff hunk lines without the @@ header, common indentation removed */
+/** Parse diff hunk lines, dropping `@@` headers and stripping common leading indentation. */
 export function hunkLines(hunk: string) {
   const lines = hunk.split("\n").filter((l) => !l.startsWith("@@"))
   const indents = lines

@@ -1,8 +1,6 @@
-// Backs up a sema database, also while sema is running: writes a consistent
-// copy with VACUUM INTO to <backup dir>/<name>-<UTC timestamp>.db, checks that
-// the copy opens and passes PRAGMA quick_check, and then deletes all but the
-// newest --keep backups of that database (14 by default). Exits with status 1
-// and keeps every older backup when a step fails.
+// Online SQLite backup: writes a consistent snapshot via VACUUM INTO, verifies it
+// with PRAGMA quick_check, and prunes older backups beyond --keep (default 14).
+// Exits 1 without deleting older backups if any step fails.
 
 import { mkdirSync, readdirSync, rmSync } from "node:fs"
 import { basename, extname, join } from "node:path"
@@ -24,7 +22,7 @@ function backup(dbPath: string, dir: string, keep: number) {
   const target = join(dir, `${name}-${stamp}.db`)
   mkdirSync(dir, { recursive: true })
 
-  // Read-only, so a wrong path fails instead of creating an empty database
+  // Open read-only so a wrong path fails instead of creating an empty database.
   const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 10_000 })
   try {
     db.prepare("VACUUM INTO ?").run(target)
@@ -59,7 +57,7 @@ function backup(dbPath: string, dir: string, keep: number) {
 }
 
 try {
-  // Cover both the backup directory and the file SQLite creates with VACUUM INTO.
+  // Apply 077 umask to both the backup directory and the file created by VACUUM INTO.
   process.umask(0o077)
   const { positionals, values } = Args.parse(
     parseArgs({

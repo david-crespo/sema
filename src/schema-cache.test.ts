@@ -18,13 +18,13 @@ beforeEach(() => void (dir = mkdtempSync(join(tmpdir(), "sema-schemas-"))))
 afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
 const WEEK_MS = 7 * 24 * 60 * 60_000
-/** Make the file `name` one written `ms` ago */
+/** Sets `name`'s mtime and atime to `ms` milliseconds ago. */
 const age = (name: string, ms: number) => {
   const at = new Date(Date.now() - ms)
   utimesSync(join(dir, name), at, at)
 }
 
-/** A file, and its downloads, counted */
+/** Creates a mock remote schema blob that counts cache-miss downloads. */
 function remote(text: string) {
   const content = Buffer.from(text)
   const file = {
@@ -40,12 +40,12 @@ function remote(text: string) {
   return file
 }
 
-test("a sha is git's for the content", () => {
+test("computes the Git blob SHA for content", () => {
   // printf hello | git hash-object --stdin
   expect(blobSha(Buffer.from("hello"))).toBe("b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0")
 })
 
-test("a file is downloaded once, by two requests at a time and after a restart", async () => {
+test("deduplicates concurrent downloads and reuses cached files across restarts", async () => {
   const cache = new SchemaCache(dir)
   const a = remote("a")
   expect(await Promise.all([a.get(cache), a.get(cache)])).toEqual(["a", "a"])
@@ -54,7 +54,7 @@ test("a file is downloaded once, by two requests at a time and after a restart",
   expect(readdirSync(dir)).toEqual([a.name])
 })
 
-test("a corrupt file, or one with other content, is downloaded again and replaced", async () => {
+test("redownloads and replaces corrupt or mismatched cached files", async () => {
   const cache = new SchemaCache(dir)
   const [a, b] = [remote("a"), remote("b")]
   await a.get(cache)
@@ -67,21 +67,21 @@ test("a corrupt file, or one with other content, is downloaded again and replace
   expect(a.downloads).toBe(3)
 })
 
-test("a download that isn't the file asked for is refused and not kept", async () => {
+test("rejects a downloaded blob whose SHA does not match and leaves disk clean", async () => {
   const cache = new SchemaCache(dir)
   const wrong = cache.get(remote("a").sha, async () => Buffer.from("b"))
   await expect(wrong).rejects.toThrow("wrong file")
   expect(readdirSync(dir)).toEqual([])
 })
 
-test("a file that can't be kept is still returned", async () => {
+test("returns downloaded content even when writing to disk fails", async () => {
   const logged = captureLog()
   writeFileSync(join(dir, "file"), "")
   expect(await remote("a").get(new SchemaCache(join(dir, "file")))).toBe("a")
   expect(logged.join("\n")).toContain("couldn't keep")
 })
 
-test("a sweep deletes what is over a week old, except what a pull request in the inbox uses", async () => {
+test("sweeps files older than a week unless referenced by an inbox PR", async () => {
   const cache = new SchemaCache(dir)
   const [mine, shared, done, fresh] = ["mine", "shared", "done", "fresh"].map(remote)
   for (const f of [mine!, shared!, done!, fresh!]) await f.get(cache)
@@ -100,12 +100,11 @@ test("a sweep deletes what is over a week old, except what a pull request in the
   await cache.sweep(new Set())
   expect(readdirSync(dir)).toEqual([fresh!.name])
 
-  // What was deleted is downloaded again
   await done!.get(cache)
   expect(done!.downloads).toBe(2)
 })
 
-test("a pull request's new files take the place of the ones it used", async () => {
+test("replaces a PR's referenced files on subsequent use() calls", async () => {
   const cache = new SchemaCache(dir)
   const [old, now] = [remote("old"), remote("now")]
   await old.get(cache)
@@ -117,8 +116,8 @@ test("a pull request's new files take the place of the ones it used", async () =
   expect(readdirSync(dir).sort()).toEqual([now.name, "pull-1.json"].sort())
 })
 
-test("over the size limit, a sweep deletes files not in use first, then the oldest", async () => {
-  // Random, so that gzip doesn't make it smaller
+test("evicts unused files first, then oldest files, when over the size limit", async () => {
+  // Use random bytes so gzip compression does not shrink the payloads.
   const files = [1, 2, 3, 4].map(() => remote(randomBytes(1000).toString("hex")))
   const size = 1200
   const cache = new SchemaCache(dir, 2.5 * size)

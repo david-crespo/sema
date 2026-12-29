@@ -1,5 +1,4 @@
-// The API tab on the page of a pull request that changes the Nexus schema in
-// Omicron, with a diff made by the real generator from small schemas.
+// API tab for Omicron PRs that change the Nexus schema, using the real generator on small schemas.
 
 import type { Page } from "@playwright/test"
 import { BASE_SHA, HEAD_SHA, nexusSchema } from "../src/fake-github.ts"
@@ -27,7 +26,7 @@ const ADDED = [
 ]
 const FIELDS = { id: "The sled's id", rack_id: "Its rack" }
 
-/** Serve the schema at `head`, whose type Sled has `fields` */
+/** Serve a Nexus schema at `head` with `fields` on the Sled type. */
 function putSchema(github: FakeGitHub, fields: Record<string, string>, head = HEAD_SHA) {
   const at = (version: string, f: Record<string, string>) =>
     nexusSchema(version, { Sled: f })
@@ -60,7 +59,7 @@ const diff = (page: Page) => page.locator(".api-diff")
 const added = (page: Page) => diff(page).locator(".add")
 const RAM = ["+   /** Its RAM */", "+   ram?: string;"]
 
-test("the diff loads with the page in a tab of its own, which has its size, and a push updates it", async ({
+test("loads the API diff in its own tab with its size and updates on push", async ({
   page,
   github,
   start,
@@ -83,7 +82,7 @@ test("the diff loads with the page in a tab of its own, which has its size, and 
         },
       ),
     )
-  // Once the comment is seen, the dot on Activity goes, which moves the others
+  // Wait for the Activity dot to clear before measuring, since removing it shifts the tabs.
   await expect(page.locator(".tab-dot")).toHaveCount(0)
   const before = await boxes()
 
@@ -91,7 +90,6 @@ test("the diff loads with the page in a tab of its own, which has its size, and 
   await expect(tab(page, "API")).toHaveText("API2")
   await expect(page.getByTitle("2 changed lines")).toBeVisible()
   expect(await boxes()).toEqual(before)
-  // Nothing of it is under Activity
   await expect(page.locator(".timeline")).not.toContainText("API")
   await expect(diff(page)).toBeHidden()
 
@@ -120,7 +118,7 @@ test("the diff loads with the page in a tab of its own, which has its size, and 
   await expect(tab(page, "API")).toHaveText("API4")
 })
 
-test("i shows the API tab, and back goes from it to Activity to the list, also by way of Files", async ({
+test("pressing i opens the API tab and Back returns through Activity to the list", async ({
   page,
   github,
   start,
@@ -160,7 +158,7 @@ test("i shows the API tab, and back goes from it to Activity to the list, also b
   await expect(page).not.toHaveURL(/\/thread/)
 })
 
-test("Copy diff copies the diff as a code block for a comment on GitHub", async ({
+test("Copy diff copies the diff as a fenced Markdown code block", async ({
   page,
   context,
   github,
@@ -180,7 +178,7 @@ test("Copy diff copies the diff as a code block for a comment on GitHub", async 
   await page.goto(`${sema.url}thread/${sema.id("pr")}/api`)
   await page.getByRole("button", { name: "Copy diff" }).click()
   await expect(page.getByRole("button", { name: "Diff copied" })).toBeVisible()
-  // The fence is longer than the one in the comment, which would end it
+  // Outer fence uses four backticks so the inner ```json block does not close it.
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
     [
       "````diff",
@@ -204,7 +202,7 @@ test("Copy diff copies the diff as a code block for a comment on GitHub", async 
   await expect(page.getByRole("button", { name: "Copy diff" })).toBeVisible()
 })
 
-test("a diff that can't be made says why in the tab, and Retry makes it", async ({
+test("shows the error in the API tab when diff generation fails and recovers on Retry", async ({
   page,
   github,
   start,
@@ -225,7 +223,7 @@ test("a diff that can't be made says why in the tab, and Retry makes it", async 
   await expect(added(page)).toHaveText(RAM)
 })
 
-test("a schema change that leaves the client the same shows 0 in the tab", async ({
+test("shows 0 in the API tab when a schema change does not affect the client", async ({
   page,
   github,
   start,
@@ -241,7 +239,7 @@ test("a schema change that leaves the client the same shows 0 in the tab", async
   ).toBeVisible()
 })
 
-test("a pull request with no schema change has no API tab, its address goes to Activity, and a push that adds one brings the tab", async ({
+test("hides the API tab when there is no schema change, redirects /api to Activity, and adds the tab after a schema push", async ({
   page,
   github,
   start,
@@ -269,7 +267,7 @@ test("a pull request with no schema change has no API tab, its address goes to A
   await expect(keys).toContainText("Show files")
   await expect(keys).not.toContainText("Show API diff")
 
-  // GitHub has the push, and sema's list of the files is from before it
+  // Simulate a push on GitHub before the stored file list has updated.
   const head = "b".repeat(40)
   putSchema(github, { ...FIELDS, ram: "Its RAM" }, head)
   const url = `https://api.github.com/repos/${REPO}/pulls/7`
@@ -283,7 +281,7 @@ test("a pull request with no schema change has no API tab, its address goes to A
   await expect(tabs(page)).toHaveCount(0)
 })
 
-test("on a phone, the tabs fit beside the pull request's size, and a long diff's lines wrap @touch", async ({
+test("tabs fit beside the PR size and long diff lines wrap on phone width @touch", async ({
   page,
   github,
   start,

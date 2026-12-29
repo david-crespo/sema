@@ -28,11 +28,11 @@ const item = (over: Partial<ThreadItem>): ThreadItem => ({
   ...over,
 })
 
-/** A review by `who` with id `id` */
+/** Review item with the given id. */
 const review = (id: number, over: Partial<ThreadItem> = {}) =>
   item({ key: `reviewed:${id}`, event: "reviewed", body: "", state: "COMMENTED", ...over })
 
-/** A review comment with id `id` in review `rev`, replying to comment `to` */
+/** Review comment with id `id` in review `rev`, replying to comment `to`. */
 const rc = (id: number, rev: number | null, to?: number, over: Partial<ThreadItem> = {}) =>
   item({
     key: `review_comment:${id}`,
@@ -42,7 +42,7 @@ const rc = (id: number, rev: number | null, to?: number, over: Partial<ThreadIte
     ...over,
   })
 
-/** Each unit as a nested list of keys: an item and its threads, or a thread */
+/** Collapse timeline units into nested key arrays for structural assertions. */
 const shape = (units: TimelineUnit[]) =>
   units.map((u) => {
     const keys = (t: ReviewThread) => t.comments.map((c) => c.item.key)
@@ -50,7 +50,7 @@ const shape = (units: TimelineUnit[]) =>
   })
 
 describe("timeline", () => {
-  test("shows items with a message as cards and the rest as lines", () => {
+  test("marks items with a body as cards and the rest as lines", () => {
     const units = timeline([
       item({ key: "a" }),
       item({ key: "b", event: "reviewed", body: " ", bodyHtml: "" }),
@@ -82,7 +82,7 @@ describe("timeline", () => {
     ])
   })
 
-  test("a review groups the threads it opened, each with its replies in time order", () => {
+  test("groups review threads under their review with replies in chronological order", () => {
     const units = timeline([
       item({ key: "c1" }),
       rc(1, 10),
@@ -98,7 +98,7 @@ describe("timeline", () => {
     ])
   })
 
-  test("reviews with no body or verdict by one person, with nothing between them, are one unit", () => {
+  test("merges adjacent empty reviews by the same author into one unit", () => {
     const units = timeline([
       rc(1, 10, undefined, { at: "2026-01-01T01:00:00Z" }),
       review(10, { at: "2026-01-01T01:00:00Z" }),
@@ -124,14 +124,14 @@ describe("timeline", () => {
     ])
   })
 
-  test("a reply to a reply lands in the thread of the root", () => {
+  test("attaches nested replies to the root comment's thread", () => {
     const units = timeline([rc(1, 10), rc(2, 20, 1), rc(3, 30, 2)])
     expect(shape(units)).toEqual([
       ["review_comment:1", "review_comment:2", "review_comment:3"],
     ])
   })
 
-  test("a thread with a reply from outside its review stands alone at the time of that reply", () => {
+  test("detaches a thread with a reply from outside its review and places it at the reply's time", () => {
     const units = timeline([
       rc(1, 10),
       rc(2, 10),
@@ -149,12 +149,12 @@ describe("timeline", () => {
     ])
   })
 
-  test("a review with no body or verdict whose threads all moved out has no line of its own", () => {
+  test("omits an empty review when all of its threads detached", () => {
     const units = timeline([rc(1, 10), review(10), review(20), rc(2, 20, 1)])
     expect(shape(units)).toEqual([["review_comment:1", "review_comment:2"]])
   })
 
-  test("a review whose threads all moved out keeps its line for a body or a verdict, or when none of its comments are in the list", () => {
+  test("keeps a review with no remaining threads if it has a body, verdict, or no comments", () => {
     const units = timeline([
       rc(1, 10),
       review(10, { body: "One note" }),
@@ -174,12 +174,12 @@ describe("timeline", () => {
     ])
   })
 
-  test("a review with a body and no threads is one item", () => {
+  test("keeps a review with a body and no threads as a standalone item", () => {
     const units = timeline([review(10, { body: "Looks good" }), item({ key: "c1" })])
     expect(shape(units)).toEqual([["reviewed:10"], ["c1"]])
   })
 
-  test("a review of only replies, with no body, has no line of its own", () => {
+  test("omits a bodyless reply-only review unless it has a verdict", () => {
     const units = timeline([
       rc(1, 10),
       review(10),
@@ -188,14 +188,14 @@ describe("timeline", () => {
       review(30, { state: "APPROVED" }),
       rc(3, 30, 1),
     ])
-    // An approval sent with a reply still shows, since its state is news
+    // Keep an approval submitted alongside a reply
     expect(shape(units)).toEqual([
       ["reviewed:30"],
       ["review_comment:1", "review_comment:2", "review_comment:3"],
     ])
   })
 
-  test("lists units newest first, each at the time of its newest item, with each unit's own order oldest first", () => {
+  test("orders units newest first by latest item, keeping items within each unit oldest first", () => {
     const at = (minute: number) => ({ at: `2026-11-20T10:0${minute}:00.000Z` })
     const units = timeline([
       item({ key: "c1", ...at(1) }),
@@ -217,7 +217,7 @@ describe("timeline", () => {
     ])
   })
 
-  test("units at the same time keep the list's order", () => {
+  test("preserves input order for units with the same timestamp", () => {
     const at = (minute: number) => ({ at: `2026-11-20T10:0${minute}:00.000Z` })
     const units = timeline([
       item({ key: "c1", ...at(1) }),
@@ -228,12 +228,12 @@ describe("timeline", () => {
     expect(shape(units)).toEqual([["c4"], ["c2"], ["c3"], ["c1"]])
   })
 
-  test("a reply whose root isn't in the list starts a standalone thread", () => {
+  test("starts a standalone thread when a reply's root comment is missing", () => {
     const units = timeline([item({ key: "c1" }), rc(2, 20, 1), review(20), rc(3, 30, 2)])
     expect(shape(units)).toEqual([["c1"], ["review_comment:2", "review_comment:3"]])
   })
 
-  test("review comments without review or reply keys each stand alone, in time order", () => {
+  test("places unlinked review comments as standalone threads in order", () => {
     const units = timeline([
       rc(1, null),
       item({ key: "reviewed:10", event: "reviewed", body: "" }),
@@ -248,7 +248,7 @@ describe("timeline", () => {
     ])
   })
 
-  test("folds a thread's leading seen comments, or the whole thread when all are seen", () => {
+  test("folds leading seen comments in a thread, or the whole thread if all are seen", () => {
     const threads = timeline([
       rc(1, null, undefined, { seen: true }),
       rc(2, null, 1, { seen: true }),
@@ -264,14 +264,14 @@ describe("timeline", () => {
       [2, 2],
       [2, 0],
     ])
-    // Folded comments are not tracked; an unseen one after them is
+    // Folded comments are not tracked; unseen comments after them are
     expect(threads[0] && threads[0].comments.map((c) => c.tracked)).toEqual([
       false,
       false,
       true,
       false,
     ])
-    // A seen comment after an unseen one is open, as the user's own reply is
+    // A seen comment after an unseen one stays expanded (e.g., the user's own reply)
     expect(threads[0] && threads[0].comments.map((c) => c.collapsed)).toEqual([
       true,
       true,
@@ -280,7 +280,7 @@ describe("timeline", () => {
     ])
   })
 
-  test("a thread is resolved when its first comment is, with its new comments tracked", () => {
+  test("marks a thread resolved from its root comment while still tracking unseen replies", () => {
     const threads = timeline([
       rc(1, null, undefined, { resolved: true, seen: true }),
       rc(2, null, 1),
@@ -294,7 +294,7 @@ describe("timeline", () => {
     expect(threads[0] && threads[0].comments.map((c) => c.tracked)).toEqual([false, true])
   })
 
-  test("counts as seen on open the unseen items it leaves out or that have nothing to read", () => {
+  test("marks omitted and bodyless unseen items as seen on open", () => {
     const at = "2026-11-22T01:49:37.000Z"
     const merge = (n: number, seen = false) => [
       item({ key: `m${n}`, event: "merged", who: "bob", at, seen }),
@@ -309,7 +309,7 @@ describe("timeline", () => {
       ...merge(2, true),
       item({ key: "commit", event: "committed", body: "Fix the build" }),
       item({ key: "old", event: "committed", body: "Start", seen: true }),
-      // An approval with no body hosts a thread whose comment is still to read
+      // Bodyless approval hosting an unread review thread
       rc(3, 30),
       review(30, { state: "APPROVED" }),
       item({ key: "comment" }),
@@ -324,7 +324,7 @@ describe("timeline", () => {
     ])
   })
 
-  test("an item keeps the seen it first showed with, so a comment read on the visit doesn't fold when the content is fetched again", () => {
+  test("preserves each item's initial seen state across refetches", () => {
     const shown = new Map<string, boolean>()
     const first = [rc(1, 10, undefined, { seen: true }), rc(2, null, 1)]
     expect(seenAsShown(first, shown)).toEqual(first)
@@ -334,7 +334,7 @@ describe("timeline", () => {
     }
     expect(folded(seenAsShown(first, shown))).toBe(1)
 
-    // Comment 2 was read, and comment 3 arrived seen, as the user's own is
+    // Comment 2 was read; comment 3 arrived already seen (like the user's own reply)
     const again = [
       rc(1, 10, undefined, { seen: true }),
       rc(2, null, 1, { seen: true }),
@@ -347,7 +347,7 @@ describe("timeline", () => {
     expect(shown.has("")).toBe(false)
   })
 
-  test("hunk lines drop the header and the common indent", () => {
+  test("strips the hunk header and common indentation from diff lines", () => {
     expect(hunkLines("@@ -1 +1 @@\n     a\n+    b\n-      c")).toEqual([
       { cls: "", text: "  a" },
       { cls: "add", text: "+ b" },
@@ -355,12 +355,12 @@ describe("timeline", () => {
     ])
   })
 
-  test("a close and a reopen each say so after the actor's name", () => {
+  test("formats closed and reopened event descriptions", () => {
     expect(oneLineDesc(item({ event: "closed", body: null }))).toBe("closed")
     expect(oneLineDesc(item({ event: "reopened", body: null }))).toBe("reopened")
   })
 
-  test("assignment, label, and milestone events say whom or what, or less without it", () => {
+  test("formats assignment, label, and milestone descriptions with and without targets", () => {
     const desc = (over: Partial<ThreadItem>) => oneLineDesc(item({ body: null, ...over }))
     expect([
       desc({ event: "assigned", assignee: "bob" }),
@@ -402,7 +402,7 @@ describe("timeline", () => {
   })
 })
 
-test("reactions are in GitHub's order with only those a comment has, and have an accessible label that lists them", () => {
+test("orders present reactions in GitHub's order and builds an accessible label", () => {
   const { chips, label } = reactionChips({ eyes: 1, "+1": 3, heart: 2 })
   expect(chips.map((c) => [c.emoji, c.count])).toEqual([
     ["👍", 3],
@@ -413,7 +413,7 @@ test("reactions are in GitHub's order with only those a comment has, and have an
   expect(reactionChips(undefined).chips).toEqual([])
 })
 
-test("a label's pill has its color unless the color is a gray or isn't stored", () => {
+test("returns a label tint unless the color is grayscale or missing", () => {
   const tint = (labelColor?: string) =>
     labelTint(item({ event: "labeled", label: "bug", labelColor }))
   expect(["d73a4a", "bfd4f2", "ffffff", "ededed", "000000", undefined].map(tint)).toEqual([
@@ -427,14 +427,14 @@ test("a label's pill has its color unless the color is a gray or isn't stored", 
 })
 
 describe("files", () => {
-  test("a file's review threads are counted as the timeline groups them, and are new while a comment is unseen, then or since", () => {
+  test("counts grouped review threads per file and marks files with unseen comments", () => {
     const at = (path: string) => ({ path, seen: true })
     const items = [
       review(1),
       rc(10, 1, undefined, at("a.ts")),
       rc(11, 1, 10, { path: "a.ts" }),
       rc(12, 1, undefined, at("b.ts")),
-      // A later reply joins the thread it answers, which stands alone
+      // Later reply joins its parent thread, detaching it into a standalone unit
       rc(13, null, 12, at("b.ts")),
       rc(14, null, undefined, at("a.ts")),
       item({ key: "c" }),
@@ -453,7 +453,7 @@ describe("files", () => {
     })
   })
 
-  test("a file's label is its directory and name, with a rename's old name, or its old path when it moved", () => {
+  test("splits file paths into directory and name, showing old names or paths on renames", () => {
     expect(fileLabel({ path: "src/a.ts" })).toEqual({ dir: "src/", name: "a.ts" })
     expect(fileLabel({ path: "a.ts" })).toEqual({ dir: "", name: "a.ts" })
     expect(fileLabel({ path: "src/b.ts", previousPath: "src/a.ts" })).toEqual({

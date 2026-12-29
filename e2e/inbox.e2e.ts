@@ -1,5 +1,4 @@
-// Scenarios at desktop size: threads of different kinds get activity on the
-// fake GitHub, the user reads and acts on them, and the page responds.
+// Desktop e2e tests covering the inbox list, thread view, reading state, actions, and Done list.
 
 import {
   actions,
@@ -28,15 +27,15 @@ import type { Page } from "@playwright/test"
 
 const timeline = (page: Page) => page.locator(".timeline")
 
-/** A timeline item (a one-line event or a comment card) containing `text` */
+/** Timeline item (event line or comment card) containing `text`. */
 const item = (page: Page, text: string | RegExp) =>
   timeline(page).locator(".event-line, .event-card").filter({ hasText: text })
 
-/** A review thread containing `text`, with its location, diff, and comments */
+/** Review thread container matching `text`. */
 const thread = (page: Page, text: string | RegExp) =>
   timeline(page).locator(".review-thread").filter({ hasText: text })
 
-/** Expect the timeline to show `texts` in this order */
+/** Assert that `texts` appear in order in the timeline. */
 async function expectOrder(page: Page, texts: string[]) {
   const all = await timeline(page).innerText()
   const at = texts.map((t) => all.indexOf(t))
@@ -46,7 +45,7 @@ async function expectOrder(page: Page, texts: string[]) {
   ).toBe(true)
 }
 
-/** A promise for the page hearing that thread `id` left the inbox */
+/** Wait for an `/api/inbox` response that no longer includes thread `id`. */
 const heardGone = (page: Page, id: number) =>
   page.waitForResponse(
     async (r) =>
@@ -54,8 +53,8 @@ const heardGone = (page: Page, id: number) =>
       !((await r.json()) as InboxView).rows.some((t) => t.id === id),
   )
 
-test.describe("the list", () => {
-  test("shows each thread's repo, number, and state, with the inbox's count", async ({
+test.describe("inbox list", () => {
+  test("shows each thread's repo, number, and state along with the inbox count", async ({
     page,
     github,
     start,
@@ -79,11 +78,10 @@ test.describe("the list", () => {
     await expect(row(page, "Add caching")).toContainText(/merged/i)
     await expect(row(page, "Try a new parser")).toContainText("parser")
     await expect(row(page, "Try a new parser")).toContainText(/draft/i)
-    // sema runs in simulate mode, and says so
     await expect(page.getByText(/simulate/i)).toBeVisible()
   })
 
-  test("the list and its count are there as soon as the page loads, with no wait for sema", async ({
+  test("renders the inbox list and count immediately on load without waiting for live updates", async ({
     page,
     github,
     start,
@@ -91,7 +89,6 @@ test.describe("the list", () => {
     putThread(github, { id: "a", title: "Crash on save" })
     putThread(github, { id: "b", title: "Add caching" })
     const sema = await start()
-    // Note whether the page ever says it is loading
     await page.addInitScript(() => {
       new MutationObserver(() => {
         if (document.body?.textContent?.includes("Loading inbox")) {
@@ -110,7 +107,7 @@ test.describe("the list", () => {
     updates.resume()
   })
 
-  test("a thread opens from the list with its activity and no loading state", async ({
+  test("prefetches thread activity on hover so clicking opens without a loading state", async ({
     page,
     github,
     start,
@@ -126,7 +123,6 @@ test.describe("the list", () => {
       events: [comment("carol", "Looks good")],
     })
     const sema = await start()
-    // Note whether the page ever says it is loading
     await page.addInitScript(() => {
       new MutationObserver(() => {
         if (document.body?.textContent?.includes("Loading")) {
@@ -143,8 +139,7 @@ test.describe("the list", () => {
     })
     await page.goto(sema.url)
 
-    // Hovering the row starts the fetch. A click keeps the list up until the
-    // fetch finishes.
+    // Hovering starts the fetch; clicking waits briefly before showing a loading state.
     await row(page, "Crash on save").hover()
     await expect.poll(() => requests).toBe(1)
     await row(page, "Crash on save").click()
@@ -152,7 +147,7 @@ test.describe("the list", () => {
     expect(requests).toBe(1)
     expect(await page.evaluate(() => "saidLoading" in window)).toBe(false)
 
-    // Content that is slow to come doesn't keep the thread from opening
+    // Slow responses still navigate and show a loading indicator.
     await page.getByRole("button", { name: /inbox/i }).click()
     delay = 1000
     await row(page, "Add caching").click()
@@ -160,7 +155,7 @@ test.describe("the list", () => {
     await expect(page.getByText("Looks good")).toBeVisible()
   })
 
-  test("the Done list opens with its rows and no loading state", async ({
+  test("prefetches the Done list on hover so clicking opens without a loading state", async ({
     page,
     github,
     start,
@@ -170,7 +165,6 @@ test.describe("the list", () => {
     const sema = await start({
       filters: { rules: [{ id: "bumps", name: "Dependency bumps", title: ["bump"] }] },
     })
-    // Note whether the page ever says it is loading
     await page.addInitScript(() => {
       new MutationObserver(() => {
         if (document.body?.textContent?.includes("Loading")) {
@@ -187,8 +181,7 @@ test.describe("the list", () => {
     await page.goto(sema.url)
     await expect(inboxCount(page)).toHaveText("1")
 
-    // Hovering the tab starts the fetch. A click keeps the inbox up until the
-    // fetch finishes.
+    // Hovering starts the fetch; clicking waits briefly before switching.
     const tab = page.getByRole("link", { name: "Done", exact: true })
     await tab.hover()
     await expect.poll(() => requests).toBe(1)
@@ -199,8 +192,8 @@ test.describe("the list", () => {
   })
 })
 
-test.describe("moving around", () => {
-  test("a thread's page shows when the thread was opened beside its author, whatever the latest activity", async ({
+test.describe("navigation", () => {
+  test("shows the thread creation date beside its author regardless of newer activity", async ({
     page,
     github,
     start,
@@ -218,7 +211,7 @@ test.describe("moving around", () => {
     await expect(page.locator(".thread-meta time")).toContainText("Mar 3, 2025")
   })
 
-  test("a thread opens from a direct link, from the list, and goes back with either back button", async ({
+  test("opens threads from direct links or the list and returns via in-page or browser Back", async ({
     page,
     github,
     start,
@@ -250,13 +243,13 @@ test.describe("moving around", () => {
     await page.goForward()
     await expect(page.getByRole("heading", { name: "Crash on save" })).toBeVisible()
 
-    // A link from before paths lands on the thread at its new address
+    // Legacy hash URLs redirect to the path-based route.
     await page.goto(`${sema.url}#thread/${sema.id("b")}`)
     await expect(page.getByRole("heading", { name: "Add caching" })).toBeVisible()
     await expect(page).toHaveURL(`${sema.url}thread/${sema.id("b")}`)
   })
 
-  test("a thread's page shows its timeline as soon as it loads, with no wait for sema", async ({
+  test("renders a thread's timeline immediately on direct load without waiting for API fetches", async ({
     page,
     github,
     start,
@@ -268,7 +261,7 @@ test.describe("moving around", () => {
       events: [comment("bob", "Stack trace attached", 20)],
     })
     const sema = await start()
-    // Hold every request the page makes for data until the end
+    // Hold all client-side API GETs to verify the server-embedded initial payload renders on its own.
     const end = Promise.withResolvers<void>()
     await page.route(
       (url) => url.pathname.startsWith("/api/"),
@@ -284,7 +277,7 @@ test.describe("moving around", () => {
     end.resolve()
   })
 
-  test("a link to a thread sema doesn't have says it can't be loaded", async ({
+  test("shows an error with Retry for an unknown thread URL", async ({
     page,
     start,
     allowErrors,
@@ -296,7 +289,7 @@ test.describe("moving around", () => {
     await expect(page.getByRole("button", { name: /retry/i })).toBeVisible()
   })
 
-  test("a row opened in a new tab shows its thread there and leaves the list as it was", async ({
+  test("Cmd/Ctrl-clicking a row opens the thread in a new tab without navigating the list", async ({
     page,
     github,
     start,
@@ -318,7 +311,7 @@ test.describe("moving around", () => {
 })
 
 test.describe("reading a thread", () => {
-  test("a PR review with inline comments, pushes, and a merge shows each as new activity", async ({
+  test("displays PR reviews, inline comments, commits, force-pushes, and merges as new activity", async ({
     page,
     github,
     start,
@@ -360,7 +353,7 @@ test.describe("reading a thread", () => {
     await expect(page.getByTitle("New activity")).toBeVisible()
     await expect(item(page, /requested review from you/i)).toContainText("alice")
     await expect(item(page, /handle empty files/i)).toContainText("alice")
-    // Only the verb links to the commit, not the message after it
+    // Only the verb links to the commit, not the commit message.
     await expect(
       item(page, /handle empty files/i).getByRole("link", {
         name: "committed",
@@ -369,14 +362,14 @@ test.describe("reading a thread", () => {
     ).toHaveAttribute("href", "https://github.com/acme/widgets/commit/abc1234")
     await expect(item(page, /force-pushed/i)).toContainText("alice")
     await expect(item(page, /requested changes/i)).toContainText("A few things to fix")
-    // The location and diff belong to the comment's thread, not its own card
+    // File path and diff hunk render on the review thread wrapper, not the comment card.
     await expect(thread(page, "Off by one here")).toContainText("src/parse.ts:42")
     await expect(thread(page, "Off by one here")).toContainText("let i = 0")
     await expect(item(page, /approved/i)).toContainText("carol")
     await expect(item(page, /merged/i)).toContainText("carol")
   })
 
-  test("assignment, label, and milestone changes each show as a line", async ({
+  test("renders assignment, label, and milestone events as timeline lines", async ({
     page,
     github,
     start,
@@ -407,7 +400,7 @@ test.describe("reading a thread", () => {
     ])
   })
 
-  test("a pull request whose CI fails has a red cross beside its number and a link to each failed run on its page, until a re-run passes", async ({
+  test("shows a CI failure badge and run links on a PR until the re-run passes", async ({
     page,
     github,
     start,
@@ -428,7 +421,7 @@ test.describe("reading a thread", () => {
     await expect(
       row(page, "Fix the widget").getByRole("img", { name: "CI failed: CI, Lint" }),
     ).toHaveText("✕")
-    // The failed runs' notifications are in the pull request's thread
+    // Failed-run notifications fold into the PR's row rather than adding separate rows.
     await expect(page.locator(".thread-row")).toHaveCount(1)
 
     await openThread(page, "Fix the widget")
@@ -447,7 +440,7 @@ test.describe("reading a thread", () => {
     await expect(failed).toHaveText("✕CI failed: Lint")
   })
 
-  test("a failed run for no pull request is a row of its own that links to the run, which the next failure of the workflow on its branch joins", async ({
+  test("groups standalone failed workflow runs by branch and links to the latest run", async ({
     page,
     github,
     start,
@@ -462,17 +455,17 @@ test.describe("reading a thread", () => {
     await expect(page.locator(".thread-row")).toHaveCount(1)
     await openThread(page, "CI failed on main at abcdef0")
     await expect(page.locator(".thread-ref")).toHaveAttribute("href", next.url)
-    // A workflow run has no subscription to leave, so only Done is offered
+    // Workflow runs have no GitHub subscription, so only Done is shown.
     await expect(page.getByRole("button", { name: "Done", exact: true })).toBeVisible()
     await expect(page.getByRole("button", { name: "Unsubscribe" })).toHaveCount(0)
   })
 
-  test("a pull request whose only notifications are failed runs shows a merge that GitHub sends no notification for, and leaves the inbox when the user merged it", async ({
+  test("detects merges on run-only PRs and clears the thread when merged by the user", async ({
     page,
     github,
     start,
   }) => {
-    /** A pull request of the user's whose only notification is a failed run's */
+    /** Create a PR authored by the user whose only notification is a failed workflow run. */
     const pull = (id: string, title: string) => {
       const { repo, number } = putThread(github, { id, title, author: "me" })
       github.state.inbox = github.state.inbox.filter((n) => n.id !== id)
@@ -504,7 +497,7 @@ test.describe("reading a thread", () => {
     await expect(row(page, "Fix the widget")).toHaveCount(0)
   })
 
-  test("a long opening post is cut off until Show more; one that nearly fits, or one with no activity, is shown whole", async ({
+  test("collapses long opening posts behind Show more unless they nearly fit or have no activity", async ({
     page,
     github,
     start,
@@ -544,7 +537,7 @@ test.describe("reading a thread", () => {
 
     await page.goBack()
     await openThread(page, "Typo in docs")
-    // Over the 200px cutoff by less than half of it, so shown whole
+    // Slightly over the 200px cutoff (within 1.5x), so it stays expanded.
     expect((await post.boundingBox())!.height).toBeGreaterThan(200)
     await expect(page.getByText("Paragraph 8 of the plan.")).toBeVisible()
     await expect(page.getByRole("button", { name: /show more/i })).toHaveCount(0)
@@ -582,7 +575,7 @@ test.describe("review threads", () => {
     body: "Rename to cache",
   }
 
-  test("a new reply to a thread read before shows under it with the new activity, earlier comments folded", async ({
+  test("shows a new review reply with earlier comments collapsed", async ({
     page,
     github,
     start,
@@ -612,12 +605,12 @@ test.describe("review threads", () => {
     await expectOrder(page, ["src/cache.ts:12", "Renamed it", "One more thing"])
     await page.getByRole("button", { name: /1 earlier comment/i }).click()
     await expect(thread(page, "Renamed it")).toContainText("Rename to cache")
-    // The thread's location and diff show once, above both its comments
+    // File path and diff hunk appear once above all comments in the thread.
     await expect(page.getByText("src/cache.ts:12")).toHaveCount(1)
     await expect(page.getByText("let c = {}")).toHaveCount(1)
   })
 
-  test("a resolved thread says so, and starts open while it has new comments and folded after", async ({
+  test("marks resolved review threads, expands them when unread, and collapses them once seen", async ({
     page,
     github,
     start,
@@ -637,8 +630,7 @@ test.describe("review threads", () => {
     await expect(line).toHaveAttribute("aria-expanded", "true")
     await expect(line).toContainText("Resolved · 2 comments · 2 new · alice: Renamed it")
     await expect(post(page, "Renamed it")).toBeVisible()
-    // Its two comments are seen, and the two reviews, which have no line of
-    // their own
+    // Both inline comments and their two wrapper review events are marked seen.
     await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(4)
 
     await page.getByRole("button", { name: "← Inbox" }).click()
@@ -653,7 +645,7 @@ test.describe("review threads", () => {
   })
 })
 
-test("a collapsed comment and a collapsed review thread each show the start of the text, without quotes", async ({
+test("collapsed comments and review threads show a text preview without blockquotes", async ({
   page,
   github,
   start,
@@ -682,7 +674,7 @@ test("a collapsed comment and a collapsed review thread each show the start of t
   await expect(line.getByText("bob: Rename to cache")).toBeVisible()
 })
 
-test("a comment's reactions show under it when open and after its verb when collapsed, and a collapsed review thread's summary has its last comment's", async ({
+test("shows reactions below expanded comments, inline on collapsed comments, and on collapsed review thread summaries", async ({
   page,
   github,
   start,
@@ -712,7 +704,7 @@ test("a comment's reactions show under it when open and after its verb when coll
   const sema = await start()
   await page.goto(sema.url)
   await openThread(page, "Add caching")
-  // Bob's review came before the user's reply, so it is seen without a report
+  // Items before the user's own reply count as seen without posting to /api/seen.
   await expect(item(page, "Pushed a fix").getByRole("button")).toBeVisible()
   expect(sema.store.seenKeys(sema.id("pr")).size).toBe(0)
   await page.getByRole("button", { name: /inbox/i }).click()
@@ -726,24 +718,19 @@ test("a comment's reactions show under it when open and after its verb when coll
   await sema.sync()
   await openThread(page, "Add caching")
 
-  // An open comment has them under its text, and not in its bar too
   const ship = item(page, "Ship it")
   await expect(ship.locator(".event-card-content .reactions")).toHaveAccessibleName(
     "Reactions: thumbs up 3, hooray 1",
   )
   await expect(ship.locator(".reactions")).toHaveCount(1)
-  // A collapsed one has them after its verb and the start of its text
   const fix = item(page, "Pushed a fix")
   await expect(fix.getByRole("button")).toContainText("commentedPushed a fix👍140m")
   await fix.getByRole("button").click()
   await expect(fix.locator(".event-card-head .reactions")).toHaveCount(0)
   await expect(fix.locator(".event-card-content .reactions")).toBeVisible()
-  // A review thread's reply, open, has them under its text
   await expect(
     thread(page, "Moved it").locator(".event-card-content .reactions"),
   ).toHaveAccessibleName("Reactions: heart 1")
-  // A collapsed review thread's line has its last comment's, and its other
-  // comments have theirs once it opens
   const line = page.getByRole("button", { name: /src\/cache\.ts:12/ })
   await expect(line).toHaveAttribute("aria-expanded", "false")
   await expect(line.locator(".reactions")).toHaveAccessibleName("Reactions: thumbs up 2")
@@ -755,8 +742,7 @@ test("a comment's reactions show under it when open and after its verb when coll
   ).toBeVisible()
 })
 
-/** A pull request with a comment and a review comment that have reactions,
- *  and who reacted with each as GitHub has it now, fresher than the counts */
+/** Create a PR with a comment and a review comment that have reactions and reactor lists. */
 function putReacted(github: FakeGitHub) {
   const [note, noteReview] = review("bob", 60, {
     comments: [{ path: "src/cache.ts", line: 12, code: "x", body: "Rename this" }],
@@ -782,7 +768,7 @@ const chipsOf = (page: Page, text: string) =>
   item(page, text).getByRole("button", { name: /^Reactions:/ })
 const whoReacted = (page: Page) => page.getByRole("tooltip", { name: "Who reacted" })
 
-test("with a mouse, resting on an open comment's reactions shows who reacted, fetched once, and the popover stays open while the pointer moves into it", async ({
+test("hovering or focusing comment reactions fetches reactors once and keeps the popover open on pointer entry", async ({
   page,
   github,
   start,
@@ -796,19 +782,18 @@ test("with a mouse, resting on an open comment's reactions shows who reacted, fe
   const who = whoReacted(page)
   const away = page.locator(".thread-title")
 
-  // Passing over the reactions opens nothing and asks GitHub nothing
+  // Brief hover neither opens the popover nor fetches reactors.
   await chips.hover()
   await away.hover()
   await page.waitForTimeout(400)
   await expect(who).toBeHidden()
   expect(github.state.reactorFetches).toEqual([])
 
-  // A row for each reaction, in GitHub's order, with the logins GitHub has now
   await chips.hover()
   await expect(who.locator(".reactors-row")).toHaveText(["👍alice, carol", "🎉dave"])
   await expect(who.getByRole("img", { name: "thumbs up" })).toBeVisible()
   expect(github.state.reactorFetches).toEqual([ship])
-  // A click leaves it open, and so does moving into it
+  // Clicking or moving the pointer into the popover keeps it open.
   await chips.click()
   await who.hover()
   await page.waitForTimeout(400)
@@ -818,12 +803,12 @@ test("with a mouse, resting on an open comment's reactions shows who reacted, fe
   await chips.hover()
   await expect(who).toBeVisible()
   expect(github.state.reactorFetches).toEqual([ship])
-  // Escape closes it and does nothing else
+  // Escape closes the popover without leaving the thread.
   await page.keyboard.press("Escape")
   await expect(who).toBeHidden()
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Add caching")
 
-  // Focus from the keyboard opens it, and leaving closes it
+  // Keyboard focus opens the popover and tabbing away closes it.
   await chips.focus()
   await page.keyboard.press("Tab")
   await page.keyboard.press("Shift+Tab")
@@ -832,7 +817,7 @@ test("with a mouse, resting on an open comment's reactions shows who reacted, fe
   await page.keyboard.press("Tab")
   await expect(who).toBeHidden()
 
-  // Another comment's opening closes this one, and so does a shortcut
+  // Opening another popover or a shortcut dialog closes the current one.
   await away.hover()
   await chips.hover()
   await expect(who).toBeVisible()
@@ -848,7 +833,7 @@ test("with a mouse, resting on an open comment's reactions shows who reacted, fe
   await expect(page.getByRole("dialog", { name: "Keyboard" })).toBeVisible()
 })
 
-test("on a touch screen, a tap on an open comment's reactions shows who reacted, and a tap on them again or outside closes it @touch", async ({
+test("tapping comment reactions toggles the reactor popover and tapping outside closes it @touch", async ({
   page,
   github,
   start,
@@ -861,7 +846,7 @@ test("on a touch screen, a tap on an open comment's reactions shows who reacted,
   const who = whoReacted(page)
   await chips.tap()
   await expect(who.locator(".reactors-row")).toHaveText(["👍alice, carol", "🎉dave"])
-  // Within the window
+  // Popover stays within viewport bounds.
   const box = (await who.boundingBox())!
   expect(box.x).toBeGreaterThanOrEqual(0)
   expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width)
@@ -879,7 +864,7 @@ test("on a touch screen, a tap on an open comment's reactions shows who reacted,
   expect(github.state.reactorFetches).toEqual([ship, note])
 })
 
-test("who reacted shows GitHub's error when it fails to load, and loads when the popover opens again", async ({
+test("shows an error when fetching reactors fails and retries on reopen", async ({
   page,
   github,
   start,
@@ -905,7 +890,7 @@ test("who reacted shows GitHub's error when it fails to load, and loads when the
 })
 
 test.describe("seen and new activity", () => {
-  test("rows with nothing to read count as seen on open, and a comment only once it is on screen", async ({
+  test("marks non-text events seen on open and comments seen only after scrolling into view", async ({
     page,
     github,
     start,
@@ -921,20 +906,20 @@ test.describe("seen and new activity", () => {
       events: [comment("bob", "Should this wait for the release?", 120), ...commits(19)],
     })
     const sema = await start()
-    // Short enough that the oldest of 20 items is below the fold
+    // Short enough that the oldest of 20 items is below the fold.
     await page.setViewportSize({ width: 1280, height: 500 })
     await page.goto(sema.url)
     const dot = (title: string) =>
       row(page, title).getByRole("img", { name: "Unseen activity" })
 
-    // The oldest commits are below the fold, and seen all the same
+    // Commits below the fold are marked seen on open.
     await openThread(page, "Split the parser")
     await expect(item(page, "Step 1.")).not.toBeInViewport()
     await expect.poll(() => sema.store.seenKeys(sema.id("c")).size).toBe(20)
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(dot("Split the parser")).toHaveCount(0)
 
-    // The comment below the fold keeps the dot until it has been on screen
+    // The unread comment below the fold keeps the dot until scrolled into view.
     await openThread(page, "Merge the caches")
     const below = item(page, "Should this wait")
     await expect(below).not.toBeInViewport()
@@ -975,7 +960,7 @@ test.describe("seen and new activity", () => {
     ).toHaveCount(0)
   })
 
-  test("scrolling to the bottom in one step marks every comment passed on the way seen", async ({
+  test("scrolling to the bottom in one jump marks passed comments seen", async ({
     page,
     github,
     start,
@@ -1007,7 +992,7 @@ test.describe("seen and new activity", () => {
     ).toHaveCount(0)
   })
 
-  test("after Done, new activity brings the thread back with what's new above the earlier activity, collapsed", async ({
+  test("new activity after Done returns the thread to the inbox with earlier comments collapsed", async ({
     page,
     github,
     start,
@@ -1039,7 +1024,6 @@ test.describe("seen and new activity", () => {
     await expect(cards.nth(1)).toHaveClass(/is-collapsed/)
     await expect(page.getByText(/new activity/i)).toBeVisible()
 
-    // A collapsed comment opens from its header, and folds again
     const earlier = page.getByRole("button", { name: /bob/ })
     await expect(earlier).toHaveAttribute("aria-expanded", "false")
     await expect(post(page, "Stack trace attached")).toBeHidden()
@@ -1049,7 +1033,7 @@ test.describe("seen and new activity", () => {
     await expect(post(page, "Stack trace attached")).toBeHidden()
   })
 
-  test("a thread marked done just before new activity arrives comes back when the page hears of it", async ({
+  test("returns a thread to the inbox when new activity arrives right after marking it done", async ({
     page,
     github,
     start,
@@ -1065,7 +1049,7 @@ test.describe("seen and new activity", () => {
     await page.goto(sema.url)
     await openThread(page, "Crash on save")
 
-    // The page hears of nothing until after the new activity is synced
+    // Pause live updates until after the new comment syncs.
     updates.pause()
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
@@ -1079,7 +1063,7 @@ test.describe("seen and new activity", () => {
 })
 
 test.describe("acting on threads", () => {
-  test("Done and Unsubscribe on several threads in a row each clear and record their own thread, and Undo restores only the last", async ({
+  test("Done and Unsubscribe apply to each thread independently and Undo restores only the last", async ({
     page,
     github,
     start,
@@ -1122,7 +1106,7 @@ test.describe("acting on threads", () => {
     expect(await actions(sema, "d")).toEqual([])
   })
 
-  test("a row says what is new under its title, keeping its opened date and time, and what is unread first", async ({
+  test("shows an activity summary under the row title, prioritizing unread mentions", async ({
     page,
     github,
     start,
@@ -1152,7 +1136,7 @@ test.describe("acting on threads", () => {
     await expect(pr.locator(".row-top")).toHaveText(/#\d+3h3m$/)
     await expect(pr.locator(".row-unseen")).toBeVisible()
 
-    // Once all of it is read, the row still says what it is about
+    // After reading, the summary stays visible without the "+1 more" suffix.
     await openThread(page, "Add caching")
     await expect.poll(() => sema.store.seenKeys(sema.id("pr")).size).toBe(3)
     await page.getByRole("button", { name: "← Inbox" }).click()
@@ -1160,7 +1144,7 @@ test.describe("acting on threads", () => {
     await expect(news).toHaveText("bob mentioned you: @me can you look?")
   })
 
-  test("a row under the mouse has Done and Unsubscribe buttons that act on its thread without opening it", async ({
+  test("hovering a row reveals Done, Unsubscribe, and GitHub link actions without opening the thread", async ({
     page,
     github,
     start,
@@ -1209,7 +1193,7 @@ test.describe("acting on threads", () => {
     expect(await actions(sema, "r")).toEqual([])
   })
 
-  test("Undo is offered until just before the server's send deadline, and no later", async ({
+  test("hides the Undo button just before the server send deadline", async ({
     page,
     github,
     start,
@@ -1225,7 +1209,7 @@ test.describe("acting on threads", () => {
     const sentAt = Date.now()
     const { undoMs } = (await response.json()) as { undoMs: number }
     await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
-    // Check every frame, so the time measured is when the button went away
+    // Poll on requestAnimationFrame to measure accurately when the button disappears.
     await page.waitForFunction(
       () =>
         ![...document.querySelectorAll("button")].some(
@@ -1239,7 +1223,7 @@ test.describe("acting on threads", () => {
     expect(offeredMs).toBeGreaterThan(undoMs - 1000)
   })
 
-  test("Undo after the deadline says it is too late, and the thread stays done", async ({
+  test("shows an error and keeps the thread done when Undo arrives after the deadline", async ({
     page,
     github,
     start,
@@ -1252,7 +1236,7 @@ test.describe("acting on threads", () => {
     await page.goto(sema.url)
     await openThread(page, "Crash on save")
 
-    // The page's timers stall, as in a background tab, while sema sends
+    // Pause page timers (simulating a background tab) so the server deadline passes first.
     await page.clock.pauseAt(Date.now() + 1000)
     await page.getByRole("button", { name: "Done", exact: true }).click()
     expect(await actions(sema, "a")).toEqual([["done", "user"]])
@@ -1262,7 +1246,7 @@ test.describe("acting on threads", () => {
     expect(await actions(sema, "a")).toEqual([["done", "user"]])
   })
 
-  test("Undo after Done while new activity arrives lists the thread once, with the new activity", async ({
+  test("Undo after Done during incoming activity restores the thread once with the new comment", async ({
     page,
     github,
     start,
@@ -1294,7 +1278,7 @@ test.describe("acting on threads", () => {
     await expect(page.getByText("Still happens on 2.1")).toBeVisible()
   })
 
-  test("an action sema refuses leaves the thread in the list and says so plainly", async ({
+  test("keeps the thread in the inbox and shows a plain error when the server rejects an action", async ({
     page,
     github,
     start,
@@ -1316,7 +1300,7 @@ test.describe("acting on threads", () => {
     expect(await actions(sema, "a")).toEqual([])
   })
 
-  test("threads acted on stay out of the list while sema is slow to record them, as other threads arrive", async ({
+  test("keeps optimistically cleared threads hidden while /api/act is in flight and other threads arrive", async ({
     page,
     github,
     start,
@@ -1333,7 +1317,7 @@ test.describe("acting on threads", () => {
 
     await openThread(page, "Crash on save")
     await page.getByRole("button", { name: "Done", exact: true }).click()
-    // A new thread brings a view that still lists the one marked done
+    // Sync a new thread so the inbox update still includes the pending-done thread on the server.
     putThread(github, { id: "c", title: "Release checklist", kind: "Issue" })
     await sema.sync()
     await expect(row(page, "Release checklist")).toBeVisible()
@@ -1354,7 +1338,7 @@ test.describe("acting on threads", () => {
     ])
   })
 
-  test("acting on a thread that changed since it was shown doesn't go through, and shows the new activity", async ({
+  test("rejects Done when unseen activity arrived on the server and displays the new activity", async ({
     page,
     github,
     start,
@@ -1382,15 +1366,15 @@ test.describe("acting on threads", () => {
     await expect(page.getByText("It also loses the file name")).toBeVisible()
     expect(await actions(sema, "s")).toEqual([])
 
-    // Now that the user has seen it, Done goes through
+    // Retrying Done succeeds after the new activity is displayed.
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(row(page, "Crash on save")).toHaveCount(0)
     expect(await actions(sema, "s")).toEqual([["done", "user"]])
   })
 })
 
-test.describe("sema's own rules and state", () => {
-  test("new threads appear while the page is open, from a sync, the Refresh button, or coming back to the page", async ({
+test.describe("sync, state, and errors", () => {
+  test("updates the inbox on background sync, Refresh click, and window focus", async ({
     page,
     github,
     start,
@@ -1410,14 +1394,13 @@ test.describe("sema's own rules and state", () => {
     await expect(row(page, "Release checklist")).toBeVisible()
     await expect(inboxCount(page)).toHaveText("3")
 
-    // Coming back to the page asks for a sync, which runs once GitHub's poll
-    // interval has passed (see Inbox.wake)
+    // Focusing the window triggers /api/sync (throttled by GitHub's poll interval in Inbox.wake).
     const asked = page.waitForRequest("**/api/sync")
     await page.evaluate(() => window.dispatchEvent(new Event("focus")))
     await asked
   })
 
-  test("a page from an older build reloads once its undo toast is gone", async ({
+  test("reloads when a newer client build is served, waiting until the undo toast clears", async ({
     page,
     github,
     start,
@@ -1430,7 +1413,7 @@ test.describe("sema's own rules and state", () => {
     await openThread(page, "Crash on save")
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(toast(page)).toBeVisible()
-    // A new build is served from now on. A reload cuts a long-poll off.
+    // Advertise a new client build; ignore aborts when the page reloads.
     await page.route("**/api/inbox*", async (route) => {
       const res = await route.fetch().catch(() => null)
       if (!res) return
@@ -1441,7 +1424,7 @@ test.describe("sema's own rules and state", () => {
     await sema.sync()
     await expect(row(page, "Release checklist")).toBeVisible()
     expect(await page.evaluate(() => "before" in window)).toBe(true)
-    // The reloaded page gets the build it is
+    // Remove the override so the reloaded page receives its matching build ID.
     await page.unroute("**/api/inbox*")
     const reloaded = page.waitForEvent("load")
     await sema.settle()
@@ -1449,7 +1432,7 @@ test.describe("sema's own rules and state", () => {
     expect(await page.evaluate(() => "before" in window)).toBe(false)
   })
 
-  test("a reload keeps the scroll position of the inbox, a thread, and Done, and the inbox keeps its own behind a thread", async ({
+  test("preserves scroll position across reloads and when returning from a thread to the inbox", async ({
     page,
     github,
     start,
@@ -1476,7 +1459,7 @@ test.describe("sema's own rules and state", () => {
     await expect(row(page, "Fix widget 20")).toBeVisible()
     expect(await y()).toBe(300)
 
-    // Before the click, which would scroll a row partly in view the rest of the way
+    // Scroll the row fully into view before recording listY so clicking does not shift it.
     await row(page, "Fix widget 20").scrollIntoViewIfNeeded()
     const listY = await y()
     await openThread(page, "Fix widget 20")
@@ -1498,14 +1481,14 @@ test.describe("sema's own rules and state", () => {
     expect(await y()).toBe(200)
   })
 
-  test("a failed Done brings the thread back with its error, and a failed sync is listed too", async ({
+  test("restores a thread with an error banner when Done fails and displays sync errors", async ({
     page,
     github,
     start,
   }) => {
     putThread(github, { id: "f", title: "Crash on save" })
     putThread(github, { id: "a", title: "Add caching" })
-    // Live, with the fake GitHub client, so a request can fail
+    // Use live mode against the fake client so write() actually runs and can fail.
     const sema = await start({ mode: "live" })
     const write = github.client.write
     github.client.write = async () => {
@@ -1529,7 +1512,6 @@ test.describe("sema's own rules and state", () => {
     await page.getByRole("button", { name: /refresh/i }).click()
     await expect(page.getByText(/GitHub 502/)).toBeHidden()
 
-    // Dismissing the error leaves the thread where it is
     await failed.getByRole("button", { name: "Dismiss" }).click()
     await expect(failed).toBeHidden()
     await expect(row(page, "Crash on save")).toBeVisible()
@@ -1537,7 +1519,6 @@ test.describe("sema's own rules and state", () => {
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(failed).toBeVisible()
 
-    // Done again clears the error, and goes through
     github.client.write = write
     await openThread(page, "Crash on save")
     await page.getByRole("button", { name: "Done", exact: true }).click()
@@ -1546,7 +1527,7 @@ test.describe("sema's own rules and state", () => {
     await expect(row(page, "Crash on save")).toHaveCount(0)
   })
 
-  test("a long error with no spaces doesn't widen the page at phone width", async ({
+  test("wraps long unbroken error messages without horizontal overflow at phone width", async ({
     page,
     github,
     start,
@@ -1561,8 +1542,7 @@ test.describe("sema's own rules and state", () => {
     github.client.write = async () => {
       throw new Error(long)
     }
-    /** How far the page's content is wider than the page, which is the screen
-     *  less the space kept for a scrollbar */
+    /** Horizontal overflow in pixels relative to the viewport width. */
     const overflow = () =>
       page.evaluate(() => {
         const root = document.documentElement
@@ -1575,7 +1555,6 @@ test.describe("sema's own rules and state", () => {
     await expect(page.locator(".banner-error")).toHaveCount(1, { timeout: 10_000 })
     github.client.listInbox = () => Promise.reject(new Error(long))
     await page.getByRole("button", { name: /refresh/i }).click()
-    // The sync error and the failed send
     await expect(page.locator(".banner-error")).toHaveCount(2)
     expect(await overflow()).toBe(0)
 
@@ -1590,7 +1569,7 @@ test.describe("sema's own rules and state", () => {
     expect(await overflow()).toBe(0)
   })
 
-  test("when sema can't be reached the page says so, and recovers when it's back", async ({
+  test("shows an unreachable banner on 503 and recovers when the server returns", async ({
     page,
     github,
     start,
@@ -1611,8 +1590,8 @@ test.describe("sema's own rules and state", () => {
   })
 })
 
-test.describe("the Done list", () => {
-  test("has each thread out of the inbox, with who marked it done, why, and when", async ({
+test.describe("Done list", () => {
+  test("lists cleared threads with actor, reason, and timestamp", async ({
     page,
     github,
     start,
@@ -1639,9 +1618,9 @@ test.describe("the Done list", () => {
     await expect(rows.nth(0).locator(".done-badge")).toHaveText("You · unsubscribed")
     await expect(rows.nth(0).locator(".row-time")).toHaveText(/^(now|\d+m)$/)
     await expect(rows.nth(1)).toContainText("Crash on save")
-    // A plain Done by the user has no badge
+    // User Done actions show no badge.
     await expect(rows.nth(1).locator(".done-badge")).toHaveCount(0)
-    // Under the mouse, its only action is the link to GitHub
+    // Hovering a Done row only shows the GitHub link.
     await rows.nth(1).hover()
     const actions = page.locator(".row-wrap").nth(1).locator(".row-actions")
     await expect(actions.getByRole("link", { name: "Open on GitHub" })).toBeVisible()
@@ -1650,7 +1629,7 @@ test.describe("the Done list", () => {
       'Filter "Dependency bumps" · title has "bump"',
     )
 
-    // A done thread's page shows who marked it done and when, and its back button returns to the Done list
+    // Opening a Done thread shows its done callout and returns to Done on back.
     await rows.nth(1).click()
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Crash on save")
     await expect(page.locator(".done-callout")).toHaveText(/^DoneYou(now|\d+m)$/)
@@ -1662,14 +1641,13 @@ test.describe("the Done list", () => {
     await page.keyboard.press("i")
     await expect(page).not.toHaveURL(/\/done$/)
     await expect(inboxCount(page)).toHaveText("0")
-    // After g, d goes to the Done list
     await page.keyboard.press("g")
     await page.keyboard.press("d")
     await expect(page).toHaveURL(/\/done$/)
   })
 })
 
-test("a body edit without a sighting updates an open PR, but an unchanged sync does not fetch it", async ({
+test("updates an open run-only PR after a body edit without fetching on unchanged syncs", async ({
   page,
   github,
   start,
@@ -1736,7 +1714,7 @@ for (const trigger of ["Retry", "sync", "focus"])
     expect(count).toBe(2)
   })
 
-test("Retry after an initial sync failure lists GitHub again", async ({
+test("Retry after an initial sync failure re-fetches notifications", async ({
   page,
   github,
   start,
@@ -1834,7 +1812,7 @@ test("only the latest background response can update a thread", async ({
   await expect(page.getByText("Latest reply")).toBeVisible()
 })
 
-test("a second tab drops actions while Done is held and restores them after Undo", async ({
+test("hides actions in another tab while Done is pending and restores them on Undo", async ({
   page,
   github,
   start,
@@ -1917,7 +1895,7 @@ test("the opened date stays on an inbox row after reading a direct review reques
   await expect(opened).toHaveAttribute("title", date!)
 })
 
-test("a broken filters file explains the edit instead of offering a retry", async ({
+test("shows a config error without Retry when filters.json is invalid", async ({
   page,
   github,
   start,

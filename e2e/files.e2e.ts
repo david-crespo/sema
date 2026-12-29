@@ -1,5 +1,4 @@
-// A pull request's thread page: its Activity and Files tabs, their addresses
-// and history, their keys, and the file list's links, badges, and length.
+// Pull request Activity and Files tabs: URLs, navigation, shortcuts, and file list links and badges.
 
 import { createHash } from "node:crypto"
 import type { Page } from "@playwright/test"
@@ -23,7 +22,7 @@ const tab = (page: Page, name: "Activity" | "Files") =>
     name: new RegExp(`^${name}`),
   })
 
-/** A file's row, a link named by its path */
+/** File row link matching `path`. */
 const fileLink = (page: Page, path: string) =>
   page.locator(".file-list").getByRole("link", { name: new RegExp(path) })
 
@@ -38,8 +37,8 @@ const FILES = [
   file("src/sync/backoff.ts", { status: "added", additions: 84, deletions: 0 }),
 ]
 
-test.describe("a pull request's tabs", () => {
-  test("a push updates the open Files tab with only a failed run notification", async ({
+test.describe("pull request tabs", () => {
+  test("updates the open Files tab on push when the PR only has a failed-run notification", async ({
     page,
     github,
     start,
@@ -58,7 +57,7 @@ test.describe("a pull request's tabs", () => {
     await expect(fileLink(page, "old.ts")).toHaveCount(0)
   })
 
-  test("Activity and Files each have an address, and back goes from Files to Activity to the list", async ({
+  test("Activity and Files have distinct URLs and Back navigates from Files to Activity to the list", async ({
     page,
     github,
     start,
@@ -78,7 +77,7 @@ test.describe("a pull request's tabs", () => {
     await expect(tab(page, "Files")).toHaveText("Files3")
     await expect(page.locator(".tabs-size")).toHaveText("+102−6")
     await expect(page.getByText("Looks right to me")).toBeVisible()
-    // The tabs take the place of the label over the activity
+    // Tabs replace the standalone timeline heading on PRs.
     await expect(page.locator(".timeline-label")).toHaveCount(0)
 
     await tab(page, "Files").click()
@@ -88,7 +87,7 @@ test.describe("a pull request's tabs", () => {
     await expect(page.locator(".file-lines")).toHaveText(["+14−2", "+4−4", "+84"])
     await expect(fileLink(page, "limits.ts → rate-limit.ts")).toBeVisible()
     await expect(page.getByText("Looks right to me")).toBeHidden()
-    // A file links to its place in GitHub's diff, in a new tab
+    // Each file links to its GitHub diff anchor in a new tab.
     const sha = createHash("sha256").update("src/github/rate-limit.ts").digest("hex")
     const link = fileLink(page, "rate-limit.ts")
     await expect(link).toHaveAttribute(
@@ -105,7 +104,7 @@ test.describe("a pull request's tabs", () => {
     await page.goBack()
     await expect(row(page, "Crash on save")).toBeVisible()
 
-    // The page's back button goes to the list from either tab
+    // The in-page back button returns directly to the inbox from either tab.
     await openThread(page, "Back off when rate limited")
     await tab(page, "Files").click()
     await expect(fileLink(page, "docs/sync.md")).toBeVisible()
@@ -113,19 +112,18 @@ test.describe("a pull request's tabs", () => {
     await expect(row(page, "Crash on save")).toBeVisible()
     await expect(page).not.toHaveURL(/\/thread/)
 
-    // Back to Activity from a link to Files takes the place of Files
+    // Switching from a direct /files URL to Activity replaces the history entry.
     await page.goto(`${sema.url}thread/${sema.id("pr")}/files`)
     await tab(page, "Activity").click()
     await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}$`))
     await page.getByRole("button", { name: /inbox/i }).click()
     await expect(row(page, "Crash on save")).toBeVisible()
 
-    // An issue has no tabs
     await openThread(page, "Crash on save")
     await expect(page.getByRole("navigation", { name: "Pull request" })).toHaveCount(0)
   })
 
-  test("a and f show each tab on a pull request, and the shortcuts list them only there", async ({
+  test("a and f switch tabs on PRs and appear in the shortcut dialog only on PRs", async ({
     page,
     github,
     start,
@@ -157,7 +155,7 @@ test.describe("a pull request's tabs", () => {
     await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("i")}$`))
   })
 
-  test("a file's badge counts its review threads, is blue while one has a comment not seen, and goes to the first unread one", async ({
+  test("file review-thread badges show counts, highlight unseen threads, and jump to the first unread one", async ({
     page,
     github,
     start,
@@ -193,12 +191,11 @@ test.describe("a pull request's tabs", () => {
     const seen = page.waitForResponse((r) => r.url().endsWith("/api/seen"))
     await badge("src/sync/backoff.ts").click()
     await expect(page).toHaveURL(new RegExp(`/thread/${sema.id("pr")}$`))
-    // The first thread on the page is the newest
+    // Timeline is newest-first, so the newer thread is jumped to first.
     await expect(post(page, "And here?")).toBeInViewport()
     await expect(page.locator(".review-thread.is-target")).toContainText("backoff.ts:9")
 
-    // Once the thread's comments are seen, its badge is gray, with no reload.
-    // The older thread on backoff.ts is far below, still unseen.
+    // Once seen, the badge clears without a reload; the older thread on backoff.ts is still below the fold.
     await expect(post(page, "Typo")).toBeInViewport()
     await seen
     await page.keyboard.press("f")
@@ -209,7 +206,7 @@ test.describe("a pull request's tabs", () => {
     await expect(post(page, "Why three?")).toBeInViewport()
   })
 
-  test("a badge's jump leaves the newer comments it passes over unseen until their end is on screen", async ({
+  test("jumping via a file badge leaves skipped newer comments unseen until scrolled into view", async ({
     page,
     github,
     start,
@@ -233,7 +230,7 @@ test.describe("a pull request's tabs", () => {
     })
     const sema = await start()
     await page.setViewportSize({ width: 1280, height: 500 })
-    // Files is reached from Activity, so the badge goes back in history
+    // Enter Files from Activity so the badge jump uses history.back().
     await page.goto(sema.url)
     await openThread(page, "Back off when rate limited")
     await tab(page, "Files").click()
@@ -246,8 +243,7 @@ test.describe("a pull request's tabs", () => {
     await expect(post(page, "Why three?")).toBeInViewport()
     await expect(post(page, "Step 40 of the plan.")).not.toBeInViewport()
     await expect.poll(() => seen().has(`review_comment:${inline[0]!.id}`)).toBe(true)
-    // After the dwell time and the batch's send, the comment above the jump is
-    // still unseen
+    // Still unseen after the dwell period and batch flush.
     await page.waitForTimeout(2500)
     expect(seen().has(tallKey)).toBe(false)
     await expect(tab(page, "Activity").locator(".tab-dot")).toBeVisible()
@@ -256,7 +252,7 @@ test.describe("a pull request's tabs", () => {
     await expect.poll(() => seen().has(tallKey)).toBe(true)
   })
 
-  test("a long list shows its first 30 files until Show all, and a pull request with no list links to GitHub", async ({
+  test("truncates long file lists to 30 until Show all, and links to GitHub when no list is available", async ({
     page,
     github,
     start,
@@ -282,11 +278,11 @@ test.describe("a pull request's tabs", () => {
       "href",
       `https://github.com/${repo}/pull/${number}/files`,
     )
-    // Without a size, the Files tab has no count
+    // Omit the count when GitHub does not return a file list.
     await expect(tab(page, "Files")).toHaveText("Files")
   })
 
-  test("nothing is marked seen while Files is on screen, though the thread counts as opened, and the dot goes once all is seen", async ({
+  test("opening Files marks the thread opened without marking activity seen, and clears the dot once read", async ({
     page,
     github,
     start,
@@ -301,7 +297,7 @@ test.describe("a pull request's tabs", () => {
     await page.goto(`${sema.url}thread/${sema.id("pr")}/files`)
     await expect(fileLink(page, "docs/sync.md")).toBeVisible()
     await expect.poll(() => sema.store.inboxRows()[0]?.opened).toBe(true)
-    // An item is seen after half a second on screen
+    // Wait past the 500ms seen dwell threshold.
     await page.waitForTimeout(1500)
     expect(sema.store.seenKeys(sema.id("pr")).size).toBe(0)
 
@@ -312,7 +308,7 @@ test.describe("a pull request's tabs", () => {
     await expect(dot).toHaveCount(0)
   })
 
-  test("files that fail to load say so with a retry, and the activity loads all the same", async ({
+  test("shows an error with Retry when files fail to load while still loading activity", async ({
     page,
     github,
     start,
@@ -329,7 +325,6 @@ test.describe("a pull request's tabs", () => {
     await expect(page.getByText("Couldn't load the files: GitHub 502")).toBeVisible()
     await expect(tab(page, "Files")).toHaveText("Files3")
 
-    // A retry that fails says so again
     await page.getByRole("button", { name: "Retry" }).click()
     await expect(page.getByText("Couldn't load the files: GitHub 502")).toBeVisible()
     github.state.filesError = null
@@ -340,7 +335,7 @@ test.describe("a pull request's tabs", () => {
     await expect(page.getByText("Looks right to me")).toBeVisible()
   })
 
-  test("the list follows a push that arrives while Files is open, also after the files failed to load", async ({
+  test("updates the open Files tab on push, including after an initial load failure", async ({
     page,
     github,
     start,
@@ -365,8 +360,8 @@ test.describe("a pull request's tabs", () => {
   })
 })
 
-test.describe("a pull request's tabs @touch", () => {
-  test("Files shows taller rows at phone width, and a badge goes back to the review thread", async ({
+test.describe("pull request tabs @touch", () => {
+  test("uses taller file rows on phone width and jumps to review threads on badge tap", async ({
     page,
     github,
     start,
@@ -386,7 +381,7 @@ test.describe("a pull request's tabs @touch", () => {
     const link = fileLink(page, "docs/sync.md")
     await expect(link).toBeVisible()
     expect((await link.boundingBox())!.height).toBe(34)
-    // The page doesn't scroll sideways
+    // No horizontal overflow.
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
 
     await page.locator(".file-threads").tap()

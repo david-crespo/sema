@@ -43,24 +43,20 @@ import {
   type WorkflowRun,
 } from "./types.ts"
 
-/** The store the last test inbox was made with */
+/** Most recently created test store, used by helper lookups. */
 let lastStore: Store | null = null
 
-/** Sema's id for the thread of the notification with GitHub's id
- *  `notification`, in the store the last test inbox was made with, or 0 when
- *  there is none */
+/** Thread ID for GitHub notification `notification` in `lastStore`, or 0 if absent. */
 const id = (notification: string) => lastStore?.threadOf(notification) ?? 0
 
-/** The id of a thread's sighting at `updatedAt`, which the page has when it
- *  shows the thread at that sighting, in the store the last test inbox was
- *  made with, or 0 when there is none */
+/** Sighting ID for thread `id` at `updatedAt` in `lastStore`, or 0 if absent. */
 const arrivedAt = (id: number, updatedAt: string) =>
   lastStore?.sightingAt(id, updatedAt) ?? 0
 
-/** Threads as the page shows them at their first sighting */
+/** Thread references at their T0 sighting, as passed to `inbox.act`. */
 const shown = (...ids: number[]) => ids.map((id) => ({ id, arrived: arrivedAt(id, T0) }))
 
-/** Why the rule that took a thread's `i`th action acted */
+/** Stored `why` payload for a thread's `i`th action, or null. */
 const storedWhy = (store: Store, id: number, i = 0) => {
   const a = store.actionsFor(id).at(i)
   return a && "why" in a ? a.why : null
@@ -70,7 +66,7 @@ const storedWhy = (store: Store, id: number, i = 0) => {
 const modified = (...paths: string[]): ChangedFile[] =>
   paths.map((path) => ({ path, status: "modified", additions: 1, deletions: 1 }))
 
-/** Each of a thread's actions, as its actor and kind */
+/** `[actor, kind]` pairs for all recorded actions on thread `id`. */
 const kinds = (store: Store, id: number) =>
   store.actionsFor(id).map((a) => [a.actor, a.kind])
 
@@ -79,10 +75,10 @@ const batchOf = (acted: ReturnType<Inbox["act"]>) => {
   return acted.batch
 }
 
-/** The test inboxes' undo window */
+/** Default undo window for test inboxes (ms). */
 const UNDO_MS = 20
 
-/** Wait until past the deadline of the actions taken so far, and their sends */
+/** Waits past the undo deadline and lets pending writes settle. */
 const pastDeadline = async (inbox: Inbox) => {
   await new Promise((r) => setTimeout(r, UNDO_MS + 10))
   await inbox.idle()
@@ -106,7 +102,7 @@ const comment = (
   body,
 })
 
-/** An event with no text, such as a close, at `minute` past 10:00 */
+/** Timeline event without a body (e.g., close or merge) at `minute` past 10:00. */
 const event = (event: string, who: string, minute: number): TimelineEvent => ({
   event,
   id: 900 + minute,
@@ -258,7 +254,7 @@ describe("Inbox", () => {
     expect(content!.items[0]).not.toHaveProperty("sha")
   })
 
-  test("a forced sync that joins a queued one lists in full", async () => {
+  test("forces a full listing when a forced sync joins a queued sync", async () => {
     const { state, client } = makeFakeGitHub()
     const { inbox } = makeInbox(client)
     await inbox.sync()
@@ -298,8 +294,7 @@ describe("Inbox", () => {
   describe("merging a pull request", () => {
     const SHA = "0123456789abcdef0123456789abcdef01234567"
     const ISSUE_URL = "https://api.github.com/repos/o/r/issues/9"
-    /** An inbox in `mode` with pull requests 7, at SHA, and 8 and issue 9 of
-     *  o/r, and a fine-grained token for `owners` */
+    /** Synced inbox in `mode` with PR 7 (at `SHA`), PR 8, and issue 9 in `o/r`, plus fine-grained tokens for `owners`. */
     const start = async (mode: Mode, owners = ["O"]) => {
       const fake = makeFakeGitHub()
       fake.state.subjects[PR_URL]!.head = { sha: SHA }
@@ -314,7 +309,7 @@ describe("Inbox", () => {
       return { ...fake, inbox }
     }
 
-    test("is offered for an open pull request whose owner has a fine-grained token", async () => {
+    test("offers merge only for open, non-draft PRs whose owner has a fine-grained token", async () => {
       const { state, inbox } = await start("simulate")
       expect((await inbox.pages.thread(id("1")))!.pull?.canMerge ?? false).toBe(true)
       expect((await inbox.pages.thread(id("3")))!.pull?.canMerge ?? false).toBe(false)
@@ -340,7 +335,7 @@ describe("Inbox", () => {
       expect((await other.inbox.pages.thread(id("1")))!.pull?.canMerge ?? false).toBe(false)
     })
 
-    test("reads what the merge needs, and refuses a thread that isn't a pull request or whose owner has no fine-grained token", async () => {
+    test("fetches merge info for PRs and refuses non-PR threads or owners without a fine-grained token", async () => {
       const { state, inbox } = await start("live")
       state.mergeable["o/r#7"] = "behind"
       state.repoMerge["o/r"] = { methods: ["merge"] }
@@ -368,7 +363,7 @@ describe("Inbox", () => {
       expect([...state.merges, ...other.state.merges]).toEqual([])
     })
 
-    test("is neither offered nor sent for a repo in skipRepos, for which sema sends nothing", async () => {
+    test("neither offers nor sends merges or auto-merges for repos in skipRepos", async () => {
       // The thread was stored before its repo was added to skipRepos
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
@@ -391,7 +386,7 @@ describe("Inbox", () => {
       expect([...state.merges, ...state.autoMerges]).toEqual([])
     })
 
-    test("gives the page the repo's merge settings, read at most once an hour, never for stored content, and from each read of what a merge or auto-merge needs", async () => {
+    test("caches repo merge settings for an hour, skips fetching on storedOnly reads, and refreshes them on merge/auto-merge reads", async () => {
       vi.useFakeTimers({ toFake: ["Date"] })
       onTestFinished(() => void vi.useRealTimers())
       const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
@@ -403,14 +398,14 @@ describe("Inbox", () => {
           c.pull?.repoMerge?.autoMergeAllowed ?? null,
         ]
       }
-      // With the latest comment, so that the timeline is stored
+      // Include comment 99 (the fixture's latestCommentUrl) so the timeline is stored as fresh.
       state.timelines["o/r#7"] = [comment(99, "bob", 1)]
       state.repoMerge["o/r"] = { methods: ["squash"], autoMergeAllowed: false }
       expect(await settings(id("1"))).toEqual([["squash"], false])
-      // Another pull request of the repo, and stored content, use what was read
+      // Other PRs in the same repo and storedOnly reads reuse the cached settings.
       expect(await settings(id("2"))).toEqual([["squash"], false])
       expect(await settings(id("1"), true)).toEqual([["squash"], false])
-      // Nothing for a page that doesn't offer Merge
+      // Issues do not fetch or include repo merge settings.
       expect(await settings(id("3"))).toEqual([null, null])
       expect(state.repoMergeReads).toEqual(["o/r"])
 
@@ -423,7 +418,7 @@ describe("Inbox", () => {
       expect(await settings(id("1"))).toEqual([["merge", "rebase"], true])
       expect(state.repoMergeReads).toEqual(["o/r", "o/r"])
 
-      // A read of what a merge needs keeps the repo's settings it has
+      // mergeInfo updates the cached repo merge settings.
       state.repoMerge["o/r"] = { methods: ["rebase"] }
       await inbox.pulls.mergeInfo(id("1"))
       expect(await settings(id("1"))).toEqual([["rebase"], true])
@@ -435,11 +430,11 @@ describe("Inbox", () => {
       expect(state.repoMergeReads).toEqual(["o/r", "o/r"])
     })
 
-    test("gives stored content the settings as last read without waiting for a read in flight, which other pages share", async () => {
+    test("returns stale cached merge settings immediately on storedOnly reads while deduplicating an in-flight refresh", async () => {
       vi.useFakeTimers({ toFake: ["Date"] })
       onTestFinished(() => void vi.useRealTimers())
       const { state, inbox } = await start("live")
-      // With the latest comment, so that the timeline is stored
+      // Include comment 99 so the timeline is stored as fresh.
       state.timelines["o/r#7"] = [comment(99, "bob", 1)]
       state.repoMerge["o/r"] = { methods: ["squash"] }
       expect((await inbox.pages.thread(id("1")))!.pull?.repoMerge?.methods ?? null).toEqual(
@@ -466,7 +461,7 @@ describe("Inbox", () => {
       ).toEqual(["rebase"])
     })
 
-    test("isn't offered for a pull request marked done, whose page reads no merge settings", async () => {
+    test("does not offer merge or fetch merge settings for done PRs", async () => {
       const { state, inbox } = await start("live")
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
@@ -475,7 +470,7 @@ describe("Inbox", () => {
       expect(state.repoMergeReads).toEqual([])
     })
 
-    test("doesn't read a repo's merge settings again for an hour after a failed read, and keeps those it had when a later read fails", async () => {
+    test("backs off failed merge-settings reads for an hour and retains previous settings on later failures", async () => {
       vi.useFakeTimers({ toFake: ["Date"] })
       onTestFinished(() => void vi.useRealTimers())
       const { state, inbox } = await start("live")
@@ -502,7 +497,7 @@ describe("Inbox", () => {
       expect(state.repoMergeReads).toEqual(["o/r", "o/r", "o/r"])
     })
 
-    test("still gives the page its content when reading the repo's merge settings fails, and logs it", async () => {
+    test("still renders thread content and logs when fetching repo merge settings fails", async () => {
       const { state, inbox } = await start("live")
       const log = captureLog()
       state.repoMergeError = new Error("GitHub 502 reading the repository's merge settings")
@@ -514,10 +509,9 @@ describe("Inbox", () => {
       ])
     })
 
-    /** Merge pull request 7 as the page does, with a Done after it, and
-     *  return the log from then on */
+    /** Merges PR 7 and queues a user Done right after, returning the captured log and act result. */
     const mergeAndDone = async (t: Awaited<ReturnType<typeof start>>) => {
-      // With the latest comment, so that the timeline is stored
+      // Include comment 99 so the timeline is stored as fresh.
       t.state.timelines["o/r#7"] = [comment(99, "bob", 1)]
       await syncIdle(t.inbox, true)
       const log = captureLog()
@@ -525,11 +519,11 @@ describe("Inbox", () => {
       return { log, acted: t.inbox.act(shown(id("1")), "done") }
     }
 
-    test("then Done covers the merge's own notification, which arrives while the Done is held, so the thread stays done and merged", async () => {
+    test("user Done after merge covers the merge notification that arrives during the undo window", async () => {
       const t = await start("live")
       const { log } = await mergeAndDone(t)
       await pastDeadline(t.inbox)
-      // The listing before the Done is sent has the merge's notification
+      // The pre-send sync picks up the merge notification before sending Done.
       expect(log).toEqual([
         `action user merge o/r#7 by squash at ${SHA}`,
         expect.stringMatching(/^sync \d+ms: 3 listed, 1 new$/),
@@ -549,7 +543,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("then Undo brings the thread back until the merge's notification, which the merged rule marks done", async () => {
+    test("undoing Done after merge returns the thread until the merged rule clears the merge notification", async () => {
       const t = await start("live")
       const { log, acted } = await mergeAndDone(t)
       t.inbox.undo(acted.batch!)
@@ -567,7 +561,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("in simulate sends nothing and only logs it", async () => {
+    test("logs without sending requests in simulate mode", async () => {
       const { state, inbox } = await start("simulate")
       const log = captureLog()
       expect(await inbox.pulls.merge(id("1"), SHA, "rebase")).toEqual({ ok: true })
@@ -577,7 +571,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("in live sends it, logs it, stores nothing, and wakes the sync", async () => {
+    test("sends the merge, logs it, writes no store action, and wakes sync in live mode", async () => {
       const { state, inbox } = await start("live")
       const log = captureLog()
       const wake = vi.spyOn(inbox, "wake")
@@ -589,7 +583,7 @@ describe("Inbox", () => {
       expect(wake).toHaveBeenCalledOnce()
     })
 
-    test("in live shows the refusal, logs only the status, and holds back the next sync on a throttle", async () => {
+    test("surfaces merge errors, logs status only, and honors rate-limit backoff on throttles", async () => {
       const { state, inbox } = await start("live")
       const log = captureLog()
       state.mergeable["o/r#7"] = "dirty"
@@ -612,9 +606,7 @@ describe("Inbox", () => {
 
   describe("auto-merge", () => {
     const SHA = "0123456789abcdef0123456789abcdef01234567"
-    /** An inbox in `mode` with pull requests 7, at SHA, and 8 of o/r, both of
-     *  them open and blocked by a required review, so that GitHub allows
-     *  auto-merge, and a fine-grained token for o */
+    /** Synced inbox in `mode` with open, blocked PRs 7 (at `SHA`) and 8 in `o/r` and a fine-grained token for `o`. */
     const start = async (mode: Mode) => {
       const fake = makeFakeGitHub()
       fake.state.subjects[PR_URL]!.head = { sha: SHA }
@@ -624,7 +616,7 @@ describe("Inbox", () => {
       return { ...fake, inbox }
     }
 
-    test("is enabled on the page when the latest event that enables or disables it is an enable", async () => {
+    test("derives autoMerge state from the latest enable or disable timeline event", async () => {
       const { state, inbox } = await start("simulate")
       const autoMerge = async (...events: TimelineEvent[]) => {
         state.timelines["o/r#7"] = events
@@ -653,14 +645,14 @@ describe("Inbox", () => {
       expect((await inbox.pages.thread(id("2")))!.pull!.autoMerge).toBe(false)
     })
 
-    test("enables with the first method the repo allows, sends nothing when it is already enabled, and disables", async () => {
+    test("enables with the first allowed repo method, skips redundant toggles, and disables without getMergeInfo", async () => {
       const { state, client, inbox } = await start("live")
       const log = captureLog()
       const wake = vi.spyOn(inbox, "wake")
       state.repoMerge["o/r"] = { methods: ["merge", "rebase"] }
       expect(await inbox.pulls.autoMerge(id("1"), true, SHA)).toEqual({ method: "merge" })
       expect(await inbox.pulls.autoMerge(id("1"), true, SHA)).toEqual({ method: "merge" })
-      // Disabling needs only the pull request's node id and auto-merge
+      // Disabling uses getAutoMerge rather than getMergeInfo.
       const reads = vi.spyOn(client, "getMergeInfo")
       expect(await inbox.pulls.autoMerge(id("1"), false)).toEqual({ method: null })
       expect(reads).not.toHaveBeenCalled()
@@ -676,7 +668,7 @@ describe("Inbox", () => {
       expect(lastStore!.actionsFor(id("1"))).toEqual([])
     })
 
-    test("refuses a pull request it can't wait on, or in a repo that doesn't allow it, before sending anything", async () => {
+    test("refuses ineligible PRs, disallowed repos, and missing tokens before sending mutations", async () => {
       const { state, inbox } = await start("live")
       const pr7 = state.subjects[PR_URL]!
       const refusal = async (
@@ -698,7 +690,7 @@ describe("Inbox", () => {
         await refusal({ state: "closed", merged: true }),
         await refusal({ state: "closed" }),
         await refusal({}, "dirty"),
-        // GitHub refuses one that can merge now, since there is nothing to wait for
+        // PRs that can already merge have nothing for auto-merge to wait for.
         await refusal({}, "clean"),
         await refusal({}, "unstable"),
       ]).toEqual([
@@ -710,7 +702,7 @@ describe("Inbox", () => {
         { refused: "o/r#7 can merge now, so auto-merge has nothing to wait for" },
       ])
       expect(state.autoMerges).toEqual([])
-      // GitHub decides in any other state
+      // Other states proceed to GitHub.
       for (const s of ["blocked", "behind", "unknown"] as const) {
         expect(await refusal({}, s), s).toEqual({ method: "squash" })
       }
@@ -733,16 +725,16 @@ describe("Inbox", () => {
       }
     })
 
-    test("enabled and then Done leaves the thread done with auto-merge on, and GitHub's merge later brings it back, since the merge is news", async () => {
+    test("stays done after enable-then-Done and resurfaces once GitHub completes the auto-merge", async () => {
       const t = await start("live")
-      // With the latest comment, so that the timeline is stored
+      // Include comment 99 so the timeline is stored as fresh.
       t.state.timelines["o/r#7"] = [comment(99, "bob", 1)]
       await syncIdle(t.inbox, true)
       expect(await t.inbox.pulls.autoMerge(id("1"), true, SHA)).toEqual({
         method: "squash",
       })
       t.inbox.act(shown(id("1")), "done")
-      // Its own notification arrives with the listing before the Done is sent
+      // The auto-merge enable notification arrives in the pre-send sync.
       await pastDeadline(t.inbox)
       await syncIdle(t.inbox)
       expect(await rowIds(t.inbox)).not.toContain(id("1"))
@@ -760,14 +752,14 @@ describe("Inbox", () => {
       expect(kinds(lastStore!, id("1"))).toEqual([["user", "done"]])
       const c = (await t.inbox.pages.thread(id("1")))!
       expect([c.state, c.inbox]).toEqual(["merged", true])
-      // The merge is recorded as by the user, who enabled auto-merge
+      // GitHub attributes auto-merge to the user who enabled it, but it still counts as unseen.
       expect(c.items.filter((i) => !i.seen).map((i) => [i.event, i.who])).toEqual([
         ["merged", "me"],
       ])
       expect(t.state.writes).toEqual(["done 1"])
     })
 
-    test("disabled leaves the thread in the inbox, and its stored timeline has it disabled", async () => {
+    test("disabling auto-merge keeps the thread in the inbox and updates stored autoMerge state", async () => {
       const t = await start("live")
       t.state.timelines["o/r#7"] = [
         comment(99, "bob", 1),
@@ -787,7 +779,7 @@ describe("Inbox", () => {
       expect(t.state.writes).toEqual([])
     })
 
-    test("in simulate reads GitHub but sends nothing and only logs it", async () => {
+    test("reads GitHub state but only logs in simulate mode", async () => {
       const { state, inbox } = await start("simulate")
       const log = captureLog()
       expect(await inbox.pulls.autoMerge(id("1"), true, SHA)).toEqual({ method: "squash" })
@@ -800,7 +792,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("in live shows GitHub's auto-merge refusal and logs only the operation", async () => {
+    test("surfaces GitHub auto-merge errors and logs only the operation name", async () => {
       const { state, inbox } = await start("live")
       const log = captureLog()
       const wake = vi.spyOn(inbox, "wake")
@@ -822,10 +814,10 @@ describe("Inbox", () => {
     })
   })
 
-  describe("a pull request's changed files", () => {
+  describe("changed files", () => {
     const quiet = (id: string) => prSighting(id)
 
-    test("are stored at sync and sent with the thread, each linked to its place in the diff on GitHub", async () => {
+    test("stores changed files during sync and links each file to its GitHub diff anchor", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [quiet("1")]
       const files: ChangedFile[] = [
@@ -856,7 +848,7 @@ describe("Inbox", () => {
       expect(state.fileFetches).toBe(1)
     })
 
-    test("are fetched for the page when none are stored for the newest head, with the error when that fails and the activity all the same", async () => {
+    test("fetches changed files on demand when uncached, surfaces fetch errors without blocking items, and caches null lists", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [quiet("1")]
       state.filesError = new Error("GitHub 502")
@@ -872,7 +864,7 @@ describe("Inbox", () => {
       expect(await inbox.pages.files(id("1"))).toEqual({ error: "GitHub 502" })
       expect(store.files(id("1"), HEAD_SHA)).toBeUndefined()
 
-      // When GitHub gives no list, that is stored
+      // A null file list (e.g., >3000 files) is cached so later reads don't refetch.
       state.filesError = null
       state.files["o/r#7"] = null
       expect(await inbox.pages.files(id("1"))).toEqual({ list: null })
@@ -884,7 +876,7 @@ describe("Inbox", () => {
       expect(state.fileFetches).toBe(4)
     })
 
-    test("are null for anything but a pull request", async () => {
+    test("returns null for non-PR threads without fetching files", async () => {
       const { state, client } = makeFakeGitHub()
       const n = makeNotification("r", T0)
       state.inbox = [{ ...n, subject: { ...n.subject, kind: "Release", url: null } }]
@@ -897,16 +889,14 @@ describe("Inbox", () => {
   })
 
   describe("failed workflow runs", () => {
-    // The store drops old runs by the clock (see Store.saveRuns). It runs from
-    // the fixtures' day, since an action's deadline and syncs are timed by it.
+    // Anchor Date.now() to the fixture date so Store.saveRuns doesn't prune fixture runs while real timers still tick.
     beforeEach(() => {
       const now = Date.now
       const ahead = now() - Date.parse(at(59))
       vi.spyOn(Date, "now").mockImplementation(() => now() - ahead)
     })
     afterEach(() => void vi.restoreAllMocks())
-    /** The notification GitHub lists 25 seconds after a failed run of
-     *  `workflow` on `branch` that ended at `minute` */
+    /** CheckSuite notification emitted 25s after `workflow` fails on `branch` at `minute`. */
     const checkSuite = (
       id: string,
       minute: number,
@@ -926,8 +916,7 @@ describe("Inbox", () => {
       },
     })
     const url = (id: number) => `https://github.com/o/r/actions/runs/${id}`
-    /** A run that ended at `minute`, by default a failed CI run for pull
-     *  request 7 at its head */
+    /** Workflow run ending at `minute` (defaults to a failed CI run on PR 7 at `HEAD_SHA`). */
     const run = (
       id: number,
       {
@@ -955,7 +944,7 @@ describe("Inbox", () => {
     const rowOf = async (inbox: Inbox, notification: string) =>
       (await inbox.view()).rows.find((r) => r.id === id(notification))
 
-    test("have the workflow and branch in a notification's title", () => {
+    test("failedRunTitle parses workflow and branch names", () => {
       expect(failedRunTitle("CI workflow run failed for main branch")).toEqual({
         workflow: "CI",
         branch: "main",
@@ -966,7 +955,7 @@ describe("Inbox", () => {
       expect(failedRunTitle("Bump the widget")).toBeNull()
     })
 
-    test("go in the thread of their pull request, by the number GitHub lists or else by its head commit, which shows each failed workflow", async () => {
+    test("attaches failed runs to their PR thread by PR number or head SHA", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [
         prSighting("1"),
@@ -992,7 +981,7 @@ describe("Inbox", () => {
       expect((await inbox.pages.thread(id("1")))!.failedRuns).toEqual(shown)
     })
 
-    test("each match the run that ended nearest before them, and those for no pull request are one thread for each workflow and branch", async () => {
+    test("matches the nearest prior run and groups non-PR failures by workflow and branch", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [checkSuite("c1", 1, { branch: "main" })]
       const onMain = { branch: "main", pull: null }
@@ -1018,9 +1007,8 @@ describe("Inbox", () => {
       })
     })
 
-    describe("on a pull request that the user commented on at 10:15", () => {
-      /** A pull request with bob's comment at T0, synced and opened with it
-       *  seen, and the user's comment at 10:15 */
+    describe("unseen dot relative to user comment at 10:15", () => {
+      /** PR with bob's comment seen at T0 and the user's reply added at 10:15. */
       const setup = async () => {
         const { state, client } = makeFakeGitHub()
         state.timelines["o/r#7"] = [comment(1, "bob", T0)]
@@ -1032,7 +1020,7 @@ describe("Inbox", () => {
         return { state, inbox }
       }
 
-      test("one after it dots the row, though one before it arrives later", async () => {
+      test("keeps the row unseen for a run after the comment even if an earlier run arrives later", async () => {
         const { state, inbox } = await setup()
         state.runs["o/r"] = [run(30), run(8, { name: "Lint" })]
         state.inbox = [prSighting("1", T0), checkSuite("c", 30)]
@@ -1045,7 +1033,7 @@ describe("Inbox", () => {
         })
       })
 
-      test("one less than 2 minutes before it dots the row", async () => {
+      test("marks the row unseen for a run within 2 minutes before the comment", async () => {
         const { state, inbox } = await setup()
         state.timelines["o/r#7"]!.at(-1)!.at = at(14)
         state.runs["o/r"] = [run(13)]
@@ -1055,7 +1043,7 @@ describe("Inbox", () => {
       })
     })
 
-    test("a notification waits for a later sync to find its run, and after three syncs that don't, it is a thread of its own", async () => {
+    test("defers unmatched run notifications for up to three syncs before creating a standalone thread", async () => {
       const log = captureLog()
       const { state, client } = makeFakeGitHub()
       state.inbox = [checkSuite("a", 10), checkSuite("b", 10, { workflow: "Lint" })]
@@ -1063,8 +1051,7 @@ describe("Inbox", () => {
       const { inbox } = makeInbox(client)
       await syncIdle(inbox)
       expect((await inbox.view()).rows).toEqual([])
-      // A failed listing of runs is the view's error, and counts as a sync
-      // that found no run
+      // A failed runs fetch surfaces on the view and counts toward the retry limit.
       expect((await inbox.view()).error).toBe(
         "Couldn't list the workflow runs of o/r: GitHub 502",
       )
@@ -1075,8 +1062,7 @@ describe("Inbox", () => {
       state.runsError = null
       state.runs["o/r"] = [run(1, { minute: 10 })]
       await syncIdle(inbox)
-      // A run found at a later sync still matches. While a notification has no
-      // run, the next sync lists the whole inbox.
+      // Unmatched run notifications force a full inbox listing on the next sync so newly completed runs can match.
       expect(state.listedSince.at(-1)).toBeNull()
       expect(await rowOf(inbox, "a")).toMatchObject({ number: 7 })
       expect(id("b")).toBe(0)
@@ -1089,7 +1075,7 @@ describe("Inbox", () => {
       })
     })
 
-    test("a notification whose runs can't be listed is a thread of its own after three syncs, and then the listing is conditional again", async () => {
+    test("falls back to a standalone thread after three failed runs fetches and resumes conditional listing", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [checkSuite("a", 10)]
       state.runsError = new Error("GitHub 403: Resource not accessible")
@@ -1104,7 +1090,7 @@ describe("Inbox", () => {
       expect((await inbox.view()).error).toBeNull()
     })
 
-    test("of a pull request with no thread start one, with its subject, timeline, and files, which the pull request's own notification joins", async () => {
+    test("creates a PR thread from a failed run alone and merges the PR's own notification into it", async () => {
       const log = captureLog()
       const { state, client } = makeFakeGitHub()
       const pr9 = prUrl(9)
@@ -1140,8 +1126,7 @@ describe("Inbox", () => {
       })
       const thread = (await inbox.pages.thread(id("c")))!
       expect(thread.items.map((e) => e.key)).toEqual(["commented:5"])
-      // The second notification is judged after the first is stored, at the
-      // same head
+      // Sequential per-subject processing stores files on the first notification, so the second reuses them without logging "nothing new".
       expect(state.fileFetches).toBe(1)
       expect(log.filter((line) => line.includes("nothing new"))).toEqual([])
 
@@ -1151,15 +1136,14 @@ describe("Inbox", () => {
       expect(await rowOf(inbox, "p")).toMatchObject({ unsubscribable: true })
     })
 
-    test("once in their pull request's thread stay in it, and keep its subject when GitHub can't return it", async () => {
+    test("keeps a CheckSuite notification in its PR thread even if later runs or subject fetches fail", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [prSighting("1"), checkSuite("c1", 1)]
       state.runs["o/r"] = [run(1)]
       const { inbox } = makeInbox(client)
       await syncIdle(inbox)
       expect(id("c1")).toBe(id("1"))
-      // A later failure has no stored run, and GitHub can't return the pull
-      // request
+      // Later failure has no matching run and the PR subject is now missing.
       delete state.subjects[PR_URL]
       state.runs["o/r"] = []
       state.inbox = [prSighting("1"), checkSuite("c1", 20)]
@@ -1172,7 +1156,7 @@ describe("Inbox", () => {
       })
     })
 
-    test("of a pull request the user merged are marked done with it, and a done GitHub refused is sent again at the next sync", async () => {
+    test("marks failed-run notifications done when the user merges the PR and retries failed writes", async () => {
       const { state, client } = makeFakeGitHub()
       let refused = ["done c1"]
       const github: GitHubClient = {
@@ -1203,7 +1187,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("of a thread of their own aren't marked done by a held Done while a newer failure waits for its run", async () => {
+    test("drops a held Done on a standalone CheckSuite thread while a newer failure awaits its run", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [checkSuite("c1", 1)]
       const { inbox, store } = makeInbox(client, { mode: "live" })
@@ -1211,14 +1195,14 @@ describe("Inbox", () => {
       const [row] = (await inbox.view()).rows
       expect(row).toMatchObject({ kind: "CheckSuite" })
       inbox.act([{ id: row!.id, arrived: row!.arrived }], "done")
-      // A later failure, whose run the sync before the Done goes out can't find
+      // A newer failure arrives with no matching run during the pre-send sync.
       state.inbox = [checkSuite("c1", 20)]
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
       expect(store.actionsFor(row!.id)).toEqual([])
     })
 
-    test("of a pull request the user merged bring it back at each later failure", async () => {
+    test("resurfaces a user-merged PR on each subsequent failed run", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [prSighting("1", 0), checkSuite("c1", 1)]
       state.runs["o/r"] = [run(1)]
@@ -1241,7 +1225,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("of a thread of their own stay in it when a later failure is for a pull request", async () => {
+    test("keeps a standalone CheckSuite notification in its thread even if a later failure matches a PR", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [prSighting("1"), checkSuite("c1", 1)]
       const { inbox } = makeInbox(client)
@@ -1255,7 +1239,7 @@ describe("Inbox", () => {
       expect(await rowOf(inbox, "1")).toMatchObject({ kind: "PullRequest", number: 7 })
     })
 
-    test("show until a re-run passes, since a repo with a failure in the inbox has its runs listed at each sync, and a failed listing leaves them as they were", async () => {
+    test("polls runs each sync while a repo has an inbox failure, preserves them on error, and clears them on a passing re-run", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [prSighting("1"), checkSuite("c", 1)]
       state.runs["o/r"] = [run(1)]
@@ -1266,7 +1250,7 @@ describe("Inbox", () => {
 
       const log = captureLog()
       state.runsError = gitHubError(403, "", "Resource not accessible")
-      // The sync is complete, and the view has the error
+      // Sync still completes while surfacing the runs error on the view.
       expect(await inbox.sync()).toBe(true)
       expect((await inbox.view()).error).toBe(
         "Couldn't list the workflow runs of o/r: GitHub 403: Resource not accessible",
@@ -1284,7 +1268,7 @@ describe("Inbox", () => {
       expect(state.runFetches).toHaveLength(4)
     })
 
-    test("address the user, so they bring a done thread back and the own rule leaves them, even after the user's own push", async () => {
+    test("resurfaces a done PR on CI failure and skips the own rule even after the user's commit", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [prSighting("1")]
       const { inbox, store } = makeInbox(client)
@@ -1307,10 +1291,9 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
-    describe("on a pull request with no notification of its own", () => {
+    describe("run-only pull requests", () => {
       const pr9 = prUrl(9)
-      /** A live inbox with the user's pull request 9, whose only notification
-       *  is a failed run's, after which GitHub lists nothing new */
+      /** Live inbox with PR 9 tracked only by a failed-run notification, with subsequent listings returning 304. */
       const setup = async () => {
         const { state, client } = makeFakeGitHub()
         state.subjects[pr9] = {
@@ -1332,7 +1315,7 @@ describe("Inbox", () => {
         state.timelines["o/r#9"] = [event("merged", who, 5), event("closed", who, 5)]
       }
 
-      test("leave the inbox by the merged rule once a sync finds that the user merged it, also after a failed fetch of its timeline", async () => {
+      test("clears via the merged rule once a check detects a user merge, retrying after timeline errors", async () => {
         const { state, inbox, store } = await setup()
         merge(state, "me")
         state.timelineError = new Error("GitHub 502")
@@ -1349,7 +1332,7 @@ describe("Inbox", () => {
         expect(await rowIds(inbox)).toEqual([])
       })
 
-      test("stay in the inbox when reopened before the merged rule's done is sent", async () => {
+      test("stays in the inbox if reopened before the merged rule's done is sent", async () => {
         const { state, inbox } = await setup()
         state.subjects[pr9] = { ...state.subjects[pr9], state: "closed" }
         state.timelines["o/r#9"] = [event("closed", "me", 5)]
@@ -1366,7 +1349,7 @@ describe("Inbox", () => {
         expect(await rowIds(inbox)).toEqual([id("c")])
       })
 
-      test("show someone else's merge and stay in the inbox", async () => {
+      test("updates state to merged but stays in the inbox when someone else merges", async () => {
         const { state, inbox } = await setup()
         merge(state, "bob")
         await syncIdle(inbox)
@@ -1375,7 +1358,7 @@ describe("Inbox", () => {
         expect(state.writes).toEqual([])
       })
 
-      test("have it checked at each sync with the ETag of the last check, and its timeline fetched only when its state or head commit changed", async () => {
+      test("polls with conditional ETags and fetches the timeline only when state or head SHA changes", async () => {
         const { state, inbox, store } = await setup()
         const fetches = state.timelineFetches
         await syncIdle(inbox)
@@ -1402,7 +1385,7 @@ describe("Inbox", () => {
         expect(store.judged()[0]?.headSha).toBe("beef")
       })
 
-      test("come back for someone else's push that a check found before its notification, when done in between", async () => {
+      test("resurfaces when a later PR notification arrives for a push already detected before Done", async () => {
         const { state, inbox } = await setup()
         const commit = (sha: string, minute: number): TimelineEvent => ({
           event: "committed",
@@ -1425,7 +1408,7 @@ describe("Inbox", () => {
         expect(await rowIds(inbox)).toEqual([id("c")])
       })
 
-      test("aren't checked when the pull request has a notification of its own", async () => {
+      test("skips run-only polling once the PR has its own notification", async () => {
         const { state, client } = makeFakeGitHub()
         state.inbox = [prSighting("1"), checkSuite("c1", 1)]
         state.runs["o/r"] = [run(1)]
@@ -1459,9 +1442,9 @@ describe("Inbox", () => {
         e.resolved,
       ])
 
-    test("mark the first comment of each thread with whether it is resolved, stored with the timeline", async () => {
+    test("marks resolved status on each review thread's root comment and stores it with the timeline", async () => {
       const { state, client } = setup()
-      // A resolved thread whose first comment sema doesn't have marks nothing
+      // Unknown root comment IDs (99) are ignored.
       state.resolved["o/r#7"] = [1, 99]
       const { inbox, store } = makeInbox(client)
       await inbox.sync()
@@ -1472,8 +1455,7 @@ describe("Inbox", () => {
       ]
       expect(await resolvedOf(inbox)).toEqual(expected)
       expect(await resolvedOf(inbox, true)).toEqual(expected)
-      // Stored with false on an unresolved thread's first comment, which the
-      // page doesn't show
+      // Unresolved root comments store false in the timeline, omitted from the page response.
       expect(store.timeline(id("1"), T1)?.map((e) => [e.id, e.resolved])).toEqual([
         [1, true],
         [2, undefined],
@@ -1482,7 +1464,7 @@ describe("Inbox", () => {
       expect(state.resolvedFetches).toBe(1)
     })
 
-    test("aren't asked for on a pull request without review comments", async () => {
+    test("skips fetching resolved threads on PRs without review comments", async () => {
       const { state, client } = makeFakeGitHub()
       const { inbox } = makeInbox(client)
       await inbox.sync()
@@ -1491,7 +1473,7 @@ describe("Inbox", () => {
       expect(state.resolvedFetches).toBe(0)
     })
 
-    test("are unknown when they can't be read, and the thread shows as before", async () => {
+    test("leaves resolved status undefined and logs on fetch errors without failing the thread", async () => {
       const log = captureLog()
       const { state, client } = setup()
       state.resolvedError = new Error("GitHub 502 reading review threads")
@@ -1516,7 +1498,7 @@ describe("Inbox", () => {
 
   describe("uploads", () => {
     const uuid = (n: number) => `5502e7b8-98d8-4dcf-9218-83b0e3ed8f8${n}`
-    /** HTML with an image upload `n` at `address`, linked to it, as GitHub renders it */
+    /** GitHub-style linked image HTML for upload `n`. */
     const shot = (
       n: number,
       address = `https://private-user-images.githubusercontent.com/1/2-${uuid(n)}.png?jwt=aB1.c-D_2.e${n}`,
@@ -1525,9 +1507,7 @@ describe("Inbox", () => {
       shot(n, `https://github.com/user-attachments/assets/${uuid(n)}`)
     const fresh = (n: number) => `<p>Fresh ${n}</p>`
 
-    /** A pull request whose opening post, comment 5, review comment 7, and
-     *  review 50 have an upload and comment 6 has none, with fresh HTML for
-     *  each upload's body */
+    /** PR with uploads in its opening body, comment 5, review comment 7, and review 50 (none in comment 6), plus fresh HTML responses. */
     const setup = (privateRepo: boolean) => {
       const fake = makeFakeGitHub()
       fake.state.inbox = [prSighting("1", T1, "subscribed", { privateRepo })]
@@ -1566,7 +1546,7 @@ describe("Inbox", () => {
       ...(c?.items.map((e) => e.bodyHtml) ?? []),
     ]
 
-    test("in a private repo have fresh HTML for the opening post and each listed item with one, which isn't stored", async () => {
+    test("refreshes expiring upload URLs in private repos on read without storing the fresh HTML", async () => {
       const { state, client } = setup(true)
       const { inbox, store } = makeInbox(client)
       await inbox.sync()
@@ -1580,12 +1560,12 @@ describe("Inbox", () => {
       expect(state.bodyHtmlFetches.toSorted()).toEqual(REFRESHED)
       expect(store.threadData(id("1"))!.detail.bodyHtml).toBe(shot(0))
       expect(store.timeline(id("1"), T1)!.map((e) => e.bodyHtml)).toContain(shot(1))
-      // What is stored isn't enough for the page, which asks GitHub nothing
+      // storedOnly returns null without hitting GitHub when private upload URLs need refreshing.
       expect(await inbox.pages.thread(id("1"), { storedOnly: true })).toBeNull()
       expect(state.bodyHtmlFetches).toHaveLength(4)
     })
 
-    test("in a public repo are at their permanent addresses, with no request", async () => {
+    test("rewrites public repo uploads to permanent asset URLs without extra requests", async () => {
       const { state, client } = setup(false)
       const { inbox } = makeInbox(client)
       await inbox.sync()
@@ -1601,7 +1581,7 @@ describe("Inbox", () => {
       expect(state.bodyHtmlFetches).toEqual([])
     })
 
-    test("in a private repo cause no request for HTML without one, or for an item the page doesn't list", async () => {
+    test("skips upload refreshes in private repos for items without uploads or outside the rendered page", async () => {
       const { state, client } = makeFakeGitHub()
       const n = makeNotification("1", T1)
       state.inbox = [{ ...n, privateRepo: true }]
@@ -1622,7 +1602,7 @@ describe("Inbox", () => {
       expect(state.bodyHtmlFetches).toEqual([])
     })
 
-    test("keep their stored HTML when the fetch of fresh HTML fails, which is logged, and the content loads", async () => {
+    test("falls back to stored HTML and logs when refreshing private uploads fails", async () => {
       const log = captureLog()
       const { state, client } = setup(true)
       state.bodyHtmlError = new Error("GitHub 502")
@@ -1641,7 +1621,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("keep their stored HTML during a throttle, which a throttled fetch of fresh HTML starts", async () => {
+    test("falls back to stored HTML and respects rate-limit backoff when an upload refresh is throttled", async () => {
       const { state, client } = setup(true)
       state.bodyHtmlError = Object.assign(new Error("GitHub 429"), {
         rateLimit: { retryAfterMs: 60_000 },
@@ -1663,7 +1643,7 @@ describe("Inbox", () => {
     })
   })
 
-  describe("a thread's Vercel preview", () => {
+  describe("Vercel preview", () => {
     // The first line of a comment by Vercel's bot on oxidecomputer/console#3450
     const REAL =
       "[vc]: #LYwedyaZNG9KI3lGIMeNsoWatTeLfqFuCL0K7nPtq9E=:eyJpc01vbm9yZXBvIjp0cnVlLCJ0eXBlIjoiZ2l0aHViIiwicHJvamVjdHMiOlt7Im5hbWUiOiJjb25zb2xlIiwicHJvamVjdElkIjoicHJqX090cVExcWNjT3E5TWpsMVRFVjQ1WVpMeUxvdFgiLCJ2MCI6ZmFsc2UsImluc3BlY3RvclVybCI6Imh0dHBzOi8vdmVyY2VsLmNvbS9veGlkZWNvbXB1dGVyL2NvbnNvbGUvQVZ2RkpOcWgxOEpBSEVUcVM3RmpLWUNvN0FlWCIsInByZXZpZXdVcmwiOiJjb25zb2xlLWdpdC1iZXR0ZXItdHJ1bmNhdGVkLWxpbmtzLW94aWRlY29tcHV0ZXIudmVyY2VsLmFwcCIsIm5leHRDb21taXRTdGF0dXMiOiJERVBMT1lFRCIsInJvb3REaXJlY3RvcnkiOm51bGx9XSwicmVxdWVzdFJldmlld1VybCI6Imh0dHBzOi8vdmVyY2VsLmNvbS92ZXJjZWwtYWdlbnQvcmVxdWVzdC1yZXZpZXc/b3duZXI9b3hpZGVjb21wdXRlciZyZXBvPWNvbnNvbGUmcHI9MzQ1MCJ9\nThe latest updates on your projects."
@@ -1740,7 +1720,7 @@ describe("Inbox", () => {
     })
   })
 
-  describe("a Vercel preview that isn't ready when stored", () => {
+  describe("refreshing non-ready Vercel previews", () => {
     const ready = { url: "https://site-b.vercel.app/", state: "ready" }
     const failed = { url: "https://vercel.com/acme/FAILED", state: "failed" }
     const setup = async (status: string) => {
@@ -1761,7 +1741,7 @@ describe("Inbox", () => {
     }
 
     test.each(["FAILED", "BUILDING"])(
-      "after %s, is from the comment as GitHub has it at each open, and isn't had without GitHub",
+      "refetches the bot comment on open after %s and returns null for storedOnly",
       async (status) => {
         const { state, inbox } = await setup(status)
         state.comments["o/r 9"] = vercelBody(["DEPLOYED", "site-b.vercel.app"])
@@ -1773,7 +1753,7 @@ describe("Inbox", () => {
       },
     )
 
-    test("is the stored one when the comment is gone or can't be fetched, which is logged", async () => {
+    test("falls back to the stored preview and logs if refetching the comment fails or returns 404", async () => {
       const { state, inbox } = await setup("FAILED")
       expect((await inbox.pages.thread(id("1")))!.pull!.preview).toEqual(failed)
       state.commentError = new Error("boom")
@@ -1784,7 +1764,7 @@ describe("Inbox", () => {
       )
     })
 
-    test("a ready preview is never fetched", async () => {
+    test("never refetches a preview that is already ready", async () => {
       const { state, inbox } = await setup("DEPLOYED")
       for (const storedOnly of [false, true])
         expect((await inbox.pages.thread(id("1"), { storedOnly }))!.pull!.preview).toEqual(
@@ -1817,7 +1797,7 @@ describe("Inbox", () => {
     ])
   })
 
-  test("a thread view gets a review thread whole, with what came before the clear as seen", async () => {
+  test("includes earlier review thread context as seen when a reply arrives after a clear", async () => {
     const { state, client } = makeFakeGitHub()
     state.inbox = [prSighting("1", T0)]
     const before = { who: "bob", at: "2026-11-20T09:00:00.000Z" }
@@ -1860,9 +1840,7 @@ describe("Inbox", () => {
       `https://api.github.com/repos/o/r/issues/comments/${id}`
     const merged: TimelineEvent = { event: "merged", id: 900, who: "me", at: at(10) }
 
-    // Each case is a PR first seen at 10:10 with this author, timeline, and
-    // latest comment (an issue comment ID that the comment API attributes to
-    // `commenter`), which the rules need the timeline to have
+    // Each case is a PR first seen at 10:10; rules require the latest comment ID to appear in the timeline.
     const cases: {
       name: string
       author: string
@@ -1937,7 +1915,7 @@ describe("Inbox", () => {
       )
     })
 
-    test("a sighting judged after a timeline error stays and is not judged as own", async () => {
+    test("leaves a sighting unjudged and in the inbox when fetching its timeline fails", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const { state, client } = makeFakeGitHub()
@@ -1967,8 +1945,7 @@ describe("Inbox", () => {
 
   describe("onlyOwn on a first sighting", () => {
     const me = { login: "me" }
-    /** The own rule on `events` at a first sighting at 10:10 of a pull request
-     *  opened by `author` */
+    /** Runs `onlyOwn` for a first sighting at 10:10 on a PR opened by `author`. */
     const first = (
       events: TimelineEvent[],
       author = "me",
@@ -1981,12 +1958,12 @@ describe("Inbox", () => {
         me,
       )
 
-    test("needs a thread the user opened, with something the user did", () => {
+    test("requires a thread opened by the user with at least one user action", () => {
       expect(first([comment(1, "me", 5)])).toBe(true)
       expect(first([])).toBe(false)
     })
 
-    test("counts someone else's thread when the user read its opening post on GitHub", () => {
+    test("allows someone else's thread once the user's activity implies they read the opening post", () => {
       const transfer: TimelineEvent = { ...event("transferred", "me", 5) }
       const renamed: TimelineEvent = { ...event("renamed", "me", 6) }
       expect([
@@ -1994,17 +1971,17 @@ describe("Inbox", () => {
         first([transfer, renamed], "alice"),
         first([comment(1, "me", 5)], "alice"),
         first([event("closed", "me", 5)], "alice"),
-        // Within two minutes of the opening, or its time unknown
+        // Within two minutes of opening, or with an unknown creation time
         first([transfer], "alice", at(4)),
         first([transfer], "alice", null),
-        // Only an event that can be made without the page
+        // Events that don't require reading the page (e.g., rename) don't count
         first([renamed], "alice"),
         // Someone else's transfer
         first([event("transferred", "bob", 5), renamed], "alice"),
       ]).toEqual([true, true, true, false, false, false, false])
     })
 
-    test("counts the commits the user opened it with", () => {
+    test("allows commits authored at or before PR creation on the user's own PR", () => {
       const commit = (minute: number) => ({
         event: "committed",
         sha: `c${minute}`,
@@ -2030,7 +2007,7 @@ describe("Inbox", () => {
       }
     })
 
-    test("stops at anything by someone else: undated, after the notification, or a commit", () => {
+    test("rejects undated events, events after updatedAt, or commits by others", () => {
       const mine = comment(1, "me", 5)
       expect([
         first([mine, { ...comment(2, "bob", 0), at: null }]),
@@ -2039,7 +2016,7 @@ describe("Inbox", () => {
       ]).toEqual([false, false, false])
     })
 
-    test("doesn't stop at someone else's item the user read before their comment, unless it is a commit", () => {
+    test("ignores earlier non-commit items read before the user's comment", () => {
       const mine = comment(1, "me", 5)
       expect([
         first([comment(2, "bob", 0), mine]),
@@ -2050,7 +2027,7 @@ describe("Inbox", () => {
     })
   })
 
-  test("hasLatestComment finds a comment, review comment, or review by the kind and id in its address", () => {
+  test("hasLatestComment matches issue comments, review comments, and reviews by URL kind and ID", () => {
     const api = "https://api.github.com/repos/o/r"
     const events: TimelineEvent[] = [
       comment(1, "bob", 1),
@@ -2060,8 +2037,7 @@ describe("Inbox", () => {
     expect(hasLatestComment(events, `${api}/issues/comments/1`)).toBe(true)
     expect(hasLatestComment(events, `${api}/pulls/comments/2`)).toBe(true)
     expect(hasLatestComment(events, `${api}/pulls/7/reviews/3`)).toBe(true)
-    // An id of another kind of item, an id not in the list, and an address of
-    // anything else
+    // Mismatched kind, missing ID, and non-comment URLs return false.
     expect(hasLatestComment(events, `${api}/pulls/comments/1`)).toBe(false)
     expect(hasLatestComment(events, `${api}/issues/comments/4`)).toBe(false)
     expect(hasLatestComment(events, `${api}/releases/1`)).toBe(false)
@@ -2070,16 +2046,16 @@ describe("Inbox", () => {
   describe("closedByOwn", () => {
     const me = { login: "me" }
     const closed = event("closed", "me", 5)
-    /** What the merged rule records for the user's close in `events`, or null */
+    /** Returns the match kind recorded by `closedByOwn`, or null. */
     const closedOwn = (events: TimelineEvent[]) => closedByOwn(events, me)?.match ?? null
 
-    test("is the user's close or merge, with someone else's activity before it", () => {
+    test("returns CLOSED or MERGED for the user's close/merge even after earlier activity by others", () => {
       expect(closedByOwn([closed], me)).toEqual({ match: CLOSED, at: at(5) })
       expect(closedOwn([event("merged", "me", 5), closed])).toEqual(MERGED)
       expect(closedOwn([comment(1, "alice", 1), event("merged", "me", 10)])).toEqual(MERGED)
     })
 
-    test("is null after someone else acted at or after the close, after a reopen, and for someone else's close", () => {
+    test("returns null after later activity by others, after a reopen, or for someone else's close", () => {
       expect([
         closedOwn([closed, comment(2, "bob", 6)]),
         closedOwn([event("merged", "me", 10), comment(2, "bob", 10)]),
@@ -2089,7 +2065,7 @@ describe("Inbox", () => {
       ]).toEqual([null, null, null, null, null])
     })
 
-    test("is null for an auto-merge, unless auto-merge was disabled before the merge", () => {
+    test("returns null for auto-merges unless auto-merge was disabled beforehand", () => {
       const merge = [event("merged", "me", 10), event("closed", "me", 10)]
       const enabled = event("auto_squash_enabled", "me", 1)
       const disabled = event("auto_merge_disabled", "me", 2)
@@ -2101,7 +2077,7 @@ describe("Inbox", () => {
       ]).toEqual([null, null, null, MERGED])
     })
 
-    test("takes a close dated up to 5 seconds after a merge as that merge's", () => {
+    test("pairs a close event within 5 seconds of a merge with that merge", () => {
       const merge = event("merged", "me", 10)
       const closedAfter = (seconds: number): TimelineEvent => ({
         ...event("closed", "me", 10),
@@ -2131,13 +2107,13 @@ describe("Inbox", () => {
       ])
     })
 
-    test("is the user's close after someone else reopened the thread", () => {
+    test("matches the user's close after someone else reopens the thread", () => {
       const reopened = [comment(1, "bob", 0), closed, event("reopened", "bob", 20)]
       expect(closedOwn([...reopened, event("closed", "me", 30)])).toEqual(CLOSED)
     })
   })
 
-  describe("a commit with no known pusher", () => {
+  describe("unattributed commits and pushes", () => {
     const me = { login: "me" }
     const commit = (who: string, at: string, sha = who): TimelineEvent => ({
       event: "committed",
@@ -2155,9 +2131,7 @@ describe("Inbox", () => {
     const closed: TimelineEvent = { ...comment, event: "closed", body: null }
     const before = "2026-11-19T10:00:00.000Z"
     const late = "2026-11-20T10:45:00.000Z"
-    /** The own rule on the user's comment and `events`, at a sighting of a
-     *  pull request at T1 with `head`, after one at T0 with `previousHead`
-     *  that was polled at 10:01 */
+    /** Runs `onlyOwn` on a PR sighting at T1 (`head`) following a T0 sighting (`previousHead`, polled at 10:01). */
     const own = (
       events: TimelineEvent[],
       head: string | null,
@@ -2176,22 +2150,22 @@ describe("Inbox", () => {
         me,
       )
 
-    test("a new head stops the own rule regardless of author name or date", () => {
+    test("rejects own-only when head SHA changed regardless of commit author or date", () => {
       for (const who of ["Alice Smith", "Me Myself", "me"]) {
         expect(own([commit(who, before, "b")], "b")).toBe(false)
         expect(own([commit(who, late, "b")], "b")).toBe(false)
       }
     })
 
-    test("doesn't stop the own rule when the head is the same, whatever its author date", () => {
+    test("allows own-only when head SHA is unchanged regardless of commit author date", () => {
       expect(own([commit("Alice Smith", late)], "a")).toBe(true)
     })
 
-    test("with the same head, stops the own rule when dated between the previous sighting and its poll", () => {
+    test("rejects own-only when a commit is dated between the previous sighting and its poll time", () => {
       expect(own([commit("Alice Smith", "2026-11-20T10:00:30.000Z")], "a")).toBe(false)
     })
 
-    test("a head unknown at either sighting stops the own rule", () => {
+    test("rejects own-only when either sighting lacks a head SHA", () => {
       expect([own([], null), own([], "a", null), own([], null, null)]).toEqual([
         false,
         false,
@@ -2199,7 +2173,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("the user's force push passes the own rule with every commit it left, whoever wrote them", () => {
+    test("allows own-only on the user's force push regardless of commit authors, unless followed by another push", () => {
       const forced = { event: "head_ref_force_pushed", who: "me", at: late, sha: "b" }
       const pushed = [commit("Alice Smith", late, "x"), commit("Me Myself", before, "b")]
       expect(own([...pushed, forced], "b")).toBe(true)
@@ -2211,7 +2185,7 @@ describe("Inbox", () => {
       expect(own([...pushed, { ...forced, who: "alice" }], "b")).toBe(false)
     })
 
-    test("a force push by someone else stops the own rule", () => {
+    test("rejects own-only on someone else's force push", () => {
       const forced: TimelineEvent = {
         event: "head_ref_force_pushed",
         who: "alice",
@@ -2220,7 +2194,7 @@ describe("Inbox", () => {
       expect(own([forced], "a")).toBe(false)
     })
 
-    test("on an issue, the own rule has no heads to compare", () => {
+    test("skips head SHA checks on issues", () => {
       const issue = {
         kind: "Issue",
         author: "alice",
@@ -2235,7 +2209,7 @@ describe("Inbox", () => {
       ]).toEqual([true, false])
     })
 
-    test("someone else's event that isn't news, or is a label or milestone change, doesn't stop the own rule; other news does", () => {
+    test("ignores non-news, label, and milestone events by others, but rejects other news", () => {
       const issue = {
         kind: "Issue",
         author: "alice",
@@ -2276,7 +2250,7 @@ describe("Inbox", () => {
         await inbox.sync()
         inbox.act(shown(id("1")), "done")
         await pastDeadline(inbox)
-        // A commit written the day before is pushed, and the user comments
+        // A backdated commit is pushed alongside the user's comment.
         state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "b" } }
         state.timelines["o/r#7"].push(commit(who, before, "b"), comment)
         state.inbox = [prSighting("1", T1)]
@@ -2286,7 +2260,7 @@ describe("Inbox", () => {
       expect([await kept("Alice Smith"), await kept("Me Myself")]).toEqual([true, true])
     })
 
-    test("doesn't stop the merged rule, whatever its date", () => {
+    test("does not block closedByOwn regardless of commit date", () => {
       const after = "2026-11-20T11:00:00.000Z"
       const closedOwn = (c: TimelineEvent) => closedByOwn([closed, c], me)?.match
       expect([
@@ -2304,7 +2278,7 @@ describe("Inbox", () => {
       ...(kind === "reviewed" && { state: "APPROVED" }),
     })
 
-    test("is the time of the user's newest comment, review, review comment, close, merge, or transfer", () => {
+    test("uses the latest user comment, review, review comment, close, merge, or transfer timestamp", () => {
       for (const kind of [
         "commented",
         "reviewed",
@@ -2321,7 +2295,7 @@ describe("Inbox", () => {
       )
     })
 
-    test("isn't set by the user's push, label change, or anything else, or by someone else", () => {
+    test("ignores pushes, label/draft changes, and other users' events", () => {
       const pushed: TimelineEvent = {
         event: "committed",
         sha: "b",
@@ -2338,14 +2312,14 @@ describe("Inbox", () => {
       expect(readByOwn(events, me).at).toBeNull()
     })
 
-    test("isn't set by an auto-merge, which GitHub records as by whoever enabled it", () => {
+    test("ignores auto-merge events even though GitHub attributes them to the enabler", () => {
       const enabled = by("auto_squash_enabled", "me", 0)
       expect(
         readByOwn([enabled, by("merged", "me", 10), by("closed", "me", 10)], me).at,
       ).toBeNull()
     })
 
-    test("counts someone else's item as read when it is before the user's, or more than 2 minutes before when it has text to read", () => {
+    test("marks non-text items read if strictly before the user's action and text items if more than 2 minutes before", () => {
       const mine = by("commented", "me", 20)
       const read = (e: TimelineEvent) => readByOwn([e, mine], me).read(e)
       const before = (minutes: number) =>
@@ -2358,7 +2332,7 @@ describe("Inbox", () => {
         read({ ...ready, at: at(20) }),
         read({ ...ready, at: before(0.5) }),
       ]).toEqual([false, true, false, true])
-      // A minute before, what has text to read
+      // One minute before: only items with non-empty text stay unread.
       const review = { ...by("reviewed", "bob", 0), at: before(1) }
       expect([
         read({ ...review, body: "Looks good" }),
@@ -2369,7 +2343,7 @@ describe("Inbox", () => {
       ]).toEqual([false, true, false, false, true])
     })
 
-    test("dates a comment in a review by when the review was submitted, since it is pending until then", () => {
+    test("uses the review submission time rather than comment creation time for review comments", () => {
       const mine = by("commented", "me", 20)
       const written: TimelineEvent = {
         event: "review_comment",
@@ -2414,8 +2388,7 @@ describe("Inbox", () => {
       headSha: "a" as string | null,
       body: "Opening" as string | null,
     }
-    /** What a sighting at T1 found from `events`, against the stored
-     *  timeline and opening post */
+    /** Runs `foundSince` for a T1 sighting against the stored timeline and opening body. */
     const judged = (
       events: TimelineEvent[],
       t = pr,
@@ -2428,7 +2401,7 @@ describe("Inbox", () => {
     const since = (...args: Parameters<typeof judged>) => judged(...args).found
     const bobLater: TimelineEvent = { ...comment, id: 2, at: "2026-11-20T10:30:00.000Z" }
 
-    test("the user's merge is their own, and an auto-merge is activity", () => {
+    test("treats a user merge as own and an auto-merge as activity", () => {
       const by = (event: string, minute: number): TimelineEvent => ({
         event,
         id: 900 + minute,
@@ -2458,29 +2431,28 @@ describe("Inbox", () => {
       expect(since([...stored, enabled, ...merge], pr, unstored)).toBe("activity")
     })
 
-    test("a review thread resolved since, by anyone, is a change", () => {
+    test("treats a newly resolved review thread as changed", () => {
       expect(since([comment, review(true), reply])).toBe("changed")
     })
 
-    test("a review thread resolved before the previous sighting is no change", () => {
+    test("treats an already-resolved review thread as same", () => {
       const resolved = [comment, review(true), reply]
       expect(since(resolved, pr, { events: resolved, body: "Opening" })).toBe("same")
     })
 
-    test("an edited comment or opening post is a change", () => {
+    test("treats an edited comment or opening body as changed", () => {
       const edited = { ...comment, body: "Please rename it", bodyHtml: "<p>it</p>" }
       expect(since([edited, review(false), reply])).toBe("changed")
       expect(since(stored, { ...pr, body: "Opening, edited" })).toBe("changed")
     })
 
-    test("a review thread unresolved since is a change", () => {
+    test("treats a newly unresolved review thread as changed", () => {
       const resolved = [comment, review(true), reply]
       expect(since(stored, pr, { events: resolved, body: "Opening" })).toBe("changed")
     })
 
-    test("a review thread whose resolved state is unknown, then or now, is no change", () => {
-      // A timeline stored before sema kept unresolved review threads, or one
-      // fetched when the review threads couldn't be read, has no `resolved`
+    test("ignores resolved-state differences when either side is undefined", () => {
+      // Older timelines or failed resolved-thread fetches omit the resolved flag.
       const unknown = [comment, review(), reply]
       const before = { events: unknown, body: "Opening" }
       expect(since([comment, review(false), reply], pr, before)).toBe("same")
@@ -2490,14 +2462,14 @@ describe("Inbox", () => {
       expect(since([edited, review(false), reply], pr, before)).toBe("changed")
     })
 
-    test("a label event stored before sema kept its label and color is unchanged", () => {
+    test("treats backfilled label name/color fields on stored label events as same", () => {
       const labeled: TimelineEvent = { event: "labeled", id: 9, who: "bob", at: comment.at }
       const before = { events: [...stored, labeled], body: "Opening" }
       const fresh = { ...labeled, label: "bug", labelColor: "d73a4a" }
       expect(since([...stored, fresh], pr, before)).toBe("same")
     })
 
-    test("a reaction added or removed is no change", () => {
+    test("ignores reaction changes", () => {
       const liked = { ...comment, reactions: { "+1": 1 } }
       expect(since([liked, review(false), reply])).toBe("same")
       expect(
@@ -2505,16 +2477,16 @@ describe("Inbox", () => {
       ).toBe("same")
     })
 
-    test("nothing different is no change", () => {
+    test("returns same when nothing changed or either opening body is missing", () => {
       expect(since(stored)).toBe("same")
-      // A body that wasn't fetched at either sighting can't tell an edit
+      // Missing opening bodies cannot prove an edit.
       expect(since(stored, { ...pr, body: null })).toBe("same")
       expect(
         since(stored, { ...pr, body: "Opening, edited" }, { events: stored, body: null }),
       ).toBe("same")
     })
 
-    test("the user's force push is their own, until someone may have pushed on top of it", () => {
+    test("treats the user's force push as own unless another commit follows it", () => {
       const at = bobLater.at!
       const commit = (sha: string) => ({ event: "committed", sha, who: "Bob", at })
       const forced = { event: "head_ref_force_pushed", id: 50, sha: "b", who: "me", at }
@@ -2524,13 +2496,13 @@ describe("Inbox", () => {
       expect(since([...mine, commit("c")], { ...pr, headSha: "c" })).toBe("activity")
     })
 
-    test("a new head is activity before the timeline lists its commits", () => {
+    test("treats a new head SHA as activity even before commits appear in the timeline", () => {
       const pushed = { ...pr, headSha: "b" }
       expect(since(stored, pushed)).toBe("activity")
       expect(since([...stored, { ...bobLater, who: "me" }], pushed)).toBe("activity")
     })
 
-    test("a new item by someone else is activity, whatever its date, with or without a change", () => {
+    test("treats any new item by someone else as activity regardless of date or concurrent edits", () => {
       const edited = { ...comment, body: "Please rename it" }
       // Before the previous sighting, though after the user's reply
       const missed = { ...bobLater, at: "2026-11-20T09:45:00.000Z" }
@@ -2545,7 +2517,7 @@ describe("Inbox", () => {
       expect(since([...stored, commit], { ...pr, headSha: "b" })).toBe("activity")
     })
 
-    test("anything new by the user alone is own, whether the page lists it or not", () => {
+    test("treats user-only additions as own even for unlisted event kinds", () => {
       expect(since([...stored, { ...bobLater, who: "me" }])).toBe("own")
       const deleted: TimelineEvent = { event: "head_ref_deleted", id: 7, who: "me", at: T1 }
       expect(since([...stored, deleted])).toBe("own")
@@ -2553,9 +2525,8 @@ describe("Inbox", () => {
       expect(since([...stored, deleted, bobLater])).toBe("activity")
     })
 
-    test("someone else's new label or milestone change, which GitHub sends no notification for, isn't activity", () => {
-      // The user's review, with a milestone set by someone else since the
-      // previous sighting
+    test("does not count someone else's label or milestone change as activity", () => {
+      // User's review alongside a milestone change by someone else.
       const milestoned: TimelineEvent = {
         event: "milestoned",
         id: 8,
@@ -2584,13 +2555,13 @@ describe("Inbox", () => {
       expect(since([...stored, milestoned, reviewed, mine], pr, none)).toBe("own")
     })
 
-    describe("someone else's new item before the user's own comment, review, close, or merge", () => {
-      // Alice marks the pull request ready at 10:30, and the user comments at 10:50
+    describe("items by others before a user comment, review, close, or merge", () => {
+      // Alice marks the PR ready at 10:30; the user comments at 10:50.
       const ready: TimelineEvent = { ...event("ready_for_review", "alice", 30), id: 8 }
       const mine = { ...bobLater, id: 3, who: "me", at: at(50) }
       const bob = (minute: number) => ({ ...bobLater, id: 4, at: at(minute) })
 
-      test("is reported when it has text to read, with or without a stored timeline", () => {
+      test("sets readText when the prior item has text, with or without a stored timeline", () => {
         const none = { events: null, body: "Opening" }
         for (const before of [undefined, none]) {
           expect(judged([...stored, bob(40), mine], pr, before)).toEqual({
@@ -2606,7 +2577,7 @@ describe("Inbox", () => {
         }
       })
 
-      test("isn't activity with no stored timeline to compare either", () => {
+      test("applies the 2-minute text cutoff even without a stored timeline", () => {
         const none = { events: null, body: "Opening" }
         expect(judged([...stored, bob(40), ready, mine], pr, none)).toEqual({
           found: "own",
@@ -2620,21 +2591,20 @@ describe("Inbox", () => {
         })
       })
 
-      test("isn't activity when it has no text, or is a comment from more than 2 minutes before", () => {
+      test("does not count non-text items or comments older than 2 minutes before the user's action as activity", () => {
         expect(judged([...stored, ready, mine])).toEqual({
           found: "own",
           added: [],
           readText: false,
         })
         expect(since([...stored, bob(40), mine])).toBe("own")
-        // Before the user's reply in the stored timeline, with nothing new of
-        // the user's, it is only a change
+        // Predates the user's stored reply with no new user action, so it is only "changed".
         expect(since([...stored, { ...ready, at: "2026-11-20T09:20:00.000Z" }])).toBe(
           "changed",
         )
       })
 
-      test("is activity when it is a comment from 2 minutes before or less, or comes after", () => {
+      test("counts comments within 2 minutes before or any item after the user's action as activity", () => {
         expect(judged([...stored, bob(49), mine])).toEqual({
           found: "activity",
           added: ["commented:4"],
@@ -2643,7 +2613,7 @@ describe("Inbox", () => {
         expect(since([...stored, mine, { ...ready, at: at(55) }])).toBe("activity")
       })
 
-      test("is activity when it is a commit, which can be pushed after it was written", () => {
+      test("counts new commits as activity even if authored earlier", () => {
         const commit: TimelineEvent = {
           event: "committed",
           sha: "b",
@@ -2653,7 +2623,7 @@ describe("Inbox", () => {
         expect(since([...stored, commit, mine], { ...pr, headSha: "b" })).toBe("activity")
       })
 
-      test("is activity when the user's only new item is a push or a label change", () => {
+      test("counts prior items as activity when the user's only new action is a push or label", () => {
         const pushed: TimelineEvent = {
           event: "committed",
           sha: "b",
@@ -2666,7 +2636,7 @@ describe("Inbox", () => {
       })
     })
 
-    test("someone else's new event that the page doesn't list is no change", () => {
+    test("ignores unlisted or undated events by others", () => {
       const connected: TimelineEvent = { event: "connected", id: 8, who: "alice", at: T1 }
       const undated = { ...bobLater, at: null }
       expect(since([...stored, connected])).toBe("same")
@@ -2674,12 +2644,12 @@ describe("Inbox", () => {
       expect(since([comment, review(true), reply, connected])).toBe("changed")
     })
 
-    test("an item gone is a change, and an item that differs other than in its text is not", () => {
+    test("treats removed items as changed and non-text metadata diffs as same", () => {
       expect(since([comment, review(false)])).toBe("changed")
       expect(since([{ ...comment, url: "elsewhere" }, review(false), reply])).toBe("same")
     })
 
-    test("a stored item dated after the previous sighting was polled is new, since the stored timeline was fetched later, unless it is a commit", () => {
+    test("treats already-stored non-commit items dated after the previous poll as activity", () => {
       const late = [...stored, bobLater]
       expect(since(late, pr, { events: late, body: "Opening" })).toBe("activity")
       const commit: TimelineEvent = { event: "committed", sha: "a", who: "Alice", at: T1 }
@@ -2687,7 +2657,7 @@ describe("Inbox", () => {
       expect(since(pushed, pr, { events: pushed, body: "Opening" })).toBe("same")
     })
 
-    test("a stored commit listed after the previous sighting's head is new once the head has changed", () => {
+    test("treats a stored commit past the previous head SHA as activity once head SHA changes", () => {
       const commit = (sha: string, who = "Alice"): TimelineEvent => ({
         event: "committed",
         sha,
@@ -2708,7 +2678,7 @@ describe("Inbox", () => {
       )
     })
 
-    test("with no stored timeline or no previous sighting, onlyOwn decides, and the new items are those dated after the previous sighting", () => {
+    test("falls back to onlyOwn when no stored timeline or previous sighting exists", () => {
       const none = { events: null, body: "Opening" }
       expect(judged([...stored, bobLater], pr, none)).toEqual({
         found: "activity",
@@ -2721,10 +2691,9 @@ describe("Inbox", () => {
     })
   })
 
-  describe("a sighting with only changes to what the thread had", () => {
+  describe("change-only sightings", () => {
     const at = (s: number) => `2026-11-20T10:00:${String(s).padStart(2, "0")}.000Z`
-    /** A pull request by the user with bob's comment and review comment at
-     *  its first sighting, and the user's reply at its second */
+    /** User's PR with bob's comment and review comment at the first sighting and the user's reply at the second. */
     const setup = async () => {
       const { state, client } = makeFakeGitHub()
       state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
@@ -2773,7 +2742,7 @@ describe("Inbox", () => {
       ["an edited comment", editComment],
       ["an edited description", editBody],
     ] as const) {
-      test(`${name} keeps the row as it was and is stored as only changes`, async () => {
+      test(`${name} leaves the row unchanged and logs only changes`, async () => {
         const log = captureLog()
         const { state, inbox, store, sync, rows } = await setup()
         inbox.markSeen(id("1"), arrivedAt(id("1"), at(0)), [
@@ -2793,10 +2762,9 @@ describe("Inbox", () => {
     }
   })
 
-  describe("a sighting with nothing new on the page", () => {
+  describe("sightings with nothing new on the page", () => {
     const sec = (s: number) => `2026-11-20T10:00:${String(s).padStart(2, "0")}.000Z`
-    /** A pull request with bob's comment and review comment at its first
-     *  sighting, at 10:00:00 */
+    /** PR with bob's comment and review comment at 10:00:00. */
     const setup = async () => {
       const { state, client } = makeFakeGitHub()
       state.timelines["o/r#7"] = [comment(1, "bob", sec(0))]
@@ -2820,14 +2788,14 @@ describe("Inbox", () => {
       const newest = () => store.threadData(id("1"))?.newestUpdatedAt
       return { state, inbox, relist, rows, open, newest }
     }
-    /** Fake only the clock, from now on, so that `later` moves it */
+    /** Fakes `Date` only so `later` advances timestamps without blocking real timers. */
     const fakeClock = () => {
       vi.useFakeTimers({ toFake: ["Date"] })
       onTestFinished(() => void vi.useRealTimers())
     }
     const later = (ms: number) => vi.setSystemTime(Date.now() + ms)
 
-    test("someone else's event that the page doesn't list leaves an opened row without a dot", async () => {
+    test("unlisted events by others do not re-dot an opened row", async () => {
       const { state, relist, rows, open, newest } = await setup()
       open()
       fakeClock()
@@ -2844,7 +2812,7 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([[sec(0), false]])
     })
 
-    test("someone else's event that the page doesn't list leaves a done thread done", async () => {
+    test("unlisted events by others keep a done thread out of the inbox", async () => {
       const { state, inbox, relist, rows, newest } = await setup()
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
@@ -2862,17 +2830,16 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([])
     })
 
-    test("a second listing after the user's comment, with only earlier or unlisted differences, leaves the thread done", async () => {
+    test("a follow-up listing with only unlisted or earlier events keeps a done thread done", async () => {
       const { state, inbox, relist, rows, newest } = await setup()
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
-      // The user comments, and the own rule marks the thread done
+      // The user comments; the own rule marks the thread done.
       state.timelines["o/r#7"]!.push(comment(2, "me", sec(20)))
       await relist(20)
       expect(await rows()).toEqual([])
       fakeClock()
-      // Listed again 20 seconds later. The review threads can't be read, and
-      // someone else has an event the page doesn't list, dated earlier.
+      // Relisted 20s later while resolved-thread fetch fails and an earlier unlisted event appears.
       state.resolvedError = new Error("GitHub 502")
       state.timelines["o/r#7"]!.push({
         event: "subscribed",
@@ -2887,12 +2854,12 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([])
     })
 
-    test("is judged again with a fresh timeline before it counts, and a comment the timeline lacked at first dots the row", async () => {
+    test("re-judges with a fresh timeline and dots the row once a lagging comment appears", async () => {
       const log = captureLog()
       const { state, relist, rows, open, newest } = await setup()
       open()
       fakeClock()
-      // The notification is of a review comment that the timeline lacks for now
+      // Simulate GitHub timeline lag: review comment isn't in the API response yet.
       await relist(30)
       expect(newest()).toBe(sec(0))
       expect(await rows()).toEqual([[sec(0), false]])
@@ -2913,7 +2880,7 @@ describe("Inbox", () => {
       )
     })
 
-    test("a push is judged again until the timeline lists its commit, or for 30 seconds", async () => {
+    test("re-judges a push until the new commit appears in the timeline or 30 seconds elapse", async () => {
       const { state, relist, rows, open, newest, inbox } = await setup()
       const head = (sha: string) =>
         (state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha } })
@@ -2944,7 +2911,7 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([[sec(50), true]])
     })
 
-    test("with still nothing new at least 30 seconds later adds nothing, and the log says so", async () => {
+    test("records a no-change sighting after 30 seconds with nothing new", async () => {
       const log = captureLog()
       const { relist, rows, open, newest } = await setup()
       open()
@@ -3035,9 +3002,8 @@ describe("Inbox", () => {
     })
   })
 
-  describe("someone else's item before the user's own comment", () => {
-    /** A pull request in the inbox with bob's comment at its first sighting
-     *  at T0 (10:00), opened with the comment seen */
+  describe("read-by-own activity on GitHub", () => {
+    /** Inbox PR with bob's comment already seen at T0 (10:00). */
     const setup = async () => {
       const { state, client } = makeFakeGitHub()
       state.timelines["o/r#7"] = [comment(1, "bob", T0)]
@@ -3055,11 +3021,10 @@ describe("Inbox", () => {
         (await inbox.pages.thread(id("1")))?.items.map((e) => [e.key, e.seen])
       return { state, inbox, store, relist, rows, seen }
     }
-    /** Alice marks the pull request ready for review at 10:10, which GitHub
-     *  sends no notification for */
+    /** Unnotified ready_for_review event by alice at 10:10. */
     const ready = event("ready_for_review", "alice", 10)
 
-    test("makes the user's comment their own, and is seen, with no dot on the row", async () => {
+    test("treats a prior non-text event as read by the user's comment with no unseen dot", async () => {
       const log = captureLog()
       const { state, relist, rows, seen } = await setup()
       state.timelines["o/r#7"]!.push(ready, comment(2, "me", 20))
@@ -3073,12 +3038,12 @@ describe("Inbox", () => {
       ])
     })
 
-    test("leaves a thread in the inbox, without the dot its own notification gave it", async () => {
+    test("clears the unseen dot when the user replies on GitHub without opening sema", async () => {
       const { state, relist, rows, seen } = await setup()
       state.timelines["o/r#7"]!.push(comment(2, "bob", 10))
       await relist(at(10))
       expect(await rows()).toEqual([[at(10), true]])
-      // The user replies on GitHub, and sema never opened the thread's page
+      // User replies on GitHub without opening the thread in sema.
       state.timelines["o/r#7"]!.push(comment(3, "me", 20))
       await relist(at(20))
       expect(await rows()).toEqual([[at(10), false]])
@@ -3089,7 +3054,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("brings a done thread back without a dot when it is a comment, since the user may reply again", async () => {
+    test("resurfaces a done thread without a dot when the user replied to someone else's comment", async () => {
       const { state, inbox, store, relist, rows, seen } = await setup()
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
@@ -3112,7 +3077,7 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
-    test("leaves a done thread done when it has no text, as the own rule marks the user's comment done", async () => {
+    test("keeps a done thread out of the inbox when the prior event has no text", async () => {
       const { state, inbox, store, relist, rows } = await setup()
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
@@ -3125,7 +3090,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("doesn't keep the user's own activity from dotting a done thread's row when the notification newly addresses the user", async () => {
+    test("still dots a resurfaced thread when the notification newly addresses the user", async () => {
       const { state, inbox, store, rows } = await setup()
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
@@ -3136,7 +3101,7 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
-    test("after a restart, leaves no dot on a row the user's reply cleared, once the viewer is known", async () => {
+    test("clears the unseen dot after a restart once the viewer login resolves", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const { state, client } = makeFakeGitHub()
@@ -3151,7 +3116,7 @@ describe("Inbox", () => {
         (await inbox.view()).rows.map((r) => [r.updatedAt, r.unseen])
       expect(await rows(first)).toEqual([[at(10), false]])
       await first.close()
-      // GitHub has nothing new, and answers who the user is only later
+      // Listing returns 304 and viewer() resolves asynchronously after startup.
       state.unchanged = true
       const viewer = Promise.withResolvers<{ login: string }>()
       vi.spyOn(client, "viewer").mockReturnValue(viewer.promise)
@@ -3161,7 +3126,7 @@ describe("Inbox", () => {
       await vi.waitFor(async () => expect(await rows(restarted)).toEqual([[at(10), false]]))
     })
 
-    test("doesn't keep a push after the user's comment from dotting the row, though its commit is dated before", async () => {
+    test("still dots the row for a push after the user's comment even if the commit is backdated", async () => {
       const { state, relist, rows, seen } = await setup()
       state.timelines["o/r#7"]!.push(ready, comment(2, "me", 20))
       await relist(at(20))
@@ -3182,9 +3147,9 @@ describe("Inbox", () => {
     })
   })
 
-  test("a thread view shows a timeline behind the notification as it is, and fetches it again until it has the latest comment", async () => {
+  test("refetches a lagging timeline on open until the latest comment appears, then caches it", async () => {
     const { state, client } = makeFakeGitHub()
-    // The notification points to comment 99, which GitHub's timeline lacks for now
+    // Notification points to comment 99, which is not in the timeline yet.
     state.inbox = [makeNotification("1")]
     state.timelines["o/r#7"] = [
       { event: "commented", id: 1, who: "bob", at: T0, body: "a" },
@@ -3210,19 +3175,19 @@ describe("Inbox", () => {
     expect(state.timelineFetches).toBe(fetches)
   })
 
-  test("a thread's timeline is fetched once for concurrent reads, and a newer stored one wins", async () => {
+  test("deduplicates concurrent timeline fetches and serves newer stored timelines from cache", async () => {
     const { state, client } = makeFakeGitHub()
     state.inbox = [makeNotification("1")]
     state.timelines["o/r#7"] = [
       { event: "commented", id: 99, who: "bob", at: T0, body: "first" },
     ]
-    // The sync and the backfill after it can't fetch the timeline
+    // Initial sync and backfill fail to fetch the timeline.
     state.timelineError = new Error("GitHub 502")
     const { inbox, store } = makeInbox(client)
     await inbox.sync()
     await inbox.idle()
     state.timelineError = null
-    // A display read with no stored timeline, twice at once
+    // Two concurrent page opens with no stored timeline.
     const fetches = state.timelineFetches
     const bodies = async () => (await inbox.pages.thread(id("1")))!.items.map((e) => e.body)
     expect(await Promise.all([bodies(), bodies()])).toEqual([["first"], ["first"]])
@@ -3271,7 +3236,7 @@ describe("Inbox", () => {
     expect(detail(after!)).toEqual(detail(before!))
   })
 
-  test("a listing with a thread twice, or at an older sighting, keeps the newest's title", async () => {
+  test("keeps the newest sighting's title across duplicate or out-of-order listings", async () => {
     const { state, client } = makeFakeGitHub()
     const newer = makeNotification("1", T1)
     const titled = { ...newer, subject: { ...newer.subject, title: "New title" } }
@@ -3289,8 +3254,7 @@ describe("Inbox", () => {
     const ISSUE_URL = "https://api.github.com/repos/o/r/issues/7"
     const closed = event("closed", "me", 5)
 
-    // Thread "c" is seen at 10:00 while open, then at 10:10 with `reason` and
-    // these events, after which GitHub has it closed
+    // Thread "c" starts open at 10:00, then closes at 10:10 with each case's reason and events.
     const cases: {
       name: string
       kind: "Issue" | "PullRequest"
@@ -3349,7 +3313,7 @@ describe("Inbox", () => {
       return { state, inbox, store, list, subject, sync, rows, conditions }
     }
 
-    test("a thread the rule cleared counts new activity from the user's merge, which is before the sighting it cleared", async () => {
+    test("counts subsequent unseen activity from the merge timestamp rather than the later sighting", async () => {
       const t = start("PullRequest")
       t.subject("open")
       t.list(0)
@@ -3360,7 +3324,7 @@ describe("Inbox", () => {
       await t.sync()
       expect(t.conditions()).toEqual(["mergedByYou"])
 
-      // GitHub lists bob's comment late: it is from before the cleared sighting
+      // Bob's comment predates the cleared sighting (10:10) but came after the merge (10:05).
       t.state.timelines["o/r#7"] = [
         event("merged", "me", 5),
         comment(1, "bob", 6),
@@ -3401,13 +3365,13 @@ describe("Inbox", () => {
       })
     })
 
-    test("the sweep judges a timeline fetched fresh, whatever the stored one has", async () => {
+    test("re-fetches the timeline during a sweep instead of trusting a stale stored copy", async () => {
       const t = start("PullRequest")
       t.subject("closed", true)
       t.list(10)
       t.state.timelineError = new Error("GitHub 502")
       await t.sync()
-      // The stored timeline ends at the user's merge, and GitHub's has a reply since
+      // The stored timeline ends at the user's merge; GitHub's timeline has a later reply.
       const merged = event("merged", "me", 5)
       t.store.saveTimeline(id("c"), at(10), [merged])
       t.state.timelineError = null
@@ -3420,7 +3384,7 @@ describe("Inbox", () => {
       expect(t.state.writes).toEqual([])
       expect(t.store.actionsFor(id("c"))).toEqual([])
     })
-    test("a close judged without a timeline is judged again while the listing is unchanged", async () => {
+    test("re-evaluates an unjudged close on a 304 listing and confirms via full listing before sending done", async () => {
       const t = start("Issue")
       t.subject("open")
       t.list(0)
@@ -3444,7 +3408,7 @@ describe("Inbox", () => {
       expect(t.state.writes).toEqual(["done c"])
     })
 
-    test("a close judged without a listing isn't marked done once it was marked done elsewhere", async () => {
+    test("skips sending done after a 304 sweep if the notification was marked done elsewhere", async () => {
       const t = start("Issue")
       t.subject("open")
       t.list(0)
@@ -3461,14 +3425,14 @@ describe("Inbox", () => {
       await t.sync()
       expect(t.state.listedSince.at(-1)).not.toBeNull()
       expect(t.state.writes).toEqual([])
-      // The next sync lists in full, and GitHub no longer has the notification
+      // The next sync lists in full and confirms GitHub no longer has the notification.
       await t.sync()
       expect(t.state.listedSince.at(-1)).toBeNull()
       expect(t.state.writes).toEqual([])
       expect(t.store.actionsFor(id("c"))).toEqual([])
     })
 
-    test("after a restart, a close judged without a listing isn't marked done once it was marked done elsewhere", async () => {
+    test("after a restart, skips sending done if a 304-swept close was marked done elsewhere", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const fake = makeFakeGitHub()
@@ -3496,7 +3460,7 @@ describe("Inbox", () => {
       expect(t.store.actionsFor(id("c"))).toEqual([])
     })
 
-    test("a close whose timeline fails three times is left to the user until its next sighting", async () => {
+    test("gives up on a close after three timeline failures until a newer sighting arrives", async () => {
       const log = captureLog()
       const t = start("Issue")
       t.subject("open")
@@ -3524,7 +3488,7 @@ describe("Inbox", () => {
     })
   })
 
-  test("the unsubscribed rule marks quiet activity done on a thread the user unsubscribed from", async () => {
+  test("unsubscribed rule clears non-addressing activity on unsubscribed threads", async () => {
     const { state, client } = makeFakeGitHub()
     state.inbox = [prSighting("m", 0)]
     const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
@@ -3616,7 +3580,7 @@ describe("Inbox", () => {
         timeline.push(...events)
         return settle()
       }
-      /** Each action's actor and kind */
+      /** Recorded actions on thread `t` as `"actor kind"` strings. */
       const actors = () => store.actionsFor(id("t")).map((a) => `${a.actor} ${a.kind}`)
       return { ...fake, timeline, inbox, store, filtersPath, list, settle, sight, actors }
     }
@@ -3673,7 +3637,7 @@ describe("Inbox", () => {
       },
     )
 
-    test("a keep with missing items only defers a possible match on a thread with a timeline", async () => {
+    test("only defers filter clearing for a keep rule when the thread has a timeline and could match", async () => {
       const { state, sight } = setup([
         all,
         { ...urgent, repo: "o/other" },
@@ -3693,7 +3657,7 @@ describe("Inbox", () => {
       expect(other.state.writes).toEqual(["done discussion"])
     })
 
-    test("a title rule matches with or without a timeline, and an item rule only with one", async () => {
+    test("matches title rules without a timeline but requires a timeline for item rules", async () => {
       const title = setup([{ id: "bumps", name: "bumps", title: ["bump"] }])
       title.state.timelineError = new Error("GitHub 502")
       expect(await title.sight(0, [], "subscribed", "Bump foo")).toEqual([])
@@ -3716,7 +3680,7 @@ describe("Inbox", () => {
       expect(items.actors()).toEqual([])
     })
 
-    test("an item rule judges the news since the previous sighting, and its done records it", async () => {
+    test("evaluates item rules against news since the previous sighting and records it in why", async () => {
       const { sight, actors, store, inbox, state } = setup([BOTS])
       expect(await sight(0, [comment(1, "bob", 0)])).toEqual([id("t")])
       expect(actors()).toEqual([])
@@ -3735,7 +3699,7 @@ describe("Inbox", () => {
       })
     })
 
-    test("a why keeps the ten newest items and their total, and the rule judges them all", async () => {
+    test("evaluates all news items while storing only the ten newest and total count in why", async () => {
       const bots = Array.from({ length: 30 }, (_, i) => comment(i + 1, "ci[bot]", i))
       const all = setup([BOTS])
       expect(await all.sight(29, bots)).toEqual([])
@@ -3750,7 +3714,7 @@ describe("Inbox", () => {
         newsTotal: 30,
       })
 
-      // Someone else's oldest item, which the why leaves out, still keeps the thread
+      // Even an older item beyond the 10-item why slice prevents the filter from matching.
       const mixed = setup([BOTS])
       expect(await mixed.sight(29, [comment(1, "bob", 0), ...bots.slice(1)])).toEqual([
         id("t"),
@@ -3758,7 +3722,7 @@ describe("Inbox", () => {
       expect(mixed.actors()).toEqual([])
     })
 
-    test("an item rule leaves out the user's own items, and needs one by someone else", async () => {
+    test("excludes the user's own items when evaluating item rules and requires at least one item by others", async () => {
       const mine = comment(3, "me", 0)
       const opened = setup([BOTS], { author: "me" })
       expect(await opened.sight(1, [mine, comment(1, "ci[bot]", 1)], "author")).toEqual([])
@@ -3776,7 +3740,7 @@ describe("Inbox", () => {
       expect(alone.actors()).toEqual(["own done"])
     })
 
-    test("a rule that skips addressed threads keeps a mention and a team mention", async () => {
+    test("skipIfAddressed keeps threads with body mentions or team mentions", async () => {
       const mention = setup([TITLE])
       const ping = comment(1, "bob", 0, "@me can you look")
       expect(await mention.sight(0, [ping], "subscribed", "Bump foo")).toEqual([id("t")])
@@ -3790,7 +3754,7 @@ describe("Inbox", () => {
       expect(team.state.writes).toEqual([])
     })
 
-    test("a sweep leaves a thread with a held action, which Undo brings back", async () => {
+    test("skips threads with a held user action during a sweep so Undo still works", async () => {
       const { sight, settle, actors, filtersPath, inbox, state } = setup(null, {
         undoMs: 500,
       })
@@ -3806,14 +3770,14 @@ describe("Inbox", () => {
       expect(actors()).toEqual([])
     })
 
-    test("a rule without skipIfAddressed marks a first mention done, even with no timeline", async () => {
+    test("clears a first mention without a timeline when skipIfAddressed is unset", async () => {
       const { sight, actors, state } = setup([{ id: "all", name: "all", repo: "o/r" }])
       state.timelineError = new Error("GitHub 502")
       expect(await sight(0, [], "mention")).toEqual([])
       expect(actors()).toEqual(["filter done"])
     })
 
-    test("a thread a filter cleared comes back with activity that doesn't match, with everything since the user's clear", async () => {
+    test("resurfaces a filter-cleared thread on non-matching activity with all items since the user's clear unseen", async () => {
       const { sight, actors, inbox, state } = setup([BOTS])
       expect(await sight(0, [comment(1, "bob", 0)])).toEqual([id("t")])
       inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
@@ -3829,7 +3793,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("a sweep runs when filters.json changes, judging stored timelines fresh for the newest sighting", async () => {
+    test("re-sweeps stored timelines when filters.json changes and clears filterError once valid", async () => {
       const log = captureLog()
       const { sight, settle, actors, filtersPath, inbox, state } = setup(null)
       expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
@@ -3844,7 +3808,7 @@ describe("Inbox", () => {
       expect((await inbox.view()).filterError).toBeNull()
       expect(actors()).toEqual(["filter done"])
       expect(state.writes).toEqual(["done t"])
-      // The done has its request's line and its action's, and the sync counts it
+      // Verify request/action log lines and the sync summary count.
       expect(log.filter((l) => /^(request|action) /.test(l))).toEqual([
         "request done o/r#7 accepted",
         "action filter done o/r#7",
@@ -3856,26 +3820,25 @@ describe("Inbox", () => {
       )
     })
 
-    test("a sweep leaves a thread whose stored timeline is behind its newest sighting", async () => {
+    test("skips threads in a sweep when the stored timeline is behind the newest sighting", async () => {
       const { sight, settle, actors, filtersPath, inbox, state } = setup(null)
       expect(await sight(0, [comment(1, "bob", 0)])).toEqual([id("t")])
       inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
       await expect.poll(() => state.writes).toEqual(["done t"])
       state.timelineError = new Error("GitHub 502")
       expect(await sight(5, [comment(2, "bob", 5)])).toEqual([id("t")])
-      // The title matches, which needs no news, but the sweep judges only
-      // with a fresh timeline
+      // Even a title-only rule waits for a fresh timeline during a sweep.
       writeRules(filtersPath, [{ id: "all", name: "all", title: ["thread"] }])
       expect(await settle()).toEqual([id("t")])
       expect(actors()).toEqual(["user done"])
     })
 
-    test("a sweep stores the timeline it fetches when a later sighting that added nothing stored one, and doesn't fetch it again", async () => {
+    test("stores the fetched timeline under the newest sighting during a sweep to avoid refetching", async () => {
       const { sight, settle, filtersPath, state, store, timeline } = setup(null)
       expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
-      // Bob's label adds nothing, and its sighting stores the timeline
+      // Bob's label adds nothing, while its sighting stores the timeline.
       expect(await sight(5, [event("labeled", "bob", 5)])).toEqual([id("t")])
-      // Carol replies, and GitHub hasn't listed it yet
+      // Carol replies before GitHub lists the new sighting.
       timeline.push(comment(2, "carol", 7))
       writeRules(filtersPath, [{ ...BOTS, itemActors: ["ci[bot]", "bob"] }])
       expect(await settle()).toEqual([id("t")])
@@ -3885,7 +3848,7 @@ describe("Inbox", () => {
       expect(state.timelineFetches).toBe(fetches)
     })
 
-    test("a sweep stores the timeline it fetches for a sighting older than the thread's newest", async () => {
+    test("stores a sweep's fetched timeline at the thread's newest sighting even when judging an older sighting", async () => {
       const { state, client } = makeFakeGitHub()
       state.timelines["o/r#7"] = [comment(1, "bob", 0)]
       state.timelineError = new Error("GitHub 502")
@@ -3894,7 +3857,7 @@ describe("Inbox", () => {
       await syncIdle(inbox)
       inbox.act([{ id: id("a"), arrived: arrivedAt(id("a"), at(20)) }], "done")
       await pastDeadline(inbox)
-      // GitHub lists a sighting of a that is older than b's
+      // Notification a arrives with an updatedAt older than b's.
       state.inbox = [prSighting("a", 10), prSighting("b", 20)]
       await syncIdle(inbox)
       expect(store.inboxRows().map((r) => r.updatedAt)).toEqual([at(10)])
@@ -3904,7 +3867,7 @@ describe("Inbox", () => {
       expect(store.timeline(id("a"), at(20))?.map((e) => e.id)).toEqual([1, 2])
     })
 
-    test("a sweep's timeline fetch that succeeds resets the count of failed ones", async () => {
+    test("resets the failed timeline fetch counter after a successful sweep fetch", async () => {
       const log = captureLog()
       const { sight, settle, filtersPath, state } = setup([BOTS])
       // On arrival, then in the sweep of the next sync
@@ -3915,7 +3878,7 @@ describe("Inbox", () => {
       expect(await settle()).toEqual([id("t")])
       state.timelineError = null
       expect(await settle()).toEqual([id("t")])
-      // A rule that matches the stored timeline, which then fails to fetch
+      // Add a matching rule, then fail the next fetch; retry count should start fresh.
       writeRules(filtersPath, [{ ...BOTS, itemActors: ["ci[bot]", "carol"] }])
       state.timelineError = new Error("GitHub 502")
       const fetches = state.timelineFetches
@@ -3924,7 +3887,7 @@ describe("Inbox", () => {
       expect(log.filter((l) => l.includes("gave up"))).toEqual([])
     })
 
-    test("a rule that looks at text or items keeps a thread whose items or opening body are unknown", async () => {
+    test("keeps threads with missing items or opening body when a rule inspects body or items", async () => {
       const quiet = { id: "quiet", name: "quiet", repo: "o/r", excludeBody: ["urgent"] }
       const discussion = "https://api.github.com/repos/o/r/discussions/3"
       const reply = "https://api.github.com/repos/o/r/discussions/comments/30"
@@ -3950,7 +3913,7 @@ describe("Inbox", () => {
         notify("issue", "Issue", null, COMMENT_URL),
         // No subject, so no opening body
         notify("gone", "Release", `${release}0`, null),
-        // A release has no items, and its notes are known
+        // Releases have no timeline items; their body is already known.
         notify("release", "Release", release, null),
       ]
       expect((await settle()).toSorted()).toEqual(
@@ -3958,11 +3921,11 @@ describe("Inbox", () => {
       )
     })
 
-    test("a sweep sends no done for a thread whose newer sighting couldn't be fetched", async () => {
+    test("skips sending done in a sweep when a newer sighting's subject fetch failed", async () => {
       const { sight, filtersPath, client, state } = setup(null)
       expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
       writeRules(filtersPath, [BOTS])
-      // GitHub lists the thread again for bob's comment, and its subject fetch fails
+      // GitHub lists the thread again for bob's comment while the subject fetch fails.
       client.getSubject = async () => {
         throw new Error("GitHub 502")
       }
@@ -3970,7 +3933,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
     })
 
-    test("a sweep leaves a thread whose notification GitHub no longer lists, since it was marked done elsewhere", async () => {
+    test("skips sweeping notifications GitHub no longer lists, and judges them again if relisted", async () => {
       const { sight, settle, actors, filtersPath, state } = setup(null)
       expect(await sight(0, [comment(1, "ci[bot]", 0)])).toEqual([id("t")])
       state.inbox = []
@@ -3984,7 +3947,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["done t"])
     })
 
-    test("a sweep leaves threads in skipped repos, and nothing is sent for them", async () => {
+    test("skips threads in skipRepos during a sweep without sending writes", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const first = setup(null, { repo: "o/secret", dbPath })
@@ -4012,7 +3975,7 @@ describe("Inbox", () => {
       const kept = (log: string[]) =>
         log.filter((l) => /^(stderr: )?(kept|gave up) /.test(l))
 
-      test("a keep rule keeps a thread an ordinary rule matches, logged once per sighting, with its files fetched once per head commit", async () => {
+      test("keep rule overrides matching filters, logs once per sighting, and fetches files once per head SHA", async () => {
         const log = captureLog()
         const { sight, settle, actors, inbox, state } = setup([BUNDLES, NEXUS])
         state.files["o/r#7"] = modified("src/lib.rs", "openapi/nexus/nexus-1.json")
@@ -4045,7 +4008,7 @@ describe("Inbox", () => {
         expect(actors()).toEqual(["user done", "user done", "filter done"])
       })
 
-      test("a pull request's files are fetched at each new head whatever the rules, and an issue's never", async () => {
+      test("fetches changed files for PRs on each new head regardless of rules, and never for issues", async () => {
         const none = setup(null)
         expect(await none.sight(0, [])).toEqual([id("t")])
         expect(await none.sight(5, [])).toEqual([id("t")])
@@ -4064,7 +4027,7 @@ describe("Inbox", () => {
         expect(issue.state.fileFetches).toBe(0)
       })
 
-      test("a failed files fetch keeps the thread, and is tried at the next two syncs and no more, with nothing stored", async () => {
+      test("keeps the thread when fetching files fails, retries up to three times without caching, and still lets the page fetch on demand", async () => {
         const log = captureLog()
         const { sight, settle, actors, state, store, inbox } = setup([BUNDLES, NEXUS])
         state.filesError = new Error("GitHub 502")
@@ -4081,8 +4044,7 @@ describe("Inbox", () => {
           "stderr: gave up on the changed files of o/r#7 after 3 failed fetches: GitHub 502",
           "kept o/r#7: rule nexus",
         ])
-        // A failed fetch isn't GitHub giving no list, so the page fetches the
-        // files and stores them
+        // Failed fetches aren't cached as null, so opening the thread fetches and stores files.
         expect(store.files(id("t"), HEAD_SHA)).toBeUndefined()
         state.files["o/r#7"] = modified("openapi/nexus/nexus.json")
         expect((await inbox.pages.thread(id("t")))!.pull!.files).toMatchObject({
@@ -4092,7 +4054,7 @@ describe("Inbox", () => {
         expect(state.fileFetches).toBe(4)
       })
 
-      test("an ordinary rule with files marks done a pull request that changes them, and keeps one whose files are unknown", async () => {
+      test("matches file rules against current and previous paths, and keeps PRs with unknown file lists", async () => {
         const DOCS = { id: "docs", name: "docs", repo: "o/r", files: ["docs/**"] }
         const docs = setup([DOCS])
         docs.state.files["o/r#7"] = modified("docs/a/b.md")
@@ -4119,9 +4081,8 @@ describe("Inbox", () => {
     })
   })
 
-  describe("an inbox row's unseen", () => {
-    /** A synced inbox with PR "p", which has `comments` by bob at T0, and
-     *  release "r", neither of which has a latest comment */
+  describe("inbox row unseen state", () => {
+    /** Synced inbox with PR `"p"` (`comments` comments by bob at T0) and release `"r"`, neither with a latestCommentUrl. */
     const setup = async (comments = 1) => {
       const { state, client } = makeFakeGitHub()
       const n = (id: string, kind = "PullRequest", url: string | null = PR_URL) => {
@@ -4139,7 +4100,7 @@ describe("Inbox", () => {
       const { inbox } = makeInbox(client)
       await inbox.view()
       await inbox.idle()
-      /** Each row's unseen, by thread */
+      /** Maps `"p"` and `"r"` to their current row `unseen` flags. */
       const unseen = async () => {
         const { rows } = await inbox.view()
         return Object.fromEntries(
@@ -4149,10 +4110,10 @@ describe("Inbox", () => {
       return { state, inbox, unseen }
     }
 
-    test("is set until the thread is opened with everything on its page seen", async () => {
+    test("stays unseen until the thread is opened and every rendered item is marked seen", async () => {
       const { inbox, unseen } = await setup()
       expect(await unseen()).toEqual({ p: true, r: true })
-      // Opened with its comment still unseen, and then with it seen
+      // First open with the comment still unseen, then mark it seen.
       expect(inbox.markSeen(id("p"), arrivedAt(id("p"), T0), [])).toBe(true)
       expect(await unseen()).toEqual({ p: true, r: true })
       expect(inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])).toBe(true)
@@ -4162,7 +4123,7 @@ describe("Inbox", () => {
       expect(await unseen()).toEqual({ p: false, r: false })
     })
 
-    test("counts only the items the thread's page shows", async () => {
+    test("counts only items rendered on the thread page", async () => {
       const { inbox, unseen } = await setup(25)
       // Before the first clear, the page shows the newest 20
       const shown = Array.from({ length: 20 }, (_, i) => `commented:${i + 6}`)
@@ -4170,7 +4131,7 @@ describe("Inbox", () => {
       expect((await unseen()).p).toBe(false)
     })
 
-    test("is set again by a newer sighting, which an open at an older one doesn't clear", async () => {
+    test("resets to unseen on a newer sighting and ignores markSeen calls for older sightings", async () => {
       const { state, inbox, unseen } = await setup()
       inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])
       inbox.markSeen(id("r"), arrivedAt(id("r"), T0), [])
@@ -4186,11 +4147,10 @@ describe("Inbox", () => {
       expect((await unseen()).r).toBe(false)
     })
 
-    test("isn't set by someone else's unseen label or milestone change, which the page still lists as unseen", async () => {
+    test("ignores unseen label and milestone events by others on the row while keeping them unseen on the page", async () => {
       const { state, inbox, unseen } = await setup()
       inbox.markSeen(id("p"), arrivedAt(id("p"), T0), ["commented:1"])
-      // The user comments, and then alice sets a milestone, which GitHub
-      // sends no notification for, before the notification of the comment
+      // User comments, then alice sets a milestone (unnotified) before the sighting arrives.
       const milestoned: TimelineEvent = {
         event: "milestoned",
         id: 3,
@@ -4210,7 +4170,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("a seen report changes the inbox's version only when it records something new", async () => {
+    test("bumps inbox version only when markSeen records new seen or opened state", async () => {
       const { inbox } = await setup()
       const version = async () => (await inbox.view()).version
       const before = await version()
@@ -4260,11 +4220,9 @@ describe("Inbox", () => {
     await second.close()
   })
 
-  describe("a user action", () => {
+  describe("user actions", () => {
     type FakeState = ReturnType<typeof makeFakeGitHub>["state"]
-    /** A synced inbox, live unless `mode` says otherwise, whose writes throw
-     *  the error set in `errors` for a request's next attempt, such as
-     *  "done 1". `wrap` changes the fake client. */
+    /** Synced inbox (live by default) with one-shot write errors keyed by `"op id"` and an optional client wrapper. */
     const start = async (
       opts: {
         mode?: Mode
@@ -4297,7 +4255,7 @@ describe("Inbox", () => {
       const failures = async () => (await inbox.view()).failures
       return { state: fake.state, errors, inbox, store, rows, failures }
     }
-    /** A client whose writes go through the real transport, to `respond` */
+    /** Wraps `client.write` to run through the real HTTP client backed by `respond`. */
     const transported =
       (respond: (url: string) => Response | Promise<Response>) =>
       (client: GitHubClient) => ({
@@ -4308,7 +4266,7 @@ describe("Inbox", () => {
         ).write,
       })
 
-    test("Done sends nothing and writes nothing before its deadline, and then one done and its action", async () => {
+    test("Done holds until the undo deadline, then sends one request and records the action", async () => {
       const { state, inbox, store, rows } = await start()
       inbox.act(shown(id("1")), "done")
       expect(state.writes).toEqual([])
@@ -4320,7 +4278,7 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([id("2")])
     })
 
-    test("Unsubscribe sends the subscription request and then the done, each an action", async () => {
+    test("Unsubscribe sends unsubscribe then done and records both actions", async () => {
       const { state, inbox, store } = await start()
       inbox.act(shown(id("1")), "unsubscribe")
       await pastDeadline(inbox)
@@ -4335,7 +4293,7 @@ describe("Inbox", () => {
       })
     })
 
-    test("Undo in the window sends and writes nothing, and after the deadline is refused", async () => {
+    test("Undo cancels within the window and returns null after the deadline", async () => {
       const { state, inbox, store, rows } = await start()
       const batch = batchOf(inbox.act(shown(id("1")), "done"))
       expect(inbox.undo(batch)).toEqual([id("1")])
@@ -4351,7 +4309,7 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
-    test("an undo drops only its own batch", async () => {
+    test("Undo cancels only its own batch", async () => {
       const { state, inbox, rows } = await start()
       // Two devices act on different threads; the first one's undo comes last
       const first = batchOf(inbox.act(shown(id("1")), "done"))
@@ -4364,7 +4322,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
     })
 
-    test("an undo of a batch from before a restart drops nothing", async () => {
+    test("Undo ignores batch IDs from before a restart", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const first = await start({ dbPath })
@@ -4376,7 +4334,7 @@ describe("Inbox", () => {
       expect(inbox.undo(stale)).toBeNull()
     })
 
-    test("the page is told to stop offering Undo a second before the deadline", async () => {
+    test("reports an undoMs window one second shorter than the server deadline", async () => {
       const { inbox } = makeInbox(makeFakeGitHub().client, { undoMs: 5000 })
       await inbox.sync()
       expect(inbox.act(shown(id("1")), "done")).toEqual({
@@ -4385,7 +4343,7 @@ describe("Inbox", () => {
       })
     })
 
-    test("a failed done writes nothing and brings the thread back with the error, until it is acted on again", async () => {
+    test("restores the thread with an error when Done fails and clears the error on retry", async () => {
       const { state, errors, inbox, store, rows, failures } = await start()
       errors.set("done 1", new Error("GitHub 422: nope"))
       inbox.act(shown(id("1")), "done")
@@ -4403,7 +4361,7 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
-    test("a failed done's error goes when it is dismissed, or when the thread leaves the inbox", async () => {
+    test("clears a failure error when dismissed or when the thread leaves the inbox", async () => {
       const { state, errors, inbox, store, rows, failures } = await start()
       const fail = async (n: string) => {
         errors.set(`done ${n}`, new Error("GitHub 503: Server Error"))
@@ -4424,7 +4382,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["done 1", "done 2"])
     })
 
-    test("an Unsubscribe whose subscription request fails sends no done and writes nothing", async () => {
+    test("skips sending done and records nothing if the unsubscribe request fails", async () => {
       const { state, errors, inbox, store, rows, failures } = await start()
       errors.set("unsubscribe 1", new Error("GitHub 422: nope"))
       inbox.act(shown(id("1")), "unsubscribe")
@@ -4435,7 +4393,7 @@ describe("Inbox", () => {
       expect(await failures()).toMatchObject([{ threadId: id("1"), kind: "unsubscribe" }])
     })
 
-    test("an Unsubscribe whose done fails leaves the thread back and unsubscribed, with the error", async () => {
+    test("keeps the thread in the inbox as unsubscribed with an error if the follow-up done fails", async () => {
       const { state, errors, inbox, store, failures } = await start()
       errors.set("done 1", new Error("GitHub 422: nope"))
       inbox.act(shown(id("1")), "unsubscribe")
@@ -4456,34 +4414,31 @@ describe("Inbox", () => {
         },
       },
       { name: "a 502", respond: () => new Response("{}", { status: 502 }) },
-    ])(
-      "$name on a done writes nothing, and Done again sends again",
-      async ({ respond }) => {
-        let attempts = 0
-        const { inbox, store, rows, failures } = await start({
-          wrap: transported(() =>
-            attempts++ ? new Response(null, { status: 205 }) : respond(),
-          ),
-        })
-        inbox.act(shown(id("1")), "done")
-        await pastDeadline(inbox)
-        expect(attempts).toBe(1)
-        expect(store.actionsFor(id("1"))).toEqual([])
-        expect(await rows()).toEqual([id("1"), id("2")])
-        expect(await failures()).toMatchObject([{ threadId: id("1"), kind: "done" }])
+    ])("$name on Done records nothing and allows retrying", async ({ respond }) => {
+      let attempts = 0
+      const { inbox, store, rows, failures } = await start({
+        wrap: transported(() =>
+          attempts++ ? new Response(null, { status: 205 }) : respond(),
+        ),
+      })
+      inbox.act(shown(id("1")), "done")
+      await pastDeadline(inbox)
+      expect(attempts).toBe(1)
+      expect(store.actionsFor(id("1"))).toEqual([])
+      expect(await rows()).toEqual([id("1"), id("2")])
+      expect(await failures()).toMatchObject([{ threadId: id("1"), kind: "done" }])
 
-        inbox.act(shown(id("1")), "done")
-        await pastDeadline(inbox)
-        expect(attempts).toBe(2)
-        expect(kinds(store, id("1"))).toEqual([["user", "done"]])
-      },
-    )
+      inbox.act(shown(id("1")), "done")
+      await pastDeadline(inbox)
+      expect(attempts).toBe(2)
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
+    })
 
-    test("newer activity before the deadline drops it, with no error, and the thread is back with the activity", async () => {
+    test("drops a held Done without error when newer activity arrives before the deadline", async () => {
       const log = captureLog()
       const { state, inbox, store, failures } = await start()
       inbox.act(shown(id("1")), "done")
-      // GitHub has a newer sighting that sema has not synced yet
+      // GitHub has a newer sighting that has not been synced yet.
       state.inbox = [
         makeNotification("1", T1),
         makeNotification("2", T0, "subscribed", "o/r", 8),
@@ -4499,12 +4454,11 @@ describe("Inbox", () => {
       expect(log).toContain("dropped user done o/r#7: newer activity")
     })
 
-    test("a sync running at the deadline holds the send, which uses what it recorded", async () => {
+    test("waits for an in-flight sync at the deadline and evaluates against its results", async () => {
       const gate = Promise.withResolvers<void>()
       let listings = 0
       const { state, inbox, store, rows } = await start({
-        // The second listing waits for the gate, and the later ones have
-        // nothing new
+        // Hold the second listing at gate; return 304 for any later listing.
         wrap: (client) => ({
           ...client,
           async listInbox(since) {
@@ -4531,7 +4485,7 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([id("1"), id("2")])
     })
 
-    test("an action during a sync's fetches is sent after the sync, whose rules judge without it", async () => {
+    test("defers actions queued mid-sync until the sync finishes and lets user Done cover own-only sightings", async () => {
       const fetching = Promise.withResolvers<void>()
       const fetched = Promise.withResolvers<void>()
       let holding = false
@@ -4573,16 +4527,14 @@ describe("Inbox", () => {
       await syncing
       await inbox.idle()
 
-      // With thread 1's first sighting not done, the own rule leaves the
-      // second, which the user's done covers, since it is only the user's own
-      // activity
+      // The own rule leaves the second sighting because the first is unresolved; the user's Done covers both.
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
       expect(state.writes).toEqual(["done 1", "done 2"])
       expect(kinds(store, id("2"))).toEqual([["user", "done"]])
       expect(await rows()).toEqual([])
     })
 
-    test("two actions due together share a complete sync, and after an incomplete one the next syncs again", async () => {
+    test("shares a single pre-send sync across co-due actions, but re-syncs after an incomplete sync", async () => {
       // Fake timers, so that both deadlines pass at once
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
       onTestFinished(() => void vi.useRealTimers())
@@ -4614,7 +4566,7 @@ describe("Inbox", () => {
       state.inbox = [...state.inbox, makeNotification("3", T1, "subscribed", "o/r", 9)]
       const before = listings
       await deadline()
-      // The first is dropped for its sync, and the second syncs again
+      // First action fails due to the incomplete sync; second triggers a fresh sync and succeeds.
       expect(listings - before).toBe(2)
       expect(state.writes).toEqual(["done 2"])
       expect(store.actionsFor(id("1"))).toEqual([])
@@ -4631,7 +4583,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["done 2", "done 1", "done 3"])
     })
 
-    test("a thread with a held action is shown again once it has newer activity", async () => {
+    test("unhides a thread with a held action as soon as newer activity arrives", async () => {
       const { state, inbox, rows } = await start({ undoMs: 500 })
       inbox.act(shown(id("1")), "done")
       expect(await rows()).toEqual([id("2")])
@@ -4643,7 +4595,7 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([id("1"), id("2")])
     })
 
-    test("Done on a row whose newer sighting is only the user's own activity covers that sighting", async () => {
+    test("Done covers a newer own-only sighting even though the row still displays the earlier timestamp", async () => {
       const { state, inbox, store } = await start({
         wrap: (client, state) => {
           state.inbox = [prSighting("1", T0)]
@@ -4651,7 +4603,7 @@ describe("Inbox", () => {
           return client
         },
       })
-      // The user replies, and the row still shows bob's sighting
+      // The user replies; the row still displays bob's earlier sighting.
       state.inbox = [prSighting("1", T1)]
       state.timelines["o/r#7"]!.push(comment(2, "me", T1))
       await inbox.sync()
@@ -4663,7 +4615,7 @@ describe("Inbox", () => {
       expect(store.threadData(id("1"))?.clearedSince).toBe(T1)
     })
 
-    test("Done on a thread with two notifications sends a done for each, and Done after GitHub refuses one sends only that one", async () => {
+    test("Done sends writes for every notification on a thread and retries only failed ones", async () => {
       const { state, errors, inbox, store, rows, failures } = await start()
       // A second notification about pull request 7
       state.inbox = [makeNotification("1"), makeNotification("3", T1)]
@@ -4690,11 +4642,10 @@ describe("Inbox", () => {
       expect(await rows()).toEqual([id("2")])
     })
 
-    test("an action that GitHub partly refuses drops a rule's done that waited for it, so the thread keeps its error", async () => {
+    test("drops a waiting rule done after a partially failed user action so the thread keeps its error", async () => {
       const { state, errors, inbox, store, rows, failures } = await start({
         wrap: (client, state) => {
-          // A merged pull request with an earlier mention, whose timeline
-          // can't be fetched, so no rule judges it yet
+          // Merged PR with an earlier mention; initial timeline fetch fails so no rule acts yet.
           state.inbox = [prSighting("1", T1), prSighting("3", T0, "mention")]
           state.subjects[PR_URL] = {
             ...state.subjects[PR_URL],
@@ -4708,15 +4659,13 @@ describe("Inbox", () => {
       })
       expect(id("3")).toBe(id("1"))
       state.timelineError = null
-      // The sync before the send has the merged rule decide while the
-      // Unsubscribe is held. GitHub then refuses the mention's done.
+      // Pre-send sync lets the merged rule match while Unsubscribe is held, then done 3 fails.
       errors.set("done 3", new Error("GitHub 502"))
       inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), T0) }], "unsubscribe")
       await pastDeadline(inbox)
       const sent = ["unsubscribe 1", "done 1", "unsubscribe 3", "done 3"]
       expect(state.writes).toEqual(sent)
-      // The rule judged the sighting that the user's done resolved, and the
-      // one left addresses the user
+      // Only the mention sighting remains, so the merged rule does not clear it.
       await inbox.sync()
       expect(state.writes).toEqual(sent)
       expect(kinds(store, id("1")).map(([actor]) => actor)).toEqual([
@@ -4728,7 +4677,7 @@ describe("Inbox", () => {
       expect(await rows()).toContain(id("1"))
     })
 
-    test("Done on a pull request with two failed runs sends three dones, Unsubscribe sends its subscription only for the pull request, and Undo cancels all", async () => {
+    test("sends done for PR and failed-run notifications, unsubscribes only the PR, and cancels all on Undo", async () => {
       const { state, inbox, store } = await start()
       const failed = (id: string, minute: number) => ({
         ...makeNotification(id, at(minute).replace(":00.000Z", ":25.000Z"), "ci_activity"),
@@ -4769,13 +4718,12 @@ describe("Inbox", () => {
       inbox.act(newest, "unsubscribe")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["unsubscribe 1", "done 1", "done c1", "done c2"])
-      // The latest done is a failed run's, and the Done list and the thread
-      // page still have the Unsubscribe
+      // Even though the newest done is a CheckSuite's, doneRows and thread page still report unsubscribed.
       expect(store.doneRows(null, 10).rows[0]?.done.unsubscribed).toBe(true)
       expect((await inbox.pages.thread(id("1")))?.done?.unsubscribed).toBe(true)
     })
 
-    test("an Unsubscribe from a page that missed another device's Done is sent", async () => {
+    test("still sends Unsubscribe when another tab already marked the thread done", async () => {
       const { state, inbox } = await start()
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
@@ -4784,7 +4732,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["done 1", "unsubscribe 1"])
     })
 
-    test("a second action on a thread with a held action is refused as stale", async () => {
+    test("refuses a second action as stale while another action is held on the thread", async () => {
       const { state, inbox } = await start()
       inbox.act(shown(id("1")), "done")
       expect(inbox.act(shown(id("1"), id("2")), "unsubscribe")).toEqual({
@@ -4794,7 +4742,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["done 1"])
     })
 
-    test("an action on a sighting older than the stored one does nothing", async () => {
+    test("rejects actions referencing a sighting older than the latest stored one", async () => {
       const { state, inbox } = await start()
       // The page shows thread 1 at T0, then a sync stores T1
       state.inbox = [
@@ -4810,7 +4758,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["done 1"])
     })
 
-    test("a request is not sent once the listing shows its thread in a skipped repo, and the thread says so", async () => {
+    test("drops a held action and surfaces an error if the pre-send sync moves the thread into skipRepos", async () => {
       const log = captureLog()
       const { state, inbox, store, failures } = await start({ skipRepos: ["o/secret"] })
       inbox.act(shown(id("1")), "done")
@@ -4833,7 +4781,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("Done on an inbox thread from a repo later added to skipRepos sends nothing, and says so", async () => {
+    test("refuses to send writes for a previously stored thread whose repo was added to skipRepos", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const secret = (client: GitHubClient, state: FakeState) => {
@@ -4861,7 +4809,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("a request accepted but not written has an error, and the batch's other threads are sent", async () => {
+    test("surfaces a store write error after GitHub accepts a request without blocking the rest of the batch", async () => {
       captureLog()
       const { state, inbox, store, failures } = await start()
       const write = store.write.bind(store)
@@ -4887,7 +4835,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("a request that fails with an empty message writes nothing", async () => {
+    test("handles a write failure with an empty error message without recording an action", async () => {
       const { errors, inbox, store, failures } = await start()
       errors.set("done 1", new Error(""))
       inbox.act(shown(id("1")), "done")
@@ -4915,7 +4863,7 @@ describe("Inbox", () => {
       expect(sent).toEqual([])
     })
 
-    test("a sync that fails before the send drops it with the sync's error", async () => {
+    test("drops a held action and surfaces the error when the pre-send sync fails", async () => {
       const { state, inbox, store, rows, failures } = await start()
       inbox.act(shown(id("1")), "unsubscribe")
       const log = captureLog()
@@ -4935,7 +4883,7 @@ describe("Inbox", () => {
       expect(log.join()).not.toContain("private detail")
     })
 
-    test("a send due behind a sync that GitHub throttles waits for GitHub's time, with no listing", async () => {
+    test("holds a due write when the preceding sync is rate-limited without re-listing", async () => {
       const gate = Promise.withResolvers<void>()
       let gated = false
       const { state, inbox } = await start({
@@ -4950,7 +4898,7 @@ describe("Inbox", () => {
       gated = true
       const syncing = inbox.sync()
       inbox.act(shown(id("1")), "done")
-      // The deadline passes, and the send waits for the sync
+      // The deadline passes while the sync is still in flight; the send waits for it.
       await new Promise((r) => setTimeout(r, UNDO_MS + 10))
       gated = false
       state.listingError = Object.assign(new Error("GitHub 429"), {
@@ -4964,7 +4912,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
     })
 
-    test("a sync during a throttle, such as a Refresh, lists nothing", async () => {
+    test("skips listing during rate-limit backoff even on forced sync", async () => {
       const { state, inbox } = await start()
       state.listingError = Object.assign(new Error("GitHub 429"), {
         rateLimit: { retryAfterMs: 60_000 },
@@ -4976,7 +4924,7 @@ describe("Inbox", () => {
       expect(state.listings.length).toBe(listed)
     })
 
-    test("a sync queued at shutdown lists nothing", async () => {
+    test("drops a queued sync on close without listing again", async () => {
       const gate = Promise.withResolvers<void>()
       let gated = false
       let calls = 0
@@ -5001,7 +4949,7 @@ describe("Inbox", () => {
       expect(calls).toBe(2)
     })
 
-    test("a thread view in flight at shutdown fails as closed", async () => {
+    test("rejects an in-flight thread view when the inbox closes", async () => {
       const gate = Promise.withResolvers<void>()
       let gated = false
       const { state, inbox } = await start({
@@ -5025,7 +4973,7 @@ describe("Inbox", () => {
       await expect(viewing).rejects.toThrow("Inbox is closed")
     })
 
-    test("shutdown drops a held action, and lets a request in flight finish and be written", async () => {
+    test("close() drops held actions while waiting for in-flight writes to finish and persist", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const held = await start({ dbPath })
@@ -5059,7 +5007,7 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "unsubscribe"]])
     })
 
-    test("a shutdown sends a held action at once, and an undo while it sends is too late", async () => {
+    test("flush() sends held actions immediately and rejects further Undo or act calls", async () => {
       const { state, inbox, store } = await start()
       const batch = batchOf(inbox.act(shown(id("1")), "done"))
       const listed = state.listings.length
@@ -5072,7 +5020,7 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
-    test("in simulate, a shutdown records a held action at once", async () => {
+    test("flush() records held actions immediately in simulate mode without sending writes", async () => {
       const { state, inbox, store } = await start({ mode: "simulate" })
       inbox.act(shown(id("1")), "unsubscribe")
       await inbox.flush()
@@ -5083,7 +5031,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
     })
 
-    test("a shutdown during a throttle drops a held action and logs it", async () => {
+    test("flush() drops and logs held actions while rate-limited", async () => {
       const log = captureLog()
       const { state, inbox, store } = await start()
       inbox.act(shown(id("1")), "done")
@@ -5097,7 +5045,7 @@ describe("Inbox", () => {
       expect(log).toContain("dropped user done o/r#7: GitHub is throttling requests")
     })
 
-    test("in simulate, nothing is sent, and the action is written at its deadline", async () => {
+    test("records actions at the deadline in simulate mode without sending writes", async () => {
       const { state, inbox, store } = await start({ mode: "simulate" })
       inbox.act(shown(id("1")), "unsubscribe")
       expect(store.actionsFor(id("1"))).toEqual([])
@@ -5109,7 +5057,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual([])
     })
 
-    test("a restart sends nothing", async () => {
+    test("does not send held actions after a restart", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const first = await start({ dbPath })
@@ -5124,9 +5072,8 @@ describe("Inbox", () => {
     })
   })
 
-  describe("a rule's done", () => {
-    /** Threads that the own rule, the merged rule, and a title filter each
-     *  clear on arrival. Returns the filters file. */
+  describe("rule dones", () => {
+    /** Seeds three threads cleared by own, merged, and title filter rules, and returns `filtersPath`. */
     const setup = (state: ReturnType<typeof makeFakeGitHub>["state"]) => {
       tmp ??= mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const filtersPath = join(tmp, "filters.json")
@@ -5157,7 +5104,7 @@ describe("Inbox", () => {
       return filtersPath
     }
 
-    test("that the user's held Done kept back and then covered is not logged or counted", async () => {
+    test("does not log or count a filter match that a held user Done already covered", async () => {
       const log = captureLog()
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
@@ -5180,7 +5127,7 @@ describe("Inbox", () => {
       )
     })
 
-    test("is sent in the sync that decides it and written once GitHub accepts it", async () => {
+    test("sends rule dones during the deciding sync and records them once accepted", async () => {
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
       const { inbox, store } = makeInbox(client, { mode: "live", filtersPath })
@@ -5194,7 +5141,7 @@ describe("Inbox", () => {
       expect((await inbox.view()).rows).toEqual([])
     })
 
-    test("that fails writes nothing, and the next sync sends it again", async () => {
+    test("records nothing on write failure and retries on the next sync even on 304", async () => {
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
       let failing = true
@@ -5224,7 +5171,7 @@ describe("Inbox", () => {
       expect(kinds(store, id("own"))).toEqual([["own", "done"]])
     })
 
-    test("that failed doesn't keep a rule from judging a new sighting in the sync that stores it", async () => {
+    test("re-evaluates rules on a new sighting even after a prior rule write failed", async () => {
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
       let failing = true
@@ -5239,8 +5186,7 @@ describe("Inbox", () => {
       await inbox.sync()
       failing = false
       state.writes = []
-      // Bob labels the filter's thread, which adds nothing to it, so the
-      // filter still judges the first sighting
+      // Bob's label adds nothing, so the filter re-judges the first sighting and covers the newer one.
       state.timelines["o/r#3"]!.push(event("labeled", "bob", 10))
       state.inbox = state.inbox.map((n) =>
         n.id === "filter" ? { ...n, updatedAt: T1 } : n,
@@ -5253,7 +5199,7 @@ describe("Inbox", () => {
       )
     })
 
-    test("that failed isn't sent again while GitHub lists a newer notification that sema couldn't fetch, or once its repo is skipped", async () => {
+    test("skips retrying a failed rule done if a newer sighting failed to fetch or the repo is skipped", async () => {
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
       let failing = true
@@ -5276,8 +5222,7 @@ describe("Inbox", () => {
       await inbox.sync()
       failing = false
       state.writes = []
-      // The filter's thread has a newer notification that can't be fetched,
-      // and the own rule's thread moved to a skipped repo
+      // Filter thread gets an unfetchable sighting; own thread moves into skipRepos.
       state.inbox = state.inbox.map((n) =>
         n.id === "filter"
           ? { ...n, updatedAt: T1 }
@@ -5295,7 +5240,7 @@ describe("Inbox", () => {
       beforeEach(() => vi.useFakeTimers())
       afterEach(() => vi.useRealTimers())
 
-      test("stops the sync's other dones, and holds every send until GitHub's time", async () => {
+      test("aborts remaining rule writes on 429 and holds all sends until retryAfterMs elapses", async () => {
         const { state, client } = makeFakeGitHub()
         const filtersPath = setup(state)
         state.inbox.push(makeNotification("1"))
@@ -5331,7 +5276,7 @@ describe("Inbox", () => {
       })
     })
 
-    test("is held, with every later request, by a throttled read in the same sync", async () => {
+    test("holds rule writes and subsequent syncs when a timeline read is rate-limited", async () => {
       captureLog()
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
@@ -5357,7 +5302,7 @@ describe("Inbox", () => {
       expect(state.listings.length).toBe(listed)
     })
 
-    test("is held, with every later request, by a throttled files fetch in the same sync", async () => {
+    test("holds rule writes and subsequent syncs when a files fetch is rate-limited", async () => {
       captureLog()
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
@@ -5381,7 +5326,7 @@ describe("Inbox", () => {
       expect(state.listings.length).toBe(listed)
     })
 
-    test("in simulate is written at once, with nothing sent", async () => {
+    test("writes rule dones immediately in simulate mode without sending requests", async () => {
       const { state, client } = makeFakeGitHub()
       const filtersPath = setup(state)
       const { inbox, store } = makeInbox(client, { filtersPath })
@@ -5395,7 +5340,7 @@ describe("Inbox", () => {
   describe("background sync", () => {
     const MIN = 60_000
     const IDLE = 15 * MIN
-    /** The fake GitHub of each test, whose listings no test makes too soon */
+    /** Active fake GitHub instances, checked for poll-interval violations after each test. */
     const fakes: ReturnType<typeof makeFakeGitHub>[] = []
     beforeEach(() => vi.useFakeTimers())
     afterEach(() => {
@@ -5404,8 +5349,7 @@ describe("Inbox", () => {
         expect(state.pollViolations, "listings too soon").toEqual([])
     })
 
-    /** An inbox that syncs every IDLE with no page open, and when it listed
-     *  notifications, in ms since it started */
+    /** Starts an inbox with `IDLE` background polling and helpers to advance time and read listing timestamps. */
     const start = (
       opts: { mode?: Mode; undoMs?: number; idleSyncMs?: number } = {},
       setup: (state: ReturnType<typeof makeFakeGitHub>["state"]) => void = () => {},
@@ -5435,7 +5379,7 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0, IDLE, 2 * IDLE])
     })
 
-    test("a page coming back into view syncs at once when the poll interval has passed, once for two wakes together, and otherwise when it has", async () => {
+    test("wake() deduplicates calls, syncs immediately past the poll interval, or schedules at the poll interval", async () => {
       const { inbox, after, listed } = start()
       await inbox.idle()
       await after(MIN / 2)
@@ -5454,7 +5398,7 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0, MIN, 11 * MIN])
     })
 
-    test("a page asking soon after a sync moves the next one to the poll interval", async () => {
+    test("shortens the next scheduled sync to the poll interval when a page polls soon after a sync", async () => {
       const { inbox, after, listed } = start()
       await inbox.idle()
       await after(MIN / 2)
@@ -5467,7 +5411,7 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0, MIN])
     })
 
-    test("a page asking when the data is stale syncs at once, and the schedule falls back to idle once it stops asking", async () => {
+    test("syncs immediately on view() when stale and falls back to the idle interval after the page goes quiet", async () => {
       const { inbox, after, listed } = start()
       await inbox.idle()
       await after(5 * MIN)
@@ -5507,7 +5451,7 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0, 20 * MIN, 40 * MIN])
     })
 
-    test("a failed sync is shown and followed by another at the idle interval", async () => {
+    test("surfaces listing errors on the view and retries on the idle interval", async () => {
       const { state, inbox, after, listed } = start({}, (state) => {
         state.listingError = new Error("GitHub 502 listing notifications: bad gateway")
       })
@@ -5526,7 +5470,7 @@ describe("Inbox", () => {
       expect((await inbox.view()).error).toBeNull()
     })
 
-    test("a rate-limited sync waits until GitHub's retry time", async () => {
+    test("waits until retryAfterMs before syncing again after a 429", async () => {
       const { state, inbox, after, listed } = start({}, (state) => {
         state.listingError = Object.assign(new Error("GitHub 429 listing notifications"), {
           rateLimit: { retryAfterMs: 40 * MIN },
@@ -5542,7 +5486,7 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0, 40 * MIN])
     })
 
-    test("a hidden page asking leaves the next sync at the idle interval", async () => {
+    test("keeps the idle sync interval when polled by a hidden page", async () => {
       const { inbox, after, listed } = start()
       await inbox.idle()
       await after(MIN / 2)
@@ -5553,7 +5497,7 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0, IDLE])
     })
 
-    test("with background sync off, nothing syncs until a page asks", async () => {
+    test("does not sync until view() is called when idleSyncMs is 0", async () => {
       const { inbox, after, listed } = start({ idleSyncMs: 0 })
       await after(2 * IDLE)
       expect(listed()).toEqual([])
@@ -5562,7 +5506,7 @@ describe("Inbox", () => {
       expect(listed()).toEqual([2 * IDLE])
     })
 
-    test("close leaves no timer and starts no sync", async () => {
+    test("close() clears all timers and prevents further syncs", async () => {
       const { inbox, after, listed } = start()
       await inbox.idle()
       await inbox.view()
@@ -5572,7 +5516,7 @@ describe("Inbox", () => {
       expect(listed()).toEqual([0])
     })
 
-    test("a live send due while a rate-limited listing waits holds until GitHub's retry time", async () => {
+    test("holds a live write due during rate-limit backoff until retryAfterMs elapses", async () => {
       const { state, inbox, store, after, listed } = start({ mode: "live", undoMs: 10_000 })
       await inbox.idle()
       await after(MIN)
@@ -5596,7 +5540,7 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
-    test("a rate-limited sync before a live send holds the send until GitHub's retry time", async () => {
+    test("holds a live write until retryAfterMs when its pre-send sync is rate-limited", async () => {
       const { state, inbox, store, after, listed } = start({ mode: "live", undoMs: 10_000 })
       await inbox.idle()
       await after(MIN)
@@ -5618,7 +5562,7 @@ describe("Inbox", () => {
       expect(state.writes).toEqual(["done 1"])
     })
 
-    test("in live mode, a send syncs first and that sync replaces the scheduled one", async () => {
+    test("resets the idle sync schedule after a live write's pre-send sync", async () => {
       const { state, inbox, after, listed } = start({ mode: "live", undoMs: 10_000 })
       await inbox.idle()
       await after(MIN)
@@ -5635,7 +5579,7 @@ describe("Inbox", () => {
   })
 
   describe("log", () => {
-    /** A notification for a thread with no number, which the log names by its id */
+    /** Discussion notification without an issue number, logged by thread ID. */
     const discussion = (id: string): ThreadNotification => ({
       ...makeNotification(id),
       subject: {
@@ -5647,7 +5591,7 @@ describe("Inbox", () => {
     })
     const only = (log: string[], prefix: RegExp) => log.filter((l) => prefix.test(l))
 
-    test("has one line per sync: what GitHub listed, the new sightings, the rules' dones, and its time", async () => {
+    test("logs one summary line per sync with listed, new, rule-done, not-modified, and error status", async () => {
       const log = captureLog()
       const { state, client } = makeFakeGitHub()
       const own = makeNotification("own", T0, "author")
@@ -5677,7 +5621,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("has why a thread couldn't be fetched, without GitHub's message", async () => {
+    test("logs subject fetch failures without leaking GitHub's response body", async () => {
       const log = captureLog()
       const { state, client } = makeFakeGitHub()
       state.inbox = [makeNotification("1", T0)]
@@ -5700,7 +5644,7 @@ describe("Inbox", () => {
       }
     })
 
-    test("has why a pull request with only failed runs couldn't be checked", async () => {
+    test("logs check failures for run-only pull requests", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [makeNotification("1", T0, "ci_activity")]
       const { inbox, store } = makeInbox(client)
@@ -5712,7 +5656,7 @@ describe("Inbox", () => {
       expect(log).toContain("stderr: couldn't check o/r#7 for changes: fetch failed")
     })
 
-    test("counts the threads a throttle holds apart from the one that failed", async () => {
+    test("reports rate-limit-held threads separately from the failed thread in the sync summary", async () => {
       const log = captureLog()
       const { state, client } = makeFakeGitHub()
       state.inbox = [makeNotification("1", T0), makeNotification("2", T1)]

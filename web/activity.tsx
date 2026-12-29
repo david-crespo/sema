@@ -1,6 +1,4 @@
-// The Activity timeline of a thread page, with its review threads, and how a
-// post's text shows: the opening post, the latest comment when there is no
-// other activity, and each item's body.
+// Thread activity timeline, review threads, and post body rendering.
 
 import { Fragment } from "preact"
 import { useLayoutEffect, useRef, useState } from "preact/hooks"
@@ -19,8 +17,7 @@ import {
 } from "./timeline.ts"
 import type { ThreadComment } from "../src/types.ts"
 
-/** The timeline's rows, each review thread after the review it belongs to,
- *  with the date above the first row of each day more than a day ago */
+/** Render timeline rows with review threads under their review and day dividers for older days. */
 export function Rows({ units }: { units: TimelineUnit[] }) {
   const rows = units.flatMap((u) =>
     u.kind === "item" ? [u.entry, ...u.threads] : [u.thread],
@@ -29,8 +26,7 @@ export function Rows({ units }: { units: TimelineUnit[] }) {
   return (
     <>
       {rows.map((r, i) => (
-        // A review thread is a new row when a comment joins or leaves it, so it
-        // lays out again with the new reply showing
+        // Key review threads by comment count so new replies remount and reveal them.
         <Fragment
           key={
             "comments" in r
@@ -48,7 +44,7 @@ export function Rows({ units }: { units: TimelineUnit[] }) {
   )
 }
 
-/** Props for an element showing GitHub's rendered Markdown, or else the plain text */
+/** Props rendering GitHub HTML when present, or plain text as a fallback. */
 const markdown = (html: string | null | undefined, text: string | null | undefined) =>
   html?.trim()
     ? {
@@ -57,8 +53,7 @@ const markdown = (html: string | null | undefined, text: string | null | undefin
       }
     : { class: "event-body markdown-body", children: <p>{text ?? ""}</p> }
 
-/** The opening post, clamped when activity follows unless its full height is
- *  at most 1.5 times the cutoff */
+/** Opening post preview, clamped when activity follows unless its full height is at most 1.5x the cutoff. */
 export function BodyPreview(props: {
   html: string | null
   text: string | null
@@ -117,8 +112,7 @@ export function LatestComment({ comment }: { comment: ThreadComment }) {
   )
 }
 
-/** A row's time: the time of day under the timeline's date, or with `dated`
- *  the date as well */
+/** Formatted timestamp: time of day by default, or date and time with `dated`. */
 const When = ({ at, dated }: { at: string | null; dated?: boolean }) =>
   at ? (
     <time class="event-when nowrap" title={fullTime(at)}>
@@ -126,10 +120,7 @@ const When = ({ at, dated }: { at: string | null; dated?: boolean }) =>
     </time>
   ) : null
 
-/** A review thread: its location and diff once, then its comments, with the
- *  leading seen ones folded, or all of it on one line when nothing is new.
- *  The line says when the thread is resolved, counts the comments and the new
- *  ones, and has the start of the last one. */
+/** Review comment thread with its diff hunk, folding leading seen comments or collapsing to one line when all are seen. */
 function CommentThread({ t }: { t: ReviewThread }) {
   const all = t.folded === t.comments.length
   const [collapsed, setCollapsed] = useState(all)
@@ -214,8 +205,7 @@ function CommentThread({ t }: { t: ReviewThread }) {
   )
 }
 
-/** A timeline item, or with `reply` a comment inside a review thread, which
- *  has its date and no verb */
+/** Single timeline item, or a review-thread reply (with `reply`) showing date instead of verb. */
 function Item(props: { entry: TimelineEntry; reply?: boolean }) {
   const { entry } = props
   const { item: e } = entry
@@ -227,8 +217,7 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
   )
   const look = itemLook(e)
   const flags = ` is-${look.kind}`
-  // A comment in a review thread links from its date, and anything else from
-  // its verb
+  // Review replies link from their date; other items link from their verb.
   const verbLink = !props.reply && !!e.url
   const actionClass = `event-action${look.tone ? ` state-${look.tone}` : ""}${verbLink ? " is-link" : ""}`
   const action = !props.reply && <span class={actionClass}>{oneLineDesc(e)}</span>
@@ -344,7 +333,7 @@ function Item(props: { entry: TimelineEntry; reply?: boolean }) {
   )
 }
 
-/** A GitHub avatar, or the login's first letter when there is no image */
+/** GitHub user avatar, falling back to the login's initial on invalid login or load error. */
 export function Avatar({ login }: { login: string | null }) {
   const [failed, setFailed] = useState(false)
   if (!login || failed || !/^[A-Za-z0-9-]+$/.test(login))

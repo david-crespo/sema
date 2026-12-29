@@ -1,5 +1,4 @@
-// Typed client for sema's JSON API. Development builds also check each
-// response against the server's schemas; production builds leave them out.
+// Typed API client. Development builds validate responses against server Zod schemas.
 
 import { hc } from "hono/client"
 import type { ZodType } from "zod"
@@ -9,19 +8,17 @@ type Schemas = typeof import("../src/types.ts")
 
 export const api = hc<AppType>(location.origin).api
 
-// Production builds drop this branch, so the schemas and zod stay out of them
+// Tree-shaken out of production builds to exclude zod and schemas.
 // oxlint-disable-next-line no-restricted-imports
 const schemas = import.meta.env.DEV ? await import("../src/types.ts") : null
 
-/** `data`, after checking it against a server schema in development builds */
+/** Validate `data` against a server schema in development; no-op in production. */
 export function checked<T>(pick: (s: Schemas) => ZodType, data: T): T {
   if (schemas) pick(schemas).parse(data)
   return data
 }
 
-/** The data the server put in the page's block `id`, checked like a response,
- *  or null when it is missing or doesn't parse. The block is taken out of the
- *  page, so its data is used once. */
+/** Read and remove a one-shot JSON data block embedded in the HTML by the server. */
 export function pageData<T>(id: string, pick: (s: Schemas) => ZodType): T | null {
   const block = document.getElementById(id)
   block?.remove()
@@ -40,8 +37,7 @@ export class HttpError extends Error {
   }
 }
 
-/** An error with the server's message for a failed response, or with its
- *  status when the body is JSON rather than a message */
+/** Build an HttpError using plain-text response bodies, or the HTTP status if JSON or empty. */
 export async function httpError(res: Response) {
   const text = await res.text()
   const json = res.headers.get("content-type")?.includes("json")
@@ -52,11 +48,8 @@ export const errorText = (e: unknown) => (e instanceof Error ? e.message : Strin
 
 let writes: Promise<unknown> = Promise.resolve()
 
-/** Run writes one at a time, in the order the page makes them, so that an
- *  undo reaches the server after the act it undoes. These are the writes the
- *  server answers without waiting on GitHub. A merge or auto-merge request
- *  waits on GitHub, for seconds at times, so it doesn't go through here,
- *  where it would hold up an undo past its deadline. */
+/** Serialize fast UI writes so an undo always reaches the server after its action.
+ *  Slow GitHub-bound requests (merges, auto-merge) bypass this queue to avoid stalling undo. */
 export function serial<T>(send: () => Promise<T>): Promise<T> {
   const res = writes.then(send)
   writes = res.catch(() => {})

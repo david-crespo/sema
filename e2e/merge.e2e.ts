@@ -1,9 +1,5 @@
-// Merging a pull request from the menu of its state pill: Merge and `m` open a
-// dialog that confirms it, a merge marks the thread done, and the dialog
-// shows GitHub's refusal and keeps Merge off when GitHub says the pull
-// request can't merge. Auto-merge and `M` enable auto-merge at once with the
-// method the server picks and mark the thread done, or disable it. Either
-// request may still be in flight when the page has moved on.
+// Pull request merge and auto-merge flows from the state-pill menu and m/M shortcuts:
+// confirmation dialog, mergeability states, GitHub errors, in-flight navigation, and keyboard menu navigation.
 
 import type { Page } from "@playwright/test"
 import type { TimelineEvent } from "../src/types.ts"
@@ -24,8 +20,7 @@ import {
 
 const SHA = "0123456789abcdef0123456789abcdef01234567"
 
-/** Pull request 7 of o/r, whose owner has a fine-grained token, with
- *  `events`, and one in a repo whose owner has none */
+/** Add PR #7 in o/r (which has a fine-grained token) and a second PR in a repo without one. */
 function putPulls(github: FakeGitHub, events: TimelineEvent[] = []) {
   putThread(github, {
     id: "a",
@@ -39,20 +34,21 @@ function putPulls(github: FakeGitHub, events: TimelineEvent[] = []) {
   putThread(github, { id: "b", title: "Add caching" })
 }
 
-/** The state pill, which opens the merge menu */
+/** State pill button that opens the merge menu. */
 const pill = (page: Page) => page.locator(".pill-menu")
 const menu = (page: Page) => page.locator(".merge-menu")
-// Hidden ones too, since the keys work with the menu closed
+/** Merge menu item (includes hidden state since shortcuts work with the menu closed). */
 const mergeButton = (page: Page) =>
   menu(page).getByRole("menuitem", { name: "Merge…", includeHidden: true })
+/** Auto-merge menu item (includes hidden state since shortcuts work with the menu closed). */
 const autoMergeButton = (page: Page, label = "Enable auto-merge") =>
   menu(page).getByRole("menuitem", { name: label, includeHidden: true })
-/** The pill while auto-merge is enabled, which says so in its name */
+/** State pill when auto-merge is enabled. */
 const autoMergePill = (page: Page) =>
   page.getByRole("button", { name: "Open, auto-merge enabled" })
 const dialog = (page: Page) => page.getByRole("dialog", { name: "Merge pull request" })
 
-test("Merge and m open a dialog that Cancel and Escape close, and its Merge merges with the method chosen and marks the thread done", async ({
+test("Merge menu item and m open the merge dialog, close on Cancel/Escape, and merge with the chosen method", async ({
   page,
   github,
   start,
@@ -88,7 +84,7 @@ test("Merge and m open a dialog that Cancel and Escape close, and its Merge merg
 
   await page.keyboard.press("m")
   await expect(squash).toBeFocused()
-  // No other shortcut works while it is open
+  // Other shortcuts are blocked while the dialog is open.
   await page.keyboard.press("d")
   await page.keyboard.press("Escape")
   await expect(d).toBeHidden()
@@ -117,10 +113,10 @@ test("m and then Enter merge with the first method the repo allows @touch", asyn
   await page.goto(sema.url)
   await openThread(page, "Fix the widget")
   await pill(page).tap()
-  // The menu's merge has the repo's one method
+  // Single-method repos label the menu item with that method.
   await menu(page).getByRole("menuitem", { name: "Create a merge commit…" }).tap()
   const d = dialog(page)
-  // The only method is on the button, with nothing to choose
+  // No method radio buttons when only one method is allowed.
   await expect(d.getByRole("button", { name: "Create a merge commit" })).toBeEnabled()
   await expect(d.getByRole("radio")).toHaveCount(0)
   await d.getByRole("button", { name: "Cancel" }).tap()
@@ -135,7 +131,7 @@ test("m and then Enter merge with the first method the repo allows @touch", asyn
   expect(await actions(sema, "a")).toEqual([["done", "user"]])
 })
 
-test("a merge GitHub refuses, or a check that fails, shows GitHub's error in the dialog, which stays open, and the thread stays", async ({
+test("shows GitHub errors in the merge dialog without closing it or clearing the thread", async ({
   page,
   github,
   start,
@@ -171,7 +167,7 @@ test("a merge GitHub refuses, or a check that fails, shows GitHub's error in the
   expect(await actions(sema, "a")).toEqual([])
 })
 
-test("Merge is off while GitHub says the pull request can't merge or the repo allows no method, and on in a state where GitHub decides", async ({
+test("disables Merge for unmergeable PRs or repos without merge methods, and allows it for blocked or unknown states", async ({
   page,
   github,
   start,
@@ -217,7 +213,7 @@ test("Merge is off while GitHub says the pull request can't merge or the repo al
   expect(github.state.merges).toEqual([])
 })
 
-test("Auto-merge enables auto-merge at once with the first method the repo allows, and marks the thread done", async ({
+test("Enable auto-merge uses the first allowed repo method and marks the thread done", async ({
   page,
   github,
   start,
@@ -235,7 +231,7 @@ test("Auto-merge enables auto-merge at once with the first method the repo allow
 
   await openThread(page, "Fix the widget")
   await expect(autoMergePill(page)).toHaveCount(0)
-  // It is in the page, not in the bar of actions on the notification
+  // Merge controls live on the state pill, not in the notification action bar.
   await expect(page.locator(".thread-actions")).not.toContainText("Merge")
   await pill(page).click()
   await autoMergeButton(page).click()
@@ -249,7 +245,7 @@ test("Auto-merge enables auto-merge at once with the first method the repo allow
   expect(await actions(sema, "a")).toEqual([["done", "user"]])
 })
 
-test("Disable auto-merge in the menu disables it at once and leaves the thread, and M toggles it @touch", async ({
+test("Disable auto-merge keeps the thread open and M toggles auto-merge @touch", async ({
   page,
   github,
   start,
@@ -265,7 +261,7 @@ test("Disable auto-merge in the menu disables it at once and leaves the thread, 
   await pill(page).tap()
   await autoMergeButton(page, "Disable auto-merge").tap()
   await expect(toast(page)).toContainText("Auto-merge disabled")
-  // The page shows what GitHub has until the timeline brings the event
+  // Pill updates optimistically before the timeline event arrives.
   await expect(autoMergePill(page)).toHaveCount(0)
   await expect(pill(page)).toHaveAccessibleName(/^open$/i)
   await expect(pill(page).locator(".pill-auto")).toHaveCount(0)
@@ -282,7 +278,7 @@ test("Disable auto-merge in the menu disables it at once and leaves the thread, 
   expect(await actions(sema, "a")).toEqual([["done", "user"]])
 })
 
-test("a refused auto-merge shows why in a toast and leaves the thread", async ({
+test("shows a toast error and keeps the thread open when auto-merge is refused", async ({
   page,
   github,
   start,
@@ -298,7 +294,7 @@ test("a refused auto-merge shows why in a toast and leaves the thread", async ({
   await expect(toast(page)).toContainText(
     "Couldn't enable auto-merge: o/r#7 has conflicts with its base branch",
   )
-  // GitHub would refuse one that can merge now
+  // GitHub rejects auto-merge on PRs that are already clean to merge.
   github.state.mergeable["o/r#7"] = "clean"
   await page.keyboard.press("M")
   await expect(toast(page)).toContainText(
@@ -346,11 +342,11 @@ test("m and M work on the Files tab too", async ({ page, github, start }) => {
 
 const PR = "https://api.github.com/repos/o/r/pulls/7"
 
-/** The activity's one-line items, such as "me merged" */
+/** One-line timeline event elements. */
 const lines = (page: Page) => page.locator(".event-line")
 
 for (const early of [true, false]) {
-  test(`a merge and its Done leave the thread done and merged, with the merge in its activity, when the merge's notification arrives ${early ? "while the Done is held" : "with the listing before the Done is sent"}`, async ({
+  test(`keeps a merged thread done with its merge event when the notification arrives ${early ? "while Done is held" : "before Done is sent"}`, async ({
     page,
     github,
     start,
@@ -390,7 +386,7 @@ for (const early of [true, false]) {
   })
 }
 
-test("Undo after Merge brings the thread back until the merge's notification, which the merged rule marks done", async ({
+test("Undo after Merge restores the thread until the merge notification triggers the merged rule", async ({
   page,
   github,
   start,
@@ -417,7 +413,7 @@ test("Undo after Merge brings the thread back until the merge's notification, wh
   expect(github.state.merges).toEqual([`o/r#7 ${SHA} squash`])
 })
 
-test("Undo after Auto-merge brings the thread back and undoes only the done, and once its notification is in, the page and a reload show auto-merge on", async ({
+test("Undo after enabling auto-merge only undoes Done and keeps auto-merge enabled", async ({
   page,
   github,
   start,
@@ -429,7 +425,7 @@ test("Undo after Auto-merge brings the thread back and undoes only the done, and
   await openThread(page, "Fix the widget")
   await page.keyboard.press("M")
   await expect(toast(page)).toContainText("Auto-merge enabled (squash) · Marked done")
-  // z works once the server has answered and the toast offers Undo
+  // Wait for the Undo button so z triggers after the server response.
   await expect(toast(page).getByRole("button", { name: /undo/i })).toBeVisible()
   await page.keyboard.press("z")
   await expect(toast(page)).toContainText(/undone/i)
@@ -445,7 +441,7 @@ test("Undo after Auto-merge brings the thread back and undoes only the done, and
   expect(await actions(sema, "a")).toEqual([])
 })
 
-test("after Auto-merge and a sync the thread is done with auto-merge on, and GitHub's merge later brings it back as merged", async ({
+test("auto-merged PR returns to the inbox as merged once GitHub merges it", async ({
   page,
   github,
   start,
@@ -471,14 +467,14 @@ test("after Auto-merge and a sync the thread is done with auto-merge on, and Git
   expect(await actions(sema, "a")).toEqual([["done", "user"]])
 })
 
-test("a done thread's page shows that auto-merge is on", async ({
+test("shows the auto-merge indicator on a done thread's page", async ({
   page,
   github,
   start,
 }) => {
   // Known gap: only the merge menu has the bolt. A done thread has no merge
   // menu, because `canMerge` requires the thread to be in the inbox. After
-  // Auto-merge marks the thread done, the thread's page neither shows that
+  // Auto-merge marks the thread done, the thread page neither shows that
   // auto-merge is on nor offers Disable auto-merge.
   test.fail()
   putPulls(github)
@@ -495,7 +491,7 @@ test("a done thread's page shows that auto-merge is on", async ({
   await expect(page.getByLabel("Open, auto-merge enabled")).toBeVisible({ timeout: 2000 })
 })
 
-test("Disable auto-merge, a sync, and a reload leave the pill without the bolt", async ({
+test("disabling auto-merge clears the indicator across sync and reload", async ({
   page,
   github,
   start,
@@ -518,7 +514,7 @@ test("Disable auto-merge, a sync, and a reload leave the pill without the bolt",
   expect(await actions(sema, "a")).toEqual([])
 })
 
-test("auto-merge that someone enables again after Disable shows once its activity arrives", async ({
+test("shows auto-merge again when someone re-enables it after it was disabled", async ({
   page,
   github,
   start,
@@ -531,7 +527,7 @@ test("auto-merge that someone enables again after Disable shows once its activit
   await page.keyboard.press("Shift+M")
   await expect(toast(page)).toContainText("Auto-merge disabled")
   await expect(autoMergePill(page)).toHaveCount(0)
-  // Dated after the disable, which the fake GitHub adds when it happens
+  // Timestamped after the disable event added by fake GitHub.
   addEvents(github, "a", [
     event("auto_squash_enabled", "bob", -0.1),
     comment("bob", "On again", -0.2),
@@ -541,7 +537,7 @@ test("auto-merge that someone enables again after Disable shows once its activit
   await expect(autoMergePill(page)).toBeVisible()
 })
 
-test("GitHub's refusal of a merge after the pull request changed since the dialog opened shows in the dialog: a push, or a merge elsewhere", async ({
+test("shows merge conflicts and errors when a PR changes or merges elsewhere after opening the dialog", async ({
   page,
   github,
   start,
@@ -556,7 +552,7 @@ test("GitHub's refusal of a merge after the pull request changed since the dialo
   const squash = d.getByRole("button", { name: "Squash and merge" })
   await page.keyboard.press("m")
   await expect(d).toContainText("Ready to merge.")
-  // Someone pushes
+  // Simulate a new push on GitHub.
   const pushed = "fedcba9876543210fedcba9876543210fedcba98"
   github.state.subjects[PR] = { ...github.state.subjects[PR], head: { sha: pushed } }
   await squash.click()
@@ -576,7 +572,7 @@ test("GitHub's refusal of a merge after the pull request changed since the dialo
   )
   await page.keyboard.press("Enter")
   expect(github.state.merges).toHaveLength(1)
-  // Someone merges it on GitHub
+  // Simulate a concurrent merge on GitHub.
   github.state.subjects[PR] = {
     ...github.state.subjects[PR],
     state: "closed",
@@ -591,15 +587,14 @@ test("GitHub's refusal of a merge after the pull request changed since the dialo
   expect(await actions(sema, "a")).toEqual([])
 })
 
-/** Hold each merge and auto-merge request to GitHub until the returned
- *  function is called */
+/** Pause fake GitHub merge and auto-merge requests until the returned callback is called. */
 function holdMerges(github: FakeGitHub) {
   let release!: () => void
   github.state.mergeHold = new Promise((r) => (release = r))
   return release
 }
 
-test("while an auto-merge is in flight, Merge and Auto-merge are off, and after Done the answer only says so", async ({
+test("disables merge actions while auto-merge is in flight and reports completion without re-clearing after Done", async ({
   page,
   github,
   start,
@@ -625,7 +620,7 @@ test("while an auto-merge is in flight, Merge and Auto-merge are off, and after 
   expect(await actions(sema, "a")).toEqual([["done", "user"]])
 })
 
-test("an auto-merge answered after the page moved on marks its thread done and leaves the page where it is, and its buttons stay off while it is in flight", async ({
+test("marks the thread done in the background if auto-merge finishes after navigating away", async ({
   page,
   github,
   start,
@@ -655,7 +650,7 @@ test("an auto-merge answered after the page moved on marks its thread done and l
   expect(await actions(sema, "a")).toEqual([["done", "user"]])
 })
 
-test("a merge answered after its dialog is gone shows GitHub's refusal in a toast, or marks the thread done where the page is, and is sent once however often Merge is clicked", async ({
+test("handles merges that finish after closing the dialog and ignores double-clicks", async ({
   page,
   github,
   start,
@@ -680,7 +675,7 @@ test("a merge answered after its dialog is gone shows GitHub's refusal in a toas
   )
   await expect(row(page, "Fix the widget")).toBeVisible()
 
-  // The review comes, and the pull request can merge
+  // PR becomes mergeable after review.
   github.state.mergeable["o/r#7"] = "clean"
   release = holdMerges(github)
   await openThread(page, "Fix the widget")
@@ -696,7 +691,7 @@ test("a merge answered after its dialog is gone shows GitHub's refusal in a toas
   expect(await actions(sema, "a")).toEqual([["done", "user"]])
 })
 
-test("the menu's merge has the name of the repo's one method, and Enable auto-merge is left out, with M doing nothing, where the repo doesn't allow it", async ({
+test("names the menu item after a single merge method and hides Enable auto-merge when disallowed", async ({
   page,
   github,
   start,
@@ -708,7 +703,7 @@ test("the menu's merge has the name of the repo's one method, and Enable auto-me
   await openThread(page, "Fix the widget")
   await pill(page).click()
   await expect(menu(page).getByRole("menuitem")).toHaveText(["Squash and merge…m"])
-  // The key hints are left out of the items' names
+  // Shortcut hints are excluded from accessible names.
   await expect(menu(page).getByRole("menuitem")).toHaveAccessibleName("Squash and merge…")
   await expect(page.getByRole("menu", { name: "Merge" })).toBeVisible()
   await expect(pill(page)).toHaveAttribute("aria-haspopup", "menu")
@@ -721,7 +716,7 @@ test("the menu's merge has the name of the repo's one method, and Enable auto-me
   expect(await actions(sema, "a")).toEqual([])
 })
 
-test("with several methods the menu's merge is Merge…, and Disable auto-merge is offered where the repo doesn't allow auto-merge but has it on", async ({
+test("uses generic Merge… for multiple methods and still offers Disable auto-merge when already enabled", async ({
   page,
   github,
   start,
@@ -738,7 +733,7 @@ test("with several methods the menu's merge is Merge…, and Disable auto-merge 
   ])
 })
 
-test("after a click opens the menu, the arrow keys, Home, and End move between its items, and ArrowUp with none focused goes to the last", async ({
+test("supports Arrow, Home, and End navigation in the merge menu after opening by click", async ({
   page,
   github,
   start,
@@ -769,7 +764,11 @@ test("after a click opens the menu, the arrow keys, Home, and End move between i
   expect(await page.evaluate(() => scrollY)).toBe(0)
 })
 
-test("a menu of one item takes the arrow keys", async ({ page, github, start }) => {
+test("handles arrow keys without error in a single-item merge menu", async ({
+  page,
+  github,
+  start,
+}) => {
   putPulls(github)
   github.state.repoMerge["o/r"] = { methods: ["squash"], autoMergeAllowed: false }
   const errors: string[] = []
@@ -785,7 +784,11 @@ test("a menu of one item takes the arrow keys", async ({ page, github, start }) 
   expect(errors).toEqual([])
 })
 
-test("another shortcut closes the menu as it runs", async ({ page, github, start }) => {
+test("closes the merge menu when another shortcut runs", async ({
+  page,
+  github,
+  start,
+}) => {
   putPulls(github)
   const sema = await start({ mode: "live" })
   await page.goto(sema.url)
@@ -803,7 +806,7 @@ test("another shortcut closes the menu as it runs", async ({ page, github, start
   await expect(menu(page)).toBeHidden()
 })
 
-test("the pill opens its menu from the keyboard with the first item focused, and the arrow keys move between the items", async ({
+test("opens the merge menu via keyboard with the first item focused and wraps arrow navigation", async ({
   page,
   github,
   start,
@@ -828,7 +831,7 @@ test("the pill opens its menu from the keyboard with the first item focused, and
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Fix the widget")
 })
 
-test("auto-merge needs confirmation for each new head and never marks done while waiting", async ({
+test("requires re-confirmation for auto-merge on each new head commit without marking done", async ({
   page,
   github,
   start,
@@ -862,7 +865,7 @@ test("auto-merge needs confirmation for each new head and never marks done while
   expect(github.state.autoMerges).toEqual([`enable o/r#7 ${"b".repeat(40)} squash`])
 })
 
-test("auto-merge that needs confirmation after the page moved on says it wasn't enabled", async ({
+test("shows a toast error when auto-merge needs confirmation after navigating away", async ({
   page,
   github,
   start,
@@ -893,7 +896,7 @@ test("auto-merge that needs confirmation after the page moved on says it wasn't 
   expect(await actions(sema, "a")).toEqual([])
 })
 
-test("an unavailable displayed head requires a choice before auto-merge", async ({
+test("requires confirmation before auto-merge when the displayed head SHA is unavailable", async ({
   page,
   github,
   start,
