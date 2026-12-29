@@ -332,9 +332,8 @@ export const lacksHead = (
 /** Classify what changed since `previous` (`activity`, `own`, `changed`, or `same`;
  *  see Found in AGENTS.md) by comparing `events` and opening body against `before`.
  *
- *  Also returns keys of new external activity (`added`) and whether `me` read any new
- *  external text on GitHub (`readText`, which suppresses the `own` rule). Falls back to
- *  `onlyOwn` when there is no prior stored timeline. Events newer than `previous.polledAt`
+ *  Also returns keys of new external activity (`added`). Falls back to `onlyOwn` when
+ *  there is no prior stored timeline. Events newer than `previous.polledAt`
  *  (or commits after the prior head) still count as new when an earlier fetch lagged. */
 export function foundSince(
   events: TimelineEvent[],
@@ -349,7 +348,7 @@ export function foundSince(
   previous: PreviousSighting | null,
   before: { events: TimelineEvent[] | null; body: string | null },
   me: Me,
-): { found: Found; added: string[]; readText: boolean } {
+): { found: Found; added: string[] } {
   const listed = (es: TimelineEvent[]) => newsOf(es, null, me.login)
   const own = ownIn(events, t, me)
   const byOthers = (es: TimelineEvent[]) =>
@@ -359,12 +358,10 @@ export function foundSince(
   // Commits use author dates, so one can be pushed after the user read the page.
   const { read } = readByOwn(events, me)
   const unread = (e: TimelineEvent) => e.event === "committed" || !read(e)
-  const readTextIn = (es: TimelineEvent[]) =>
-    es.some((e) => !own(e) && hasTextToRead(e) && read(e))
   if (!previous || !before.events) {
     const dated = events.filter((e) => e.at && e.at > (previous?.updatedAt ?? ""))
     const found = onlyOwn(events, t, previous, me) ? "own" : "activity"
-    return { found, added: byOthers(dated.filter(unread)), readText: readTextIn(dated) }
+    return { found, added: byOthers(dated.filter(unread)) }
   }
   const was = new Map(before.events.map((e) => [itemKey(e), e]))
   const oldHead =
@@ -379,11 +376,10 @@ export function foundSince(
         : !!e.at && e.at > previous.polledAt),
   )
   const added = byOthers(fresh.filter(unread))
-  const readText = readTextIn(fresh)
   // Head SHA can advance before the timeline lists the new commits.
   if (added.length || unknownPush(events, previous, t.headSha, me))
-    return { found: "activity", added, readText }
-  if (fresh.some(own)) return { found: "own", added, readText }
+    return { found: "activity", added }
+  if (fresh.some(own)) return { found: "own", added }
   const items = listed(events)
   const keys = new Set(items.map(itemKey))
   // Resolved state is undefined when unavailable or from older stored timelines.
@@ -398,7 +394,7 @@ export function foundSince(
     edited ||
     listed(before.events).some((w) => !keys.has(itemKey(w))) ||
     (before.body !== null && t.body !== null && t.body !== before.body)
-  return { found: changed ? "changed" : "same", added, readText }
+  return { found: changed ? "changed" : "same", added }
 }
 
 /** Return external news since the user's last clear. */

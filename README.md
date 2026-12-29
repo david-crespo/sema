@@ -44,7 +44,7 @@ From either the list or the detail page, you can press `d` to mark an item done 
 
 You can write rules in `filters.json` that mark threads done automatically based on repo, title, author, text, or changed files. One of my omicron rules marks a PR done if it changes `sled-hardware/**` or any of about 50 other paths I don't work on. I like to review API changes, so another rule keeps PRs in my inbox if they change the public API, even when another filter would mark them done.
 
-There are also three built-in rules. Issues and PRs you merged or closed yourself get marked done. So do threads you've unsubscribed from, unless something new mentions you, and notifications that are only about something you did, like posting a comment. See [docs/rules.md](docs/rules.md) for details.
+There are also two built-in rules. Issues and PRs you merged or closed yourself get marked done. So do threads you've unsubscribed from, unless something new mentions you. See [docs/rules.md](docs/rules.md) for details.
 
 ### Pull requests
 

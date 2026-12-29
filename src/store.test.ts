@@ -8,7 +8,7 @@ import { SCHEMA_VERSION, Store, subjectKey, type FetchedSighting } from "./store
 import {
   CLOSED,
   MERGED,
-  OWN,
+  UNSUBSCRIBED,
   whyOf,
   type ActionKind,
   type ChangedFile,
@@ -85,7 +85,7 @@ const judged = (notification: string) =>
   lastStore?.judged().find((t) => t.id === id(notification))
 
 /** External rule inputs supplied from timelines or `filters.json` rather than the store. */
-type Supplied = Partial<Pick<Facts, "closedOwn" | "news" | "filter" | "readText">>
+type Supplied = Partial<Pick<Facts, "closedOwn" | "news" | "filter">>
 
 /** Records a sighting, evaluates rules against stored and `supplied` facts, and
  *  writes any resulting done action (mirroring simulate mode). Returns the winning
@@ -96,15 +96,21 @@ const record = (
   s: FetchedSighting,
   supplied: Supplied = {},
 ) => {
-  const { id, sighting } = store.record(n, s)
+  const { id } = store.record(n, s)
   const t = store.judged().find((t) => t.id === id)
   if (!t) return null
-  const found = t.sighting === sighting ? s.found : null
-  const facts = { readText: false, closedOwn: null, news: [], filter: null, ...supplied }
-  const done = decide({ ...t, found, ...facts })
+  const facts = { closedOwn: null, news: [], filter: null, ...supplied }
+  const done = decide({ ...t, ...facts })
   if (!done) return null
   const why = whyOf(done.match, t, facts.news)
   return store.write({ actor: done.actor, id, arrived: t.arrived, why }) ? done.actor : null
+}
+
+/** Records a done by the dropped own rule, as an older database can hold. */
+const writeOwn = (store: Store, notification: string) => {
+  const t = judged(notification)!
+  const why = whyOf({ rule: "own", condition: "onlyYou" }, t, [])
+  return store.write({ actor: "own", id: t.id, arrived: t.arrived, why })
 }
 
 /** Records user actions for thread `id` at the sighting from `updatedAt`. */
@@ -174,8 +180,9 @@ describe("Store", () => {
     const store = makeStore()
     for (const id of ["own", "done", "unsub", "back"]) {
       const n = makeNotification({ id })
-      record(store, n, makeSighting(n, { found: id === "own" ? "own" : "activity" }))
+      record(store, n, makeSighting(n))
     }
+    writeOwn(store, "own")
     write(store, id("done"), ["done"])
     write(store, id("unsub"), ["unsubscribe", "done"])
     write(store, id("back"), ["done"])
@@ -289,10 +296,10 @@ describe("Store", () => {
       unsubscribed: false,
     })
     const done = {
-      actor: "own",
+      actor: "unsubscribed",
       id: t.id,
       arrived: t.arrived,
-      why: whyOf(OWN, t, []),
+      why: whyOf(UNSUBSCRIBED, t, []),
     } as const
     // Judging is read-only.
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("own")])
@@ -449,8 +456,8 @@ describe("Store", () => {
     expect(sight(store, "c", 12, "subscribed", again, byUser)).toBe("merged")
     // The merged done also covers the reopen sighting.
     expect(store.inboxRows()).toEqual([])
-    // Once that close is handled, later own activity falls through to the own rule.
-    expect(sight(store, "c", 13, "subscribed", again, byUser)).toBe("own")
+    // Once that close is handled, later own activity doesn't trigger the rule again.
+    expect(sight(store, "c", 13, "subscribed", again, byUser)).toBeNull()
   })
 
   test("judged() picks the newest unresolved sighting in time order and sets sole accordingly", () => {
@@ -517,18 +524,10 @@ describe("Store", () => {
     })
   })
 
-  test("automatic rules: own-only, merged-by-user, and unsubscribed non-addressed", () => {
+  test("automatic rules: merged-by-user and unsubscribed non-addressed", () => {
     const store = makeStore()
 
-    // 1. Own-only activity stays out of inbox and records own:done
-    const ownN = makeNotification({ id: "own-1" })
-    record(store, ownN, makeSighting(ownN, { found: "own" }))
-    expect(store.inboxRows()).toEqual([])
-    expect(store.actionsFor(id("own-1")).map((a) => [a.actor, a.kind])).toEqual([
-      ["own", "done"],
-    ])
-
-    // 2. Merged PR by user records merged:done
+    // 1. Merged PR by user records merged:done
     const m1 = makeNotification({ id: "m-1", updatedAt: T0 })
     record(store, m1, makeSighting(m1, { state: "merged" }), {
       closedOwn: { match: MERGED, at: at(10) },
@@ -538,7 +537,7 @@ describe("Store", () => {
       ["merged", "done"],
     ])
 
-    // 3. Unsubscribed thread ignores later non-addressed activity, resurfaces on mention
+    // 2. Unsubscribed thread ignores later non-addressed activity, resurfaces on mention
     const u1 = makeNotification({ id: "u-1", updatedAt: T0 })
     record(store, u1, makeSighting(u1))
     write(store, id("u-1"), ["unsubscribe", "done"])
@@ -572,6 +571,7 @@ describe("Store", () => {
     write(store, id("c"), ["done"], at(10))
     expect(cleared()).toEqual([at(10), "user"])
     sight(store, "c", 11, "subscribed", { found: "own" })
+    writeOwn(store, "c")
     expect(cleared()).toEqual([at(11), "own"])
     sight(
       store,

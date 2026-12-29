@@ -12,7 +12,6 @@ import { Store } from "./store.ts"
 import type { ActionKind, ThreadNotification, TimelineEvent } from "./types.ts"
 
 const IDS = [
-  "own",
   "merged",
   "done",
   "undone",
@@ -52,7 +51,7 @@ test("replays a scripted history with the expected GitHub writes and stored acti
   IDS.forEach((id, i) => {
     state.subjects[prUrl(100 + i)] = {
       html_url: `https://github.com/o/r/pull/${100 + i}`,
-      user: { login: id === "own" ? "me" : "alice" },
+      user: { login: "alice" },
       state: id === "merged" ? "closed" : "open",
       merged: id === "merged",
     }
@@ -60,7 +59,6 @@ test("replays a scripted history with the expected GitHub writes and stored acti
   })
   const timeline = (id: string): TimelineEvent[] =>
     state.timelines[`o/r#${100 + IDS.indexOf(id)}`]!
-  timeline("own").push({ event: "commented", id: 1, who: "me", at: T0, body: "note" })
   timeline("merged").push({ event: "merged", id: 2, who: "me", at: T0 })
   list()
 
@@ -100,7 +98,7 @@ test("replays a scripted history with the expected GitHub writes and stored acti
   }
   const batch = (acted: ReturnType<Inbox["act"]>) => acted.batch!
 
-  // Automatic rules (own, merged, and filter) act during the initial sync.
+  // Automatic rules (merged and filter) act during the initial sync.
   await inbox.sync()
   await settle()
 
@@ -206,7 +204,6 @@ test("replays a scripted history with the expected GitHub writes and stored acti
   expect({ attempts, actions }).toMatchInlineSnapshot(`
     {
       "actions": [
-        "own: own done",
         "merged: merged done",
         "done: user done",
         "unsub: user unsubscribe",
@@ -217,7 +214,6 @@ test("replays a scripted history with the expected GitHub writes and stored acti
         "filtered: filter done",
       ],
       "attempts": [
-        "done own",
         "done merged",
         "done filtered",
         "done done",

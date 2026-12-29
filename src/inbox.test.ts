@@ -1268,7 +1268,7 @@ describe("Inbox", () => {
       expect(state.runFetches).toHaveLength(4)
     })
 
-    test("resurfaces a done PR on CI failure and skips the own rule even after the user's commit", async () => {
+    test("resurfaces a done PR on CI failure even after the user's commit", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [prSighting("1")]
       const { inbox, store } = makeInbox(client)
@@ -1835,7 +1835,7 @@ describe("Inbox", () => {
     ])
   })
 
-  describe("own-activity and merge rules clear only on complete evidence", () => {
+  describe("the merged rule clears only on complete evidence", () => {
     const commentUrl = (id: number) =>
       `https://api.github.com/repos/o/r/issues/comments/${id}`
     const merged: TimelineEvent = { event: "merged", id: 900, who: "me", at: at(10) }
@@ -1843,38 +1843,18 @@ describe("Inbox", () => {
     // Each case is a PR first seen at 10:10; rules require the latest comment ID to appear in the timeline.
     const cases: {
       name: string
-      author: string
-      state?: "merged"
       events: TimelineEvent[]
       latest: { id: number; commenter: string }
       cleared: boolean
     }[] = [
       {
-        name: "own comment, latest comment found",
-        author: "me",
-        events: [comment(1, "me", 5)],
-        latest: { id: 1, commenter: "me" },
-        cleared: true,
-      },
-      {
-        name: "latest comment missing from the timeline",
-        author: "me",
-        events: [comment(1, "me", 5)],
-        latest: { id: 2, commenter: "bob" },
-        cleared: false,
-      },
-      {
         name: "own merge",
-        author: "alice",
-        state: "merged",
         events: [comment(1, "alice", 1), merged],
         latest: { id: 1, commenter: "alice" },
         cleared: true,
       },
       {
         name: "merge with the latest reply missing from the timeline",
-        author: "alice",
-        state: "merged",
         events: [comment(1, "alice", 1), merged],
         latest: { id: 3, commenter: "bob" },
         cleared: false,
@@ -1884,7 +1864,7 @@ describe("Inbox", () => {
     test("clears exactly the threads with complete evidence and sends only their done", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = cases.map((c, i) => ({
-        ...makeNotification(`c${i}`, at(10), c.author === "me" ? "author" : "comment"),
+        ...makeNotification(`c${i}`, at(10), "comment"),
         subject: {
           title: c.name,
           kind: "PullRequest",
@@ -1895,9 +1875,9 @@ describe("Inbox", () => {
       cases.forEach((c, i) => {
         state.subjects[prUrl(100 + i)] = {
           html_url: `https://github.com/o/r/pull/${100 + i}`,
-          user: { login: c.author },
-          state: c.state === "merged" ? "closed" : "open",
-          merged: c.state === "merged",
+          user: { login: "alice" },
+          state: "closed",
+          merged: true,
         }
         state.timelines[`o/r#${100 + i}`] = c.events
         state.subjects[commentUrl(c.latest.id)] = { user: { login: c.latest.commenter } }
@@ -2413,7 +2393,6 @@ describe("Inbox", () => {
       expect(judged([...stored, ...merge])).toEqual({
         found: "own",
         added: [],
-        readText: false,
       })
       expect(
         judged([...stored, enabled, ...merge], pr, {
@@ -2423,7 +2402,6 @@ describe("Inbox", () => {
       ).toEqual({
         found: "activity",
         added: [itemKey(merge[0]!)],
-        readText: false,
       })
       // With no stored timeline, onlyOwn decides
       const unstored = { events: null, body: null }
@@ -2509,7 +2487,6 @@ describe("Inbox", () => {
       expect(judged([comment, review(true), reply, bobLater])).toEqual({
         found: "activity",
         added: ["commented:2"],
-        readText: false,
       })
       expect(since([edited, review(false), reply, bobLater])).toBe("activity")
       expect(since([...stored, missed])).toBe("activity")
@@ -2545,7 +2522,6 @@ describe("Inbox", () => {
       expect(judged([...stored, milestoned, reviewed, mine])).toEqual({
         found: "own",
         added: [],
-        readText: false,
       })
       const labeled = { ...milestoned, event: "labeled", label: "bug" }
       expect(since([...stored, milestoned, labeled])).toBe("changed")
@@ -2561,33 +2537,15 @@ describe("Inbox", () => {
       const mine = { ...bobLater, id: 3, who: "me", at: at(50) }
       const bob = (minute: number) => ({ ...bobLater, id: 4, at: at(minute) })
 
-      test("sets readText when the prior item has text, with or without a stored timeline", () => {
-        const none = { events: null, body: "Opening" }
-        for (const before of [undefined, none]) {
-          expect(judged([...stored, bob(40), mine], pr, before)).toEqual({
-            found: "own",
-            added: [],
-            readText: true,
-          })
-          expect(judged([...stored, ready, mine], pr, before)).toEqual({
-            found: "own",
-            added: [],
-            readText: false,
-          })
-        }
-      })
-
       test("applies the 2-minute text cutoff even without a stored timeline", () => {
         const none = { events: null, body: "Opening" }
         expect(judged([...stored, bob(40), ready, mine], pr, none)).toEqual({
           found: "own",
           added: [],
-          readText: true,
         })
         expect(judged([...stored, bob(49), mine], pr, none)).toEqual({
           found: "activity",
           added: ["commented:4"],
-          readText: false,
         })
       })
 
@@ -2595,7 +2553,6 @@ describe("Inbox", () => {
         expect(judged([...stored, ready, mine])).toEqual({
           found: "own",
           added: [],
-          readText: false,
         })
         expect(since([...stored, bob(40), mine])).toBe("own")
         // Predates the user's stored reply with no new user action, so it is only "changed".
@@ -2608,7 +2565,6 @@ describe("Inbox", () => {
         expect(judged([...stored, bob(49), mine])).toEqual({
           found: "activity",
           added: ["commented:4"],
-          readText: false,
         })
         expect(since([...stored, mine, { ...ready, at: at(55) }])).toBe("activity")
       })
@@ -2669,7 +2625,6 @@ describe("Inbox", () => {
       expect(judged(pushed, { ...pr, headSha: "b" }, before)).toEqual({
         found: "activity",
         added: ["committed:b"],
-        readText: false,
       })
       expect(since(pushed, pr, before)).toBe("same")
       const mine = [commit("a"), ...stored, commit("b", "Me Myself")]
@@ -2683,7 +2638,6 @@ describe("Inbox", () => {
       expect(judged([...stored, bobLater], pr, none)).toEqual({
         found: "activity",
         added: ["commented:2"],
-        readText: false,
       })
       expect(since([...stored, { ...bobLater, who: "me" }], pr, none)).toBe("own")
       expect(since(stored, pr, none)).toBe("activity")
@@ -2834,9 +2788,12 @@ describe("Inbox", () => {
       const { state, inbox, relist, rows, newest } = await setup()
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
-      // The user comments; the own rule marks the thread done.
+      // The user comments and marks the thread done again.
       state.timelines["o/r#7"]!.push(comment(2, "me", sec(20)))
       await relist(20)
+      expect(await rows()).toEqual([[sec(20), false]])
+      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), sec(20)) }], "done")
+      await pastDeadline(inbox)
       expect(await rows()).toEqual([])
       fakeClock()
       // Relisted 20s later while resolved-thread fetch fails and an earlier unlisted event appears.
@@ -3077,17 +3034,14 @@ describe("Inbox", () => {
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
-    test("keeps a done thread out of the inbox when the prior event has no text", async () => {
+    test("resurfaces a done thread without a dot for the user's own activity", async () => {
       const { state, inbox, store, relist, rows } = await setup()
       inbox.act(shown(id("1")), "done")
       await pastDeadline(inbox)
       state.timelines["o/r#7"]!.push(ready, comment(2, "me", 20))
       await relist(at(20))
-      expect(await rows()).toEqual([])
-      expect(kinds(store, id("1"))).toEqual([
-        ["user", "done"],
-        ["own", "done"],
-      ])
+      expect(await rows()).toEqual([[at(20), false]])
+      expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
     test("still dots a resurfaced thread when the notification newly addresses the user", async () => {
@@ -3734,10 +3688,9 @@ describe("Inbox", () => {
       expect(await withBob.sight(1, both, "author")).toEqual([id("t")])
       expect(withBob.actors()).toEqual([])
 
-      // With only the user's own items, the own rule decides, not the filter
       const alone = setup([BOTS], { author: "me" })
-      expect(await alone.sight(1, [mine, comment(1, "me", 1)], "author")).toEqual([])
-      expect(alone.actors()).toEqual(["own done"])
+      expect(await alone.sight(1, [mine, comment(1, "me", 1)], "author")).toEqual([id("t")])
+      expect(alone.actors()).toEqual([])
     })
 
     test("skipIfAddressed keeps threads with body mentions or team mentions", async () => {
@@ -4527,7 +4480,7 @@ describe("Inbox", () => {
       await syncing
       await inbox.idle()
 
-      // The own rule leaves the second sighting because the first is unresolved; the user's Done covers both.
+      // The user's Done covers both unresolved sightings.
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
       expect(state.writes).toEqual(["done 1", "done 2"])
       expect(kinds(store, id("2"))).toEqual([["user", "done"]])
@@ -5082,12 +5035,12 @@ describe("Inbox", () => {
         JSON.stringify({ rules: [{ id: "bumps", name: "bumps", title: ["bump"] }] }),
       )
       const threads = [
-        { id: "own", author: "me", title: "Mine", event: "commented" },
+        { id: "closed", author: "me", title: "Mine", event: "closed" },
         { id: "merged", author: "alice", title: "Merged", event: "merged" },
         { id: "filter", author: "alice", title: "Bump foo", event: "commented" },
       ]
       state.inbox = threads.map((t, i) =>
-        prSighting(t.id, T0, t.id === "own" ? "author" : "subscribed", {
+        prSighting(t.id, T0, t.id === "closed" ? "author" : "subscribed", {
           subject: { title: t.title, url: prUrl(i + 1) },
         }),
       )
@@ -5095,7 +5048,7 @@ describe("Inbox", () => {
         state.subjects[prUrl(i + 1)] = {
           html_url: `https://github.com/o/r/pull/${i + 1}`,
           user: { login: t.author },
-          state: t.id === "merged" ? "closed" : "open",
+          state: t.id === "filter" ? "open" : "closed",
           merged: t.id === "merged",
         }
         const who = t.id === "filter" ? "bob" : "me"
@@ -5132,9 +5085,9 @@ describe("Inbox", () => {
       const filtersPath = setup(state)
       const { inbox, store } = makeInbox(client, { mode: "live", filtersPath })
       await inbox.sync()
-      expect(state.writes.toSorted()).toEqual(["done filter", "done merged", "done own"])
-      expect(["own", "merged", "filter"].map((n) => kinds(store, id(n)))).toEqual([
-        [["own", "done"]],
+      expect(state.writes.toSorted()).toEqual(["done closed", "done filter", "done merged"])
+      expect(["closed", "merged", "filter"].map((n) => kinds(store, id(n)))).toEqual([
+        [["merged", "done"]],
         [["merged", "done"]],
         [["filter", "done"]],
       ])
@@ -5157,7 +5110,7 @@ describe("Inbox", () => {
       expect(state.writes).toHaveLength(3)
       const view = await inbox.view()
       expect(view.rows.map((r) => r.id).toSorted()).toEqual(
-        ["filter", "merged", "own"].map(id).toSorted(),
+        ["filter", "merged", "closed"].map(id).toSorted(),
       )
       expect(view.failures).toEqual([])
 
@@ -5166,9 +5119,9 @@ describe("Inbox", () => {
       // GitHub has nothing new
       state.unchanged = true
       await inbox.sync()
-      expect(state.writes.toSorted()).toEqual(["done filter", "done merged", "done own"])
+      expect(state.writes.toSorted()).toEqual(["done closed", "done filter", "done merged"])
       expect((await inbox.view()).rows).toEqual([])
-      expect(kinds(store, id("own"))).toEqual([["own", "done"]])
+      expect(kinds(store, id("closed"))).toEqual([["merged", "done"]])
     })
 
     test("re-evaluates rules on a new sighting even after a prior rule write failed", async () => {
@@ -5192,7 +5145,7 @@ describe("Inbox", () => {
         n.id === "filter" ? { ...n, updatedAt: T1 } : n,
       )
       await inbox.sync()
-      expect(state.writes.toSorted()).toEqual(["done filter", "done merged", "done own"])
+      expect(state.writes.toSorted()).toEqual(["done closed", "done filter", "done merged"])
       expect(kinds(store, id("filter"))).toEqual([["filter", "done"]])
       expect(store.actionsFor(id("filter"))[0]?.sightingId).toBe(
         arrivedAt(id("filter"), T1),
@@ -5222,11 +5175,11 @@ describe("Inbox", () => {
       await inbox.sync()
       failing = false
       state.writes = []
-      // Filter thread gets an unfetchable sighting; own thread moves into skipRepos.
+      // Filter thread gets an unfetchable sighting; closed thread moves into skipRepos.
       state.inbox = state.inbox.map((n) =>
         n.id === "filter"
           ? { ...n, updatedAt: T1 }
-          : n.id === "own"
+          : n.id === "closed"
             ? { ...n, repo: "o/secret" }
             : n,
       )
@@ -5331,7 +5284,7 @@ describe("Inbox", () => {
       const filtersPath = setup(state)
       const { inbox, store } = makeInbox(client, { filtersPath })
       await inbox.sync()
-      expect(kinds(store, id("own"))).toEqual([["own", "done"]])
+      expect(kinds(store, id("closed"))).toEqual([["merged", "done"]])
       expect((await inbox.view()).rows).toEqual([])
       expect(state.writes).toEqual([])
     })
@@ -5594,15 +5547,13 @@ describe("Inbox", () => {
     test("logs one summary line per sync with listed, new, rule-done, not-modified, and error status", async () => {
       const log = captureLog()
       const { state, client } = makeFakeGitHub()
-      const own = makeNotification("own", T0, "author")
+      const closed = makeNotification("closed", T0, "author")
       state.inbox = [
-        { ...own, subject: { ...own.subject, latestCommentUrl: null } },
+        { ...closed, subject: { ...closed.subject, latestCommentUrl: null } },
         discussion("d"),
       ]
-      state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
-      state.timelines["o/r#7"] = [
-        { event: "commented", id: 1, who: "me", at: T0, body: "x" },
-      ]
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed" }
+      state.timelines["o/r#7"] = [{ event: "closed", id: 1, who: "me", at: T0 }]
       const { inbox } = makeInbox(client)
       await inbox.sync()
       state.unchanged = true
@@ -5610,9 +5561,9 @@ describe("Inbox", () => {
       state.listingError = gitHubError(401, "listing notifications", "Bad credentials")
       await inbox.sync()
       expect(only(log, /^(stderr: )?(sync|action) /)).toEqual([
-        "action own done o/r#7",
+        "action merged done o/r#7",
         expect.stringMatching(
-          /^sync \d+ms: 2 listed, 2 new, rules marked 1 done \(own 1\)$/,
+          /^sync \d+ms: 2 listed, 2 new, rules marked 1 done \(merged 1\)$/,
         ),
         expect.stringMatching(/^sync \d+ms: not modified$/),
         expect.stringMatching(

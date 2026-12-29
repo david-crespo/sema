@@ -26,8 +26,8 @@ export const ADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReason
 ])
 
 /** Reasons where someone else directly addressed the user. Transitioning to
- *  one of these keeps a thread out of the own rule, since the cause (e.g., an
- *  edited mention) may not appear in the timeline. */
+ *  one of these brings back a thread that otherwise adds nothing, since the cause
+ *  (e.g., an edited mention) may not appear in the timeline. */
 export const DIRECT_REASONS: ReadonlySet<string> = new Set<NotificationReason>([
   "mention",
   "team_mention",
@@ -48,7 +48,8 @@ export const UNADDRESSED_REASONS: ReadonlySet<string> = new Set<NotificationReas
 export const Mode = z.enum(["simulate", "live"])
 export type Mode = z.infer<typeof Mode>
 
-/** Who initiated an action: the user or an automatic rule. */
+/** Who initiated an action: the user or an automatic rule. No rule is `own`
+ *  anymore, but a database can still hold its dones. */
 export const Actor = z.enum(["user", "own", "merged", "unsubscribed", "filter"])
 export type Actor = z.infer<typeof Actor>
 
@@ -359,7 +360,6 @@ export type Action = z.infer<typeof Action>
 export const MERGED: RuleMatch = { rule: "merged", condition: "mergedByYou" }
 export const CLOSED: RuleMatch = { rule: "merged", condition: "closedByYou" }
 export const UNSUBSCRIBED: RuleMatch = { rule: "unsubscribed", condition: "unaddressed" }
-export const OWN: RuleMatch = { rule: "own", condition: "onlyYou" }
 
 /** Build a `Why` audit record from a rule match and judged news (oldest first). */
 export const whyOf = (

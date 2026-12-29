@@ -552,7 +552,6 @@ export class Store {
       .all(threadId)
     const doneThrough = new Map(dones.map((a) => [a.notification_id, text(a.updated_at)]))
     const added = sightings.filter((n) => !n.adds_nothing)
-    // Include own sightings here; the own rule's done clears them.
     const unresolved = added.filter(
       (n) => text(n.updated_at) > (doneThrough.get(n.notification_id) ?? ""),
     )

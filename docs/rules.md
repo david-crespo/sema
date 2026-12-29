@@ -1,17 +1,16 @@
 # Rules and filters
 
-At each sync, `sema` checks threads in the inbox against four rules, in this order, and marks a thread done when one matches. The Done tab shows which one it was.
+At each sync, `sema` checks threads in the inbox against three rules, in this order, and marks a thread done when one matches. The Done tab shows which one it was.
 
 1. **Merged:** you merged or closed the pull request or issue, and nobody has reopened it or acted on it since. A merge by auto-merge doesn't count as yours.
 2. **Unsubscribed:** you unsubscribed, and nothing new mentions you.
-3. **Own:** the only new activity is yours.
-4. **Filter:** a rule in `filters.json` matches.
+3. **Filter:** a rule in `filters.json` matches.
 
-Your force-pushes count as your activity, including every commit on the branch when you pushed. So do the commits you opened a pull request with, meaning those dated no later than the pull request itself. For any other push, the timeline doesn't show who pushed, and a commit's Git author name isn't proof. `sema` treats those pushes as someone else's activity even when the author name matches yours. Neither Own nor an `itemActors` filter will clear that notification, so you may see notifications for your own regular pushes.
+Your force-pushes count as your activity, including every commit on the branch when you pushed. So do the commits you opened a pull request with, meaning those dated no later than the pull request itself. For any other push, the timeline doesn't show who pushed, and a commit's Git author name isn't proof. `sema` treats those pushes as someone else's activity even when the author name matches yours. An `itemActors` filter won't clear that notification, and its thread looks new in the inbox.
 
-The first three never mark a thread done when the notification newly mentions you or your team, requests your review, assigns you, or is about a failed run of yours. The exception is a run that failed before you merged or closed the pull request. Filters ignore all of this unless the rule has `skipIfAddressed`.
+The first two never mark a thread done when the notification newly mentions you or your team, requests your review, assigns you, or is about a failed run of yours. The exception is a run that failed before you merged or closed the pull request. Filters ignore all of this unless the rule has `skipIfAddressed`.
 
-Once a thread is in the inbox and another notification arrives for it, only Merged can still mark it done. The other three won't, because that would also clear the earlier notification, which you may not have seen.
+Once a thread is in the inbox and another notification arrives for it, only Merged can still mark it done. The other two won't, because that would also clear the earlier notification, which you may not have seen.
 
 A thread that a rule marked done comes back with the next notification that no rule matches. It then shows everything since you last marked it done yourself, including what the rule cleared.
 
@@ -62,7 +61,7 @@ Every field below takes a list, except `skipIfAddressed` and `keep`. `repo` can 
 | `excludeBody`     | Doesn't match when `body` would with the same list                                                                                                               |
 | `excludeFiles`    | Doesn't match when `files` would with the same list                                                                                                              |
 | `skipIfAddressed` | With `true`, doesn't match a notification that addresses you (see below)                                                                                         |
-| `keep`            | With `true`, no filter marks the thread done when this rule matches. The other three rules still can.                                                            |
+| `keep`            | With `true`, no filter marks the thread done when this rule matches. The other two rules still can.                                                              |
 
 `skipIfAddressed` covers mentions, review requests, assignments, and failed runs of yours. It also covers threads you opened or commented on, unless everything new is a push. A keep rule can't have it.
 

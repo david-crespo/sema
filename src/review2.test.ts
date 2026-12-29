@@ -101,18 +101,8 @@ function setup(rules: unknown[] = []) {
 }
 
 describe("second review", () => {
-  // Known gap (finding 3): GitHub repeats direct reasons on later notifications, so
-  // treating every repeat as a new address would disable the own rule.
-  test.fails("3: keeps a repeated mention when the own rule runs, in case of a new non-timeline mention", async () => {
-    const h = setup()
-    expect(await h.sight(0, [comment(1, "bob", 0, "@me look")], "mention")).toEqual(["t"])
-    await h.done(0)
-    // Bob mentions the user again in a description edit (no timeline item), then the user comments.
-    expect(await h.sight(5, [comment(2, "me", 5)], "mention")).toEqual(["t"])
-  })
-
   test.each(["Me Myself", "me", "ci[bot]"])(
-    "4: does not let a Git author named %s trigger the own or itemActors rule",
+    "4: does not let a Git author named %s match an itemActors rule",
     async (who) => {
       const h = setup([{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }])
       expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
@@ -147,33 +137,6 @@ describe("second review", () => {
     subject("def")
     expect(await h.sight(5, [commit("def", 0), comment(2, "ci[bot]", 5)])).toEqual(["t"])
     expect(h.state.writes).toEqual(["done t"])
-  })
-
-  test("4: clears the user's force push via the own rule, then reopens the thread on a later push", async () => {
-    const h = setup()
-    await h.sight(0, [comment(1, "bob", 0)])
-    await h.done(0)
-    const head = (sha: string) =>
-      (h.state.subjects[PR_URL] = { ...h.state.subjects[PR_URL], head: { sha } })
-    const commit = (sha: string, minute: number) => ({
-      event: "committed",
-      sha,
-      who: "Me Myself",
-      at: at(minute),
-    })
-    head("abc")
-    const forced = {
-      event: "head_ref_force_pushed",
-      id: 9,
-      sha: "abc",
-      who: "me",
-      at: at(5),
-    }
-    expect(await h.sight(5, [commit("abc", 4), forced])).toEqual([])
-    expect(h.state.writes).toEqual(["done t", "done t"])
-    head("def")
-    expect(await h.sight(8, [commit("def", 7)])).toEqual(["t"])
-    expect(h.state.writes).toEqual(["done t", "done t"])
   })
 
   test("4: does not let a bot comment hide a push backdated before the previous notification", async () => {

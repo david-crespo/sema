@@ -136,10 +136,7 @@ export interface InboxOptions {
 
 /** Data fetched for a thread's latest arriving notification during a sync. */
 interface Arrival {
-  sighting: number | null
   events: TimelineEvent[] | null
-  found: Found | null
-  readText: boolean
   files: ChangedFile[] | null | undefined
 }
 
@@ -465,9 +462,9 @@ export class Inbox {
             }
             this.#unsettled.delete(n.id)
             if (this.#ctx.closed) return
-            const { failure, readText, events = null } = judged
+            const { failure, events = null } = judged
             const { id, sighting } = db.record(n, { ...subject, found, events, files }, key)
-            arrivals.set(id, { sighting, events, found, readText, files })
+            arrivals.set(id, { events, files })
             if (sighting !== null) {
               newSightings++
               if (failure) this.#timelineFailed({ ...t, id }, sighting, failure)
@@ -614,11 +611,8 @@ export class Inbox {
           },
           async () => (!isPull(t) ? null : arrival ? arrival.files : this.#changedFiles(t)),
         )
-        const now = arrival?.sighting === t.sighting ? arrival : null
-        const found = now?.found ?? null
-        const readText = !!now?.readText
         const closedOwn = events && closedByOwn(events, me)
-        const done = decide({ ...t, found, readText, closedOwn, news, filter })
+        const done = decide({ ...t, closedOwn, news, filter })
         return (
           done && {
             actor: done.actor,
@@ -819,13 +813,12 @@ export class Inbox {
     previousBody: string | null
   }): Promise<{
     found: Found | null
-    readText: boolean
     /** True when the timeline does not yet include the PR's new head commit. */
     behind?: boolean
     events?: TimelineEvent[]
     failure?: unknown
   }> {
-    if (!isIssueOrPr(t)) return { found: null, readText: false }
+    if (!isIssueOrPr(t)) return { found: null }
     const previous = this.#store.previousSighting(t.id, t.updatedAt)
     const before = previous && this.#store.timeline(t.id!, previous.updatedAt)
     try {
@@ -833,7 +826,7 @@ export class Inbox {
         this.#ctx.who(),
         this.#timelines.fetch(t, t.latestCommentUrl),
       ])
-      const { found, added, readText } = foundSince(
+      const { found, added } = foundSince(
         events,
         t,
         previous,
@@ -852,9 +845,9 @@ export class Inbox {
           .with("same", () => log(`nothing new on ${on}, and no change found`))
           .with("own", () => {})
           .exhaustive()
-      return { found, readText, events, behind: lacksHead(events, previous, t.headSha) }
+      return { found, events, behind: lacksHead(events, previous, t.headSha) }
     } catch (e) {
-      return { found: null, readText: false, failure: e }
+      return { found: null, failure: e }
     }
   }
 

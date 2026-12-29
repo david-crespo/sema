@@ -2,10 +2,8 @@
 
 import {
   ClosedState,
-  OWN,
   UNADDRESSED_REASONS,
   UNSUBSCRIBED,
-  type Found,
   type NewsItem,
   type RuleActor,
   type RuleMatch,
@@ -17,11 +15,6 @@ export interface Facts {
   state: ThreadState | null
   reason: string
   updatedAt: string
-  /** Result of `foundSince` when this sync stored the sighting, else null
-   *  (earlier findings may no longer hold). */
-  found: Found | null
-  /** True if the user read new external text on GitHub at this sighting. */
-  readText: boolean
   /** True if this is the thread's only unresolved sighting. */
   sole: boolean
   /** True if this sighting newly addresses the user. */
@@ -37,7 +30,7 @@ export interface Facts {
   filter: RuleMatch | null
 }
 
-/** Pick the first automatic rule (`merged`, `unsubscribed`, `own`, or `filter`) that
+/** Pick the first automatic rule (`merged`, `unsubscribed`, or `filter`) that
  *  marks the thread done, or null.
  *
  *  `merged` can clear earlier unresolved sightings (and pre-close failed CI runs) because
@@ -56,6 +49,5 @@ export function decide(f: Facts): { actor: RuleActor; match: RuleMatch } | null 
   const quiet =
     UNADDRESSED_REASONS.has(f.reason) && !!f.news && f.news.every((e) => !e.mentionsYou)
   if (f.unsubscribed && quiet) return { actor: "unsubscribed", match: UNSUBSCRIBED }
-  if (f.found === "own" && !f.readText && !f.addressed) return { actor: "own", match: OWN }
   return f.filter && { actor: "filter", match: f.filter }
 }
