@@ -493,8 +493,15 @@ describe("interleavings", () => {
     /** Last rendered inbox view and the newest sighting ID stored when it was fetched. */
     let page = { rows: [] as { id: number; arrived: number }[], through: 0 }
     const newest = () => db.sightings().at(-1)?.id ?? 0
-    /** In-flight user actions held in the undo window, with the sighting bound shown on the page. */
-    const acts: { batch: string; thread: number; through: number }[] = []
+    /** User actions that sema may still send, with the time they are due, the sighting bound
+     *  shown on the page, and the number of stored actions before them. */
+    let acts: {
+      batch: string
+      thread: number
+      due: number
+      through: number
+      after: number
+    }[] = []
     /** Newest sighting ID at which each thread was opened. */
     const opened = new Map<number, number>()
     const log: string[] = []
@@ -596,8 +603,15 @@ describe("interleavings", () => {
           const kind = pick(["done", "unsubscribe"] as const)
           const acted = inbox.act([{ id: row.id, arrived: row.arrived }], kind)
           if (!acted.batch) return `${kind}: refused ${JSON.stringify(acted)}`
-          acts.push({ batch: acted.batch, thread: row.id, through: page.through })
-          sends.push({ batch: acted.batch, at: Date.now() + UNDO_MS })
+          const due = Date.now() + UNDO_MS
+          acts.push({
+            batch: acted.batch,
+            thread: row.id,
+            due,
+            through: page.through,
+            after: db.actions().length,
+          })
+          sends.push({ batch: acted.batch, at: due })
           return `${kind} ${row.id} through ${page.through}`
         },
         async () => {
@@ -610,24 +624,7 @@ describe("interleavings", () => {
           return undone ? "undo" : "undo: nothing to undo"
         },
         async () => {
-          const before = new Set(db.actions().map((a) => a.id))
-          const through = Math.max(0, ...acts.map((a) => a.through))
           await advance(UNDO_MS + 1)
-          acts.length = 0
-          // A user done must only cover sightings already shown on the page (or own-only sightings).
-          for (const a of db.actions()) {
-            if (before.has(a.id) || a.actor !== "user" || a.kind !== "done") continue
-            const covered = db
-              .sightings()
-              .filter(
-                (s) =>
-                  s.notification_id === a.notification_id && s.updated_at <= a.updated_at,
-              )
-            expect(
-              covered.filter((s) => s.id > through && s.found !== "own"),
-              `done ${a.id} covers sightings after ${through}`,
-            ).toEqual([])
-          }
           return "deadline"
         },
         async () => {
@@ -635,7 +632,7 @@ describe("interleavings", () => {
           store = new Store(path, "live")
           inbox = start()
           // A restart drops the held acts
-          acts.length = 0
+          acts = []
           sends = []
           restarted = true
           return "restart"
@@ -673,7 +670,9 @@ describe("interleavings", () => {
         (s) => s.updated_at > (done.get(s.notification_id) ?? "") && !addsNothing(s, all),
       )
     }
-    const check = () => {
+    /** Number of stored actions that check() has seen. */
+    let checked = 0
+    const check = async () => {
       expect(store.check()).toEqual([])
       if (violations.length)
         throw new Error(`a request for what sema didn't have: ${violations}`)
@@ -697,7 +696,25 @@ describe("interleavings", () => {
               `filter ${a.rule} marked thread ${a.thread_id} done while filters.json had [${rules.map((r) => r.id)}]`,
             )
         }
-        if (a.actor === "user") continue
+        if (a.actor === "user") {
+          if (i < checked || a.kind !== "done") continue
+          // It must only cover sightings already shown on the page, or ones that are own-only
+          // or add nothing.
+          const through = Math.max(
+            0,
+            ...acts.flatMap((b) => (b.thread === a.thread_id ? [b.through] : [])),
+          )
+          const covered = all.filter(
+            (s) => s.notification_id === a.notification_id && s.updated_at <= a.updated_at,
+          )
+          expect(
+            covered.filter(
+              (s) => s.id > through && s.found !== "own" && !addsNothing(s, all),
+            ),
+            `done ${a.id} covers sightings after ${through}`,
+          ).toEqual([])
+          continue
+        }
         const bound = accepted[i]!
         const thread = all.filter((s) => s.thread_id === a.thread_id)
         const earlier = actions.slice(0, i).filter((b) => b.thread_id === a.thread_id)
@@ -715,7 +732,12 @@ describe("interleavings", () => {
           (b) =>
             b.actor === a.actor &&
             b.rule === a.rule &&
-            !thread.some((s) => s.id > accepted[actions.indexOf(b)]! && s.id <= bound),
+            !thread.some(
+              (s) =>
+                s.id > accepted[actions.indexOf(b)]! &&
+                s.id <= bound &&
+                !addsNothing(s, all),
+            ),
         )
         if (resent) continue
         // Rule writes require a timeline fetched since the last non-own sighting arrived.
@@ -741,6 +763,18 @@ describe("interleavings", () => {
             `${a.actor} marked thread ${a.thread_id} done at ${judged.notification_id}'s ${judged.updated_at}, which addresses the user`,
           )
       }
+      checked = actions.length
+      // Once due, an action is sent or dropped, unless a sighting is yet to be judged. Until
+      // then, the page hides the thread.
+      const shown = new Set((await inbox.view(null, true)).rows.map((r) => r.id))
+      acts = acts.filter(
+        (b) =>
+          b.due > Date.now() ||
+          (!shown.has(b.thread) &&
+            !actions
+              .slice(b.after)
+              .some((a) => a.actor === "user" && a.thread_id === b.thread)),
+      )
       const rows = new Map(store.inboxRows().map((r) => [r.id, r]))
       for (const thread of new Set(all.map((s) => s.thread_id))) {
         const left = unresolved.filter((s) => s.thread_id === thread)
@@ -762,7 +796,7 @@ describe("interleavings", () => {
       for (let i = 0; i < syncs; i++) {
         await inbox.view()
         await advance(POLL_MS + 1)
-        check()
+        await check()
       }
     }
     /** Listed GitHub notifications not yet stored at their current `updatedAt`. */
@@ -777,10 +811,10 @@ describe("interleavings", () => {
       arrive("p", "bob")
       await inbox.view()
       await inbox.idle()
-      check()
+      await check()
       for (let i = 0; i < steps; i++) {
         log.push(await step())
-        check()
+        await check()
       }
       // Even when workflow runs return 403, failed-run notifications become standalone threads after RUN_TRIES syncs.
       Object.assign(fail, { subject: false, writes: false })

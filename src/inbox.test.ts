@@ -1202,6 +1202,21 @@ describe("Inbox", () => {
       expect(store.actionsFor(row!.id)).toEqual([])
     })
 
+    test("drops a held Done when a failure awaits its run and another notification is done elsewhere", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [checkSuite("c1", 1), checkSuite("c2", 2)]
+      state.runs["o/r"] = [run(1, { pull: null }), run(2, { pull: null })]
+      const { inbox } = makeInbox(client, { mode: "live" })
+      await syncIdle(inbox)
+      const [row, ...others] = (await inbox.view()).rows
+      expect(others).toEqual([])
+      inbox.act([{ id: row!.id, arrived: row!.arrived }], "done")
+      state.inbox = [checkSuite("c2", 20)]
+      await pastDeadline(inbox)
+      expect(await rowIds(inbox)).toEqual([row!.id])
+      expect(state.writes).toEqual([])
+    })
+
     test("resurfaces a user-merged PR on each subsequent failed run", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [prSighting("1", 0), checkSuite("c1", 1)]
@@ -1329,6 +1344,29 @@ describe("Inbox", () => {
         expect(store.threadData(id("c"))!.detail.state).toBe("merged")
         expect(state.writes).toEqual(["done c"])
         expect(kinds(store, id("c"))).toEqual([["merged", "done"]])
+        expect(await rowIds(inbox)).toEqual([])
+      })
+
+      test("holds a Done while the pull request's first notification is yet to be judged", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+        onTestFinished(() => void vi.useRealTimers())
+        const { state, inbox } = await setup()
+        // GitHub lists the pull request itself, with nothing that sema hasn't stored.
+        state.unchanged = false
+        state.inbox = [
+          prSighting("1", T1, "subscribed", { subject: { url: pr9 } }),
+          ...state.inbox,
+        ]
+        inbox.act(
+          [{ id: id("c"), arrived: arrivedAt(id("c"), checkSuite("c", 1).updatedAt) }],
+          "done",
+        )
+        await vi.advanceTimersByTimeAsync(UNDO_MS + 10)
+        await inbox.idle()
+        expect(state.writes).toEqual([])
+        await vi.advanceTimersByTimeAsync(61_000)
+        await inbox.idle()
+        expect(state.writes.toSorted()).toEqual(["done 1", "done c"])
         expect(await rowIds(inbox)).toEqual([])
       })
 
@@ -4405,6 +4443,93 @@ describe("Inbox", () => {
         T1,
       ])
       expect(log).toContain("dropped user done o/r#7: newer activity")
+    })
+
+    describe("when GitHub bumps a notification with nothing new", () => {
+      const other = prSighting("2", T0, "subscribed", { subject: { url: prUrl(8) } })
+      /** Two pull requests, with `bump` listing the first again at T1. Fakes all timers. */
+      const bumped = async (opts: { mode?: Mode; undoMs?: number } = {}) => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+        onTestFinished(() => void vi.useRealTimers())
+        const started = await start({
+          ...opts,
+          wrap: (client, state) => {
+            state.inbox = [prSighting("1", T0), other]
+            state.timelines["o/r#7"] = [comment(1, "bob", T0)]
+            return client
+          },
+        })
+        const { state, inbox } = started
+        const bump = () => void (state.inbox = [prSighting("1", T1), other])
+        const pass = async (ms: number) => {
+          await vi.advanceTimersByTimeAsync(ms)
+          await inbox.idle()
+        }
+        return { ...started, bump, pass }
+      }
+
+      test.each(["live", "simulate"] as const)(
+        "holds a due Done until a sync judges the bump, then sends it (%s)",
+        async (mode) => {
+          const { state, inbox, store, rows, bump, pass } = await bumped({ mode })
+          inbox.act(shown(id("1"), id("2")), "done")
+          bump()
+          await inbox.sync()
+          await pass(UNDO_MS + 10)
+          // The other thread's done isn't held up.
+          expect(kinds(store, id("2"))).toEqual([["user", "done"]])
+          expect(kinds(store, id("1"))).toEqual([])
+          expect(await rows()).toEqual([])
+
+          await pass(61_000)
+          expect(kinds(store, id("1"))).toEqual([["user", "done"]])
+          expect(store.threadData(id("1"))?.clearedSince).toBe(T1)
+          expect(state.writes).toEqual(mode === "live" ? ["done 2", "done 1"] : [])
+          expect(await rows()).toEqual([])
+        },
+      )
+
+      test("sends a Done when the bump is stored during the undo window", async () => {
+        const { state, inbox, store, bump, pass } = await bumped({ undoMs: 60_000 })
+        inbox.act(shown(id("1")), "done")
+        bump()
+        await inbox.sync()
+        await pass(31_000)
+        await inbox.sync()
+        expect(store.threadData(id("1"))?.newestUpdatedAt).toBe(T1)
+        expect(state.writes).toEqual([])
+        await pass(30_000)
+        expect(state.writes).toEqual(["done 1"])
+        expect(store.threadData(id("1"))?.clearedSince).toBe(T1)
+      })
+
+      test("drops a held Done if the bump turns out to be new activity", async () => {
+        const log = captureLog()
+        const { state, inbox, rows, bump, pass } = await bumped()
+        inbox.act(shown(id("1")), "done")
+        bump()
+        await pass(UNDO_MS + 10)
+        expect(await rows()).toEqual([id("2")])
+        state.timelines["o/r#7"]!.push(comment(2, "bob", T1))
+        await pass(61_000)
+        expect(state.writes).toEqual([])
+        expect(await rows()).toEqual([id("1"), id("2")])
+        expect(log).toContain("dropped user done o/r#7: newer activity")
+      })
+
+      test("flush() drops a Done that is waiting", async () => {
+        const log = captureLog()
+        const { state, inbox, store, bump, pass } = await bumped()
+        inbox.act(shown(id("1")), "done")
+        bump()
+        await pass(UNDO_MS + 10)
+        await inbox.flush()
+        expect(state.writes).toEqual([])
+        expect(store.actionsFor(id("1"))).toEqual([])
+        expect(log).toContain(
+          "dropped user done o/r#7: sema is shutting down before judging a newer update",
+        )
+      })
     })
 
     test("waits for an in-flight sync at the deadline and evaluates against its results", async () => {

@@ -338,8 +338,12 @@ describe("Store", () => {
       sole: true,
     })
 
+    // Nor does it get in the way of a done from a page that showed the earlier one.
+    expect(store.unchanged(id("1"), sightingId(T0)!)).toBe(true)
+    write(store, id("1"), ["done"], T0)
+    expect(store.threadData(id("1"))?.clearedSince).toBe(T1)
+
     // Once done, another changed-only sighting keeps the thread out of the inbox.
-    write(store, id("1"), ["done"], T1)
     const n2 = makeNotification({ id: "1", updatedAt: T2 })
     record(store, n2, makeSighting(n2, { found: "changed" }))
     expect(shown()).toEqual([[], [["user", "done"]]])
@@ -355,6 +359,7 @@ describe("Store", () => {
       reason: "mention",
     })
     record(store, n3, makeSighting(n3, { found: "changed" }))
+    expect(store.unchanged(id("1"), sightingId(T2)!)).toBe(false)
     expect(shown()).toEqual([[[id("1"), n3.updatedAt]], [["user", "done"]]])
     expect(judged("1")).toMatchObject({
       sighting: sightingId(n3.updatedAt),

@@ -652,16 +652,16 @@ export class Store {
     return problems
   }
 
-  /** True if `arrived` exists on `threadId` and no non-own (or newly
-   *  addressing) sighting has arrived since. Own sightings that arrive during
-   *  an undo window (e.g., after a merge) don't invalidate a pending done. */
+  /** True if `arrived` exists on `threadId` and every sighting that has arrived
+   *  since is own or adds nothing, without newly addressing the user. Such
+   *  sightings (e.g., after a merge) don't invalidate a pending done. */
   unchanged(threadId: number, arrived: number): boolean {
     const newer = this.#db
       .prepare(
         `SELECT
            EXISTS (SELECT 1 FROM sightings WHERE id = ?2 AND thread_id = ?1) AS known,
            EXISTS (SELECT 1 FROM sightings s WHERE thread_id = ?1 AND id > ?2
-             AND (found IS NOT 'own' OR ${addressed("s")})) AS newer`,
+             AND (found IS NOT 'own' AND NOT ${addsNothing("s")} OR ${addressed("s")})) AS newer`,
       )
       .get(threadId, arrived)
     return newer?.known === 1 && newer.newer === 0

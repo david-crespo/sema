@@ -147,6 +147,10 @@ interface Held {
   undoable: boolean
   /** Timestamp (Date.now()) when the undo window closed. */
   dueAt: number
+  /** Whether the action waits for a sync to judge a deferred sighting (see #deferred). */
+  waiting: boolean
+  /** Whether the sync it waited for was complete, or null if it needs its own. */
+  synced: boolean | null
   timer: ReturnType<typeof setTimeout> | undefined
 }
 
@@ -198,7 +202,7 @@ export class Inbox {
   /** Keyed by notification@updatedAt. */
   #runTries = new Tries<string>()
   /** Lagging sightings deferred for re-judging, keyed by notification ID. */
-  #unsettled = new Map<string, { updatedAt: string; at: number }>()
+  #unsettled = new Map<string, { thread: number | null; updatedAt: string; at: number }>()
   /** Last updatedAt logged as kept, keyed by notification ID. */
   #keptAt = new Map<string, string>()
   /** Rule dones deferred by partial delivery, throttling, a held user action, or a 304 sync.
@@ -368,6 +372,14 @@ export class Inbox {
         this.#scheduleSync()
         void this.apiDiffs.sweep()
       })
+      .then((complete) => {
+        for (const [batch, held] of this.#held) {
+          if (!held.waiting || this.#ctx.closed) continue
+          held.synced = complete
+          this.#due(batch, held)
+        }
+        return complete
+      })
   }
 
   /** Run or schedule the next sync, respecting GitHub's poll interval and rate-limit backoff. */
@@ -375,7 +387,8 @@ export class Inbox {
     clearTimeout(this.#syncTimer)
     if (this.#ctx.closed || this.#syncing || this.#nextSync) return
     const open = Date.now() - this.#lastAsked < OPEN_MS
-    const every = open ? this.#pollMs : this.#idleSyncMs
+    const waiting = [...this.#held.values()].some((h) => h.waiting)
+    const every = open || waiting ? this.#pollMs : this.#idleSyncMs
     if (!every) return
     const at = Math.max(this.#syncedAt + Math.max(every, this.#pollMs), this.#ctx.notBefore)
     if (at <= Date.now()) void this.sync()
@@ -456,7 +469,7 @@ export class Inbox {
             ])
             // A failed CI run always counts as external activity, regardless of the timeline.
             const found = n.reason === "ci_activity" ? "activity" : judged.found
-            if ((found === "same" || judged.behind) && !this.#settled(n)) {
+            if ((found === "same" || judged.behind) && !this.#settled(n, storedId)) {
               judgeAgain++
               continue
             }
@@ -530,6 +543,7 @@ export class Inbox {
     const t = this.#store.threadData(id)
     if (!t || this.#ctx.skips(t.detail.repo)) return false
     if (arrived !== undefined && !this.#store.unchanged(id, arrived)) return false
+    if (this.#deferred(id)) return false
     for (const [notification, at] of this.#store.notificationsAt(id)) {
       const time = this.#listed?.get(notification)
       if (time !== undefined && time !== at) return false
@@ -853,11 +867,20 @@ export class Inbox {
 
   /** Hold off storing a sighting whose timeline looks behind GitHub's notification
    *  until JUDGE_AGAIN_MS has elapsed, giving the timeline API time to catch up. */
-  #settled(n: ThreadNotification): boolean {
+  #settled(n: ThreadNotification, thread: number | null): boolean {
     const first = this.#unsettled.get(n.id)
     if (first?.updatedAt === n.updatedAt) return Date.now() - first.at >= JUDGE_AGAIN_MS
-    this.#unsettled.set(n.id, { updatedAt: n.updatedAt, at: Date.now() })
+    this.#unsettled.set(n.id, { thread, updatedAt: n.updatedAt, at: Date.now() })
     return false
+  }
+
+  /** True if GitHub lists the thread at a sighting that is yet to be judged (see #settled).
+   *  The sighting may be the first of its notification, which then isn't stored at all. */
+  #deferred(id: number): boolean {
+    return [...this.#unsettled].some(
+      ([notification, u]) =>
+        u.thread === id && this.#listed?.get(notification) === u.updatedAt,
+    )
   }
 
   /** Hold a user action for the undo window before sending.
@@ -871,7 +894,15 @@ export class Inbox {
     stale.push(...threads.flatMap((t) => (hidden.has(t.id) ? [t.id] : [])))
     if (stale.length) return { stale }
     const batch = crypto.randomUUID()
-    const held: Held = { act, threads, undoable: true, dueAt: 0, timer: undefined }
+    const held: Held = {
+      act,
+      threads,
+      undoable: true,
+      dueAt: 0,
+      waiting: false,
+      synced: null,
+      timer: undefined,
+    }
     held.timer = setTimeout(() => this.#due(batch, held), this.#undoMs)
     this.#held.set(batch, held)
     for (const t of threads) this.#errors.delete(t.id)
@@ -915,8 +946,10 @@ export class Inbox {
   #due(batch: string, held: Held) {
     if (held.undoable) held.dueAt = Date.now()
     held.undoable = false
+    held.waiting = false
     held.timer = undefined
     const wait = this.#ctx.notBefore - Date.now()
+    if (wait > 0) held.synced = null
     if (wait > 0 && this.#flushing) {
       for (const t of held.threads) {
         const { detail } = this.#store.threadData(t.id)!
@@ -937,17 +970,21 @@ export class Inbox {
   }
 
   /** Deliver a held user action thread by thread after a fresh sync (live mode only).
-   *  Skips threads with newer arrivals and pauses remaining threads if throttled. */
+   *  Skips threads with newer arrivals, pauses remaining threads if throttled, and keeps
+   *  holding threads with a deferred sighting until a later sync judges it. */
   async #send(batch: string, held: Held) {
     if (this.#ctx.closed) return
     if (this.#ctx.throttled) return this.#due(batch, held)
     const live = this.#ctx.mode === "live"
     // Reuse a complete sync that already started after the deadline.
     const synced =
-      !live ||
-      (this.#pulled.complete && this.#pulled.at >= held.dueAt) ||
-      (await this.#sync())
-    for (let next = held.threads[0]; next && !this.#ctx.closed; next = held.threads[0]) {
+      held.synced ??
+      (!live ||
+        (this.#pulled.complete && this.#pulled.at >= held.dueAt) ||
+        (await this.#sync()))
+    held.synced = null
+    for (const next of held.threads) {
+      if (this.#ctx.closed) break
       if (this.#ctx.throttled) return this.#due(batch, held)
       const { detail } = this.#store.threadData(next.id)!
       const name = `user ${held.act} ${nameOf(detail)}`
@@ -956,13 +993,22 @@ export class Inbox {
       const repo = detail.repo.toLowerCase()
       const skipped = this.#ctx.skips(repo)
       const newer = !skipped && !this.#unchanged(next.id, { arrived: next.arrived })
+      // Whether the newer sighting adds anything isn't known until it is judged.
+      const deferred =
+        synced &&
+        newer &&
+        this.#store.unchanged(next.id, next.arrived) &&
+        this.#deferred(next.id)
+      if (deferred && !this.#flushing) continue
       const drop = !synced
         ? "the sync failed"
         : skipped
           ? `${repo} is in skipRepos`
-          : newer
-            ? "newer activity"
-            : null
+          : deferred
+            ? "sema is shutting down before judging a newer update"
+            : newer
+              ? "newer activity"
+              : null
       const fail = (kind: ActionKind, error: string) =>
         this.#errors.set(next.id, { threadId: next.id, title: detail.title, kind, error })
       if (drop) log(`dropped ${name}: ${drop}`)
@@ -976,8 +1022,14 @@ export class Inbox {
       else if (stopped && !this.#ctx.closed) return this.#due(batch, held)
       // Drop any rule done decided before these requests; the next sync will re-evaluate.
       if (!drop) this.#unfinished.delete(next.id)
-      held.threads.shift()
+      held.threads = held.threads.filter((t) => t !== next)
       this.#ctx.changed()
+    }
+    if (held.threads.length && !this.#ctx.closed) {
+      // During shutdown, there is no later sync to wait for.
+      if (this.#flushing) return this.#due(batch, held)
+      held.waiting = true
+      return this.#scheduleSync()
     }
     this.#held.delete(batch)
     this.#ctx.changed()
@@ -1038,9 +1090,9 @@ export class Inbox {
   async flush() {
     if (this.#flushing || this.#ctx.closed) return
     this.#flushing = true
-    // Skip actions without a timer; they are already queued.
+    // Skip actions with neither a timer nor a sync to wait for; they are already queued.
     for (const [batch, held] of this.#held) {
-      if (held.timer === undefined) continue
+      if (held.timer === undefined && !held.waiting) continue
       clearTimeout(held.timer)
       this.#due(batch, held)
     }
