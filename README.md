@@ -78,4 +78,6 @@ The server is a Node app with a SQLite database, and the frontend is Preact. See
 
 The server listens only on `127.0.0.1`, so run it on a machine where you trust everyone who can run code. If you use Tailscale Serve, [check who can reach the HTTPS port](deploy/README.md#check-access-before-enabling-serve) first and limit access to the devices you use for sema.
 
+Browsers can't embed sema pages in frames. Sema answers requests other than `GET` and `HEAD` with `403` unless they have [`Sec-Fetch-Site: same-origin`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site). Browsers send that header on loopback and HTTPS, so make sure any proxy preserves it. Non-browser clients can set the header themselves, so you still need to restrict network access.
+
 There isn't much the app itself can do on GitHub. In `simulate` mode, it only reads. In `live` mode, it can mark notifications done, unsubscribe, merge PRs, and turn auto-merge on or off. Every write is checked against [a list of what's allowed](src/github.ts) right before it's sent. `live` mode refuses to start if the notifications token has any scopes other than `notifications`. A token that can merge can also push commits to every repo it covers, so limit it to the repos you need.

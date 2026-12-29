@@ -376,7 +376,11 @@ describe("github client", () => {
       const request = (path: string, body?: unknown) =>
         app.request(path, {
           method: body === undefined ? "GET" : "POST",
-          headers: { host: "localhost", "content-type": "application/json" },
+          headers: {
+            host: "localhost",
+            "content-type": "application/json",
+            "sec-fetch-site": "same-origin",
+          },
           ...(body !== undefined && { body: JSON.stringify(body) }),
         })
       await request("/api/inbox")

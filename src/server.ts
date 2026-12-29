@@ -34,7 +34,7 @@ const SHUTDOWN_GRACE_MS = 1000
 const THREAD_PAGE = "/thread/:id{[0-9]+}"
 const LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
 const PAGE_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; media-src *; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; media-src *; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
 
 export interface ServerOptions {
   inbox: Inbox
@@ -209,10 +209,11 @@ export function createApp(options: ServerOptions) {
       c.header("cache-control", "no-store")
       const host = normalizeHost(c.req.header("host"))
       if (!host || !hosts.has(host)) return c.text("Forbidden host", 403)
-      const site = c.req.header("sec-fetch-site")?.trim().toLowerCase()
-      const sameOrigin = site === undefined || site === "same-origin" || site === "none"
-      if (c.req.method !== "GET" && c.req.method !== "HEAD" && !sameOrigin) {
-        return c.text("Forbidden cross-origin request", 403)
+      // The server can't see the external origin behind an HTTPS proxy, so writes
+      // need the browser's Fetch Metadata.
+      const read = c.req.method === "GET" || c.req.method === "HEAD"
+      if (!read && c.req.header("sec-fetch-site") !== "same-origin") {
+        return c.text("Writes require Sec-Fetch-Site: same-origin", 403)
       }
       await next()
     })

@@ -211,6 +211,11 @@ function rawRequest(
   })
 }
 
+const JSON_HEADERS = { "content-type": "application/json", "sec-fetch-site": "same-origin" }
+
+const postJson = (url: string, body: unknown) =>
+  fetch(url, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body) })
+
 /** The server tests' undo window: the page is told a second less */
 const UNDO_MS = 1100
 
@@ -257,7 +262,7 @@ describe("HTTP server", () => {
     expect(normalizeHost("localhost:abc")).toBeNull()
   })
 
-  test("enforces Host allowlist and Sec-Fetch-Site on POSTs", async () => {
+  test("enforces the Host allowlist on reads and writes", async () => {
     const { port } = await start(["sema.tail123.ts.net"])
 
     expect(
@@ -271,24 +276,67 @@ describe("HTTP server", () => {
       (await rawRequest(port, { path: "/", headers: { host: "[::1]:7440" } })).status,
     ).toBe(200)
 
-    // Cross-site and same-site POSTs are refused; same-origin, none, and absent are allowed
-    for (const bad of ["cross-site", "same-site"]) {
-      const res = await rawRequest(port, {
-        method: "POST",
-        path: "/api/refresh",
-        headers: { host: "localhost:7440", "sec-fetch-site": bad },
-      })
-      expect(res.status).toBe(403)
+    const badHost = await rawRequest(port, {
+      method: "POST",
+      path: "/api/sync",
+      headers: { host: "evil.example", "sec-fetch-site": "same-origin" },
+    })
+    expect(badHost.status).toBe(403)
+  })
+
+  test("requires same-origin metadata before handling any write", async () => {
+    const { port } = await start()
+    const sync = vi.spyOn(inbox!, "sync")
+    const wake = vi.spyOn(inbox!, "wake")
+    for (const route of [
+      "sync",
+      "refresh",
+      "seen",
+      "act",
+      "undo",
+      "dismiss",
+      "merge",
+      "auto-merge",
+    ]) {
+      const res = await rawRequest(port, { method: "POST", path: `/api/${route}` })
+      expect(res.status, route).toBe(403)
     }
-    for (const ok of ["same-origin", "none", undefined]) {
-      const headers: Record<string, string> = { host: "localhost:7440" }
-      if (ok) headers["sec-fetch-site"] = ok
+    for (const site of [
+      "cross-site",
+      "same-site",
+      "none",
+      "",
+      "unknown",
+      "same-origin, cross-site",
+    ]) {
       const res = await rawRequest(port, {
         method: "POST",
         path: "/api/refresh",
-        headers,
+        headers: { "sec-fetch-site": site },
       })
-      expect(res.status).toBe(200)
+      expect(res.status, site).toBe(403)
+    }
+    expect(sync).not.toHaveBeenCalled()
+    expect(wake).not.toHaveBeenCalled()
+  })
+
+  test("accepts writes from the loopback and proxied HTTPS pages only with same-origin metadata", async () => {
+    const { port } = await start(["sema.tail123.ts.net"])
+    for (const origin of [
+      `http://127.0.0.1:${port}`,
+      "http://localhost:7440",
+      "http://[::1]:7440",
+      "https://sema.tail123.ts.net",
+      "https://sema.tail123.ts.net:8443",
+    ]) {
+      const headers = { host: new URL(origin).host, origin }
+      const write = { method: "POST", path: "/api/sync" }
+      expect((await rawRequest(port, { ...write, headers })).status, origin).toBe(403)
+      const res = await rawRequest(port, {
+        ...write,
+        headers: { ...headers, "sec-fetch-site": "same-origin" },
+      })
+      expect(res.status, origin).toBe(200)
     }
   })
 
@@ -332,32 +380,19 @@ describe("HTTP server", () => {
     expect(await unseen()).toBe(true)
 
     // Mark seen, with the thread open at the sighting its content is for
-    const seen = (body: object) =>
-      fetch(`${base}/api/seen`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ thread: 1, ...body }),
-      })
+    const seen = (body: object) => postJson(`${base}/api/seen`, { thread: 1, ...body })
     expect((await seen({ arrived: 1, items: ["commented:77"] })).status).toBe(200)
     expect(store.seenKeys(1)).toEqual(new Set(["commented:77"]))
     expect(await unseen()).toBe(false)
     const other = await seen({ arrived: 99, items: [] })
     expect([other.status, await other.text()]).toEqual([404, "Thread not found"])
 
-    const dismissed = await fetch(`${base}/api/dismiss`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ thread: 1 }),
-    })
+    const dismissed = await postJson(`${base}/api/dismiss`, { thread: 1 })
     expect([dismissed.status, await dismissed.json()]).toEqual([200, { ok: true }])
 
     // An act on a sighting other than the one that arrived last is refused
     const act = (arrived: unknown) =>
-      fetch(`${base}/api/act`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ threads: [{ id: 1, arrived }], act: "done" }),
-      })
+      postJson(`${base}/api/act`, { threads: [{ id: 1, arrived }], act: "done" })
     const staleRes = await act(99)
     expect(staleRes.status).toBe(409)
     expect(await staleRes.json()).toEqual({ ok: false, stale: [1] })
@@ -378,12 +413,7 @@ describe("HTTP server", () => {
       ((await (await fetch(`${base}/api/inbox`)).json()) as { rows: unknown[] }).rows,
     ).toEqual([])
 
-    const undo = () =>
-      fetch(`${base}/api/undo`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ batch }),
-      })
+    const undo = () => postJson(`${base}/api/undo`, { batch })
     const undoRes = await undo()
     expect(undoRes.status).toBe(200)
     expect(await undoRes.json()).toEqual({ ok: true, threads: [1] })
@@ -470,7 +500,9 @@ describe("HTTP server", () => {
       expect(res.headers.get("cache-control")).toBe("no-store")
       expect(res.headers.get("x-content-type-options")).toBe("nosniff")
       expect(res.headers.get("referrer-policy")).toBe("no-referrer")
-      expect(res.headers.get("content-security-policy")).toContain("script-src 'self'")
+      const policy = res.headers.get("content-security-policy")?.split("; ")
+      expect(policy, path).toContain("script-src 'self'")
+      expect(policy, path).toContain("frame-ancestors 'none'")
       expect(pageView(await res.text()).view.rows.map((r) => r.id)).toEqual([1])
     }
     for (const path of [
@@ -588,13 +620,9 @@ describe("HTTP server", () => {
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
     const act = (ids: number[]) =>
-      fetch(`${base}/api/act`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          threads: ids.map((id) => ({ id, arrived: 1 })),
-          act: "unsubscribe",
-        }),
+      postJson(`${base}/api/act`, {
+        threads: ids.map((id) => ({ id, arrived: 1 })),
+        act: "unsubscribe",
       })
     const refused = async (res: Promise<Response>) => {
       const r = await res
@@ -636,12 +664,7 @@ describe("HTTP server", () => {
     const base = `http://127.0.0.1:${port}`
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
-    const merge = (body: unknown) =>
-      fetch(`${base}/api/merge`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      })
+    const merge = (body: unknown) => postJson(`${base}/api/merge`, body)
     const answer = async (res: Promise<Response>) => {
       const r = await res
       return [r.status, await r.text()]
@@ -767,11 +790,7 @@ describe("HTTP server", () => {
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
     const autoMerge = async (body: unknown) => {
-      const r = await fetch(`${base}/api/auto-merge`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      })
+      const r = await postJson(`${base}/api/auto-merge`, body)
       return [r.status, r.ok ? AutoMerge.parse(await r.json()) : await r.text()]
     }
 
@@ -831,18 +850,14 @@ describe("HTTP server", () => {
     const why = "Can't merge acme/core#5: sema has no fine-grained token for acme"
     const info = await fetch(`${base}/api/merge?id=1`)
     expect([info.status, await info.text()]).toEqual([400, why])
-    const merged = await fetch(`${base}/api/merge`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ thread: 1, sha: SHA, method: "squash" }),
+    const merged = await postJson(`${base}/api/merge`, {
+      thread: 1,
+      sha: SHA,
+      method: "squash",
     })
     expect([merged.status, await merged.text()]).toEqual([400, why])
     for (const enable of [true, false]) {
-      const auto = await fetch(`${base}/api/auto-merge`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ thread: 1, enable }),
-      })
+      const auto = await postJson(`${base}/api/auto-merge`, { thread: 1, enable })
       expect([auto.status, await auto.text()]).toEqual([400, why])
     }
   })
@@ -858,10 +873,9 @@ describe("HTTP server", () => {
     }
     expect(await done()).toEqual({ rows: [], more: false })
 
-    await fetch(`${base}/api/act`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ threads: [{ id: 1, arrived: 1 }], act: "unsubscribe" }),
+    await postJson(`${base}/api/act`, {
+      threads: [{ id: 1, arrived: 1 }],
+      act: "unsubscribe",
     })
     await expect.poll(async () => (await done()).rows.length, { timeout: 3000 }).toBe(1)
     const { rows, more } = await done("?limit=1")
@@ -904,7 +918,7 @@ describe("HTTP server", () => {
         method: "POST",
         headers: {
           host: "localhost",
-          "content-type": "application/json",
+          ...JSON_HEADERS,
           ...(length !== undefined && { "content-length": `${length}` }),
         },
         body: payload,
@@ -939,7 +953,7 @@ describe("HTTP server", () => {
     const post = (path: string, body: string) =>
       fetch(`${base}/api/${path}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: JSON_HEADERS,
         body,
       })
     const refused = async (res: Promise<Response>) => {
@@ -1060,7 +1074,7 @@ describe("HTTP server", () => {
     ) =>
       app.request(path, {
         method: init.method ?? "GET",
-        headers: { host: init.host ?? "localhost", "content-type": "application/json" },
+        headers: { host: init.host ?? "localhost", ...JSON_HEADERS },
         ...(init.body !== undefined && { body: init.body }),
       })
     await request("/api/inbox")
