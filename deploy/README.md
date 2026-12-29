@@ -1,6 +1,6 @@
 # Running sema on a VM
 
-`sema` runs on the VM as the `sema` system user, listening on `127.0.0.1:7440`. `tailscale serve` makes it reachable from the tailnet.
+`sema` runs on the VM as the `sema` system user, listening on `127.0.0.1:7440`. Use a VM you have to yourself. Anyone who can run code there can read your inbox and act on your behalf, even before you enable Tailscale Serve.
 
 - `/opt/sema/a` and `/opt/sema/b`: the current release and the previous one. `/opt/sema/current` links to the one that is live.
 - `/etc/sema/sema.env`: settings and tokens.
@@ -38,7 +38,15 @@ On your machine:
    deploy/deploy.sh
    ```
 
-On the VM:
+### Check access before enabling Serve
+
+[Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) uses your tailnet's access rules. Limit access to the VM on TCP port 443 (or your chosen HTTPS port) to the devices you use for sema. Port 7440 is local to the VM. `SEMA_ALLOWED_HOSTS` only checks the server name.
+
+Review all [grants and ACLs](https://tailscale.com/docs/features/access-control/grants/grants-explained) that cover that port. Permissions add up. If a rule allows the whole tailnet, adding a rule for just your laptop and phone still leaves the whole tailnet with access. Narrow the broader rule before continuing.
+
+Add [policy tests](https://tailscale.com/docs/reference/syntax/policy-file#tests) for the VM's Tailscale IP and HTTPS port. For example, if you use sema on your laptop and phone, check that both can connect (`accept`) and a third device can't (`deny`). A `deny` test checks the result of your rules. It doesn't block traffic itself.
+
+Once the tests pass, on the VM:
 
 6. Put `sema` on the tailnet. This replaces whatever is served at the root of port 443. To keep that, use another port, such as `--https=8443`.
 

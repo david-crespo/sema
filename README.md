@@ -74,6 +74,8 @@ The server is a Node app with a SQLite database, and the frontend is Preact. See
 
 ## Security
 
-**Don't put this app on the public internet!** This is a personal app designed to be used over Tailscale, so there is no login. Anyone who can reach the port can read everything your tokens can access, mark your notifications done, unsubscribe you, and merge pull requests (if you've set up a token that can do that). The server listens only on `127.0.0.1` and refuses requests that come from other websites.
+**Don't put this app on the public internet!** There's no login. Anyone who can connect can read your inbox, including private threads, and do anything you can do in sema.
+
+The server listens only on `127.0.0.1`, so run it on a machine where you trust everyone who can run code. If you use Tailscale Serve, [check who can reach the HTTPS port](deploy/README.md#check-access-before-enabling-serve) first and limit access to the devices you use for sema.
 
 There isn't much the app itself can do on GitHub. In `simulate` mode, it only reads. In `live` mode, it can mark notifications done, unsubscribe, merge PRs, and turn auto-merge on or off. Every write is checked against [a list of what's allowed](src/github.ts) right before it's sent. `live` mode refuses to start if the notifications token has any scopes other than `notifications`. A token that can merge can also push commits to every repo it covers, so limit it to the repos you need.
