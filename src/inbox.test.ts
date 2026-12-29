@@ -1187,6 +1187,96 @@ describe("Inbox", () => {
       ])
     })
 
+    test.each([
+      { does: "finishes", name: "the user's comment", next: comment(1, "me", 6) },
+      {
+        does: "leaves",
+        name: "someone's label",
+        next: { ...event("labeled", "bob", 6), label: "x" },
+      },
+    ])("$does a partly refused merged done after $name", async ({ does, next }) => {
+      const { state, client } = makeFakeGitHub()
+      let refused = true
+      const github: GitHubClient = {
+        ...client,
+        async write(op, id) {
+          if (id === "c1" && refused) throw new Error("GitHub 502")
+          state.writes.push(`${op} ${id}`)
+        },
+      }
+      state.inbox = [prSighting("1", 5), checkSuite("c1", 1)]
+      state.runs["o/r"] = [run(1)]
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed", merged: true }
+      state.timelines["o/r#7"] = [event("merged", "me", 5), event("closed", "me", 5)]
+      const { inbox } = makeInbox(github, { mode: "live" })
+      await syncIdle(inbox)
+      expect(state.writes).toEqual(["done 1"])
+      expect(await rowIds(inbox)).toEqual([id("1")])
+
+      refused = false
+      state.timelines["o/r#7"].push(next)
+      state.inbox = [prSighting("1", 6), checkSuite("c1", 1)]
+      await syncIdle(inbox)
+      const left = does === "leaves"
+      expect(state.writes).toEqual(left ? ["done 1"] : ["done 1", "done 1", "done c1"])
+      expect(await rowIds(inbox)).toEqual(left ? [id("1")] : [])
+    })
+
+    test("leaves a run that failed after the user's close when the user then comments", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.runs["o/r"] = [run(6)]
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed" }
+      state.timelines["o/r#7"] = [event("closed", "me", 5), comment(1, "me", 7)]
+      state.inbox = [prSighting("1", 7), checkSuite("c1", 6)]
+      const { inbox } = makeInbox(client, { mode: "live" })
+      await syncIdle(inbox)
+      expect(state.writes).toEqual([])
+      expect(await rowIds(inbox)).toEqual([id("1")])
+    })
+
+    test("keeps a closed thread done when the user comments, until someone else does", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed" }
+      state.timelines["o/r#7"] = [comment(1, "bob", at(1)), event("closed", "me", 5)]
+      state.inbox = [prSighting("1", at(5))]
+      const { inbox } = makeInbox(client, { mode: "live" })
+      await syncIdle(inbox)
+      expect(state.writes).toEqual(["done 1"])
+
+      state.timelines["o/r#7"].push(comment(2, "me", at(6)))
+      state.inbox = [prSighting("1", at(6))]
+      await syncIdle(inbox)
+      expect(state.writes).toEqual(["done 1", "done 1"])
+      expect(await rowIds(inbox)).toEqual([])
+
+      state.timelines["o/r#7"].push(comment(3, "bob", at(7)))
+      state.inbox = [prSighting("1", at(7))]
+      await syncIdle(inbox)
+      expect(await rowIds(inbox)).toEqual([id("1")])
+    })
+
+    test("leaves a mention that came after the user's close when the user then comments", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.timelines["o/r#7"] = [comment(1, "bob", at(1))]
+      state.inbox = [prSighting("1", at(1))]
+      const { inbox } = makeInbox(client, { mode: "live" })
+      await syncIdle(inbox)
+      // Bob edits the comment to mention the user, which isn't a timeline event.
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed" }
+      state.timelines["o/r#7"] = [
+        { ...comment(1, "bob", at(1)), body: "@me" },
+        event("closed", "me", 5),
+      ]
+      state.inbox = [prSighting("1", at(6), "mention")]
+      await syncIdle(inbox)
+      expect(state.writes).toEqual([])
+      state.timelines["o/r#7"].push(comment(2, "me", at(7)))
+      state.inbox = [prSighting("1", at(7), "mention")]
+      await syncIdle(inbox)
+      expect(state.writes).toEqual([])
+      expect(await rowIds(inbox)).toEqual([id("1")])
+    })
+
     test("drops a held Done on a standalone CheckSuite thread while a newer failure awaits its run", async () => {
       const { state, client } = makeFakeGitHub()
       state.inbox = [checkSuite("c1", 1)]
@@ -4443,6 +4533,64 @@ describe("Inbox", () => {
         T1,
       ])
       expect(log).toContain("dropped user done o/r#7: newer activity")
+    })
+
+    test("judges a thread again when the user acts after GitHub refuses a rule's done", async () => {
+      const { state, errors, inbox, store, rows } = await start({
+        wrap: (client, state) => {
+          state.inbox = [prSighting("1", 0)]
+          state.timelines["o/r#7"] = [comment(1, "bob", 0)]
+          return client
+        },
+      })
+      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), at(0)) }], "unsubscribe")
+      await pastDeadline(inbox)
+      // The unsubscribed rule's done of bob's next comment is refused
+      errors.set("done 1", new Error("GitHub 502"))
+      state.inbox = [prSighting("1", 1)]
+      state.timelines["o/r#7"]!.push(comment(2, "bob", 1))
+      await syncIdle(inbox)
+      expect(await rows()).toEqual([id("1")])
+
+      // Then the user merges
+      state.inbox = [prSighting("1", 2)]
+      state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed", merged: true }
+      state.timelines["o/r#7"]!.push(event("merged", "me", 2), event("closed", "me", 2))
+      await syncIdle(inbox)
+      expect(kinds(store, id("1"))).toEqual([
+        ["user", "unsubscribe"],
+        ["user", "done"],
+        ["merged", "done"],
+      ])
+      expect(await rows()).toEqual([])
+    })
+
+    test("judges a thread again when an edit mentions the user after GitHub refuses a rule's done", async () => {
+      const { state, errors, inbox, store, rows } = await start({
+        wrap: (client, state) => {
+          state.inbox = [prSighting("1", 0)]
+          state.timelines["o/r#7"] = [comment(1, "bob", 0)]
+          return client
+        },
+      })
+      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), at(0)) }], "unsubscribe")
+      await pastDeadline(inbox)
+      errors.set("done 1", new Error("GitHub 502"))
+      state.inbox = [prSighting("1", 1)]
+      state.timelines["o/r#7"] = [comment(1, "bob", 0), comment(2, "bob", 1)]
+      await syncIdle(inbox)
+
+      // The reason stays "subscribed"
+      state.inbox = [prSighting("1", 2)]
+      state.timelines["o/r#7"] = [comment(1, "bob", 0), comment(2, "bob", 1, "@me look")]
+      await syncIdle(inbox)
+      await syncIdle(inbox)
+      expect(state.writes).toEqual(["unsubscribe 1", "done 1", "done 1"])
+      expect(kinds(store, id("1"))).toEqual([
+        ["user", "unsubscribe"],
+        ["user", "done"],
+      ])
+      expect(await rows()).toEqual([id("1")])
     })
 
     describe("when GitHub bumps a notification with nothing new", () => {

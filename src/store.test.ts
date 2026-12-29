@@ -292,7 +292,7 @@ describe("Store", () => {
       arrived: sighting,
       sole: true,
       addressed: false,
-      closeHandled: false,
+      addressedAt: null,
       unsubscribed: false,
     })
     const done = {
@@ -383,31 +383,6 @@ describe("Store", () => {
     })
   })
 
-  test("keeps closeHandled true across non-adding changes and resets it on newly addressing changes", () => {
-    const store = makeStore()
-    const merged = (h: number, reason: string, overrides: Partial<FetchedSighting> = {}) =>
-      sight(
-        store,
-        "m",
-        h,
-        reason,
-        { state: "merged", ...overrides },
-        { closedOwn: { match: MERGED, at: at(10) } },
-      )
-    expect(merged(10, "author")).toBe("merged")
-    expect(judged("m")).toBeUndefined()
-    // Own activity with a new mention resurfaces the thread while keeping closeHandled true.
-    expect(merged(11, "mention", { found: "own" })).toBeNull()
-    expect(store.inboxRows().map((r) => r.id)).toEqual([id("m")])
-    expect(judged("m")?.closeHandled).toBe(true)
-    // Same-reason edit preserves closeHandled; a new review_requested clears it.
-    merged(12, "mention", { found: "changed" })
-    expect(judged("m")?.closeHandled).toBe(true)
-    merged(13, "review_requested", { found: "changed" })
-    expect(judged("m")?.closeHandled).toBe(false)
-    expect(store.actionsFor(id("m")).map((a) => a.actor)).toEqual(["merged"])
-  })
-
   test("marks a sighting as newly addressing only when a direct reason differs from the previous sighting", () => {
     const store = makeStore()
     const rows: [before: string | null, reason: string, addressed: boolean][] = [
@@ -443,12 +418,11 @@ describe("Store", () => {
       sighting: recorded,
       state: "completed",
       sole: true,
-      closeHandled: false,
       events: null,
     })
   })
 
-  test("resets closeHandled when a thread reopens so the merged rule can clear a later close", () => {
+  test("lets the merged rule clear a later close after someone reopens the thread", () => {
     const store = makeStore()
     const closed = { state: "completed" } as const
     const byUser = { closedOwn: { match: CLOSED, at: at(10) } }
@@ -456,13 +430,15 @@ describe("Store", () => {
     // Someone else reopens the thread; the user closes it again.
     expect(sight(store, "c", 11, "subscribed", { state: "open" })).toBeNull()
     expect(store.inboxRows().map((r) => r.id)).toEqual([id("c")])
-    expect(judged("c")).toMatchObject({ state: "open", closeHandled: false })
+    expect(judged("c")).toMatchObject({ state: "open" })
     const again = { ...closed, found: "own" } as const
-    expect(sight(store, "c", 12, "subscribed", again, byUser)).toBe("merged")
+    const byUserAgain = { closedOwn: { match: CLOSED, at: at(12) } }
+    expect(sight(store, "c", 12, "subscribed", again, byUserAgain)).toBe("merged")
     // The merged done also covers the reopen sighting.
     expect(store.inboxRows()).toEqual([])
-    // Once that close is handled, later own activity doesn't trigger the rule again.
-    expect(sight(store, "c", 13, "subscribed", again, byUser)).toBeNull()
+    // The user's own activity after that doesn't bring the thread back.
+    expect(sight(store, "c", 13, "subscribed", again, byUserAgain)).toBe("merged")
+    expect(store.inboxRows()).toEqual([])
   })
 
   test("judged() picks the newest unresolved sighting in time order and sets sole accordingly", () => {

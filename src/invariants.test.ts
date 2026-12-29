@@ -728,6 +728,20 @@ describe("interleavings", () => {
           )
         // ALL needs no timeline and intentionally matches addressed threads.
         if (a.rule === ALL.id) continue
+        // Rule writes require a timeline fetched since the last sighting arrived, or for
+        // the merged rule, the last non-own one.
+        const since = thread.filter(
+          (s) =>
+            s.id > fresh[i]! &&
+            s.id <= bound &&
+            !(a.actor === "merged" && s.found === "own"),
+        )
+        if (since.length)
+          throw new Error(
+            `${a.actor} marked thread ${a.thread_id} done with no timeline fetched since sighting ${since[0]!.id} arrived`,
+          )
+        // One decision can send several requests, and only the first still has the sighting
+        // it judged unresolved.
         const resent = earlier.some(
           (b) =>
             b.actor === a.actor &&
@@ -736,18 +750,10 @@ describe("interleavings", () => {
               (s) =>
                 s.id > accepted[actions.indexOf(b)]! &&
                 s.id <= bound &&
-                !addsNothing(s, all),
+                !(a.actor === "merged" && addsNothing(s, all)),
             ),
         )
         if (resent) continue
-        // Rule writes require a timeline fetched since the last non-own sighting arrived.
-        const since = thread.filter(
-          (s) => s.id > fresh[i]! && s.id <= bound && s.found !== "own",
-        )
-        if (since.length)
-          throw new Error(
-            `${a.actor} marked thread ${a.thread_id} done with no timeline fetched since sighting ${since[0]!.id} arrived`,
-          )
         const judged = left.at(-1)
         const seenRun =
           a.actor === "merged" &&

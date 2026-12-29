@@ -9,9 +9,9 @@
 //
 // Sightings have two orders: time order (updated_at, id) determines what a done
 // covers and which sighting a row shows, while arrival order (id) determines
-// whether anything arrived since the UI displayed a thread or a rule ran. The
-// two diverge when a notification arrives with an earlier updated_at than
-// another notification already in the same thread.
+// whether anything arrived since the UI displayed or opened a thread. The two
+// diverge when a notification arrives with an earlier updated_at than another
+// notification already in the same thread.
 
 import { mkdirSync, rmSync } from "node:fs"
 import { dirname } from "node:path"
@@ -219,15 +219,6 @@ const addressed = (s: string) =>
 const addsNothing = (s: string) =>
   `((${s}.found IS 'changed' OR ${s}.found IS 'same') AND NOT ${addressed(s)})`
 
-/** SQL predicate: true if the merged rule already marked `thread` done at or
- *  after the newest non-own sighting that adds something, so the rule fires
- *  once per close/reopen cycle. */
-const closeHandled = (thread: string) =>
-  `EXISTS (SELECT 1 FROM actions a JOIN sightings s ON s.id = a.sighting_id
-     WHERE a.thread_id = ${thread} AND a.actor = 'merged'
-       AND s.updated_at >= coalesce((SELECT max(n.updated_at) FROM sightings n
-         WHERE n.thread_id = ${thread} AND n.found IS NOT 'own' AND NOT ${addsNothing("n")}), ''))`
-
 /** Stable key grouping notifications into one thread:
  *  - `owner/repo#123` for issues and PRs (parsed from subject URL)
  *  - `owner/repo/releases/456` for releases
@@ -311,8 +302,8 @@ export interface Judged {
   sole: boolean
   /** True if this sighting newly addresses the user (see addressed). */
   addressed: boolean
-  /** True if the merged rule already handled this close (see closeHandled). */
-  closeHandled: boolean
+  /** Time of the newest unresolved sighting that newly addresses the user, if any. */
+  addressedAt: string | null
   unsubscribed: boolean
   /** Latest arrived sighting ID for the thread. */
   arrived: number
@@ -534,12 +525,12 @@ export class Store {
     }
   }
 
-  /** Derive a thread's unresolved sightings and `thread_state` row from its
-   *  sightings and actions. */
+  /** Derive a thread's rule facts and `thread_state` row from its sightings and actions. */
   #derive(threadId: number) {
     const sightings = this.#db
       .prepare(
-        `SELECT id, notification_id, updated_at, found, ${addsNothing("s")} AS adds_nothing
+        `SELECT id, notification_id, updated_at, found, ${addsNothing("s")} AS adds_nothing,
+           ${addressed("s")} AS addressed
          FROM sightings s WHERE thread_id = ? ORDER BY updated_at, id`,
       )
       .all(threadId)
@@ -567,7 +558,11 @@ export class Store {
       .prepare("SELECT 1 FROM actions WHERE thread_id = ? AND kind = 'unsubscribe'")
       .get(threadId)
     return {
-      unresolved,
+      /** What rules need to know about all unresolved sightings. */
+      facts: {
+        sole: unresolved.length === 1,
+        addressedAt: str(unresolved.findLast((n) => n.addressed)?.updated_at),
+      },
       /** Row for thread_state (excluding generated columns). */
       state: {
         thread_id: threadId,
@@ -652,16 +647,18 @@ export class Store {
     return problems
   }
 
-  /** True if `arrived` exists on `threadId` and every sighting that has arrived
-   *  since is own or adds nothing, without newly addressing the user. Such
-   *  sightings (e.g., after a merge) don't invalidate a pending done. */
+  /** True if `arrived` exists on `threadId` and every sighting that has arrived since is
+   *  own or adds nothing, without newly addressing the user. Such sightings (e.g., after a
+   *  merge) don't invalidate the user's pending action. Rules never act on a decision from
+   *  an earlier sync, so nothing arrives between their decision and its done. */
   unchanged(threadId: number, arrived: number): boolean {
     const newer = this.#db
       .prepare(
         `SELECT
            EXISTS (SELECT 1 FROM sightings WHERE id = ?2 AND thread_id = ?1) AS known,
            EXISTS (SELECT 1 FROM sightings s WHERE thread_id = ?1 AND id > ?2
-             AND (found IS NOT 'own' AND NOT ${addsNothing("s")} OR ${addressed("s")})) AS newer`,
+             AND (${addressed("s")}
+               OR found IS NOT 'own' AND NOT ${addsNothing("s")})) AS newer`,
       )
       .get(threadId, arrived)
     return newer?.known === 1 && newer.newer === 0
@@ -1115,7 +1112,7 @@ export class Store {
            t.state, t.body, ts.cleared_through, ts.unsubscribed, ts.arrived_sighting_id, ts.newest_at,
            s.id AS sighting, s.notification_id, s.reason, s.updated_at,
            s.latest_comment_url, t.head_sha,
-           ${addressed("s")} AS addressed, ${closeHandled("t.id")} AS close_handled,
+           ${addressed("s")} AS addressed,
            tl.events_json
          FROM ${THREADS}
            JOIN sightings s ON s.id = ts.judged_sighting_id
@@ -1140,9 +1137,8 @@ export class Store {
         updatedAt: text(r.updated_at),
         latestCommentUrl: str(r.latest_comment_url),
         headSha: str(r.head_sha),
-        sole: this.#derive(Number(r.id)).unresolved.length === 1,
+        ...this.#derive(Number(r.id)).facts,
         addressed: r.addressed === 1,
-        closeHandled: r.close_handled === 1,
         unsubscribed: r.unsubscribed === 1,
         arrived: Number(r.arrived_sighting_id),
         newestAt: text(r.newest_at),

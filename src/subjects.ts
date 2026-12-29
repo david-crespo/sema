@@ -105,13 +105,12 @@ export class RunOnlyPulls {
 
   /** Conditionally fetch each run-only PR (except `skip`) using cached ETags.
    *  Updates stored subject on changes and fetches a fresh timeline when state or head SHA
-   *  changes so automatic rules (such as `merged`) can evaluate it. */
+   *  changes so automatic rules (such as `merged`) can evaluate it. Returns errors by ID. */
   async check(skip: ReadonlySet<number>) {
     const { store } = this.#ctx
     const ids = store.runOnlyPulls()
     for (const id of this.#etags.keys())
       if (!ids.includes(id) || skip.has(id)) this.#etags.delete(id)
-    const updated: number[] = []
     const errors = new Map<number, string>()
     await pool(
       ids.filter((id) => !skip.has(id)),
@@ -141,10 +140,7 @@ export class RunOnlyPulls {
               : null
           if (this.#ctx.closed) return
           if (events) store.saveTimeline(id, t.newestUpdatedAt, events)
-          if (store.saveSubject(id, subject) || events) {
-            updated.push(id)
-            this.#ctx.changed()
-          }
+          if (store.saveSubject(id, subject) || events) this.#ctx.changed()
           if (got.etag) this.#etags.set(id, got.etag)
           else this.#etags.delete(id)
         } catch (e) {
@@ -153,6 +149,6 @@ export class RunOnlyPulls {
         }
       },
     )
-    return { updated, errors }
+    return errors
   }
 }

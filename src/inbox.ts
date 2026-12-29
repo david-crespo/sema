@@ -140,7 +140,8 @@ interface Arrival {
   files: ChangedFile[] | null | undefined
 }
 
-/** User action held in memory during its undo window. */
+/** User action held in memory during its undo window, and while GitHub throttles requests or
+ *  a newer sighting is yet to be judged. */
 interface Held {
   act: UserAct
   threads: ShownThread[]
@@ -205,9 +206,6 @@ export class Inbox {
   #unsettled = new Map<string, { thread: number | null; updatedAt: string; at: number }>()
   /** Last updatedAt logged as kept, keyed by notification ID. */
   #keptAt = new Map<string, string>()
-  /** Rule dones deferred by partial delivery, throttling, a held user action, or a 304 sync.
-   *  Retried on the next full listing; dropped if a user action sends or RunOnlyPulls updates the PR. */
-  #unfinished = new Map<number, RuleDone>()
   /** Notification updatedAt values from the latest GitHub listing (including skipped repos). */
   #listed: Map<string, string> | null = null
   constructor(options: InboxOptions) {
@@ -491,35 +489,29 @@ export class Inbox {
     }
 
     if (this.#ctx.closed) return false
-    const checked = await this.#runOnlyPulls.check(new Set(arrivals.keys()))
+    const checkErrors = await this.#runOnlyPulls.check(new Set(arrivals.keys()))
     if (this.#ctx.closed) return false
-    // Drop deferred rule dones for PRs that changed outside notifications.
-    for (const id of checked.updated) this.#unfinished.delete(id)
-    const marked = await this.#markDone(
-      await this.#decide(arrivals, checked.errors),
-      !!listing,
-      checked.errors,
-    )
+    const decided = await this.#decide(arrivals, checkErrors)
+    // Only a full listing shows notifications already marked done elsewhere.
+    const marked = listing ? await this.#markDone(decided) : []
 
     if (this.#ctx.closed) return false
-    // Force a full listing next sync while runs, unsettled sightings, or deferred dones remain.
-    if (waiting || judgeAgain || this.#unfinished.size) db.setMeta("last_modified", null)
+    // Force a full listing next sync while runs or unsettled sightings remain, or a rule's done
+    // wasn't delivered. The rule decides again then, on a fresh timeline.
+    if (waiting || judgeAgain || marked.length < decided.length)
+      db.setMeta("last_modified", null)
     else if (listing && !failed.length) db.setMeta("last_modified", listing.lastModified)
-    // Re-evaluate delayed filter rules on the next sync since filters or thread text may change.
-    for (const [id, d] of this.#unfinished)
-      if (d.actor === "filter") this.#unfinished.delete(id)
     db.setMeta("synced_at", new Date().toISOString())
     // Surface run-listing and PR-check errors, but still treat the sync as complete.
     const fetchError =
       failed.length &&
       `Couldn't fetch ${failed.length} thread${failed.length === 1 ? "" : "s"}: ${failed[0]}`
     this.#error =
-      [fetchError || [], ...runs.errors, ...checked.errors.values()].flat().join("; ") ||
-      null
+      [fetchError || [], ...runs.errors, ...checkErrors.values()].flat().join("; ") || null
     const rules = Object.entries(Object.groupBy(marked, (r) => r.actor)).map(
       ([actor, dones]) => `${actor} ${dones?.length}`,
     )
-    const failures = failed.length - held + runs.errors.length + checked.errors.size
+    const failures = failed.length - held + runs.errors.length + checkErrors.size
     const parts = [
       listing ? `${listing.threads.length} listed, ${newSightings} new` : "not modified",
       ...(waiting ? [`${waiting} waiting for their workflow run`] : []),
@@ -536,10 +528,11 @@ export class Inbox {
     return !failed.length
   }
 
-  /** True if the thread is not skipped, has no newer stored or unstored GitHub arrivals
-   *  since `arrived`, and (with `listed`) every pending notification is still in GitHub's
-   *  latest listing. GitHub omits notifications marked done elsewhere, which rules leave alone. */
-  #unchanged(id: number, { arrived, listed }: { arrived?: number; listed?: boolean } = {}) {
+  /** True if the thread is not skipped, has no unstored GitHub arrivals nor stored ones since
+   *  `arrived` that matter (see Store.unchanged), and (with `listed`) every pending notification
+   *  is still in GitHub's latest listing. GitHub omits notifications marked done elsewhere,
+   *  which rules leave alone. */
+  #unchanged(id: number, { arrived, listed }: { arrived?: number; listed?: boolean }) {
     const t = this.#store.threadData(id)
     if (!t || this.#ctx.skips(t.detail.repo)) return false
     if (arrived !== undefined && !this.#store.unchanged(id, arrived)) return false
@@ -552,37 +545,18 @@ export class Inbox {
     return pending.every((p) => this.#listed!.has(p.notification))
   }
 
-  /** Send new and previously deferred rule dones, returning those delivered in full.
-   *  Defers everything when `listed` is false (304), since only a full listing shows
-   *  notifications already marked done elsewhere. */
-  async #markDone(
-    decided: RuleDone[],
-    listed: boolean,
-    failedChecks: ReadonlyMap<number, string>,
-  ): Promise<RuleDone[]> {
-    if (!listed) {
-      for (const d of decided) this.#unfinished.set(d.id, d)
-      return []
-    }
+  /** Send this sync's rule dones, except on threads with a held user action. Returns those
+   *  delivered in full. The rest aren't kept: a later sync must decide again, since a decision
+   *  is only as good as the timeline it was made from. */
+  async #markDone(decided: readonly RuleDone[]): Promise<RuleDone[]> {
     const marked: RuleDone[] = []
-    const tried = new Set<number>()
-    const dones = [...decided, ...this.#unfinished.values()]
-    this.#unfinished.clear()
-    for (const d of dones) {
+    for (const d of decided) {
       if (this.#ctx.closed) break
-      if (tried.has(d.id)) continue
-      tried.add(d.id)
-      if (!this.#unchanged(d.id, { arrived: d.arrived, listed: true })) continue
+      if (this.#heldThreads().some((h) => h.id === d.id)) continue
       const t = this.#store.threadData(d.id)!.detail
-      const held = this.#heldThreads().some((h) => h.id === d.id)
-      // Already covered by another done (e.g., from the user).
-      if (!held && !this.#store.pending(d.id, ["done"]).length) continue
-      if (failedChecks.has(d.id) || held || (await this.#deliver(d, ["done"], t)) !== null)
-        this.#unfinished.set(d.id, d)
-      else {
-        log(`action ${d.actor} done ${nameOf(t)}`)
-        marked.push(d)
-      }
+      if ((await this.#deliver(d, ["done"], t)) !== null) continue
+      log(`action ${d.actor} done ${nameOf(t)}`)
+      marked.push(d)
     }
     return marked
   }
@@ -603,9 +577,6 @@ export class Inbox {
     const decided: RuleDone[] = []
     await pool(this.#store.judged(), 4, async (t) => {
       if (failedChecks.has(t.id)) return
-      const unfinished = this.#unfinished.get(t.id)
-      if (unfinished && this.#store.unchanged(t.id, unfinished.arrived)) return
-      this.#unfinished.delete(t.id)
       if (!this.#unchanged(t.id, { listed: true })) return
       const arrival = arrivals.get(t.id)
       const has = (events: TimelineEvent[] | null) =>
@@ -1020,8 +991,6 @@ export class Inbox {
       if (stopped?.error !== undefined) fail(stopped.kind, stopped.error)
       // Throttled mid-batch; reschedule the remaining threads.
       else if (stopped && !this.#ctx.closed) return this.#due(batch, held)
-      // Drop any rule done decided before these requests; the next sync will re-evaluate.
-      if (!drop) this.#unfinished.delete(next.id)
       held.threads = held.threads.filter((t) => t !== next)
       this.#ctx.changed()
     }
@@ -1086,7 +1055,8 @@ export class Inbox {
     }
   }
 
-  /** Flush all held actions immediately for shutdown, dropping any blocked by throttling. */
+  /** Flush all held actions immediately for shutdown, dropping any blocked by throttling or
+   *  by a sighting yet to be judged. */
   async flush() {
     if (this.#flushing || this.#ctx.closed) return
     this.#flushing = true

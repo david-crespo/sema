@@ -13,10 +13,9 @@ import {
 const facts = (overrides: Partial<Facts> = {}): Facts => ({
   state: "open",
   reason: "subscribed",
-  updatedAt: "2026-11-20T10:00:00.000Z",
   sole: true,
   addressed: false,
-  closeHandled: false,
+  addressedAt: null,
   unsubscribed: false,
   closedOwn: null,
   news: [],
@@ -39,7 +38,7 @@ const comment = (body: string, mentionsYou = false): NewsItem => ({
 /** Sample filter match. */
 const filter = { rule: "filter", name: "everything", condition: "repo" }
 
-/** Close timestamp later than the default sighting's updatedAt. */
+/** When the user closed the thread. */
 const CLOSED_AT = "2026-11-20T10:05:00.000Z"
 
 // Fact overrides that satisfy the merged and unsubscribed rules.
@@ -90,23 +89,17 @@ describe("decide", () => {
   })
 
   test("merged rule skips newly addressed sightings except failed runs from before the close", () => {
-    const failed = { ...merged, reason: "ci_activity", addressed: true }
+    const run = { ...merged, reason: "ci_activity", addressed: true }
+    const failed = { ...run, addressedAt: "2026-11-20T10:00:00.000Z" }
     expect(actor({ ...merged, reason: "mention", addressed: true })).toBeNull()
     expect(actor({ ...merged, reason: "review_requested", addressed: true })).toBeNull()
-    expect(actor({ ...failed, updatedAt: CLOSED_AT })).toBeNull()
+    expect(actor({ ...run, addressedAt: CLOSED_AT })).toBeNull()
+    // Nor does a later sighting, such as the user's comment, hide a mention or failed run since.
+    expect(actor({ ...merged, addressedAt: CLOSED_AT })).toBeNull()
     // Failed run before the close: the user already saw it when closing.
     expect(actor(failed)).toBe("merged")
     // A repeated direct reason without addressed=true does not block the merged rule.
     expect(actor({ ...merged, reason: "review_requested" })).toBe("merged")
-  })
-
-  test("merged rule fires once per close, then falls through to later rules", () => {
-    const handled = { ...merged, closeHandled: true }
-    expect([
-      actor(handled),
-      actor({ ...handled, ...unsubscribed }),
-      actor({ ...handled, filter }),
-    ]).toEqual([null, "unsubscribed", "filter"])
   })
 
   test("restricts non-merged rules to the thread's sole unresolved sighting", () => {

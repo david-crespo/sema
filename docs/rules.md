@@ -2,7 +2,7 @@
 
 At each sync, `sema` checks threads in the inbox against three rules, in this order, and marks a thread done when one matches. The Done tab shows which one it was.
 
-1. **Merged:** you merged or closed the pull request or issue, and nobody has reopened it or acted on it since. A merge by auto-merge doesn't count as yours.
+1. **Merged:** you merged or closed the pull request or issue, and nobody has reopened it or acted on it since. Commenting on it yourself doesn't bring it back. A merge by auto-merge doesn't count as yours.
 2. **Unsubscribed:** you unsubscribed, and nothing new mentions you.
 3. **Filter:** a rule in `filters.json` matches.
 
