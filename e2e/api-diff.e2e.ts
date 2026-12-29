@@ -106,7 +106,10 @@ test("the diff loads with the page in a tab of its own, which has its size, and 
   const head = "b".repeat(40)
   putSchema(github, { ...FIELDS, reservoir_ram: "Its RAM", slot: "Its slot" }, head)
   putPull(github, head)
-  addEvents(github, "pr", [comment("alice", "Renamed it", 0)])
+  addEvents(github, "pr", [
+    { event: "committed", sha: head, who: "alice", at: new Date().toISOString() },
+    comment("alice", "Renamed it", 0),
+  ])
   await sema.sync()
   await expect(added(page)).toHaveText([
     RAM[0]!,

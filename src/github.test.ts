@@ -732,6 +732,7 @@ describe("github client", () => {
       ["merged", "alice", "2025-07-18T02:45:44.000Z"],
       ["closed", "alice", "2025-07-18T02:45:44.000Z"],
     ])
+    expect(events[5]!.sha).toBe("2c6de5dcf99030a8e37bc62cfb55ca7057551c07")
     const [commit, review, comment] = events
     expect(commit).toMatchObject({
       sha: "47984cf325e1e998c312a3a04297f6cbc246c69f",

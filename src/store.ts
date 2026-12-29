@@ -258,7 +258,7 @@ const addressed = (s: string) =>
  *  change the sighting its row shows, and the rules aren't run for it. A
  *  thread's first sighting always adds something. A sighting is stored as
  *  'same' only after sema found 'same' again at a later sync, in case the
- *  timeline lagged (see Inbox.#sameStands). */
+ *  timeline lagged (see Inbox.#settled). */
 const addsNothing = (s: string) =>
   `((${s}.found IS 'changed' OR ${s}.found IS 'same') AND NOT ${addressed(s)})`
 
@@ -352,6 +352,7 @@ export interface Judged {
   number: number | null
   title: string
   author: string | null
+  createdAt: string | null
   state: ThreadState | null
   /** The opening body, or null when its subject was never fetched */
   body: string | null
@@ -1216,8 +1217,8 @@ export class Store {
   judged(): Judged[] {
     return this.#db
       .prepare(
-        `SELECT t.id, t.repo, t.kind, t.number, t.title, t.author, t.state, t.body,
-           ts.cleared_through, ts.unsubscribed, ts.arrived_sighting_id, ts.newest_at,
+        `SELECT t.id, t.repo, t.kind, t.number, t.title, t.author, t.created_at,
+           t.state, t.body, ts.cleared_through, ts.unsubscribed, ts.arrived_sighting_id, ts.newest_at,
            s.id AS sighting, s.notification_id, s.reason, s.updated_at,
            s.latest_comment_url, t.head_sha,
            ${addressed("s")} AS addressed, ${closeHandled("t.id")} AS close_handled,
@@ -1237,6 +1238,7 @@ export class Store {
         number: num(r.number),
         title: text(r.title),
         author: str(r.author),
+        createdAt: str(r.created_at),
         state: ThreadState.nullable().parse(r.state),
         body: str(r.body),
         cleared: r.cleared_through !== null,

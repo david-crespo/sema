@@ -229,6 +229,8 @@ describe("evaluateFilters", () => {
     ).toEqual({ rule: "bots", name: "bots", condition: "itemActors", items: 2 })
     const mixed = [comment("preview[bot]"), comment("bob")]
     expect(done(rules, baseInput({ items: mixed }))).toBeNull()
+    const commit = { event: "committed", who: "ci[bot]" }
+    expect(done(rules, baseInput({ items: [commit, comment("ci[bot]")] }))).toBeNull()
     expect(done(rules, baseInput({ items: [] }))).toBeNull()
     expect(done(rules, baseInput({ items: null }))).toBeNull()
   })

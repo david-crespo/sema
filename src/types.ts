@@ -226,7 +226,10 @@ export interface CommentRef {
 export const TimelineEvent = z.object({
   event: z.string(),
   id: z.number().optional(),
+  /** Commit SHA, or the head SHA after a force push */
   sha: z.string().optional(),
+  /** GitHub login, or the Git author name on a commit. Use actorLogin to check
+   *  who acted. */
   who: z.string().nullable(),
   /** Canonical UTC ISO-8601 timestamp (YYYY-MM-DDTHH:mm:ss.sssZ) */
   at: z.string().nullable(),
@@ -261,6 +264,12 @@ export const TimelineEvent = z.object({
   reactions: Reactions.optional(),
 })
 export type TimelineEvent = z.infer<typeof TimelineEvent>
+
+/** A commit's Git author name is display text, even when it looks like a
+ *  login. The timeline identifies who pushed a commit only when it was a
+ *  force push (see ownIn). */
+export const actorLogin = (e: Pick<TimelineEvent, "event" | "who">) =>
+  e.event === "committed" ? null : e.who
 
 /** A dated news event enriched with mention detection */
 export type NewsItem = TimelineEvent & {

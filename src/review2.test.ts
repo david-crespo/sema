@@ -1,7 +1,6 @@
-// Findings of a second outside review that are reproduced and left as they
-// are. Each test drives the sequence a finding describes through the real
-// Inbox and Store with the fake GitHub client, and is a `test.fails` named
-// for what the finding says should hold.
+// Findings of a second outside review. Each test drives the sequence through
+// the real Inbox and Store with the fake GitHub client. Unresolved findings
+// use `test.fails`.
 
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -115,16 +114,79 @@ describe("second review", () => {
     expect(await h.sight(5, [comment(2, "me", 5)], "mention")).toEqual(["t"])
   })
 
-  // Finding 4, attribution by git author name. Known: the timeline has no
-  // pusher or login for a commit, so a new head whose git author name is the
-  // user's profile name counts as the user's push.
-  test.fails("4: a commit known only by its author name, which may be someone else's, keeps the thread", async () => {
+  test.each(["Me Myself", "me", "ci[bot]"])(
+    "4: a Git author named %s cannot trigger Own or itemActors",
+    async (who) => {
+      const h = setup([{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }])
+      expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
+      await h.done(0)
+      expect(h.state.writes).toEqual(["done t"])
+      const commit = { event: "committed", sha: "abc", who, at: at(5) }
+      h.state.subjects[PR_URL] = { ...h.state.subjects[PR_URL], head: { sha: "abc" } }
+      expect(await h.sight(5, [commit])).toEqual(["t"])
+      expect(h.state.writes).toEqual(["done t"])
+    },
+  )
+
+  test("4: an itemActors filter leaves out the commits the user opened the pull request with, but not a later push", async () => {
+    const h = setup([{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }])
+    const subject = (sha: string) =>
+      (h.state.subjects[PR_URL] = {
+        ...h.state.subjects[PR_URL],
+        user: { login: "me" },
+        created_at: at(1),
+        head: { sha },
+      })
+    const commit = (sha: string, minute: number) => ({
+      event: "committed",
+      sha,
+      who: "Me Myself",
+      at: at(minute),
+    })
+    subject("abc")
+    expect(await h.sight(2, [commit("abc", 0), comment(1, "ci[bot]", 2)])).toEqual([])
+    expect(h.state.writes).toEqual(["done t"])
+    // Written before the opening, but pushed after the first notification
+    subject("def")
+    expect(await h.sight(5, [commit("def", 0), comment(2, "ci[bot]", 5)])).toEqual(["t"])
+    expect(h.state.writes).toEqual(["done t"])
+  })
+
+  test("4: the user's force push is marked done, and a push after it comes back", async () => {
     const h = setup()
-    expect(await h.sight(0, [comment(1, "bob", 0)])).toEqual(["t"])
+    await h.sight(0, [comment(1, "bob", 0)])
     await h.done(0)
-    const commit = { event: "committed", sha: "abc", who: "Me Myself", at: at(5) }
+    const head = (sha: string) =>
+      (h.state.subjects[PR_URL] = { ...h.state.subjects[PR_URL], head: { sha } })
+    const commit = (sha: string, minute: number) => ({
+      event: "committed",
+      sha,
+      who: "Me Myself",
+      at: at(minute),
+    })
+    head("abc")
+    const forced = {
+      event: "head_ref_force_pushed",
+      id: 9,
+      sha: "abc",
+      who: "me",
+      at: at(5),
+    }
+    expect(await h.sight(5, [commit("abc", 4), forced])).toEqual([])
+    expect(h.state.writes).toEqual(["done t", "done t"])
+    head("def")
+    expect(await h.sight(8, [commit("def", 7)])).toEqual(["t"])
+    expect(h.state.writes).toEqual(["done t", "done t"])
+  })
+
+  test("4: a bot comment cannot hide a push dated before the previous notification", async () => {
+    const h = setup([{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }])
+    await h.sight(1, [comment(1, "bob", 1)])
+    await h.done(1)
+    const commit = { event: "committed", sha: "abc", who: "me", at: at(0) }
     h.state.subjects[PR_URL] = { ...h.state.subjects[PR_URL], head: { sha: "abc" } }
-    expect(await h.sight(5, [commit])).toEqual(["t"])
+    expect(await h.sight(5, [commit, comment(2, "ci[bot]", 5)])).toEqual(["t"])
+    expect(h.state.writes).toEqual(["done t"])
   })
 
   // Finding 6. Known: GitHub dates every comment, so the undated one can't

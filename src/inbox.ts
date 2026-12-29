@@ -27,8 +27,10 @@ import {
   closedByOwn,
   foundSince,
   hasLatestComment,
+  lacksHead,
   newsOf,
   ownIn,
+  unknownPush,
 } from "./judge.ts"
 import { log, logError } from "./log.ts"
 import { Pages } from "./page.ts"
@@ -97,9 +99,9 @@ class Tries<K> {
     else this.#used.delete(key)
   }
 }
-/** How long after sema first finds `same` at a sighting before a sync judges
- *  the sighting again, since a timeline can lag its notification */
-const SAME_AGAIN_MS = 30_000
+/** How long to wait for a lagging timeline before storing a sighting anyway
+ *  (see #settled) */
+const JUDGE_AGAIN_MS = 30_000
 
 /** The workflow and branch from a workflow run notification's title (such
  *  as "CI workflow run failed for main branch"), or null */
@@ -239,10 +241,10 @@ export class Inbox {
   /** How many syncs have found no run for a workflow run notification, by
    *  `notification@updatedAt` */
   #runTries = new Tries<string>()
-  /** For each notification with a sighting that isn't stored yet because
-   *  sema found `same` there, the sighting's time and when, by Date.now(),
-   *  sema first found `same` (see #sameStands) */
-  #sameAt = new Map<string, { updatedAt: string; at: number }>()
+  /** Unstored sightings whose timelines may be lagging, keyed by notification
+   *  id, with the sighting's `updatedAt` and the `Date.now()` timestamp when
+   *  sema first judged it (see #settled) */
+  #unsettled = new Map<string, { updatedAt: string; at: number }>()
   /** The sighting at which each notification was last logged as kept */
   #keptAt = new Map<string, string>()
   /** Rules' dones that GitHub accepted only some requests of, or that a held
@@ -475,7 +477,7 @@ export class Inbox {
     const runs = await this.#listRuns(changed)
     // Workflow run notifications whose run this sync didn't find
     let waiting = 0
-    // Sightings that found nothing, to judge again (see #sameStands)
+    // Sightings to judge again with a later timeline (see #settled)
     let judgeAgain = 0
 
     // Workflow run notifications go after the others, so that a pull request
@@ -529,11 +531,11 @@ export class Inbox {
             // A failed run is activity by someone other than the user,
             // whatever else the timeline has
             const found = n.reason === "ci_activity" ? "activity" : judged.found
-            if (found === "same" && !this.#sameStands(n)) {
+            if ((found === "same" || judged.behind) && !this.#settled(n)) {
               judgeAgain++
               continue
             }
-            this.#sameAt.delete(n.id)
+            this.#unsettled.delete(n.id)
             if (this.#ctx.closed) return
             const { failure, readText, events = null } = judged
             const { id, sighting } = db.record(n, { ...subject, found, events, files }, key)
@@ -705,7 +707,13 @@ export class Inbox {
           ? newsOf(events, previous?.updatedAt ?? null, me.login)
           : newsWithoutTimeline(t.kind)
         const filter = await this.#filter(
-          { ...t, events, items: news, timelineMissing: !events && isIssueOrPr(t) },
+          {
+            ...t,
+            events,
+            items: news,
+            unknownPush: unknownPush(events ?? [], previous, t.headSha, me),
+            timelineMissing: !events && isIssueOrPr(t),
+          },
           async () => (!isPull(t) ? null : arrival ? arrival.files : this.#changedFiles(t)),
         )
         const now = arrival?.sighting === t.sighting ? arrival : null
@@ -783,6 +791,7 @@ export class Inbox {
     thread: Omit<FilterInput, "files" | "items"> &
       ThreadRef & {
         notification: string
+        createdAt: string | null
         updatedAt: string
         events: TimelineEvent[] | null
         items: NewsItem[] | null
@@ -791,7 +800,7 @@ export class Inbox {
   ): Promise<RuleMatch | null> {
     const { rules } = this.#filters
     const me = thread.items ? await this.#ctx.who().catch(() => NOBODY) : NOBODY
-    const own = ownIn(thread.events ?? [], me)
+    const own = ownIn(thread.events ?? [], thread, me)
     const t = {
       ...thread,
       items: thread.items?.map((e) => ({ ...e, own: own(e) })) ?? null,
@@ -942,6 +951,8 @@ export class Inbox {
   }): Promise<{
     found: Found | null
     readText: boolean
+    /** Whether the timeline lacks a new head commit (see lacksHead) */
+    behind?: boolean
     events?: TimelineEvent[]
     failure?: unknown
   }> {
@@ -972,24 +983,24 @@ export class Inbox {
           .with("same", () => log(`nothing new on ${on}, and no change found`))
           .with("own", () => {})
           .exhaustive()
-      return { found, readText, events }
+      return { found, readText, events, behind: lacksHead(events, previous, t.headSha) }
     } catch (e) {
       return { found: null, readText: false, failure: e }
     }
   }
 
-  /** Whether a finding of `same` at the sighting of `n` stands: a sync at
-   *  least SAME_AGAIN_MS earlier found `same` for it too. Otherwise the time
-   *  of this first finding is kept and the sighting isn't stored, so a later
-   *  sync judges it again with a fresh timeline. A comment that the timeline
-   *  lacked at first then makes it `activity`. Until the sighting is stored,
-   *  GitHub lists the notification at a time sema hasn't stored, so no done
-   *  is sent for the thread (see #unchanged). The first finding is only in
-   *  memory, so after a restart the sighting is judged once more. */
-  #sameStands(n: ThreadNotification): boolean {
-    const first = this.#sameAt.get(n.id)
-    if (first?.updatedAt === n.updatedAt) return Date.now() - first.at >= SAME_AGAIN_MS
-    this.#sameAt.set(n.id, { updatedAt: n.updatedAt, at: Date.now() })
+  /** Whether to store the sighting of `n` when its timeline may be lagging (sema
+   *  found `same`, or the timeline lacks the new head commit). The first call for
+   *  an `updatedAt` records the time and returns false, so a later sync judges the
+   *  sighting again with a fresh timeline that may have the missing comment or
+   *  commit. Returns true once JUDGE_AGAIN_MS has passed since that call. Until
+   *  the sighting is stored, GitHub lists the notification at a time sema hasn't
+   *  stored, so no done is sent for the thread (see #unchanged). The time is only
+   *  in memory, so a restart starts the wait over. */
+  #settled(n: ThreadNotification): boolean {
+    const first = this.#unsettled.get(n.id)
+    if (first?.updatedAt === n.updatedAt) return Date.now() - first.at >= JUDGE_AGAIN_MS
+    this.#unsettled.set(n.id, { updatedAt: n.updatedAt, at: Date.now() })
     return false
   }
 

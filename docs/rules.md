@@ -7,6 +7,8 @@ At each sync, `sema` checks threads in the inbox against four rules, in this ord
 3. **Own:** the only new activity is yours.
 4. **Filter:** a rule in `filters.json` matches.
 
+Your force-pushes count as your activity, including every commit on the branch when you pushed. So do the commits you opened a pull request with, meaning those dated no later than the pull request itself. For any other push, the timeline doesn't show who pushed, and a commit's Git author name isn't proof. `sema` treats those pushes as someone else's activity even when the author name matches yours. Neither Own nor an `itemActors` filter will clear that notification, so you may see notifications for your own regular pushes.
+
 The first three never mark a thread done when the notification newly mentions you or your team, requests your review, assigns you, or is about a failed run of yours. The exception is a run that failed before you merged or closed the pull request. Filters ignore all of this unless the rule has `skipIfAddressed`.
 
 Once a thread is in the inbox and another notification arrives for it, only Merged can still mark it done. The other three won't, because that would also clear the earlier notification, which you may not have seen.

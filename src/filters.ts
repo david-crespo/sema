@@ -9,6 +9,7 @@ import { z } from "zod"
 import {
   ADDRESSED_REASONS,
   DIRECT_REASONS,
+  actorLogin,
   errorCode,
   errorMessage,
   isRecord,
@@ -154,6 +155,9 @@ export interface FilterInput {
   cleared: boolean
   /** New items since the previous sighting, or null without a complete timeline */
   items: FilterItem[] | null
+  /** Whether a push arrived that can't be attributed to the user. Its commits
+   *  may be missing from `items` because commit timestamps are author dates. */
+  unknownPush?: boolean
   /** A numbered issue or PR whose current timeline could not be read */
   timelineMissing?: boolean
   /** The paths a pull request changes, or null when unknown */
@@ -314,9 +318,13 @@ export function evaluateFilters(
     // The user's own items don't count for or against the actors
     const actors = c.itemActors
     const others = items?.filter((i) => !i.own) ?? []
-    const byActors =
-      !!others.length && others.every((i) => !!i.who && !!actors?.has(i.who.toLowerCase()))
-    if (actors && !byActors) return null
+    if (actors) {
+      if (input.unknownPush || !others.length) return null
+      for (const item of others) {
+        const login = actorLogin(item)
+        if (!login || !actors.has(login.toLowerCase())) return null
+      }
+    }
 
     const needsFiles = !!rule.files?.length || !!rule.excludeFiles?.length
     if (isPull && needsFiles && !files) return "files"

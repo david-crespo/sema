@@ -8,6 +8,7 @@ import {
   MERGED,
   NEWS_EVENTS,
   UNNOTIFIED_EVENTS,
+  actorLogin,
   hasTextToRead,
   type ClearActor,
   type Found,
@@ -106,15 +107,9 @@ export function mergedByUserAt(
 
 export interface Me {
   login: string
-  name: string | null
 }
 
-export const NOBODY: Me = { login: "", name: null }
-
-/** Whether `me` performed `e`. A commit's `who` is its git author name, so a
- *  commit is attributed by that name matching the login or profile name. */
-const byMe = (e: TimelineEvent, me: Me): boolean =>
-  e.who !== null && (e.who === me.login || (e.event === "committed" && e.who === me.name))
+export const NOBODY: Me = { login: "" }
 
 const AUTO_MERGE_ENABLED = new Set([
   "auto_merge_enabled",
@@ -138,21 +133,68 @@ export function autoMergesIn(events: readonly TimelineEvent[]) {
   return { merges, enabled }
 }
 
-/** A check of whether `me` performed an event in one timeline's `events`.
- *  An auto-merge's `merged` and `closed` events (see autoMergesIn) aren't
- *  `me`'s. GitHub records them as by whoever enabled auto-merge, but the pull
- *  request merges later, once its requirements are met, so the merge is news
- *  to the user. */
-export function ownIn(
-  events: readonly TimelineEvent[],
-  me: Me,
-): (e: TimelineEvent) => boolean {
+/** The SHAs of the commits that `me` force-pushed. A force-push event has the
+ *  actor's login and the new head. A force push replaces the whole branch, so
+ *  that commit and every commit listed before it are `me`'s push, whoever wrote
+ *  them. The timeline doesn't show who pushed the commits listed after it. */
+function forcePushedBy(events: readonly TimelineEvent[], me: Me): ReadonlySet<string> {
+  const heads = new Set(
+    events.flatMap((e) => (e.sha && isForcePush(e) && e.who === me.login ? [e.sha] : [])),
+  )
+  const last = events.findLastIndex(
+    (e) => e.event === "committed" && !!e.sha && heads.has(e.sha),
+  )
+  return new Set(
+    events
+      .slice(0, last + 1)
+      .flatMap((e) => (e.event === "committed" && e.sha ? [e.sha] : [])),
+  )
+}
+
+const isForcePush = (e: TimelineEvent) => e.event === "head_ref_force_pushed"
+
+/** Return a predicate testing whether `me` performed a non-commit event in
+ *  `events` (see ownIn for commits). Excludes `merged` and `closed` events
+ *  from auto-merge (see autoMergesIn): GitHub attributes those to whoever
+ *  enabled auto-merge, but the pull request merges later once its requirements
+ *  are met, so the merge is still news to the user. */
+function actedIn(events: readonly TimelineEvent[], me: Me): (e: TimelineEvent) => boolean {
   const auto = autoMergesIn(events).merges
   const merge = mergeOf(events)
   return (e) => {
     const m = merge(e) ?? e
-    return byMe(e, me) && !(m.event === "merged" && m.at !== null && auto.has(m.at))
+    return (
+      actorLogin(e) === me.login &&
+      !(m.event === "merged" && m.at !== null && auto.has(m.at))
+    )
   }
+}
+
+interface Opening {
+  author: string | null
+  createdAt: string | null
+}
+
+/** Return a predicate testing whether an event in `t`'s timeline `events`
+ *  counts as `me`'s: non-commit events performed by `me` (see actedIn),
+ *  commits `me` force-pushed (see forcePushedBy), and commits `me` opened the
+ *  pull request with. Commits have author dates, so any commit on `me`'s pull
+ *  request dated at or before `createdAt` counts as an opening commit. If
+ *  someone else pushes an older commit after the first sighting, unknownPush
+ *  catches the head change. */
+export function ownIn(
+  events: readonly TimelineEvent[],
+  t: Opening,
+  me: Me,
+): (e: TimelineEvent) => boolean {
+  const acted = actedIn(events, me)
+  const pushed = forcePushedBy(events, me)
+  const opened = t.author === me.login && t.createdAt ? Date.parse(t.createdAt) : null
+  return (e) =>
+    e.event === "committed"
+      ? (!!e.sha && pushed.has(e.sha)) ||
+        (opened !== null && e.at !== null && Date.parse(e.at) <= opened)
+      : acted(e)
 }
 
 /** The kinds of the user's own items that show they were on the thread's page
@@ -174,7 +216,7 @@ export const READ_MARGIN_MS = 2 * 60_000
 /** When the user was last on the thread's page on GitHub, as far as its
  *  timeline `events` show, and whether they read someone else's item `e`
  *  there. `at` is the time of the user's newest comment, review, review
- *  comment, close, merge, or transfer to another repo (see ownIn), or null.
+ *  comment, close, merge, or transfer to another repo (see actedIn), or null.
  *  A push or a label change can be made without the page. `readAt(posted)`
  *  is whether the user read text from that time, such as the opening post. An
  *  item was read when it is dated before `at`, or more than READ_MARGIN_MS
@@ -191,7 +233,7 @@ export function readByOwn(
   readAt: (posted: string) => boolean
   read: (e: TimelineEvent) => boolean
 } {
-  const own = ownIn(events, me)
+  const own = actedIn(events, me)
   const at =
     events
       .flatMap((e) => (READ_EVENTS.has(e.event) && e.at && own(e) ? [e.at] : []))
@@ -232,12 +274,12 @@ export function hasLatestComment(events: readonly TimelineEvent[], url: string):
  *  undated event by someone else may be later, so it also counts. Commits
  *  don't count: GitHub adds no commits to a closed pull request, so a commit
  *  after the close comes with a reopen, which already rules out the close. An
- *  auto-merge isn't the user's merge (see ownIn). */
+ *  auto-merge isn't the user's merge (see actedIn). */
 export function closedByOwn(
   events: readonly TimelineEvent[],
   me: Me,
 ): { match: RuleMatch; at: string } | null {
-  const own = ownIn(events, me)
+  const own = actedIn(events, me)
   const ends = events.filter((e) => ["closed", "merged", "reopened"].includes(e.event))
   const closedAt = ends
     .flatMap((e) => (e.event !== "reopened" && own(e) && e.at ? [e.at] : []))
@@ -263,16 +305,15 @@ export function closedByOwn(
  *  since a done would clear that too, and no undated news by another actor.
  *  On a first sighting (`previous` null), `me` must also have opened the
  *  thread or read its opening post on GitHub (see readByOwn), as when `me`
- *  transferred someone else's issue from an unwatched repo into a watched one. Other events by someone else, such as adding the thread to a
- *  project, don't count, since the thread page doesn't show them. Nor do
- *  label and milestone changes (see UNNOTIFIED_EVENTS), or items other than
- *  commits that the user read on GitHub (see readByOwn). Any event
- *  by `me` counts as acting. A commit is dated when it was written, not
- *  pushed, so a later sighting of a pull request needs both sightings' heads.
- *  With the same head, commits dated after the previous sighting was polled
- *  weren't pushed since, so they are left out. With a new head, it must be
- *  `me`'s commit. It shows only who pushed last, so the commits dated since
- *  still count. */
+ *  transferred someone else's issue from an unwatched repo into a watched one.
+ *  Other events by someone else (such as adding the thread to a project, which
+ *  the thread page doesn't show) are ignored, as are label and milestone
+ *  changes (see UNNOTIFIED_EVENTS) and non-commit items `me` read on GitHub
+ *  (see readByOwn). Any event by `me` counts as acting. Because commits carry
+ *  author dates rather than push times, a later pull request sighting requires
+ *  a known head at both sightings and no unattributed push (see unknownPush).
+ *  Any commit dated after the previous sighting was polled was then either
+ *  force-pushed by `me` or not pushed since, so it is ignored. */
 export function onlyOwn(
   events: readonly TimelineEvent[],
   t: {
@@ -288,17 +329,14 @@ export function onlyOwn(
   const { readAt, read } = readByOwn(events, me)
   const opened = t.author === me.login || (!!t.createdAt && readAt(t.createdAt))
   if (!previous && !opened) return false
-  const own = ownIn(events, me)
+  const own = ownIn(events, t, me)
   const pr = t.kind === "PullRequest" && previous
-  if (pr && (!pr.headSha || !t.headSha)) return false
-  const head = events.find((e) => e.event === "committed" && e.sha === t.headSha)
-  const pushed = pr && pr.headSha !== t.headSha
-  if (pushed && !(head && own(head))) return false
-  const unpushed = pr && !pushed ? pr.polledAt : null
+  if (pr && (!pr.headSha || !t.headSha || unknownPush(events, pr, t.headSha, me)))
+    return false
   const since = events.filter(
     (e) =>
       (!e.at || e.at > (previous?.updatedAt ?? "")) &&
-      !(unpushed && e.event === "committed" && e.at && e.at > unpushed),
+      !(pr && e.event === "committed" && e.at && e.at > pr.polledAt),
   )
   return (
     since.some((e) => e.at && e.at <= t.updatedAt && own(e)) &&
@@ -312,11 +350,37 @@ export function onlyOwn(
   )
 }
 
+/** Whether `head` changed since `previous` without a force push by `me` to
+ *  `head`. Detects pushes even when commits predate `previous` or aren't in
+ *  the timeline yet. */
+export const unknownPush = (
+  events: readonly TimelineEvent[],
+  previous: PreviousSighting | null,
+  head: string | null,
+  me: Me,
+) =>
+  !!previous?.headSha &&
+  !!head &&
+  head !== previous.headSha &&
+  !events.some((e) => isForcePush(e) && e.who === me.login && e.sha === head)
+
+/** Whether the head changed since the `previous` sighting and the timeline
+ *  `events` don't list the new `head` yet */
+export const lacksHead = (
+  events: readonly TimelineEvent[],
+  previous: PreviousSighting | null,
+  head: string | null,
+) =>
+  !!previous?.headSha &&
+  !!head &&
+  head !== previous.headSha &&
+  !events.some((e) => e.event === "committed" && e.sha === head)
+
 /** What sema found at a sighting since the `previous` one (see Found in
  *  AGENTS.md), from its timeline `events` and opening post, and `before`,
- *  the timeline stored for `previous` and the opening post then. Only the
- *  items the thread page lists (see newsOf) can make it `activity`,
- *  `changed`, or `same`.
+ *  the timeline stored for `previous` and the opening post then. A change
+ *  of head is activity even if the timeline hasn't caught up, unless `me`
+ *  force-pushed it (see unknownPush).
  *
  *  An event is new when its key (see itemKey) isn't in the stored timeline.
  *  When the fetch at `previous` failed, the stored timeline was fetched later
@@ -362,7 +426,7 @@ export function foundSince(
   me: Me,
 ): { found: Found; added: string[]; readText: boolean } {
   const listed = (es: TimelineEvent[]) => newsOf(es, null, me.login)
-  const own = ownIn(events, me)
+  const own = ownIn(events, t, me)
   const byOthers = (es: TimelineEvent[]) =>
     listed(es).flatMap((e) =>
       own(e) || UNNOTIFIED_EVENTS.has(e.event) ? [] : [itemKey(e)],
@@ -392,7 +456,9 @@ export function foundSince(
   )
   const added = byOthers(fresh.filter(unread))
   const readText = readTextIn(fresh)
-  if (added.length) return { found: "activity", added, readText }
+  // The head can change before the timeline lists the new commits.
+  if (added.length || unknownPush(events, previous, t.headSha, me))
+    return { found: "activity", added, readText }
   if (fresh.some(own)) return { found: "own", added, readText }
   const items = listed(events)
   const keys = new Set(items.map(itemKey))
@@ -416,7 +482,7 @@ export function foundSince(
 /** The news since the user last cleared the thread, without the user's own items */
 export function newItems(
   events: TimelineEvent[],
-  t: { kind: string },
+  t: Opening & { kind: string },
   clearedSince: string | null,
   clearedActor: ClearActor | null,
   me: Me,
@@ -425,7 +491,7 @@ export function newItems(
     .with("merged", () => mergedByUserAt(events, t, me.login) ?? clearedSince)
     .with("user", "own", null, () => clearedSince)
     .exhaustive()
-  const own = ownIn(events, me)
+  const own = ownIn(events, t, me)
   const items = newsOf(events, since, me.login).filter((e) => !own(e))
   return { cleared: since !== null, items }
 }

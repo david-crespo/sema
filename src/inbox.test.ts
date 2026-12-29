@@ -1794,7 +1794,7 @@ describe("Inbox", () => {
     })
   })
 
-  test("a thread view on the user's PR shows someone else's commit as new and the user's as seen", async () => {
+  test("the thread shows Git author names without treating matching commits as seen", async () => {
     const { state, client } = makeFakeGitHub()
     state.subjects[PR_URL] = { ...state.subjects[PR_URL], user: { login: "me" } }
     const n = makeNotification("1", T0, "author")
@@ -1811,9 +1811,9 @@ describe("Inbox", () => {
     const { inbox } = makeInbox(client)
     await inbox.sync()
     const content = await inbox.pages.thread(id("1"))
-    expect(content!.items.map((e) => [e.key, e.seen])).toEqual([
-      ["committed:abc", false],
-      ["committed:def", true],
+    expect(content!.items.map((e) => [e.key, e.who, e.seen])).toEqual([
+      ["committed:abc", "Alice Smith", false],
+      ["committed:def", "Me Myself", false],
     ])
   })
 
@@ -1966,7 +1966,7 @@ describe("Inbox", () => {
   })
 
   describe("onlyOwn on a first sighting", () => {
-    const me = { login: "me", name: "Me Myself" }
+    const me = { login: "me" }
     /** The own rule on `events` at a first sighting at 10:10 of a pull request
      *  opened by `author` */
     const first = (
@@ -2004,13 +2004,30 @@ describe("Inbox", () => {
       ]).toEqual([true, true, true, false, false, false, false])
     })
 
-    test("counts a commit under the user's profile name and the user's force push", () => {
-      expect(
-        first([
-          { event: "committed", sha: "def", who: "Me Myself", at: at(4) },
-          { event: "head_ref_force_pushed", who: "me", at: at(5) },
-        ]),
-      ).toBe(true)
+    test("counts the commits the user opened it with", () => {
+      const commit = (minute: number) => ({
+        event: "committed",
+        sha: `c${minute}`,
+        who: "Alice Smith",
+        at: at(minute),
+      })
+      const mine = comment(1, "me", 5)
+      expect([
+        first([commit(2), commit(3)], "me", at(3)),
+        first([commit(4)], "me", at(3)),
+        first([commit(2)], "me", null),
+        // The user commented on someone else's pull request
+        first([commit(0), mine], "alice", at(1)),
+      ]).toEqual([true, false, false, false])
+    })
+
+    test("counts a force push by login but cannot attribute a commit by name", () => {
+      const forced = event("head_ref_force_pushed", "me", 5)
+      expect(first([forced])).toBe(true)
+      for (const who of ["me", "Me Myself", null]) {
+        const commit = { event: "committed", sha: "def", who, at: at(4) }
+        expect(first([commit, forced])).toBe(false)
+      }
     })
 
     test("stops at anything by someone else: undated, after the notification, or a commit", () => {
@@ -2028,7 +2045,7 @@ describe("Inbox", () => {
         first([comment(2, "bob", 0), mine]),
         first([comment(2, "bob", 4), mine]),
         first([event("ready_for_review", "alice", 4), mine]),
-        first([{ event: "committed", sha: "abc", who: "Alice Smith", at: at(0) }, mine]),
+        first([{ event: "committed", sha: "abc", who: "Alice Smith", at: at(1) }, mine]),
       ]).toEqual([true, false, true, false])
     })
   })
@@ -2051,7 +2068,7 @@ describe("Inbox", () => {
   })
 
   describe("closedByOwn", () => {
-    const me = { login: "me", name: "Me Myself" }
+    const me = { login: "me" }
     const closed = event("closed", "me", 5)
     /** What the merged rule records for the user's close in `events`, or null */
     const closedOwn = (events: TimelineEvent[]) => closedByOwn(events, me)?.match ?? null
@@ -2120,8 +2137,8 @@ describe("Inbox", () => {
     })
   })
 
-  describe("a commit by someone else", () => {
-    const me = { login: "me", name: "Me Myself" }
+  describe("a commit with no known pusher", () => {
+    const me = { login: "me" }
     const commit = (who: string, at: string, sha = who): TimelineEvent => ({
       event: "committed",
       sha,
@@ -2159,8 +2176,11 @@ describe("Inbox", () => {
         me,
       )
 
-    test("pushed since the previous notification stops the own rule, whatever its author date", () => {
-      expect(own([commit("Alice Smith", before, "b")], "b")).toBe(false)
+    test("a new head stops the own rule regardless of author name or date", () => {
+      for (const who of ["Alice Smith", "Me Myself", "me"]) {
+        expect(own([commit(who, before, "b")], "b")).toBe(false)
+        expect(own([commit(who, late, "b")], "b")).toBe(false)
+      }
     })
 
     test("doesn't stop the own rule when the head is the same, whatever its author date", () => {
@@ -2171,16 +2191,6 @@ describe("Inbox", () => {
       expect(own([commit("Alice Smith", "2026-11-20T10:00:30.000Z")], "a")).toBe(false)
     })
 
-    test("the user's new head and comment pass the own rule, whatever the head's author date", () => {
-      expect(own([commit("Me Myself", before, "b")], "b")).toBe(true)
-    })
-
-    test("before the user's new head, stops the own rule when dated since the previous sighting", () => {
-      expect(own([commit("Alice Smith", late), commit("Me Myself", late, "b")], "b")).toBe(
-        false,
-      )
-    })
-
     test("a head unknown at either sighting stops the own rule", () => {
       expect([own([], null), own([], "a", null), own([], null, null)]).toEqual([
         false,
@@ -2189,13 +2199,25 @@ describe("Inbox", () => {
       ])
     })
 
+    test("the user's force push passes the own rule with every commit it left, whoever wrote them", () => {
+      const forced = { event: "head_ref_force_pushed", who: "me", at: late, sha: "b" }
+      const pushed = [commit("Alice Smith", late, "x"), commit("Me Myself", before, "b")]
+      expect(own([...pushed, forced], "b")).toBe(true)
+      // Before the timeline lists the commits
+      expect(own([forced], "b")).toBe(true)
+      // Someone pushed on top of it, or force-pushed after it
+      expect(own([...pushed, forced, commit("Me Myself", late, "c")], "c")).toBe(false)
+      expect(own([...pushed, forced, { ...forced, who: "alice" }], "b")).toBe(false)
+      expect(own([...pushed, { ...forced, who: "alice" }], "b")).toBe(false)
+    })
+
     test("a force push by someone else stops the own rule", () => {
       const forced: TimelineEvent = {
         event: "head_ref_force_pushed",
         who: "alice",
         at: late,
       }
-      expect(own([commit("Me Myself", before, "b"), forced], "b")).toBe(false)
+      expect(own([forced], "a")).toBe(false)
     })
 
     test("on an issue, the own rule has no heads to compare", () => {
@@ -2245,7 +2267,7 @@ describe("Inbox", () => {
       ]).toEqual([true, true, true, true, false, false])
     })
 
-    test("a sighting after someone else's push stays, and after the user's push is marked done", async () => {
+    test("a backdated push stays in the inbox even alongside the user's comment", async () => {
       const kept = async (who: string) => {
         const { state, client } = makeFakeGitHub()
         state.inbox = [prSighting("1", T0)]
@@ -2261,7 +2283,7 @@ describe("Inbox", () => {
         await syncIdle(inbox)
         return (await inbox.view()).rows.length === 1
       }
-      expect([await kept("Alice Smith"), await kept("Me Myself")]).toEqual([true, false])
+      expect([await kept("Alice Smith"), await kept("Me Myself")]).toEqual([true, true])
     })
 
     test("doesn't stop the merged rule, whatever its date", () => {
@@ -2276,7 +2298,7 @@ describe("Inbox", () => {
   })
 
   describe("readByOwn", () => {
-    const me = { login: "me", name: "Me Myself" }
+    const me = { login: "me" }
     const by = (kind: string, who: string, minute: number): TimelineEvent => ({
       ...event(kind, who, minute),
       ...(kind === "reviewed" && { state: "APPROVED" }),
@@ -2364,7 +2386,7 @@ describe("Inbox", () => {
   })
 
   describe("foundSince", () => {
-    const me = { login: "me", name: "Me Myself" }
+    const me = { login: "me" }
     const comment: TimelineEvent = {
       event: "commented",
       id: 1,
@@ -2490,8 +2512,22 @@ describe("Inbox", () => {
       expect(
         since(stored, { ...pr, body: "Opening, edited" }, { events: stored, body: null }),
       ).toBe("same")
-      // Nor can a new head without its commits
-      expect(since(stored, { ...pr, headSha: "b" })).toBe("same")
+    })
+
+    test("the user's force push is their own, until someone may have pushed on top of it", () => {
+      const at = bobLater.at!
+      const commit = (sha: string) => ({ event: "committed", sha, who: "Bob", at })
+      const forced = { event: "head_ref_force_pushed", id: 50, sha: "b", who: "me", at }
+      const mine = [...stored, commit("x"), commit("b"), forced]
+      expect(since(mine, { ...pr, headSha: "b" })).toBe("own")
+      expect(since([...stored, forced], { ...pr, headSha: "b" })).toBe("own")
+      expect(since([...mine, commit("c")], { ...pr, headSha: "c" })).toBe("activity")
+    })
+
+    test("a new head is activity before the timeline lists its commits", () => {
+      const pushed = { ...pr, headSha: "b" }
+      expect(since(stored, pushed)).toBe("activity")
+      expect(since([...stored, { ...bobLater, who: "me" }], pushed)).toBe("activity")
     })
 
     test("a new item by someone else is activity, whatever its date, with or without a change", () => {
@@ -2667,7 +2703,9 @@ describe("Inbox", () => {
       })
       expect(since(pushed, pr, before)).toBe("same")
       const mine = [commit("a"), ...stored, commit("b", "Me Myself")]
-      expect(since(mine, { ...pr, headSha: "b" }, { ...before, events: mine })).toBe("own")
+      expect(since(mine, { ...pr, headSha: "b" }, { ...before, events: mine })).toBe(
+        "activity",
+      )
     })
 
     test("with no stored timeline or no previous sighting, onlyOwn decides, and the new items are those dated after the previous sighting", () => {
@@ -2873,6 +2911,37 @@ describe("Inbox", () => {
       expect(log).toContainEqual(
         expect.stringMatching(/^activity on o\/r#7 at .*:30\.000Z: review_comment:6$/),
       )
+    })
+
+    test("a push is judged again until the timeline lists its commit, or for 30 seconds", async () => {
+      const { state, relist, rows, open, newest, inbox } = await setup()
+      const head = (sha: string) =>
+        (state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha } })
+      const commit = (sha: string) => ({ event: "committed", sha, who: "Bob", at: sec(1) })
+      head("a")
+      state.timelines["o/r#7"]!.push(commit("a"))
+      await relist(10)
+      open()
+      fakeClock()
+      // Someone else's comment is there, but the commit pushed with it isn't
+      head("b")
+      state.timelines["o/r#7"]!.push(comment(9, "bob", sec(29)))
+      await relist(30)
+      expect(newest()).toBe(sec(10))
+      state.timelines["o/r#7"]!.push(commit("b"))
+      later(31_000)
+      await relist(30)
+      expect(newest()).toBe(sec(30))
+      const { items } = (await inbox.pages.thread(id("1")))!
+      expect(items.map((e) => e.key)).toContain("committed:b")
+
+      head("c")
+      await relist(50)
+      expect(newest()).toBe(sec(30))
+      later(31_000)
+      await relist(50)
+      expect(newest()).toBe(sec(50))
+      expect(await rows()).toEqual([[sec(50), true]])
     })
 
     test("with still nothing new at least 30 seconds later adds nothing, and the log says so", async () => {
@@ -3084,11 +3153,11 @@ describe("Inbox", () => {
       await first.close()
       // GitHub has nothing new, and answers who the user is only later
       state.unchanged = true
-      const viewer = Promise.withResolvers<{ login: string; name: string }>()
+      const viewer = Promise.withResolvers<{ login: string }>()
       vi.spyOn(client, "viewer").mockReturnValue(viewer.promise)
       const restarted = makeInbox(client, { dbPath }).inbox
       expect(await rows(restarted)).toEqual([[at(10), true]])
-      viewer.resolve({ login: "me", name: "Me Myself" })
+      viewer.resolve({ login: "me" })
       await vi.waitFor(async () => expect(await rows(restarted)).toEqual([[at(10), false]]))
     })
 
@@ -3690,12 +3759,7 @@ describe("Inbox", () => {
     })
 
     test("an item rule leaves out the user's own items, and needs one by someone else", async () => {
-      const mine: TimelineEvent = {
-        event: "committed",
-        sha: "abc",
-        who: "Me Myself",
-        at: at(0),
-      }
+      const mine = comment(3, "me", 0)
       const opened = setup([BOTS], { author: "me" })
       expect(await opened.sight(1, [mine, comment(1, "ci[bot]", 1)], "author")).toEqual([])
       expect(opened.actors()).toEqual(["filter done"])

@@ -36,7 +36,8 @@ import {
 const execFileAsync = promisify(execFile)
 const API = "https://api.github.com"
 
-const Login = z.object({ login: z.string() }).nullish()
+const User = z.object({ login: z.string() })
+const Login = User.nullish()
 
 /** GitHub subject fields used for issues, PRs, comments, and releases */
 const Subject = z.object({
@@ -139,7 +140,7 @@ export interface GitHubReads {
   getMergeBase(repo: string, base: string, head: string): Promise<string>
   /** A repo's most recent completed workflow runs, newest first */
   listRuns(repo: string): Promise<WorkflowRun[]>
-  viewer(): Promise<{ login: string; name: string | null }>
+  viewer(): Promise<{ login: string }>
   /** What a pull request's merge or auto-merge needs. GitHub works out
    *  whether an open pull request that isn't a draft can merge after it is
    *  first asked, so this asks a few times. */
@@ -474,6 +475,8 @@ const RawEvent = z.object({
   event: z.string().nullish(),
   id: z.number().nullish(),
   sha: z.string().nullish(),
+  /** On a force push, the new head commit */
+  commit_id: z.string().nullish(),
   actor: Login,
   user: Login,
   created_at: CanonicalIso.nullish(),
@@ -509,8 +512,6 @@ const RawEvent = z.object({
   reactions: z.record(z.string(), z.unknown()).nullish(),
 })
 type RawEvent = z.infer<typeof RawEvent>
-
-const User = z.object({ login: z.string(), name: z.string().nullish() })
 
 /** One reaction to a comment. A deleted account's has no user. */
 const Reaction = z.object({ content: z.string(), user: Login })
@@ -608,11 +609,15 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
     const n = e.reactions?.[r]
     return typeof n === "number" && n > 0 ? [[r, n] as const] : []
   })
+  const sha = event === "head_ref_force_pushed" ? e.commit_id : e.sha
   return {
     event,
     ...(e.id != null && { id: e.id }),
-    ...(e.sha && { sha: e.sha }),
-    who: (e.actor ?? e.user)?.login ?? e.author?.name ?? null,
+    ...(sha && { sha }),
+    who:
+      event === "committed"
+        ? (e.author?.name ?? null)
+        : ((e.actor ?? e.user)?.login ?? null),
     at: e.created_at ?? e.submitted_at ?? e.author?.date ?? null,
     body: e.body ?? e.message ?? null,
     bodyHtml: e.body_html ?? null,
@@ -1204,9 +1209,8 @@ export function createGitHubClient(
       return runs.workflow_runs.flat()
     },
 
-    async viewer() {
-      const user = await getJson(`${API}/user`, User, "reading the viewer")
-      return { login: user.login, name: user.name ?? null }
+    viewer() {
+      return getJson(`${API}/user`, User, "reading the viewer")
     },
 
     async getMergeInfo(repo, number) {
