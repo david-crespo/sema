@@ -1,5 +1,5 @@
 // Fetches and normalizes thread subjects (issues, PRs, releases).
-// Also polls inbox PRs that only have failed-run notifications (RunOnlyPulls),
+// Also polls inbox PRs with only failed-run notifications left (RunOnlyPulls),
 // since GitHub doesn't update those notifications when the PR is merged or pushed.
 
 import { pool, type Context } from "./context.ts"
@@ -93,7 +93,7 @@ export async function fetchThreadSubject(
   }
 }
 
-/** Polls inbox PRs whose only notifications are failed workflow runs (see Store.runOnlyPulls). */
+/** Polls inbox PRs with only failed workflow runs left to clear (see Store.runOnlyPulls). */
 export class RunOnlyPulls {
   #ctx: Context
   #timelines: Timelines

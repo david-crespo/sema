@@ -910,15 +910,19 @@ export class Store {
       .map((r) => ({ ...rowOf(r, this.#revisionOf(Number(r.id))), opened: r.opened === 1 }))
   }
 
-  /** Inbox PR IDs whose sightings are all `ci_activity`. GitHub doesn't send
-   *  new notifications when these PRs change (e.g., on merge or push). */
+  /** Inbox PR IDs with only `ci_activity` sightings unresolved. GitHub doesn't update
+   *  those notifications when the PR changes (e.g., on merge or push). It may update the
+   *  PR's own notification, but not if that was marked done on GitHub before the next sync. */
   runOnlyPulls(): number[] {
     return this.#db
       .prepare(
         `SELECT t.id FROM ${THREADS}
          WHERE ts.inbox = 1 AND t.kind = 'PullRequest' AND t.number IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM sightings s
-             WHERE s.thread_id = t.id AND s.reason IS NOT 'ci_activity')
+             WHERE s.thread_id = t.id AND s.reason IS NOT 'ci_activity' AND NOT ${addsNothing("s")}
+               AND NOT EXISTS (SELECT 1 FROM actions a JOIN sightings d ON d.id = a.sighting_id
+                 WHERE a.kind = 'done' AND d.notification_id = s.notification_id
+                   AND d.updated_at >= s.updated_at))
          ORDER BY t.id`,
       )
       .all()

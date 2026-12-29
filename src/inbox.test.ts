@@ -1536,15 +1536,67 @@ describe("Inbox", () => {
         expect(await rowIds(inbox)).toEqual([id("c")])
       })
 
-      test("skips run-only polling once the PR has its own notification", async () => {
-        const { state, client } = makeFakeGitHub()
-        state.inbox = [prSighting("1"), checkSuite("c1", 1)]
-        state.runs["o/r"] = [run(1)]
-        const { inbox } = makeInbox(client)
-        await syncIdle(inbox)
-        await syncIdle(inbox)
-        expect(id("c1")).toBe(id("1"))
-        expect(state.pullChecks).toEqual([])
+      describe("when the PR also has its own notification", () => {
+        const both = async () => {
+          const { state, client } = makeFakeGitHub()
+          state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "open" }
+          state.inbox = [prSighting("1")]
+          const { inbox, store } = makeInbox(client, { mode: "live" })
+          await syncIdle(inbox)
+          const done = async () => {
+            const { arrived } = (await rowOf(inbox, "1"))!
+            inbox.act([{ id: id("1"), arrived }], "done")
+            await pastDeadline(inbox)
+          }
+          const fail = async () => {
+            state.inbox = [...state.inbox, checkSuite("c1", 1)]
+            state.runs["o/r"] = [run(1)]
+            await syncIdle(inbox)
+            expect(id("c1")).toBe(id("1"))
+          }
+          return { state, inbox, store, done, fail }
+        }
+
+        test("doesn't check the PR while that notification is unresolved", async () => {
+          const { state, inbox, fail } = await both()
+          await fail()
+          await syncIdle(inbox)
+          expect(state.pullChecks).toEqual([])
+        })
+
+        test("clears a failed run after the user closes the PR and GitHub lists nothing new", async () => {
+          const { state, inbox, store, done, fail } = await both()
+          await done()
+          state.inbox = []
+          await fail()
+          expect(await rowIds(inbox)).toEqual([id("1")])
+          state.subjects[PR_URL] = { ...state.subjects[PR_URL], state: "closed" }
+          state.timelines["o/r#7"] = [event("closed", "me", 5)]
+          await syncIdle(inbox)
+          await syncIdle(inbox)
+          expect(kinds(store, id("1"))).toEqual([
+            ["user", "done"],
+            ["merged", "done"],
+          ])
+          expect(await rowIds(inbox)).toEqual([])
+        })
+
+        test("resurfaces when GitHub lists a push that was already found before Done", async () => {
+          const { state, inbox, done, fail } = await both()
+          await done()
+          state.inbox = []
+          await fail()
+          state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "beef" } }
+          state.timelines["o/r#7"] = [
+            { event: "committed", sha: "beef", who: "Bob", at: at(5) },
+          ]
+          await syncIdle(inbox)
+          await done()
+          expect(await rowIds(inbox)).toEqual([])
+          state.inbox = [prSighting("1", at(6))]
+          await syncIdle(inbox)
+          expect(await rowIds(inbox)).toEqual([id("1")])
+        })
       })
     })
   })
