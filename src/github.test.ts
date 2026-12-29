@@ -94,15 +94,17 @@ const noFetch: typeof fetch = async () => {
   throw new Error("unexpected request")
 }
 
-/** Fetch that answers 200 with the given x-oauth-scopes header, or none for null */
-function scopesFetch(scopes: string | null) {
+/** Each token belongs to account 1 unless the owner token has its own response. */
+function scopesFetch(scopes: string | null, ownerResponse?: () => Response) {
   const sent: string[] = []
   const fetchImpl: typeof fetch = async (input, init) => {
     const auth = new Headers(init?.headers).get("authorization")
     sent.push(`${init?.method ?? "GET"} ${new URL(String(input)).pathname} ${auth}`)
+    if (auth !== `Bearer ${NOTIFICATIONS}`)
+      return ownerResponse?.() ?? Response.json({ id: 1 })
     const headers = new Headers()
     if (scopes !== null) headers.set("x-oauth-scopes", scopes)
-    return new Response('{"login":"alice"}', { headers })
+    return Response.json({ id: 1, login: "alice" }, { headers })
   }
   return { fetchImpl, sent }
 }
@@ -1931,11 +1933,86 @@ describe("tokens", () => {
     }
   })
 
-  test("live mode starts with a notifications token whose only scope is notifications", async () => {
+  test("live mode checks each token against the same account, even for organization owners", async () => {
     const { fetchImpl, sent } = scopesFetch("notifications")
     const { tokens, summary } = await resolveTokens("live", ENV, fetchImpl)
     expect(tokens).toEqual(TOKENS)
     for (const secret of SECRETS) expect(summary).not.toContain(secret)
+    expect(sent).toEqual(SECRETS.map((token) => `GET /user Bearer ${token}`))
+  })
+
+  test("live mode needs just one scope check when there are no owner tokens", async () => {
+    const { fetchImpl, sent } = scopesFetch("notifications")
+    await resolveTokens("live", { SEMA_NOTIFICATIONS_TOKEN: NOTIFICATIONS }, fetchImpl)
     expect(sent).toEqual([`GET /user Bearer ${NOTIFICATIONS}`])
+  })
+
+  test("live mode rejects wrong token classes and reuse before making any requests", async () => {
+    const log = captureLog()
+    for (const [value, reason] of [
+      ["ghp_classic_secret", "fine-grained"],
+      ["gho_oauth_secret", "fine-grained"],
+      ["github_pat_", "fine-grained"],
+      ["github_pat_bad\nheader", "fine-grained"],
+      [NOTIFICATIONS, "same token"],
+      [` ${OXIDE} `, "same token"],
+    ] as const) {
+      const env = { ...ENV, SEMA_FG_TOKEN_DAVID_CRESPO: value }
+      const { fetchImpl, sent } = scopesFetch("notifications")
+      const error = await refusal(resolveTokens("live", env, fetchImpl))
+      expect(error).toContain("SEMA_FG_TOKEN_DAVID_CRESPO")
+      expect(error).toContain(reason)
+      expect(sent).toEqual([])
+      expect(error).not.toContain(value.trim())
+    }
+    expect(log).toEqual([])
+  })
+
+  test("live mode refuses two settings for the same owner", async () => {
+    const env = { ...ENV, SEMA_FG_TOKEN_oxidecomputer: DAVID }
+    const error = await refusal(resolveTokens("live", env, noFetch))
+    expect(error).toContain("more than one token configured for oxidecomputer")
+    for (const secret of SECRETS) expect(error).not.toContain(secret)
+  })
+
+  test("live mode starts with an owner token that GitHub refuses, and keeps and logs it by name", async () => {
+    const log = captureLog()
+    const refused = () => Response.json({ message: OXIDE }, { status: 401 })
+    const { fetchImpl } = scopesFetch("notifications", refused)
+    const { tokens } = await resolveTokens("live", ENV, fetchImpl)
+    expect(tokens).toEqual(TOKENS)
+    expect(log).toContain(
+      "stderr: GitHub refused SEMA_FG_TOKEN_OXIDECOMPUTER (401), so requests for oxidecomputer will fail",
+    )
+    for (const secret of SECRETS) expect(log.join()).not.toContain(secret)
+  })
+
+  test("live mode rejects a notifications token that GitHub refuses", async () => {
+    captureLog()
+    const refused: typeof fetch = async () => Response.json({}, { status: 401 })
+    expect(await refusal(resolveTokens("live", ENV, refused))).toContain(
+      "couldn't verify SEMA_NOTIFICATIONS_TOKEN (GitHub 401)",
+    )
+  })
+
+  test("live mode refuses a different or unverifiable account without printing credentials", async () => {
+    const log = captureLog()
+    for (const response of [
+      () => Response.json({ login: "alice", id: 2 }),
+      () => Response.json({ login: "alice" }),
+      () => Response.json({ message: OXIDE }, { status: 500 }),
+      () => {
+        throw new Error(OXIDE)
+      },
+    ]) {
+      const { fetchImpl, sent } = scopesFetch("notifications", response)
+      const error = await refusal(resolveTokens("live", ENV, fetchImpl))
+      expect(error).toContain("SEMA_FG_TOKEN_OXIDECOMPUTER")
+      expect(sent).toEqual([
+        `GET /user Bearer ${NOTIFICATIONS}`,
+        `GET /user Bearer ${OXIDE}`,
+      ])
+      for (const secret of SECRETS) expect([error, ...log].join()).not.toContain(secret)
+    }
   })
 })

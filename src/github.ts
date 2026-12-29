@@ -633,29 +633,34 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
   }
 }
 
-/** Read SEMA_NOTIFICATIONS_TOKEN and every SEMA_FG_TOKEN_{OWNER}, where
- *  OWNER is the login in uppercase with each hyphen replaced by an underscore,
- *  or without SEMA_NOTIFICATIONS_TOKEN use SEMA_GITHUB_TOKEN or `gh auth token`
- *  for every request but those that need a fine-grained token. Live mode
- *  requires SEMA_NOTIFICATIONS_TOKEN and checks its scopes. `summary`
- *  describes the setup for the startup log. */
+/** Load `SEMA_NOTIFICATIONS_TOKEN` and each `SEMA_FG_TOKEN_{OWNER}` (`OWNER`
+ *  is the uppercased login with hyphens replaced by underscores). In simulate
+ *  mode, falls back to `SEMA_GITHUB_TOKEN` or `gh auth token` when
+ *  `SEMA_NOTIFICATIONS_TOKEN` is unset, except on requests that require a
+ *  fine-grained token. Live mode requires `SEMA_NOTIFICATIONS_TOKEN`, checks
+ *  its scopes, and checks that every token GitHub accepts belongs to the same
+ *  account. `summary` describes the token setup for the startup log. */
 export async function resolveTokens(
   mode: Mode,
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ tokens: Tokens; summary: string }> {
-  const fineGrained = new Map(
-    Object.entries(env).flatMap(([name, value]): [string, string][] => {
-      const owner = name.match(/^SEMA_FG_TOKEN_(.+)$/)?.[1]
-      const token = value?.trim()
-      return owner && token ? [[owner.toLowerCase().replaceAll("_", "-"), token]] : []
-    }),
-  )
+  const fineGrained = new Map<string, string>()
+  for (const [name, value] of Object.entries(env)) {
+    const suffix = name.match(/^SEMA_FG_TOKEN_(.+)$/)?.[1]
+    if (!suffix) continue
+    const token = value?.trim()
+    if (!token) continue
+    const owner = suffix.toLowerCase().replaceAll("_", "-")
+    if (mode === "live" && fineGrained.has(owner))
+      throw new Error(`Refusing live mode: more than one token configured for ${owner}`)
+    fineGrained.set(owner, token)
+  }
   const owners = `fine-grained tokens for ${[...fineGrained.keys()].join(", ") || "no owners"}`
   const notifications = env.SEMA_NOTIFICATIONS_TOKEN?.trim()
   if (notifications) {
     const tokens = { notifications, fineGrained }
-    if (mode === "live") await checkScopes(tokens, fetchImpl)
+    if (mode === "live") await checkLiveTokens(tokens, fetchImpl)
     return { tokens, summary: `SEMA_NOTIFICATIONS_TOKEN, ${owners}` }
   }
   if (mode === "live") {
@@ -685,13 +690,62 @@ export async function resolveTokens(
   }
 }
 
-/** Throw unless the notifications token is a classic token whose only scope
- *  is `notifications`, from the x-oauth-scopes header on one GET */
-async function checkScopes(tokens: Tokens, fetchImpl: typeof fetch) {
-  const res = await gitHubFetch(tokens, fetchImpl)(`${API}/user`, {
-    headers: { accept: "application/vnd.github+json" },
-  })
-  if (!res.ok) throw await failure(res, "GET", "checking token scopes")
+/** Validate tokens for live mode: no duplicates, fine-grained format for owner
+ *  tokens, `notifications`-only scope on the notifications token, and the same
+ *  authenticated user across all tokens (even when a fine-grained token's
+ *  resource owner is an organization). An owner token that returns 401, such
+ *  as an expired one, is logged and kept configured so requests for that owner
+ *  fail with 401 instead of falling back to the notifications token, which
+ *  would get 404 on private repos as if the thread were deleted. */
+async function checkLiveTokens(tokens: Tokens, fetchImpl: typeof fetch) {
+  const notifications = "SEMA_NOTIFICATIONS_TOKEN"
+  const names = new Map([[tokens.notifications, notifications]])
+  for (const [owner, token] of tokens.fineGrained) {
+    const name = `SEMA_FG_TOKEN_${owner.toUpperCase().replaceAll("-", "_")}`
+    const other = names.get(token)
+    if (other)
+      throw new Error(`Refusing live mode: ${name} and ${other} use the same token`)
+    if (!/^github_pat_[A-Za-z0-9_]+$/.test(token))
+      throw new Error(
+        `Refusing live mode: ${name} must be a fine-grained personal access token`,
+      )
+    names.set(token, name)
+  }
+
+  const request = gitHubFetch(tokens, fetchImpl)
+  const account = z.object({ id: z.int().positive() })
+  const viewerId = async (name: string, owner?: string) => {
+    const operation = `checking ${name}`
+    // A transport error can quote the Authorization header. Report only the
+    // setting that failed and the response status when available.
+    const res = await request(`${API}/user`, {
+      owner,
+      headers: { accept: "application/vnd.github+json" },
+    }).catch(() => null)
+    if (!res) throw new Error(`Refusing live mode: request failed while ${operation}`)
+    if (owner && res.status === 401) {
+      logError(`GitHub refused ${name} (401), so requests for ${owner} will fail`)
+      return null
+    }
+    if (res.ok && !owner) checkScopes(res)
+    const user = await readJson(res, account, operation).catch(() => null)
+    if (!user)
+      throw new Error(`Refusing live mode: couldn't verify ${name} (GitHub ${res.status})`)
+    return user.id
+  }
+
+  const id = await viewerId(notifications)
+  for (const [owner, token] of tokens.fineGrained) {
+    const name = names.get(token)!
+    const ownerId = await viewerId(name, owner)
+    if (ownerId !== null && ownerId !== id)
+      throw new Error(
+        `Refusing live mode: ${name} and ${notifications} belong to different GitHub accounts`,
+      )
+  }
+}
+
+function checkScopes(res: Response) {
   const scopes = (res.headers.get("x-oauth-scopes") ?? "")
     .split(",")
     .map((s) => s.trim())
@@ -703,11 +757,12 @@ async function checkScopes(tokens: Tokens, fetchImpl: typeof fetch) {
   )
 }
 
-/** Fetch with the token for each request, after checkRequest and checkToken:
- *  the fine-grained token of `owner`, or else of the request's owner (see
- *  needOf), when there is one, otherwise the notifications token, which
- *  checkToken refuses for a request that needs a fine-grained token. Only the
- *  auto-merge mutations, whose bodies have no owner, need `owner`. */
+/** Return a `fetch` wrapper that validates each request with `checkRequest`
+ *  and `checkToken` and attaches its token: the fine-grained token for `owner`
+ *  or for the request's owner (see needOf) if configured, and otherwise the
+ *  notifications token (which `checkToken` rejects when a fine-grained token
+ *  is required). Explicit `owner` is only needed for auto-merge mutations and
+ *  startup checks of owner tokens. */
 function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
   return async (
     url: string,

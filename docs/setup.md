@@ -14,7 +14,13 @@ Even in `simulate` mode, the database can contain private issues and comments, s
 - `SEMA_FG_TOKEN_<OWNER>`: an optional [fine-grained token](https://github.com/settings/personal-access-tokens) for one owner's repositories, needed to read private repositories or merge pull requests. Uppercase the owner's login and replace hyphens with underscores, such as `SEMA_FG_TOKEN_ACME_CORP` for `acme-corp`.
 - `SEMA_GITHUB_TOKEN`: used in `simulate` mode when `SEMA_NOTIFICATIONS_TOKEN` is unset. When both are unset, `sema` uses `gh auth token`.
 
-A fine-grained token needs these permissions:
+Use a separate fine-grained token for each owner. At startup in `live` mode, sema checks the [token prefix](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github) and fetches the [account ID](https://docs.github.com/en/rest/users/users#get-the-authenticated-user) for each token. Sema won't start if any token can't be checked, is reused, or belongs to a different user than `SEMA_NOTIFICATIONS_TOKEN`. If GitHub refuses an owner token (for example, after it expires), sema logs the variable name and still starts. Requests for that owner's repositories fail until you replace it.
+
+Sema can't verify what a fine-grained token covers at startup, so check these settings in [GitHub](https://github.com/settings/personal-access-tokens) yourself:
+
+- **Resource owner** matches the user or organization in the variable name.
+- **Repository access** includes only the repositories you need.
+- **Permissions** match the actions you want to take.
 
 | To                 | Permissions                                        |
 | ------------------ | -------------------------------------------------- |
