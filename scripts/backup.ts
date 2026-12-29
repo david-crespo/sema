@@ -59,6 +59,8 @@ function backup(dbPath: string, dir: string, keep: number) {
 }
 
 try {
+  // Cover both the backup directory and the file SQLite creates with VACUUM INTO.
+  process.umask(0o077)
   const { positionals, values } = Args.parse(
     parseArgs({
       options: { keep: { type: "string", default: "14" } },

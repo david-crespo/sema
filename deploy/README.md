@@ -19,7 +19,8 @@ On the VM (`tailscale ssh <user>@<host>`):
 
    ```bash
    sudo useradd --system --home-dir /var/lib/sema --no-create-home --shell /usr/sbin/nologin sema
-   sudo mkdir --parents /opt/sema /etc/sema /var/lib/sema
+   sudo mkdir --parents /opt/sema /etc/sema
+   sudo install --directory --owner sema --group sema --mode 0700 /var/lib/sema
    sudo apt-get install --yes sqlite3
    ```
 

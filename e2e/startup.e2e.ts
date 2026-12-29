@@ -4,7 +4,7 @@
 
 import { expect, test } from "@playwright/test"
 import { spawn } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { request } from "node:http"
 import { createServer, type AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
@@ -34,6 +34,8 @@ const statusFor = (port: number, host: string) =>
 
 test("main.ts starts a server with every setting in config.json", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sema-startup-"))
+  const stateDir = join(dir, "state")
+  const configPath = join(dir, "config.json")
   const filtersPath = join(dir, "my-filters.json")
   const bumps = { id: "bumps", name: "Bumps", title: ["bump"] }
   writeFileSync(filtersPath, JSON.stringify({ rules: [bumps] }))
@@ -45,14 +47,15 @@ test("main.ts starts a server with every setting in config.json", async () => {
     filtersPath,
     idleSyncSeconds: 120,
   }
-  writeFileSync(join(dir, "config.json"), JSON.stringify(config))
+  writeFileSync(configPath, JSON.stringify(config))
 
   const stub = join(ROOT, "e2e/github-stub.ts")
   const child = spawn(process.execPath, ["--import", stub, join(ROOT, "src/main.ts")], {
     // Only these, so that no setting or token of the user's is used
     env: {
       PATH: process.env.PATH,
-      SEMA_STATE_DIR: dir,
+      SEMA_CONFIG: configPath,
+      SEMA_STATE_DIR: stateDir,
       SEMA_NOTIFICATIONS_TOKEN: "not-a-token",
       SEMA_FG_TOKEN_ACME: "not-a-token",
     },
@@ -83,7 +86,12 @@ test("main.ts starts a server with every setting in config.json", async () => {
 
     expect(await statusFor(port, "sema.example")).toBe(200)
     expect(await statusFor(port, "other.example")).toBe(403)
-    expect(output).toContain(`database ${join(dir, "sema-simulate.db")}`)
+    const db = join(stateDir, "sema-simulate.db")
+    expect(output).toContain(`database ${db}`)
+    expect(statSync(stateDir).mode & 0o777).toBe(0o700)
+    for (const file of [db, `${db}-wal`, `${db}-shm`, `${db}.lock`]) {
+      expect(statSync(file).mode & 0o777, file).toBe(0o600)
+    }
 
     child.kill("SIGTERM")
     expect(await exited, output).toBe(0)

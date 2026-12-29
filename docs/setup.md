@@ -2,7 +2,11 @@
 
 After the [quick start](../README.md#setup), set `SEMA_NOTIFICATIONS_TOKEN` and `SEMA_MODE=live` to run in `live` mode. Each mode has its own database, so what you marked done in `simulate` mode doesn't carry over.
 
-Set environment variables in the shell or in a `.env` file in the repo root.
+Set environment variables in the shell or in a `.env` file in the repo root. Since `.env` holds tokens, its mode should be `600`.
+
+## Local data
+
+Even in `simulate` mode, the database can contain private issues and comments, so only your account should be able to read the state directory (mode `700`) and the files in it (`600`). On macOS and Linux, sema and its backup script create everything with those permissions.
 
 ## Tokens
 

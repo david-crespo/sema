@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -26,7 +27,11 @@ function setup() {
 }
 
 const run = (...args: string[]) =>
-  spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" })
+  spawnSync(
+    process.execPath,
+    ["--import", "data:text/javascript,process.umask(0o022)", SCRIPT, ...args],
+    { encoding: "utf8" },
+  )
 
 test("copies a database that sema has open, with its uncheckpointed writes, into a checked backup", () => {
   const { dbPath, backups } = setup()
@@ -41,6 +46,8 @@ test("copies a database that sema has open, with its uncheckpointed writes, into
     const [file, ...rest] = readdirSync(backups)
     expect(rest).toEqual([])
     expect(file).toMatch(BACKUP_NAME)
+    expect(statSync(backups).mode & 0o777).toBe(0o700)
+    expect(statSync(join(backups, file!)).mode & 0o777).toBe(0o600)
 
     const copy = new DatabaseSync(join(backups, file!), { readOnly: true })
     expect(copy.prepare("SELECT value FROM meta WHERE key = 'synced_at'").get()).toEqual({

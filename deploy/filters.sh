@@ -10,6 +10,6 @@ set -o errexit -o nounset -o pipefail
 host=${1:-$("$(dirname "$0")/host.sh")}
 filters=${SEMA_STATE_DIR:-$HOME/.local/state/sema}/filters.json
 
-tailscale ssh "$host" sudo install --owner sema --group sema --mode 0644 \
+tailscale ssh "$host" sudo install --owner sema --group sema --mode 0600 \
   /dev/stdin /var/lib/sema/filters.json <"$filters"
 echo "Copied $filters to $host"

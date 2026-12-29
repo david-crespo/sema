@@ -3,6 +3,9 @@
 // the path of each, and each timer of over a minute, such as the one for the
 // next sync with no page in view.
 
+// Start with a permissive mask even if the test runner has a private one.
+process.umask(0o022)
+
 const updated = (minutesAgo: number) =>
   new Date(Date.now() - minutesAgo * 60_000).toISOString().replace(/\.\d+Z$/, "Z")
 

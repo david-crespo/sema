@@ -20,6 +20,8 @@ import { errorMessage } from "./types.ts"
 const PAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "dist")
 
 async function main() {
+  // Keep new state private, including SQLite's journal and migration copies.
+  process.umask(0o077)
   if (!existsSync(join(PAGE_DIR, "index.html"))) {
     throw new Error(`No page build in ${PAGE_DIR}: run npm run build first`)
   }
