@@ -14,7 +14,12 @@ import {
   T1,
   vercelBody,
 } from "./fake-github.ts"
-import { createGitHubClient, type GitHubClient, type Subject } from "./github.ts"
+import {
+  createGitHubClient,
+  gitHubError,
+  type GitHubClient,
+  type Subject,
+} from "./github.ts"
 import { failedRunTitle, Inbox } from "./inbox.ts"
 import {
   closedByOwn,
@@ -584,7 +589,7 @@ describe("Inbox", () => {
       expect(wake).toHaveBeenCalledOnce()
     })
 
-    test("in live throws GitHub's refusal and logs it, and a throttle holds back the next sync", async () => {
+    test("in live shows the refusal, logs only the status, and holds back the next sync on a throttle", async () => {
       const { state, inbox } = await start("live")
       const log = captureLog()
       state.mergeable["o/r#7"] = "dirty"
@@ -593,9 +598,7 @@ describe("Inbox", () => {
         /not mergeable/,
       )
       expect(wake).not.toHaveBeenCalled()
-      expect(log).toEqual([
-        "stderr: request merge o/r#7 failed: GitHub 405 merging: Pull Request is not mergeable",
-      ])
+      expect(log).toEqual(["stderr: request merge o/r#7 failed: GitHub 405 merging"])
       state.mergeError = Object.assign(new Error("GitHub 429 merging"), {
         rateLimit: { retryAfterMs: 60_000 },
       })
@@ -797,18 +800,20 @@ describe("Inbox", () => {
       ])
     })
 
-    test("in live throws GitHub's refusal and logs it, and GitHub's error reading the pull request", async () => {
+    test("in live shows GitHub's auto-merge refusal and logs only the operation", async () => {
       const { state, inbox } = await start("live")
       const log = captureLog()
       const wake = vi.spyOn(inbox, "wake")
-      state.autoMergeError = new Error(
-        "GitHub enabling auto-merge: Resource not accessible by personal access token",
+      state.autoMergeError = gitHubError(
+        null,
+        "enabling auto-merge",
+        "Resource not accessible by personal access token",
       )
       await expect(inbox.pulls.autoMerge(id("1"), true, SHA)).rejects.toThrow(
         /not accessible/,
       )
       expect(log).toEqual([
-        "stderr: request enable auto-merge o/r#7 failed: GitHub enabling auto-merge: Resource not accessible by personal access token",
+        "stderr: request enable auto-merge o/r#7 failed: GitHub enabling auto-merge",
       ])
       state.mergeInfoError = new Error("GitHub 403 reading the pull request to merge")
       await expect(inbox.pulls.autoMerge(id("1"), false)).rejects.toThrow(/403/)
@@ -1259,12 +1264,16 @@ describe("Inbox", () => {
       await syncIdle(inbox)
       expect(state.runFetches).toEqual(["o/r", "o/r"])
 
-      state.runsError = new Error("GitHub 403: Resource not accessible")
+      const log = captureLog()
+      state.runsError = gitHubError(403, "", "Resource not accessible")
       // The sync is complete, and the view has the error
       expect(await inbox.sync()).toBe(true)
       expect((await inbox.view()).error).toBe(
         "Couldn't list the workflow runs of o/r: GitHub 403: Resource not accessible",
       )
+      expect(log).toContain("stderr: couldn't list the workflow runs of o/r: GitHub 403")
+      expect(log).toContainEqual(expect.stringMatching(/1 failed$/))
+      expect(log.join()).not.toContain("Resource not accessible")
       expect((await rowOf(inbox, "1"))!.failedRuns).toEqual([{ name: "CI", url: url(1) }])
 
       state.runsError = null
@@ -4845,7 +4854,8 @@ describe("Inbox", () => {
     test("a sync that fails before the send drops it with the sync's error", async () => {
       const { state, inbox, store, rows, failures } = await start()
       inbox.act(shown(id("1")), "unsubscribe")
-      state.listingError = new Error("GitHub 502 listing notifications")
+      const log = captureLog()
+      state.listingError = gitHubError(502, "listing notifications", "private detail")
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
       expect(store.actionsFor(id("1"))).toEqual([])
@@ -4854,9 +4864,11 @@ describe("Inbox", () => {
         {
           threadId: id("1"),
           kind: "unsubscribe",
-          error: "GitHub 502 listing notifications",
+          error: "GitHub 502 listing notifications: private detail",
         },
       ])
+      expect(log).toContain("dropped user unsubscribe o/r#7: the sync failed")
+      expect(log.join()).not.toContain("private detail")
     })
 
     test("a send due behind a sync that GitHub throttles waits for GitHub's time, with no listing", async () => {
@@ -5587,7 +5599,7 @@ describe("Inbox", () => {
       await inbox.sync()
       state.unchanged = true
       await inbox.sync()
-      state.listingError = new Error("GitHub 401 listing notifications: Bad credentials")
+      state.listingError = gitHubError(401, "listing notifications", "Bad credentials")
       await inbox.sync()
       expect(only(log, /^(stderr: )?(sync|action) /)).toEqual([
         "action own done o/r#7",
@@ -5596,7 +5608,59 @@ describe("Inbox", () => {
         ),
         expect.stringMatching(/^sync \d+ms: not modified$/),
         expect.stringMatching(
-          /^stderr: sync \d+ms failed: GitHub 401 listing notifications: Bad credentials$/,
+          /^stderr: sync \d+ms failed: GitHub 401 listing notifications$/,
+        ),
+      ])
+    })
+
+    test("has why a thread couldn't be fetched, without GitHub's message", async () => {
+      const log = captureLog()
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [makeNotification("1", T0)]
+      const { inbox } = makeInbox(client)
+      const getSubject = vi.spyOn(client, "getSubject")
+      for (const [error, reason] of [
+        [
+          new Error("GitHub request failed: fetch failed"),
+          "GitHub request failed: fetch failed",
+        ],
+        [gitHubError(502, "", "private detail"), "GitHub 502"],
+      ] as const) {
+        log.length = 0
+        getSubject.mockRejectedValueOnce(error)
+        await inbox.sync()
+        expect(log).toEqual([
+          `stderr: couldn't fetch o/r#7: ${reason}`,
+          expect.stringMatching(/^stderr: sync \d+ms: 1 listed, 0 new, 1 failed$/),
+        ])
+      }
+    })
+
+    test("has why a pull request with only failed runs couldn't be checked", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [makeNotification("1", T0, "ci_activity")]
+      const { inbox, store } = makeInbox(client)
+      await inbox.sync()
+      vi.spyOn(store, "runOnlyPulls").mockReturnValue([1])
+      vi.spyOn(client, "getPull").mockRejectedValueOnce(new Error("fetch failed"))
+      const log = captureLog()
+      await inbox.sync()
+      expect(log).toContain("stderr: couldn't check o/r#7 for changes: fetch failed")
+    })
+
+    test("counts the threads a throttle holds apart from the one that failed", async () => {
+      const log = captureLog()
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [makeNotification("1", T0), makeNotification("2", T1)]
+      const { inbox } = makeInbox(client)
+      vi.spyOn(client, "getSubject").mockRejectedValueOnce(
+        Object.assign(new Error("GitHub 429"), { rateLimit: { retryAfterMs: 60_000 } }),
+      )
+      await inbox.sync()
+      expect(log).toEqual([
+        "stderr: couldn't fetch o/r#7: GitHub 429",
+        expect.stringMatching(
+          /^stderr: sync \d+ms: 2 listed, 0 new, 1 held until GitHub's retry time, 1 failed$/,
         ),
       ])
     })

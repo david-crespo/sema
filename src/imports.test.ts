@@ -8,7 +8,7 @@ import { expect, test } from "vitest"
  *  import between modules, needs a change to this table. */
 const IMPORTS: Record<string, string[]> = {
   types: [],
-  log: [],
+  log: ["types"],
   "schema-cache": ["log", "types"],
   config: ["types"],
   filters: ["types"],
@@ -19,7 +19,7 @@ const IMPORTS: Record<string, string[]> = {
   github: ["log", "types"],
   context: ["github", "judge", "store", "types"],
   timelines: ["context", "judge", "log", "store", "types"],
-  subjects: ["context", "github", "store", "timelines", "types"],
+  subjects: ["context", "github", "log", "store", "timelines", "types"],
   pulls: ["context", "github", "log", "types"],
   "api-diff": ["context", "log", "schema-cache", "types"],
   page: [
@@ -49,7 +49,7 @@ const IMPORTS: Record<string, string[]> = {
     "types",
   ],
   server: ["inbox", "log", "types"],
-  main: ["config", "github", "inbox", "log", "server", "store", "types"],
+  main: ["config", "github", "inbox", "log", "server", "store"],
 }
 
 /** Modules that only tests import */

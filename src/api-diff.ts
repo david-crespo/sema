@@ -25,7 +25,6 @@ import { log, logError } from "./log.ts"
 import { MAX_FILE_BYTES, SchemaCache } from "./schema-cache.ts"
 import {
   CommitSha,
-  errorMessage,
   isPull,
   nameOf,
   type ApiDiff,
@@ -193,7 +192,7 @@ async function runNode(dir: string, script: string, ...args: string[]) {
       killSignal: "SIGKILL",
     })
   } catch (e) {
-    logError(`${basename(script)} failed: ${errorMessage(e)}`)
+    logError(`${basename(script)} failed`, e)
     const step = script === GENERATOR ? "generate" : "format"
     throw new Error(`couldn't ${step} the client`, { cause: e })
   }
@@ -280,7 +279,7 @@ export class ApiDiffs {
           if (diff) log(`api diff ${nameOf(d)} ${head} ${diff.from}..${diff.to} ${took}`)
         },
         (e: unknown) => {
-          logError(`api diff ${nameOf(d)} ${head} failed: ${errorMessage(e)}`)
+          logError(`api diff ${nameOf(d)} ${head} failed`, e)
           if (this.#made.get(key) === making) this.#made.delete(key)
         },
       )

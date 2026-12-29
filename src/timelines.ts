@@ -5,7 +5,7 @@ import type { Context } from "./context.ts"
 import { hasLatestComment } from "./judge.ts"
 import { logError } from "./log.ts"
 import type { TimelineTarget } from "./store.ts"
-import { errorMessage, nameOf, type ThreadRef, type TimelineEvent } from "./types.ts"
+import { nameOf, type ThreadRef, type TimelineEvent } from "./types.ts"
 
 export class Timelines {
   #ctx: Context
@@ -43,7 +43,7 @@ export class Timelines {
     const resolved = await this.#ctx.github
       .getResolvedThreads(t.repo, t.number)
       .catch((e: unknown) => {
-        logError(`couldn't read the review threads of ${nameOf(t)}: ${errorMessage(e)}`)
+        logError(`couldn't read the review threads of ${nameOf(t)}`, e)
         return null
       })
     if (!resolved) return comments

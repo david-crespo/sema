@@ -7,7 +7,6 @@ import type { Context } from "./context.ts"
 import type { PullWrites } from "./github.ts"
 import { log, logError } from "./log.ts"
 import {
-  errorMessage,
   isPull,
   nameOf,
   type AutoMerge,
@@ -73,7 +72,7 @@ export class Pulls {
       .then(
         (value) => (entry.value = value),
         (e: unknown) => {
-          logError(`couldn't read the merge settings of ${repo}: ${errorMessage(e)}`)
+          logError(`couldn't read the merge settings of ${repo}`, e)
           return entry.value
         },
       )
@@ -214,7 +213,7 @@ export class Pulls {
       await send()
     } catch (e) {
       const result = this.#ctx.throttle(e) ? "throttled" : "failed"
-      logError(`request ${what} ${result}: ${errorMessage(e)}`)
+      logError(`request ${what} ${result}`, e)
       throw e
     }
     log(`action ${line}`)

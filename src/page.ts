@@ -332,7 +332,7 @@ export class Pages {
       return (await this.#ctx.github.getBodyHtml(t.repo, t.number, item)) ?? html
     } catch (e) {
       const what = item ? `${item.event} ${item.id} of ${nameOf(t)}` : nameOf(t)
-      logError(`couldn't refresh the uploads in ${what}: ${errorMessage(e)}`)
+      logError(`couldn't refresh the uploads in ${what}`, e)
       return html
     }
   }
@@ -358,7 +358,7 @@ export class Pages {
     try {
       return previewOf(await this.#ctx.github.getComment(t.repo, id)) ?? stored
     } catch (e) {
-      logError(`couldn't refresh the Vercel preview of ${nameOf(t)}: ${errorMessage(e)}`)
+      logError(`couldn't refresh the Vercel preview of ${nameOf(t)}`, e)
       return stored
     }
   }

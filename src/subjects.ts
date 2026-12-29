@@ -6,6 +6,7 @@
 
 import { pool, type Context } from "./context.ts"
 import type { GitHubClient, Subject } from "./github.ts"
+import { logError } from "./log.ts"
 import type { FetchedSighting } from "./store.ts"
 import type { Timelines } from "./timelines.ts"
 import {
@@ -159,6 +160,7 @@ export class RunOnlyPulls {
           else this.#etags.delete(id)
         } catch (e) {
           errors.set(id, `Couldn't check ${nameOf(pull)} for changes: ${errorMessage(e)}`)
+          logError(`couldn't check ${nameOf(pull)} for changes`, e)
         }
       },
     )

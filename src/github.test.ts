@@ -389,20 +389,19 @@ describe("github client", () => {
     for (const line of [
       /^GET \/api\/inbox 200 \d+ms$/,
       /^sync \d+ms: 1 listed, 1 new$/,
-      /^stderr: GitHub 401 for GET https:\/\/api.github.com\/repos\/oxidecomputer\/omicron\/issues\/5\/timeline/,
+      /^stderr: GitHub 401 GET reading a timeline: Unauthorized$/,
       /^POST \/api\/act 200 \d+ms$/,
-      /^stderr: request done oxidecomputer\/omicron#5 failed: GitHub 401: Bad credentials$/,
+      /^stderr: request done oxidecomputer\/omicron#5 failed: GitHub 401$/,
     ]) {
       expect(log).toContainEqual(expect.stringMatching(line))
     }
-    for (const token of SECRETS) expect(log.join("\n")).not.toContain(token)
+    for (const secret of [...SECRETS, "Bad credentials"])
+      expect(log.join("\n")).not.toContain(secret)
   })
 
   describe("a failed response", () => {
     const SAML =
       "Resource protected by organization SAML enforcement. You must grant your Personal Access token access to this organization."
-    const TIMELINE =
-      "https://api.github.com/repos/oxidecomputer/omicron/issues/3211/timeline"
 
     /** The error message of a timeline read answered with `res`, and the log */
     const fail = async (res: () => Response, tokens = TOKENS) => {
@@ -415,15 +414,23 @@ describe("github client", () => {
       return { message, log }
     }
 
-    test("has GitHub's message from a JSON body, and the log has the whole response", async () => {
+    test("keeps the message for the page and logs only the operation, status, and request ID", async () => {
       const body = JSON.stringify({
         message: SAML,
         documentation_url: "https://docs.github.com/articles/saml",
         status: "403",
       })
-      const { message, log } = await fail(() => new Response(body, { status: 403 }))
+      const { message, log } = await fail(
+        () =>
+          new Response(body, {
+            status: 403,
+            headers: { "x-github-request-id": "AB12:CD34:EF56" },
+          }),
+      )
       expect(message).toBe(`GitHub 403: ${SAML}`)
-      expect(log).toEqual([`stderr: GitHub 403 for GET ${TIMELINE}?per_page=100: ${body}`])
+      expect(log).toEqual([
+        "stderr: GitHub 403 GET reading a timeline: Forbidden (request AB12:CD34:EF56)",
+      ])
       for (const secret of SECRETS) expect([message, ...log].join()).not.toContain(secret)
     })
 
@@ -439,6 +446,67 @@ describe("github client", () => {
       expect((await fail(() => new Response(noMessage, { status: 422 }))).message).toBe(
         "GitHub 422",
       )
+    })
+
+    test("omits malformed bodies, private URLs, and invalid request IDs", async () => {
+      const log = captureLog()
+      const url = API + "/repos/acme/private/issues/1?token=private"
+      const responses = [
+        new Response("<html>private</html>", {
+          status: 502,
+          headers: { "x-github-request-id": "private".repeat(200) },
+        }),
+        new Response("private material instead of JSON"),
+        Response.json({ body: "private", title: { private: true } }),
+      ]
+      const client = createGitHubClient(ONE_TOKEN, async () => responses.shift()!)
+      await expect(client.getSubject(url)).rejects.toThrow("GitHub 502")
+      await expect(client.getSubject(url)).rejects.toThrow("invalid JSON")
+      await expect(client.getSubject(url)).rejects.toThrow()
+      expect(log).toEqual([
+        "stderr: GitHub 502 GET reading a subject: Bad Gateway",
+        "stderr: GitHub 200 GET reading a subject: invalid JSON",
+        "stderr: GitHub 200 GET reading a subject: unexpected response",
+      ])
+    })
+
+    test("reports a connection that drops mid-response", async () => {
+      const log = captureLog()
+      const dropped = new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('{"title": '))
+          c.error(new TypeError("terminated"))
+        },
+      })
+      const client = createGitHubClient(ONE_TOKEN, async () => new Response(dropped))
+      await expect(client.getSubject(API + "/repos/acme/r/issues/1")).rejects.toThrow(
+        "GitHub request failed: terminated",
+      )
+      expect(log).toEqual([])
+    })
+
+    test("omits partial GraphQL data, error messages, and malformed responses on a 200", async () => {
+      const log = captureLog()
+      const data = { repository: { name: "private repo" } }
+      const errors = [{ message: "private detail" }]
+      const responses = [
+        Response.json({ data }),
+        Response.json({ data, errors }),
+        new Response("private text"),
+      ]
+      const client = createGitHubClient(TOKENS, async () => responses.shift()!)
+      await expect(client.getResolvedThreads("oxidecomputer/r", 1)).rejects.toThrow(
+        "GitHub reading review threads",
+      )
+      await expect(client.disableAutoMerge("oxidecomputer/r", "PR_1")).rejects.toThrow(
+        "private detail",
+      )
+      await expect(client.disableAutoMerge("oxidecomputer/r", "PR_1")).rejects.toThrow()
+      expect(log).toEqual([
+        "stderr: GitHub 200 POST reading review threads: unexpected GraphQL response",
+        "stderr: GitHub 200 POST disabling auto-merge: GraphQL error",
+        "stderr: GitHub 200 POST disabling auto-merge: unexpected GraphQL response",
+      ])
     })
 
     test("cuts a long message", async () => {
@@ -466,8 +534,8 @@ describe("github client", () => {
         /^GitHub 502: Bad credentials$/,
       )
       expect(log).toEqual([
-        `stderr: GitHub 401 for GET https://api.github.com/notifications?all=true&is_done=false&per_page=50: ${body}`,
-        `stderr: GitHub 502 for DELETE https://api.github.com/notifications/threads/42: ${body}`,
+        "stderr: GitHub 401 GET listing notifications: Unauthorized",
+        "stderr: GitHub 502 DELETE marking done: Bad Gateway",
       ])
     })
   })

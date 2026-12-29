@@ -15,7 +15,6 @@ import { Inbox, POLL_MS } from "./inbox.ts"
 import { log, logError } from "./log.ts"
 import { createApp, exitOnSignals } from "./server.ts"
 import { Store } from "./store.ts"
-import { errorMessage } from "./types.ts"
 
 const PAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "dist")
 
@@ -75,6 +74,6 @@ async function main() {
 }
 
 main().catch((err: unknown) => {
-  logError(errorMessage(err))
+  logError("Startup failed", err)
   process.exit(1)
 })

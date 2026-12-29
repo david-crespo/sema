@@ -418,9 +418,8 @@ export class Inbox {
         return complete
       })
       .catch((e: unknown) => {
-        const message = errorMessage(e)
-        this.#error = message
-        logError(`sync ${Math.round(performance.now() - started)}ms failed: ${message}`)
+        this.#error = errorMessage(e)
+        logError(`sync ${Math.round(performance.now() - started)}ms failed`, e)
         return false
       })
       .finally(() => {
@@ -458,6 +457,8 @@ export class Inbox {
     await this.#loadFilters()
     const listing = await this.#github.listInbox(force ? null : db.meta("last_modified"))
     const failed: string[] = []
+    // Notifications left for a later sync by a throttle, also in `failed`
+    let held = 0
     let newSightings = 0
     const arrivals = new Map<number, Arrival>()
     const threads = (listing?.threads ?? []).filter((n) => !this.#ctx.skips(n.repo))
@@ -488,6 +489,7 @@ export class Inbox {
       for (const listed of batch) {
         if (this.#ctx.throttled) {
           failed.push("held until GitHub's retry time")
+          held++
           continue
         }
         const about = isRun(listed)
@@ -506,6 +508,7 @@ export class Inbox {
           const storedId = db.threadOf(n.id, key)
           if (this.#ctx.throttled) {
             failed.push("held until GitHub's retry time")
+            held++
             continue
           }
           try {
@@ -541,6 +544,7 @@ export class Inbox {
             }
           } catch (e) {
             failed.push(errorMessage(e))
+            logError(`couldn't fetch ${key}`, e)
           }
         }
       })
@@ -579,6 +583,7 @@ export class Inbox {
     const rules = Object.entries(Object.groupBy(marked, (r) => r.actor)).map(
       ([actor, dones]) => `${actor} ${dones?.length}`,
     )
+    const failures = failed.length - held + runs.errors.length + checked.errors.size
     const parts = [
       listing ? `${listing.threads.length} listed, ${newSightings} new` : "not modified",
       ...(waiting ? [`${waiting} waiting for their workflow run`] : []),
@@ -586,7 +591,8 @@ export class Inbox {
       ...(marked.length
         ? [`rules marked ${marked.length} done (${rules.join(", ")})`]
         : []),
-      ...(this.#error ? [this.#error] : []),
+      ...(held ? [`${held} held until GitHub's retry time`] : []),
+      ...(failures ? [`${failures} failed`] : []),
     ]
     const line = `sync ${Math.round(performance.now() - started)}ms: ${parts.join(", ")}`
     if (this.#error) logError(line)
@@ -763,7 +769,8 @@ export class Inbox {
   #timelineFailed(t: ThreadRef, sighting: number, error: unknown): null {
     if (this.#timelineFailures.use(sighting))
       logError(
-        `rules gave up on ${nameOf(t)} after ${TRIES} failed timeline fetches: ${errorMessage(error)}`,
+        `rules gave up on ${nameOf(t)} after ${TRIES} failed timeline fetches`,
+        error,
       )
     return null
   }
@@ -828,7 +835,8 @@ export class Inbox {
     } catch (e) {
       if (!this.#fileFailures.use(key)) return undefined
       logError(
-        `gave up on the changed files of ${nameOf(t)} after ${TRIES} failed fetches: ${errorMessage(e)}`,
+        `gave up on the changed files of ${nameOf(t)} after ${TRIES} failed fetches`,
+        e,
       )
       return null
     }
@@ -862,6 +870,7 @@ export class Inbox {
         if (!this.#ctx.closed) this.#store.saveRuns(repo, runs)
       } catch (e) {
         errors.push(`Couldn't list the workflow runs of ${repo}: ${errorMessage(e)}`)
+        logError(`couldn't list the workflow runs of ${repo}`, e)
       }
     })
     return { tried, errors }
@@ -1062,7 +1071,7 @@ export class Inbox {
       return
     }
     void this.#run(() => this.#send(batch, held)).catch((e: unknown) => {
-      logError(`Sending stopped: ${errorMessage(e)}`)
+      logError("Sending stopped", e)
       this.#held.delete(batch)
       this.#ctx.changed()
     })
@@ -1099,7 +1108,7 @@ export class Inbox {
       const skipped = this.#ctx.skips(repo)
       const newer = !skipped && !this.#unchanged(next.id, { arrived: next.arrived })
       const drop = !synced
-        ? `the sync failed: ${this.#error}`
+        ? "the sync failed"
         : skipped
           ? `${repo} is in skipRepos`
           : newer
@@ -1154,7 +1163,7 @@ export class Inbox {
       } catch (e) {
         const accepted =
           this.#ctx.mode === "live" ? "GitHub accepted the request, but " : ""
-        logError(`couldn't write ${a.actor} ${kind} ${nameOf(t)}: ${errorMessage(e)}`)
+        logError(`couldn't write ${a.actor} ${kind} ${nameOf(t)}`, e)
         return { kind, error: `${accepted}sema couldn't record it: ${errorMessage(e)}` }
       }
     }
@@ -1177,9 +1186,8 @@ export class Inbox {
       log(`${line} accepted`)
       return null
     } catch (e) {
-      const message = errorMessage(e)
-      logError(`${line} ${this.#ctx.throttle(e) ? "throttled" : "failed"}: ${message}`)
-      return message
+      logError(`${line} ${this.#ctx.throttle(e) ? "throttled" : "failed"}`, e)
+      return errorMessage(e)
     }
   }
 

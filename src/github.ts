@@ -10,10 +10,11 @@
 // with the body it must have and the token it needs.
 
 import { execFile } from "node:child_process"
+import { STATUS_CODES } from "node:http"
 import { promisify } from "node:util"
 import { match } from "ts-pattern"
 import { z } from "zod"
-import { logError } from "./log.ts"
+import { DetailedError, logError } from "./log.ts"
 import {
   CanonicalIso,
   CommitSha,
@@ -690,8 +691,7 @@ async function checkScopes(tokens: Tokens, fetchImpl: typeof fetch) {
   const res = await gitHubFetch(tokens, fetchImpl)(`${API}/user`, {
     headers: { accept: "application/vnd.github+json" },
   })
-  if (!res.ok)
-    throw (await failure(res, "GET", `${API}/user`, "checking token scopes")).error
+  if (!res.ok) throw await failure(res, "GET", "checking token scopes")
   const scopes = (res.headers.get("x-oauth-scopes") ?? "")
     .split(",")
     .map((s) => s.trim())
@@ -729,9 +729,7 @@ function gitHubFetch(tokens: Tokens, fetchImpl: typeof fetch) {
       ...init,
       headers,
       ...(method !== "GET" && { redirect: "manual" }),
-    }).catch((e: Error) => {
-      throw new Error(`GitHub request failed: ${e.message}`)
-    })
+    }).catch(requestFailed)
   }
 }
 
@@ -742,52 +740,93 @@ const ErrorBody = z.union([
   z.object({ errors: z.array(z.object({ message: z.string() })).min(1) }),
 ])
 
-/** The error for a failed response, and the throttle it asks for (see
- *  throttleOf), with GitHub's `message`, or its GraphQL errors' messages,
- *  when the body is JSON with them (see gitHubError). The log gets the
- *  request and the whole body.
- *  Neither has a token, since only the authorization header does. */
-async function failure(res: Response, method: string, url: string, what = "") {
-  const body = await res.text()
-  logError(`GitHub ${res.status} for ${method} ${url}: ${body}`)
-  let json: unknown = null
+/** Log only local descriptions and the request ID. URLs can contain private
+ *  parameters, and even a GraphQL error can include partial response data. */
+function logFailure(res: Response, method: string, operation: string, reason: string) {
+  const id = res.headers.get("x-github-request-id")
+  const request = id && /^[A-Za-z0-9:-]{1,80}$/.test(id) ? ` (request ${id})` : ""
+  logError(`GitHub ${res.status} ${method} ${operation}: ${reason}${request}`)
+}
+
+/** The error for a request that got no answer, or lost its connection partway */
+const requestFailed = (e: Error) => {
+  throw new Error(`GitHub request failed: ${e.message}`)
+}
+
+const textOf = (res: Response) => res.text().catch(requestFailed)
+
+function parseJson(body: string): unknown {
   try {
-    json = JSON.parse(body)
-  } catch {}
-  const parsed = ErrorBody.safeParse(json).data
+    return JSON.parse(body)
+  } catch {
+    return undefined
+  }
+}
+
+/** Build and log an error for a failed GitHub response. The returned error
+ *  keeps GitHub's short message for the UI (pass an empty `what` when the page
+ *  already provides that context), while the log records `operation` without
+ *  the response body. Reads the full text so `throttleOf` can still check
+ *  non-JSON responses. */
+async function failure(
+  res: Response,
+  method: string,
+  operation: string,
+  { write = false, what = operation } = {},
+) {
+  const body = await textOf(res)
+  const parsed = ErrorBody.safeParse(parseJson(body)).data
   const message =
     parsed &&
     ("message" in parsed ? parsed.message : parsed.errors.map((e) => e.message).join("; "))
   const error = gitHubError(res.ok ? null : res.status, what, message)
-  return { error, throttle: throttleOf(res, body) }
-}
-
-/** The error for GitHub's answer with `status`, or null for a GraphQL
- *  error's 200, when `what` failed, with GitHub's `message` cut to
- *  MESSAGE_MAX characters. The page shows its message. */
-export function gitHubError(status: number | null, what: string, message?: string | null) {
-  const m = message?.trim()
-  const cut = m && m.length > MESSAGE_MAX ? `${m.slice(0, MESSAGE_MAX)}…` : m
-  return new Error(
-    `GitHub${status === null ? "" : ` ${status}`}${what && ` ${what}`}${cut ? `: ${cut}` : ""}`,
-  )
-}
-
-/** The error for a failed write, with its throttle as its `rateLimit` only
- *  when the throttle refused it (a 429, a 403, or a GraphQL error's 200). A
- *  server error with a Retry-After is a failure like any other. */
-async function writeFailure(res: Response, method: string, url: string, what = "") {
-  const { error, throttle } = await failure(res, method, url, what)
-  return throttle && (res.status === 429 || res.status === 403 || res.ok)
+  const throttle = throttleOf(res, body)
+  const reason = throttle
+    ? "rate limited"
+    : !res.ok
+      ? (STATUS_CODES[res.status] ?? "request failed")
+      : parsed
+        ? "GraphQL error"
+        : "unexpected GraphQL response"
+  logFailure(res, method, operation, reason)
+  // Only retry a write if GitHub refused it. A server error with a
+  // Retry-After might have come after GitHub accepted the write.
+  const refused = res.status === 429 || res.status === 403 || res.ok
+  return throttle && (!write || refused)
     ? Object.assign(error, { rateLimit: throttle })
     : error
 }
 
-/** The error for a failed read, with any throttle it asks for as its
- *  `rateLimit` (see RequestError) */
-async function readFailure(res: Response, method: string, url: string, what = "") {
-  const { error, throttle } = await failure(res, method, url, what)
-  return throttle ? Object.assign(error, { rateLimit: throttle }) : error
+/** Format an error for a failed GitHub `what` (`status` is null for an HTTP
+ *  200 GraphQL error), truncating `message` to `MESSAGE_MAX` characters.
+ *  Returns a `DetailedError` when `message` is present so the page can show it
+ *  without logging it. */
+export function gitHubError(status: number | null, what: string, message?: string | null) {
+  const m = message?.trim()
+  const cut = m && m.length > MESSAGE_MAX ? `${m.slice(0, MESSAGE_MAX)}…` : m
+  const summary = `GitHub${status === null ? "" : ` ${status}`}${what && ` ${what}`}`
+  return cut ? new DetailedError(summary, cut) : new Error(summary)
+}
+
+/** A JSON read can fail even on a 200. JSON syntax errors can quote the
+ *  response, so never propagate the parser's exception. */
+async function readJson<T>(
+  res: Response,
+  schema: z.ZodType<T>,
+  operation: string,
+  what = operation,
+): Promise<T> {
+  if (!res.ok) throw await failure(res, "GET", operation, { what })
+  const json = parseJson(await textOf(res))
+  const result = schema.safeParse(json)
+  if (result.success) return result.data
+  const reason = json === undefined ? "invalid JSON" : "unexpected response"
+  logFailure(res, "GET", operation, reason)
+  throw gitHubError(
+    res.status,
+    operation,
+    json === undefined ? reason : result.error.issues[0]?.message,
+  )
 }
 
 /** Milliseconds in a header of whole seconds, or NaN when it isn't one */
@@ -825,13 +864,23 @@ export function createGitHubClient(
   const ghFetch = gitHubFetch(tokens, fetchImpl)
 
   /** Every page of a list, or with `none`, null when a page has that status */
-  async function getAll<T>(first: string, schema: z.ZodType<T>): Promise<T[]>
   async function getAll<T>(
+    operation: string,
+    first: string,
+    schema: z.ZodType<T>,
+  ): Promise<T[]>
+  async function getAll<T>(
+    operation: string,
     first: string,
     schema: z.ZodType<T>,
     none: number,
   ): Promise<T[] | null>
-  async function getAll<T>(first: string, schema: z.ZodType<T>, none?: number) {
+  async function getAll<T>(
+    operation: string,
+    first: string,
+    schema: z.ZodType<T>,
+    none?: number,
+  ) {
     const items: T[] = []
     let url: string | null = first
     while (url) {
@@ -839,14 +888,13 @@ export function createGitHubClient(
         headers: { accept: "application/vnd.github.full+json" },
       })
       if (res.status === none) return null
-      if (!res.ok) throw await readFailure(res, "GET", url)
-      items.push(...z.array(schema).parse(await res.json()))
+      items.push(...(await readJson(res, z.array(schema), operation, "")))
       // GitHub's link to the next page has the repo's id in place of its owner
       // and name, which gitHubFetch can't match to a fine-grained token. So the
       // next request is the first URL with the link's page number.
       const next = res.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1]
       const page = next && new URL(next).searchParams.get("page")
-      if (next && !page) throw new Error(`GitHub's next link for ${first} has no page`)
+      if (next && !page) throw new Error(`GitHub's next link for ${operation} has no page`)
       const paged = new URL(first)
       if (page) paged.searchParams.set("page", page)
       url = page ? paged.href : null
@@ -861,7 +909,10 @@ export function createGitHubClient(
       headers: { accept: "application/vnd.github+json" },
       ...(body !== undefined && { body }),
     })
-    if (!res.ok) throw await writeFailure(res, method, url)
+    if (!res.ok) {
+      const operation = op === "done" ? "marking done" : "unsubscribing"
+      throw await failure(res, method, operation, { write: true, what: "" })
+    }
   }
 
   /** POST a GraphQL query or mutation and return the response as `schema`
@@ -889,8 +940,7 @@ export function createGitHubClient(
       .catch(() => null)
     const answer = res.ok ? schema.safeParse(json) : null
     if (answer?.success) return answer.data
-    const failed = owner === undefined ? readFailure : writeFailure
-    throw await failed(res, "POST", url, what)
+    throw await failure(res, "POST", what, { write: owner !== undefined })
   }
 
   /** POST an auto-merge mutation for a pull request in `repo` with its
@@ -899,10 +949,9 @@ export function createGitHubClient(
     graphql(GraphqlData, query, variables, what, repo.split("/")[0])
 
   /** A GET of `url` as JSON, parsed with `schema`, or its failure */
-  async function getJson<T>(url: string, schema: z.ZodType<T>, what = ""): Promise<T> {
+  async function getJson<T>(url: string, schema: z.ZodType<T>, what: string): Promise<T> {
     const res = await ghFetch(url, { headers: { accept: "application/vnd.github+json" } })
-    if (!res.ok) throw await readFailure(res, "GET", url, what)
-    return schema.parse(await res.json())
+    return readJson(res, schema, what)
   }
 
   /** The subject at `url` (see getSubject) with the ETag of GitHub's
@@ -933,8 +982,10 @@ export function createGitHubClient(
         }
       )
     }
-    if (!res.ok) throw await readFailure(res, "GET", url)
-    return { subject: Subject.parse(await res.json()), etag: res.headers.get("etag") }
+    return {
+      subject: await readJson(res, Subject, "reading a subject", ""),
+      etag: res.headers.get("etag"),
+    }
   }
 
   /** A repo's merge settings (see RepoMerge) */
@@ -956,9 +1007,10 @@ export function createGitHubClient(
           },
         })
         if (res.status === 304) return null
-        if (!res.ok) throw await readFailure(res, "GET", url, "listing notifications")
         first ??= res
-        threads.push(...z.array(Notification).parse(await res.json()))
+        threads.push(
+          ...(await readJson(res, z.array(Notification), "listing notifications")),
+        )
         url = res.headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/)?.[1] ?? null
       }
       return {
@@ -997,6 +1049,7 @@ export function createGitHubClient(
     async getReactors(repo, { event, id }) {
       const path = event === "commented" ? "issues" : "pulls"
       const all = await getAll(
+        "listing reactions",
         `${API}/repos/${repo}/${path}/comments/${id}/reactions?per_page=100`,
         Reaction,
       )
@@ -1012,6 +1065,7 @@ export function createGitHubClient(
 
     async getTimeline(repo: string, number: number): Promise<TimelineEvent[]> {
       const raw = await getAll(
+        "reading a timeline",
         `${API}/repos/${repo}/issues/${number}/timeline?per_page=100`,
         RawEvent,
       )
@@ -1020,6 +1074,7 @@ export function createGitHubClient(
 
     async getReviewComments(repo: string, number: number): Promise<TimelineEvent[]> {
       const raw = await getAll(
+        "reading review comments",
         `${API}/repos/${repo}/pulls/${number}/comments?per_page=100`,
         RawEvent,
       )
@@ -1028,6 +1083,7 @@ export function createGitHubClient(
 
     async getFiles(repo: string, number: number): Promise<ChangedFile[] | null> {
       const files = await getAll(
+        "listing changed files",
         `${API}/repos/${repo}/pulls/${number}/files?per_page=100`,
         PullFile,
         422,
@@ -1059,7 +1115,7 @@ export function createGitHubClient(
 
     async listFiles(repo, dir, commit) {
       const url = `${API}/repos/${repo}/contents/${dir}?ref=${commit}`
-      const files = await getJson(url, z.array(DirEntry), `listing ${dir}`)
+      const files = await getJson(url, z.array(DirEntry), "listing schema files")
       return new Map(files.map((f) => [f.name, f.sha]))
     },
 
@@ -1069,7 +1125,7 @@ export function createGitHubClient(
         headers: { accept: "application/vnd.github.raw+json" },
         signal: AbortSignal.timeout(BLOB_MS),
       })
-      if (!res.ok) throw await readFailure(res, "GET", url, "reading a file")
+      if (!res.ok) throw await failure(res, "GET", "reading a file")
       const chunks: Uint8Array[] = []
       let size = 0
       for await (const chunk of res.body ?? []) {
@@ -1094,7 +1150,7 @@ export function createGitHubClient(
     },
 
     async viewer() {
-      const user = await getJson(`${API}/user`, User)
+      const user = await getJson(`${API}/user`, User, "reading the viewer")
       return { login: user.login, name: user.name ?? null }
     },
 
@@ -1137,7 +1193,7 @@ export function createGitHubClient(
         headers: { accept: "application/vnd.github+json" },
         body: JSON.stringify({ sha, merge_method: method }),
       })
-      if (!res.ok) throw await writeFailure(res, "PUT", url, "merging")
+      if (!res.ok) throw await failure(res, "PUT", "merging", { write: true })
     },
 
     async getAutoMerge(repo, number) {
