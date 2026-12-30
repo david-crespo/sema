@@ -1408,24 +1408,29 @@ test.describe("sync, state, and errors", () => {
     putThread(github, { id: "a", title: "Crash on save" })
     putThread(github, { id: "b", title: "Add caching" })
     const sema = await start()
+    // The client build to advertise in place of the real one. Intercept from the start, so
+    // that no poll can get past it.
+    let build: string | null = null
+    await page.route("**/api/inbox*", async (route) => {
+      // Ignore aborts when the page reloads.
+      const res = await route.fetch({ timeout: 0 }).catch(() => null)
+      if (!res) return
+      const json = await res.json()
+      if (build) json.build = build
+      await route.fulfill({ response: res, json }).catch(() => {})
+    })
     await page.goto(sema.url)
     await page.evaluate(() => Object.assign(window, { before: true }))
     await openThread(page, "Crash on save")
     await page.getByRole("button", { name: "Done", exact: true }).click()
     await expect(toast(page)).toBeVisible()
-    // Advertise a new client build; ignore aborts when the page reloads.
-    await page.route("**/api/inbox*", async (route) => {
-      const res = await route.fetch().catch(() => null)
-      if (!res) return
-      const json = { ...(await res.json()), build: "/assets/new.js" }
-      await route.fulfill({ response: res, json }).catch(() => {})
-    })
+    build = "/assets/new.js"
     putThread(github, { id: "c", title: "Release checklist", reason: "mention" })
     await sema.sync()
     await expect(row(page, "Release checklist")).toBeVisible()
     expect(await page.evaluate(() => "before" in window)).toBe(true)
-    // Remove the override so the reloaded page receives its matching build ID.
-    await page.unroute("**/api/inbox*")
+    // The reloaded page has to get its own build, or it would reload again.
+    build = null
     const reloaded = page.waitForEvent("load")
     await sema.settle()
     await reloaded
