@@ -4,9 +4,9 @@
 
 `sema` is an inbox for GitHub notifications that combines features of email and the native [notification UI](https://github.com/notifications) in one package that's way better than either one. It's a Node app I run in an [Oxide](https://oxide.computer/) VM and serve with [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) to my laptop and phone. It's fast as hell, has keyboard shortcuts for everything I want to do, and supports sophisticated content-aware deterministic filtering.
 
-Like [ah](https://github.com/david-crespo/ah) and [jjack](https://github.com/david-crespo/jjack), this is personal software that is shared more as a reference than as something anyone should use directly off the shelf. Also like those, this was entirely vibe-coded with a variety of frontier models. I use this tool every day, but I have not read any of the code and do not plan to.
+Like [ah](https://github.com/david-crespo/ah) and [jjack](https://github.com/david-crespo/jjack), this is personal software that I'm sharing more as a reference than as something you should use directly. Also like those repos, this was entirely vibe-coded with a variety of frontier models. I use this tool every day, but I have not read any of the code and do not plan to.
 
-In addition to being immediately useful, I also see this project as helping me understand my own desiderata for any future git forge. I think one-size-fits-all UI is going away. As long as there is a well-designed API and maybe a reference UI and building blocks to draw from, there's no reason for people doing completely different kinds of work to use the same UI. In building this, I relied quite a bit on my expertise as a UI developer, but I can imagine all kinds of ways for a forge to make it easier, from providing better APIs and UI components to more advanced forms of extensibility like plugins.
+In addition to being immediately useful, I also see this project as helping me understand some of my own desiderata for any future git forge. I think one-size-fits-all UI is going away. There's no longer any need for people doing completely different kinds of work to use the same UIs. Building a custom UI like sema still takes expertise, but I can imagine many ways for forges to make it easier, from providing better APIs and UI components to more advanced forms of extensibility like plugins.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/inbox-dark.png">
@@ -32,13 +32,15 @@ My first attempt at building this was more of a local client for GitHub's notifi
 
 ## What it does
 
+**TL;DR:** Gmail-style inbox + issue and PR detail pages + fancy filters.
+
 ### Inbox
 
-Each row in the inbox summarizes what's new on an issue or PR. GitHub's notifications only say that something was updated, so sema fetches the full timeline and compares it with the stored copy to figure out what's actually new. A row has an unread dot until you've seen everything new in the thread. Updates like comment edits or label changes don't count as new activity unless they newly mention you.
+The inbox lists issues, PRs, and releases you've been notified about. A row has an unread dot until you've seen everything in the thread. Minor updates like comment edits or label changes don't count as new activity unless they newly mention you.
 
-Clicking a row opens sema's own page for the issue or PR. It has the description and activity you'd see on GitHub, but it loads immediately because it comes from sema's stored copy. Like Gmail, sema tracks what you've seen as you read and collapses it on later visits, so anything new is easy to spot when a thread comes back.
+Clicking a row opens sema's detail page for the issue or PR. It has the description and activity you'd see on GitHub, but it loads very fast because it comes from sema's stored copy. Like Gmail, sema tracks what you've seen as you read and collapses it on later visits, so anything new is easy to spot.
 
-From either the list or the detail page, you can press `d` to mark an item done or `u` to unsubscribe. On mobile, you can swipe left and right on list items. Press `?` for the full list of shortcuts. The Done tab lists everything that was cleared and why.
+From either the list or the detail page, you can press `d` to mark an item done (like an archived email, it will come back when there's new activity) or `u` to unsubscribe from further notifications. On mobile, you can swipe left and right on list items. Press `?` for the full list of shortcuts. The Done tab lists everything that was cleared and why.
 
 ### Filters
 
