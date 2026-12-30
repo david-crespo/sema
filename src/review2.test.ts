@@ -86,12 +86,10 @@ function setup(rules: unknown[] = []) {
   /** Marks the sighting at `minute` done and waits for the undo window and write to finish. */
   const done = async (minute: number) => {
     inbox.act(
-      [
-        {
-          id: store.threadOf("t")!,
-          arrived: store.sightingAt(store.threadOf("t")!, at(minute))!,
-        },
-      ],
+      {
+        id: store.threadOf("t")!,
+        arrived: store.sightingAt(store.threadOf("t")!, at(minute))!,
+      },
       "done",
     )
     await new Promise((r) => setTimeout(r, UNDO_MS + 10))

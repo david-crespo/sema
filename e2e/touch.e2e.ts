@@ -145,9 +145,10 @@ test.describe("swiping @touch", () => {
     await lift()
 
     const response = await acted
-    expect(response.request().postDataJSON().threads).toEqual([
-      { id: sema.id("s"), arrived: shown },
-    ])
+    expect(response.request().postDataJSON()).toMatchObject({
+      thread: sema.id("s"),
+      arrived: shown,
+    })
     expect(response.status()).toBe(409)
     await expect(toast(page)).toContainText(/new activity/i)
     await expect(row(page, "Crash on save")).toBeVisible()

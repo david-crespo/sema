@@ -490,7 +490,7 @@ async function run(steps: readonly Step[], strict = false): Promise<string | nul
             if (strict) return false
             break
           }
-          inbox.act([{ id: row.id, arrived: row.arrived }], "done")
+          inbox.act({ id: row.id, arrived: row.arrived }, "done")
           world.pressDone(UNDO_MS)
           break
         }

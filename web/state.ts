@@ -306,7 +306,7 @@ export const ACT_LABELS: Record<UserAct, { name: string; past: string; verb: str
 
 /** Action held on the server until `deadline`, available for Undo. */
 interface HeldAction {
-  batch: string
+  undoId: string
   deadline: number
   shown: ThreadRow
   act: UserAct
@@ -315,11 +315,11 @@ interface HeldAction {
 /** Undoable actions from this tab, newest first. */
 const heldActions = signal<HeldAction[]>([])
 
-/** Remove Undo eligibility for `batch`, including on a held toast. */
-function forget(batch: string) {
-  heldActions.value = heldActions.value.filter((a) => a.batch !== batch)
+/** Remove Undo eligibility for `undoId`, including on a held toast. */
+function forget(undoId: string) {
+  heldActions.value = heldActions.value.filter((a) => a.undoId !== undoId)
   const t = toast.peek()
-  if (t?.batch === batch) toast.value = { ...t, batch: null }
+  if (t?.undoId === undoId) toast.value = { ...t, undoId: null }
 }
 
 /** Count of pending act/undo requests from this tab. */
@@ -355,8 +355,8 @@ export async function commitAction(
   const g = toastGen()
   const started = Date.now()
   try {
-    const { batch, undoMs } = await send(async () => {
-      const res = await api.act.$post({ json: { threads: [{ id, arrived }], act } })
+    const { undoId, undoMs } = await send(async () => {
+      const res = await api.act.$post({ json: { thread: id, arrived, act } })
       if (!res.ok) throw await httpError(res)
       return checked((s) => s.Acted, await res.json())
     })
@@ -364,10 +364,10 @@ export async function commitAction(
     const deadline = started + undoMs - 300
     const ms = deadline - Date.now()
     if (ms > 0) {
-      heldActions.value = [{ batch, deadline, shown, act }, ...heldActions.value]
-      setTimeout(() => forget(batch), ms)
+      heldActions.value = [{ undoId, deadline, shown, act }, ...heldActions.value]
+      setTimeout(() => forget(undoId), ms)
     }
-    if (toastGen() === g) showToast(text, ms > 0 ? { ms: Math.min(ms, 4000), batch } : {})
+    if (toastGen() === g) showToast(text, ms > 0 ? { ms: Math.min(ms, 4000), undoId } : {})
   } catch (e) {
     setGone(id, null)
     if (!(e instanceof HttpError && e.status === 409)) {
@@ -385,19 +385,18 @@ export async function commitAction(
 export async function undo() {
   const action = undoable()
   if (!action) return
-  const { batch, shown, act } = action
+  const { undoId, shown, act } = action
   showToast("Undoing…", { ms: 0 })
   const g = toastGen()
   try {
-    const res = await send(() => api.undo.$post({ json: { batch } }))
-    if (res.ok || res.status === 409) forget(batch)
+    const res = await send(() => api.undo.$post({ json: { undoId } }))
+    if (res.ok || res.status === 409) forget(undoId)
     if (res.status === 409) {
       const sent = view.value?.mode === "simulate" ? "recorded" : "sent to GitHub"
       return showToast(`Too late to undo: already ${sent}`, { ms: 4000 })
     }
     if (!res.ok) throw await httpError(res)
-    const { threads } = checked((s) => s.Undone, await res.json())
-    for (const id of threads) setGone(id, null)
+    setGone(shown.id, null)
     await load().catch(() => {})
     if (toastGen() !== g) return
     const redo = () => {

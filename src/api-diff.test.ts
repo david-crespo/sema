@@ -332,7 +332,7 @@ describe("pull request API diff", () => {
     }
     const done = async (number: number) => {
       const row = store.inboxRows().find((r) => r.id === id(number))!
-      inbox.act([{ id: row.id, arrived: row.arrived }], "done")
+      inbox.act({ id: row.id, arrived: row.arrived }, "done")
       await inbox.flush()
       expect(store.inboxRows().some((r) => r.id === row.id)).toBe(false)
     }

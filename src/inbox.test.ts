@@ -54,7 +54,7 @@ const arrivedAt = (id: number, updatedAt: string) =>
   lastStore?.sightingAt(id, updatedAt) ?? 0
 
 /** Thread references at their T0 sighting, as passed to `inbox.act`. */
-const shown = (...ids: number[]) => ids.map((id) => ({ id, arrived: arrivedAt(id, T0) }))
+const shown = (id: number) => ({ id, arrived: arrivedAt(id, T0) })
 
 /** Stored `why` payload for a thread's `i`th action, or null. */
 const storedWhy = (store: Store, id: number, i = 0) => {
@@ -70,9 +70,9 @@ const modified = (...paths: string[]): ChangedFile[] =>
 const kinds = (store: Store, id: number) =>
   store.actionsFor(id).map((a) => [a.actor, a.kind])
 
-const batchOf = (acted: ReturnType<Inbox["act"]>) => {
-  if (acted.batch === undefined) throw new Error(`refused: ${JSON.stringify(acted)}`)
-  return acted.batch
+const undoIdOf = (acted: ReturnType<Inbox["act"]>) => {
+  if (!acted || acted === "stale") throw new Error(`refused: ${acted}`)
+  return acted.undoId
 }
 
 /** Default undo window for test inboxes (ms). */
@@ -186,7 +186,7 @@ describe("Inbox", () => {
     await syncIdle(inbox)
     const row = (await inbox.view()).rows[0]!
     const before = inbox.view()
-    inbox.act([row], "done")
+    inbox.act(row, "done")
     const after = await inbox.view()
     expect((await before).rows).toContainEqual(row)
     expect(after.rows).not.toContainEqual(row)
@@ -546,7 +546,7 @@ describe("Inbox", () => {
     test("undoing Done after merge returns the thread until the merged rule clears the merge notification", async () => {
       const t = await start("live")
       const { log, acted } = await mergeAndDone(t)
-      t.inbox.undo(acted.batch!)
+      t.inbox.undo(undoIdOf(acted))
       await pastDeadline(t.inbox)
       expect(await rowIds(t.inbox)).toContain(id("1"))
       await syncIdle(t.inbox)
@@ -1284,7 +1284,7 @@ describe("Inbox", () => {
       for (let i = 0; i < 3; i++) await syncIdle(inbox)
       const [row] = (await inbox.view()).rows
       expect(row).toMatchObject({ kind: "CheckSuite" })
-      inbox.act([{ id: row!.id, arrived: row!.arrived }], "done")
+      inbox.act({ id: row!.id, arrived: row!.arrived }, "done")
       // A newer failure arrives with no matching run during the pre-send sync.
       state.inbox = [checkSuite("c1", 20)]
       await pastDeadline(inbox)
@@ -1300,7 +1300,7 @@ describe("Inbox", () => {
       await syncIdle(inbox)
       const [row, ...others] = (await inbox.view()).rows
       expect(others).toEqual([])
-      inbox.act([{ id: row!.id, arrived: row!.arrived }], "done")
+      inbox.act({ id: row!.id, arrived: row!.arrived }, "done")
       state.inbox = [checkSuite("c2", 20)]
       await pastDeadline(inbox)
       expect(await rowIds(inbox)).toEqual([row!.id])
@@ -1448,7 +1448,7 @@ describe("Inbox", () => {
           ...state.inbox,
         ]
         inbox.act(
-          [{ id: id("c"), arrived: arrivedAt(id("c"), checkSuite("c", 1).updatedAt) }],
+          { id: id("c"), arrived: arrivedAt(id("c"), checkSuite("c", 1).updatedAt) },
           "done",
         )
         await vi.advanceTimersByTimeAsync(UNDO_MS + 10)
@@ -1525,7 +1525,7 @@ describe("Inbox", () => {
         state.timelines["o/r#9"] = [commit("f00d", 0), commit("beef", 5)]
         await syncIdle(inbox)
         const { arrived } = (await rowOf(inbox, "c"))!
-        inbox.act([{ id: id("c"), arrived }], "done")
+        inbox.act({ id: id("c"), arrived }, "done")
         await pastDeadline(inbox)
         expect(await rowIds(inbox)).toEqual([])
 
@@ -1545,7 +1545,7 @@ describe("Inbox", () => {
           await syncIdle(inbox)
           const done = async () => {
             const { arrived } = (await rowOf(inbox, "1"))!
-            inbox.act([{ id: id("1"), arrived }], "done")
+            inbox.act({ id: id("1"), arrived }, "done")
             await pastDeadline(inbox)
           }
           const fail = async () => {
@@ -2972,7 +2972,7 @@ describe("Inbox", () => {
       state.timelines["o/r#7"]!.push(comment(2, "me", sec(20)))
       await relist(20)
       expect(await rows()).toEqual([[sec(20), false]])
-      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), sec(20)) }], "done")
+      inbox.act({ id: id("1"), arrived: arrivedAt(id("1"), sec(20)) }, "done")
       await pastDeadline(inbox)
       expect(await rows()).toEqual([])
       fakeClock()
@@ -3627,7 +3627,7 @@ describe("Inbox", () => {
     state.inbox = [prSighting("m", 0)]
     const { inbox, store } = makeInbox(client, { mode: "live", undoMs: 5 })
     await syncIdle(inbox)
-    inbox.act([{ id: id("m"), arrived: arrivedAt(id("m"), at(0)) }], "unsubscribe")
+    inbox.act({ id: id("m"), arrived: arrivedAt(id("m"), at(0)) }, "unsubscribe")
     await expect.poll(() => store.actionsFor(id("m"))).toHaveLength(2)
     state.timelines["o/r#7"] = [comment(1, "bob", 10)]
     state.inbox = [prSighting("m", 10)]
@@ -3818,7 +3818,7 @@ describe("Inbox", () => {
       const { sight, actors, store, inbox, state } = setup([BOTS])
       expect(await sight(0, [comment(1, "bob", 0)])).toEqual([id("t")])
       expect(actors()).toEqual([])
-      inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
+      inbox.act({ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }, "done")
       await expect.poll(() => state.writes).toEqual(["done t"])
       expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
       expect(state.writes).toEqual(["done t", "done t"])
@@ -3892,13 +3892,13 @@ describe("Inbox", () => {
         undoMs: 500,
       })
       expect(await sight(0, [], "subscribed", "Bump foo")).toEqual([id("t")])
-      const batch = batchOf(
-        inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done"),
+      const undoId = undoIdOf(
+        inbox.act({ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }, "done"),
       )
       writeRules(filtersPath, [{ id: "bumps", name: "bumps", title: ["bump"] }])
       expect(await settle()).toEqual([])
       expect(state.writes).toEqual([])
-      expect(inbox.undo(batch)).toEqual([id("t")])
+      expect(inbox.undo(undoId)).toBe(true)
       expect((await inbox.view()).rows.map((r) => r.id)).toEqual([id("t")])
       expect(actors()).toEqual([])
     })
@@ -3913,7 +3913,7 @@ describe("Inbox", () => {
     test("resurfaces a filter-cleared thread on non-matching activity with all items since the user's clear unseen", async () => {
       const { sight, actors, inbox, state } = setup([BOTS])
       expect(await sight(0, [comment(1, "bob", 0)])).toEqual([id("t")])
-      inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
+      inbox.act({ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }, "done")
       await expect.poll(() => state.writes).toEqual(["done t"])
       expect(await sight(5, [comment(2, "ci[bot]", 5)])).toEqual([])
       expect(await sight(10, [comment(3, "carol", 10)])).toEqual([id("t")])
@@ -3956,7 +3956,7 @@ describe("Inbox", () => {
     test("skips threads in a sweep when the stored timeline is behind the newest sighting", async () => {
       const { sight, settle, actors, filtersPath, inbox, state } = setup(null)
       expect(await sight(0, [comment(1, "bob", 0)])).toEqual([id("t")])
-      inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
+      inbox.act({ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }, "done")
       await expect.poll(() => state.writes).toEqual(["done t"])
       state.timelineError = new Error("GitHub 502")
       expect(await sight(5, [comment(2, "bob", 5)])).toEqual([id("t")])
@@ -3988,7 +3988,7 @@ describe("Inbox", () => {
       state.inbox = [prSighting("a", 0), prSighting("b", 20)]
       const { inbox, store } = makeInbox(client)
       await syncIdle(inbox)
-      inbox.act([{ id: id("a"), arrived: arrivedAt(id("a"), at(20)) }], "done")
+      inbox.act({ id: id("a"), arrived: arrivedAt(id("a"), at(20)) }, "done")
       await pastDeadline(inbox)
       // Notification a arrives with an updatedAt older than b's.
       state.inbox = [prSighting("a", 10), prSighting("b", 20)]
@@ -4119,7 +4119,7 @@ describe("Inbox", () => {
         expect(kept(log)).toEqual(["kept o/r#7: rule nexus"])
 
         // At the same head, the stored files still decide
-        inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }], "done")
+        inbox.act({ id: id("t"), arrived: arrivedAt(id("t"), at(0)) }, "done")
         await expect.poll(() => actors()).toEqual(["user done"])
         state.files["o/r#7"] = modified("src/lib.rs")
         expect(await sight(5, [comment(2, "bob", 4)], "subscribed", FIX)).toEqual([id("t")])
@@ -4127,7 +4127,7 @@ describe("Inbox", () => {
         expect(kept(log)).toEqual(["kept o/r#7: rule nexus", "kept o/r#7: rule nexus"])
 
         // A push brings a new head, whose files are fetched
-        inbox.act([{ id: id("t"), arrived: arrivedAt(id("t"), at(5)) }], "done")
+        inbox.act({ id: id("t"), arrived: arrivedAt(id("t"), at(5)) }, "done")
         await expect.poll(() => actors()).toEqual(["user done", "user done"])
         state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha: "beef" } }
         const push: TimelineEvent = {
@@ -4428,50 +4428,50 @@ describe("Inbox", () => {
 
     test("Undo cancels within the window and returns null after the deadline", async () => {
       const { state, inbox, store, rows } = await start()
-      const batch = batchOf(inbox.act(shown(id("1")), "done"))
-      expect(inbox.undo(batch)).toEqual([id("1")])
+      const undoId = undoIdOf(inbox.act(shown(id("1")), "done"))
+      expect(inbox.undo(undoId)).toBe(true)
       expect(await rows()).toEqual([id("1"), id("2")])
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
       expect(store.actionsFor(id("1"))).toEqual([])
 
-      const late = batchOf(inbox.act(shown(id("1")), "done"))
+      const late = undoIdOf(inbox.act(shown(id("1")), "done"))
       await pastDeadline(inbox)
-      expect(inbox.undo(late)).toBeNull()
+      expect(inbox.undo(late)).toBe(false)
       expect(state.writes).toEqual(["done 1"])
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
     })
 
-    test("Undo cancels only its own batch", async () => {
+    test("Undo cancels only its own action", async () => {
       const { state, inbox, rows } = await start()
       // Two devices act on different threads; the first one's undo comes last
-      const first = batchOf(inbox.act(shown(id("1")), "done"))
-      const second = batchOf(inbox.act(shown(id("2")), "unsubscribe"))
-      expect(inbox.undo(first)).toEqual([id("1")])
+      const first = undoIdOf(inbox.act(shown(id("1")), "done"))
+      const second = undoIdOf(inbox.act(shown(id("2")), "unsubscribe"))
+      expect(inbox.undo(first)).toBe(true)
       expect(await rows()).toEqual([id("1")])
-      expect(inbox.undo(first)).toBeNull()
-      expect(inbox.undo(second)).toEqual([id("2")])
+      expect(inbox.undo(first)).toBe(false)
+      expect(inbox.undo(second)).toBe(true)
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
     })
 
-    test("Undo ignores batch IDs from before a restart", async () => {
+    test("Undo ignores IDs from before a restart", async () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const first = await start({ dbPath })
-      const stale = batchOf(first.inbox.act(shown(id("1")), "done"))
+      const stale = undoIdOf(first.inbox.act(shown(id("1")), "done"))
       await first.inbox.close()
 
       const { inbox } = await start({ dbPath, undoMs: 500 })
       inbox.act(shown(id("1")), "done")
-      expect(inbox.undo(stale)).toBeNull()
+      expect(inbox.undo(stale)).toBe(false)
     })
 
     test("reports an undoMs window one second shorter than the server deadline", async () => {
       const { inbox } = makeInbox(makeFakeGitHub().client, { undoMs: 5000 })
       await inbox.sync()
       expect(inbox.act(shown(id("1")), "done")).toEqual({
-        batch: expect.any(String),
+        undoId: expect.any(String),
         undoMs: 4000,
       })
     })
@@ -4509,7 +4509,7 @@ describe("Inbox", () => {
       expect((await failures()).map((f) => f.threadId)).toEqual([id("2")])
       expect(await rows()).toEqual([id("1"), id("2")])
 
-      store.write({ actor: "user", ...shown(id("2"))[0]!, kind: "done" }, ["2"])
+      store.write({ actor: "user", ...shown(id("2")), kind: "done" }, ["2"])
       expect(await rows()).toEqual([id("1")])
       expect(await failures()).toEqual([])
       expect(state.writes).toEqual(["done 1", "done 2"])
@@ -4595,7 +4595,7 @@ describe("Inbox", () => {
           return client
         },
       })
-      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), at(0)) }], "unsubscribe")
+      inbox.act({ id: id("1"), arrived: arrivedAt(id("1"), at(0)) }, "unsubscribe")
       await pastDeadline(inbox)
       // The unsubscribed rule's done of bob's next comment is refused
       errors.set("done 1", new Error("GitHub 502"))
@@ -4625,7 +4625,7 @@ describe("Inbox", () => {
           return client
         },
       })
-      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), at(0)) }], "unsubscribe")
+      inbox.act({ id: id("1"), arrived: arrivedAt(id("1"), at(0)) }, "unsubscribe")
       await pastDeadline(inbox)
       errors.set("done 1", new Error("GitHub 502"))
       state.inbox = [prSighting("1", 1)]
@@ -4672,7 +4672,8 @@ describe("Inbox", () => {
         "holds a due Done until a sync judges the bump, then sends it (%s)",
         async (mode) => {
           const { state, inbox, store, rows, bump, pass } = await bumped({ mode })
-          inbox.act(shown(id("1"), id("2")), "done")
+          inbox.act(shown(id("1")), "done")
+          inbox.act(shown(id("2")), "done")
           bump()
           await inbox.sync()
           await pass(UNDO_MS + 10)
@@ -4798,7 +4799,8 @@ describe("Inbox", () => {
       state.timelines["o/r#7"]!.push(comment(2, "me", T1))
       const syncing = inbox.sync()
       await fetched.promise
-      inbox.act(shown(id("1"), id("2")), "done")
+      inbox.act(shown(id("1")), "done")
+      inbox.act(shown(id("2")), "done")
       await new Promise((r) => setTimeout(r, UNDO_MS + 10))
       expect(state.writes).toEqual([])
       fetching.resolve()
@@ -4854,7 +4856,7 @@ describe("Inbox", () => {
 
       // With nothing failing, one sync does for both
       inbox.act(shown(id("1")), "done")
-      inbox.act([{ id: id("3"), arrived: arrivedAt(id("3"), T1) }], "done")
+      inbox.act({ id: id("3"), arrived: arrivedAt(id("3"), T1) }, "done")
       const again = listings
       await deadline()
       expect(listings - again).toBe(1)
@@ -4887,7 +4889,7 @@ describe("Inbox", () => {
       await inbox.sync()
       const [row] = (await inbox.view()).rows
       expect(row?.updatedAt).toBe(T0)
-      inbox.act([{ id: id("1"), arrived: row!.arrived }], "done")
+      inbox.act({ id: id("1"), arrived: row!.arrived }, "done")
       await pastDeadline(inbox)
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
       expect(store.threadData(id("1"))?.clearedSince).toBe(T1)
@@ -4900,7 +4902,7 @@ describe("Inbox", () => {
       await inbox.sync()
       expect(id("3")).toBe(id("1"))
       errors.set("done 3", new Error("GitHub 502"))
-      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), T1) }], "done")
+      inbox.act({ id: id("1"), arrived: arrivedAt(id("1"), T1) }, "done")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1", "done 3"])
       expect(kinds(store, id("1"))).toEqual([["user", "done"]])
@@ -4909,7 +4911,7 @@ describe("Inbox", () => {
       ])
       expect(await rows()).toEqual([id("1"), id("2")])
 
-      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), T1) }], "done")
+      inbox.act({ id: id("1"), arrived: arrivedAt(id("1"), T1) }, "done")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1", "done 3", "done 3"])
       expect(kinds(store, id("1"))).toEqual([
@@ -4939,7 +4941,7 @@ describe("Inbox", () => {
       state.timelineError = null
       // Pre-send sync lets the merged rule match while Unsubscribe is held, then done 3 fails.
       errors.set("done 3", new Error("GitHub 502"))
-      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), T0) }], "unsubscribe")
+      inbox.act({ id: id("1"), arrived: arrivedAt(id("1"), T0) }, "unsubscribe")
       await pastDeadline(inbox)
       const sent = ["unsubscribe 1", "done 1", "unsubscribe 3", "done 3"]
       expect(state.writes).toEqual(sent)
@@ -4983,12 +4985,13 @@ describe("Inbox", () => {
       state.inbox = [makeNotification("1"), failed("c1", 1), failed("c2", 2)]
       await inbox.sync()
       expect([id("c1"), id("c2")]).toEqual([id("1"), id("1")])
-      const newest = [
-        { id: id("1"), arrived: arrivedAt(id("1"), failed("c2", 2).updatedAt) },
-      ]
+      const newest = {
+        id: id("1"),
+        arrived: arrivedAt(id("1"), failed("c2", 2).updatedAt),
+      }
 
-      const batch = batchOf(inbox.act(newest, "done"))
-      expect(inbox.undo(batch)).toEqual([id("1")])
+      const undoId = undoIdOf(inbox.act(newest, "done"))
+      expect(inbox.undo(undoId)).toBe(true)
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
       expect(store.actionsFor(id("1"))).toEqual([])
@@ -5013,9 +5016,7 @@ describe("Inbox", () => {
     test("refuses a second action as stale while another action is held on the thread", async () => {
       const { state, inbox } = await start()
       inbox.act(shown(id("1")), "done")
-      expect(inbox.act(shown(id("1"), id("2")), "unsubscribe")).toEqual({
-        stale: [id("1")],
-      })
+      expect(inbox.act(shown(id("1")), "unsubscribe")).toBe("stale")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1"])
     })
@@ -5028,10 +5029,10 @@ describe("Inbox", () => {
         makeNotification("2", T0, "subscribed", "o/r", 8),
       ]
       await inbox.sync()
-      expect(inbox.act(shown(id("1"), id("2")), "done")).toEqual({ stale: [id("1")] })
+      expect(inbox.act(shown(id("1")), "done")).toBe("stale")
       await pastDeadline(inbox)
       expect(state.writes).toEqual([])
-      inbox.act([{ id: id("1"), arrived: arrivedAt(id("1"), T1) }], "done")
+      inbox.act({ id: id("1"), arrived: arrivedAt(id("1"), T1) }, "done")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1"])
     })
@@ -5087,7 +5088,7 @@ describe("Inbox", () => {
       ])
     })
 
-    test("surfaces a store write error after GitHub accepts a request without blocking the rest of the batch", async () => {
+    test("surfaces a store write error after GitHub accepts a request without blocking other actions", async () => {
       captureLog()
       const { state, inbox, store, failures } = await start()
       const write = store.write.bind(store)
@@ -5099,7 +5100,8 @@ describe("Inbox", () => {
         }
         return write(a)
       }
-      inbox.act(shown(id("1"), id("2")), "done")
+      inbox.act(shown(id("1")), "done")
+      inbox.act(shown(id("2")), "done")
       await pastDeadline(inbox)
       expect(state.writes).toEqual(["done 1", "done 2"])
       expect(kinds(store, id("2"))).toEqual([["user", "done"]])
@@ -5287,10 +5289,10 @@ describe("Inbox", () => {
 
     test("flush() sends held actions immediately and rejects further Undo or act calls", async () => {
       const { state, inbox, store } = await start()
-      const batch = batchOf(inbox.act(shown(id("1")), "done"))
+      const undoId = undoIdOf(inbox.act(shown(id("1")), "done"))
       const listed = state.listings.length
       const flushing = inbox.flush()
-      expect(inbox.undo(batch)).toBeNull()
+      expect(inbox.undo(undoId)).toBe(false)
       expect(() => inbox.act(shown(id("2")), "done")).toThrow("sema is shutting down")
       await flushing
       expect(state.listings.length).toBe(listed + 1)
@@ -5339,7 +5341,8 @@ describe("Inbox", () => {
       tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
       const dbPath = join(tmp, "sema.db")
       const first = await start({ dbPath })
-      first.inbox.act(shown(id("1"), id("2")), "done")
+      first.inbox.act(shown(id("1")), "done")
+      first.inbox.act(shown(id("2")), "done")
       await first.inbox.close()
 
       const { state, inbox, store, failures } = await start({ dbPath })

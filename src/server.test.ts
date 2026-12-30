@@ -390,30 +390,34 @@ describe("HTTP server", () => {
 
     // Reject an action targeting a stale sighting.
     const act = (arrived: unknown) =>
-      postJson(`${base}/api/act`, { threads: [{ id: 1, arrived }], act: "done" })
+      postJson(`${base}/api/act`, { thread: 1, arrived, act: "done" })
     const staleRes = await act(99)
-    expect(staleRes.status).toBe(409)
-    expect(await staleRes.json()).toEqual({ ok: false, stale: [1] })
+    expect([staleRes.status, await staleRes.text()]).toEqual([
+      409,
+      "The thread changed since the page showed it",
+    ])
     expect(store.actionsFor(1)).toEqual([])
 
     const badRes = await act("yesterday-ish")
     expect(badRes.status).toBe(400)
-    expect(await badRes.text()).toBe("threads must be an array of { id, arrived }")
+    expect(await badRes.text()).toBe(
+      "arrived must be the id of the sighting the page has last",
+    )
     expect(store.actionsFor(1)).toEqual([])
 
     const actRes = await act(1)
     expect(actRes.status).toBe(200)
-    const { batch, undoMs } = (await actRes.json()) as { batch: string; undoMs: number }
+    const { undoId, undoMs } = (await actRes.json()) as { undoId: string; undoMs: number }
     expect(undoMs).toBe(UNDO_MS - 1000)
     expect(
       ((await (await fetch(`${base}/api/inbox`)).json()) as { rows: unknown[] }).rows,
     ).toEqual([])
 
-    const undo = () => postJson(`${base}/api/undo`, { batch })
+    const undo = () => postJson(`${base}/api/undo`, { undoId })
     const undoRes = await undo()
     expect(undoRes.status).toBe(200)
-    expect(await undoRes.json()).toEqual({ ok: true, threads: [1] })
-    // Undoing the same batch twice fails with 409, just as after the deadline.
+    expect(await undoRes.json()).toEqual({ ok: true })
+    // Undoing the same action twice fails with 409, just as after the deadline.
     const again = await undo()
     expect([again.status, await again.text()]).toEqual([
       409,
@@ -609,28 +613,22 @@ describe("HTTP server", () => {
     expect(thread?.content).toEqual(await (await fetch(`${base}/api/thread?id=1`)).json())
   })
 
-  test("rejects actions with unknown thread IDs and deduplicates repeated IDs", async () => {
+  test("rejects actions with unknown thread IDs", async () => {
     const { port, store } = await start()
     const base = `http://127.0.0.1:${port}`
     await (await fetch(`${base}/api/inbox`)).text()
     await inbox!.idle()
-    const act = (ids: number[]) =>
-      postJson(`${base}/api/act`, {
-        threads: ids.map((id) => ({ id, arrived: 1 })),
-        act: "unsubscribe",
-      })
+    const act = (thread: number) =>
+      postJson(`${base}/api/act`, { thread, arrived: 1, act: "unsubscribe" })
     const refused = async (res: Promise<Response>) => {
       const r = await res
-      return [r.status, await r.json()]
+      return [r.status, await r.text()]
     }
 
-    expect(await refused(act([98]))).toEqual([400, { ok: false, unknown: [98] }])
-    expect(await refused(act([1, 98, 99]))).toEqual([400, { ok: false, unknown: [98, 99] }])
-    expect(store.actionsFor(1)).toEqual([])
+    expect(await refused(act(98))).toEqual([404, "Thread not found"])
     expect(store.actionsFor(98)).toEqual([])
 
-    const res = await act([1, 1])
-    expect(res.status).toBe(200)
+    expect((await act(1)).status).toBe(200)
     await expect
       .poll(() => store.actionsFor(1).map((a) => a.kind), { timeout: 3000 })
       .toEqual(["unsubscribe", "done"])
@@ -869,7 +867,8 @@ describe("HTTP server", () => {
     expect(await done()).toEqual({ rows: [], more: false })
 
     await postJson(`${base}/api/act`, {
-      threads: [{ id: 1, arrived: 1 }],
+      thread: 1,
+      arrived: 1,
       act: "unsubscribe",
     })
     await expect.poll(async () => (await done()).rows.length, { timeout: 3000 }).toBe(1)
@@ -905,7 +904,8 @@ describe("HTTP server", () => {
     const body = (padding: number) =>
       JSON.stringify({
         act: "done",
-        threads: [{ id: 1, arrived: 1 }],
+        thread: 1,
+        arrived: 1,
         padding: "x".repeat(padding),
       })
     const post = (payload: string | ReadableStream<Uint8Array>, length?: number) =>
@@ -977,18 +977,18 @@ describe("HTTP server", () => {
       404,
       "Pull request not found",
     ])
-    expect(await refused(post("act", '{"act":"merge","threads":[]}'))).toEqual([
+    expect(await refused(post("act", '{"act":"merge","thread":1,"arrived":1}'))).toEqual([
       400,
       "act must be one of done, unsubscribe",
     ])
-    expect(await refused(post("act", '{"act":"done","threads":[]}'))).toEqual([
+    expect(await refused(post("act", '{"act":"done"}'))).toEqual([
       400,
-      "Missing threads",
+      "thread must be a thread's id",
     ])
     expect((await post("act", "{not json")).status).toBe(400)
-    expect(await refused(post("undo", '{"batch":1}'))).toEqual([
+    expect(await refused(post("undo", '{"undoId":1}'))).toEqual([
       400,
-      "batch must be a non-empty string",
+      "undoId must be a non-empty string",
     ])
     const seen = (body: object) => post("seen", JSON.stringify(body))
     expect(await refused(seen({ thread: 1, arrived: 1, items: [""] }))).toEqual([

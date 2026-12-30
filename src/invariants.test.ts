@@ -231,7 +231,7 @@ describe("fault sweep", () => {
     )
     state.inbox = [...newest.values()]
     for (const row of store.inboxRows()) {
-      expect(inbox.act([shownOf(row)], "done")).toHaveProperty("batch")
+      expect(inbox.act(shownOf(row), "done")).toHaveProperty("undoId")
     }
     await new Promise((r) => setTimeout(r, 30))
     await inbox.idle()
@@ -352,7 +352,7 @@ describe("interleavings", () => {
     const violations: string[] = []
     let store = new Store(path, "live")
     // Track due actions and manual refreshes, which are exempt from GitHub's poll interval.
-    let sends: { batch: string; at: number }[] = []
+    let sends: { undoId: string; at: number }[] = []
     let refreshing = false
     // Restarts don't persist the poll interval, so the first listing after a restart is exempt.
     let restarted = false
@@ -496,7 +496,7 @@ describe("interleavings", () => {
     /** User actions that sema may still send, with the time they are due, the sighting bound
      *  shown on the page, and the number of stored actions before them. */
     let acts: {
-      batch: string
+      undoId: string
       thread: number
       due: number
       through: number
@@ -601,25 +601,26 @@ describe("interleavings", () => {
           if (!page.rows.length) return "act: nothing to act on"
           const row = pick(page.rows)
           const kind = pick(["done", "unsubscribe"] as const)
-          const acted = inbox.act([{ id: row.id, arrived: row.arrived }], kind)
-          if (!acted.batch) return `${kind}: refused ${JSON.stringify(acted)}`
+          const acted = inbox.act({ id: row.id, arrived: row.arrived }, kind)
+          if (!acted || acted === "stale")
+            return `${kind}: refused ${JSON.stringify(acted)}`
           const due = Date.now() + UNDO_MS
           acts.push({
-            batch: acted.batch,
+            undoId: acted.undoId,
             thread: row.id,
             due,
             through: page.through,
             after: db.actions().length,
           })
-          sends.push({ batch: acted.batch, at: due })
+          sends.push({ undoId: acted.undoId, at: due })
           return `${kind} ${row.id} through ${page.through}`
         },
         async () => {
           const last = acts.at(-1)
-          const undone = last && inbox.undo(last.batch)
+          const undone = last && inbox.undo(last.undoId)
           if (undone) {
             acts.pop()
-            sends = sends.filter((s) => s.batch !== last.batch)
+            sends = sends.filter((s) => s.undoId !== last.undoId)
           }
           return undone ? "undo" : "undo: nothing to undo"
         },

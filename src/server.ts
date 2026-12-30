@@ -71,8 +71,6 @@ const dataBlock = (id: string, value: unknown) =>
     (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
   )}</script>`
 
-const nonEmpty = (message: string) => z.string({ error: message }).trim().min(1, message)
-
 const SINCE_ERROR = "Invalid since parameter"
 const InboxQuery = z.object({
   since: z
@@ -108,27 +106,17 @@ const DoneQuery = z.object({
   limit: positive("limit").default(50),
 })
 
-const THREADS_ERROR = "threads must be an array of { id, arrived }"
-const ActBody = z.object({
-  act: z.enum(USER_ACTS, `act must be one of ${USER_ACTS.join(", ")}`),
-  /** Each thread includes `arrived`, the newest sighting ID shown by the client. */
-  threads: z
-    .array(
-      z.object(
-        {
-          id: z.number(THREADS_ERROR).int(THREADS_ERROR).min(1, THREADS_ERROR),
-          arrived: z.number(THREADS_ERROR).int(THREADS_ERROR).min(1, THREADS_ERROR),
-        },
-        THREADS_ERROR,
-      ),
-      THREADS_ERROR,
-    )
-    .min(1, "Missing threads"),
-})
-
 const THREAD_ERROR = "thread must be a thread's id"
 const ITEMS_ERROR = "items must be an array of non-empty strings"
 const ARRIVED_ERROR = "arrived must be the id of the sighting the page has last"
+/** `arrived` is the newest sighting ID shown by the client. */
+const ActBody = z.object({
+  act: z.enum(USER_ACTS, `act must be one of ${USER_ACTS.join(", ")}`),
+  thread: z.number(THREAD_ERROR).int(THREAD_ERROR).min(1, THREAD_ERROR),
+  arrived: z.number(ARRIVED_ERROR).int(ARRIVED_ERROR).min(1, ARRIVED_ERROR),
+})
+const UNDO_ERROR = "undoId must be a non-empty string"
+const UndoBody = z.object({ undoId: z.string(UNDO_ERROR).min(1, UNDO_ERROR) })
 const DismissBody = z.object({
   thread: z.number(THREAD_ERROR).int(THREAD_ERROR).min(1, THREAD_ERROR),
 })
@@ -262,21 +250,17 @@ export function createApp(options: ServerOptions) {
       return c.json(result, 200)
     })
     .post("/api/act", valid("json", ActBody), (c) => {
-      const { threads, act } = c.req.valid("json")
-      const acted = inbox.act(threads, act)
-      if ("unknown" in acted) return c.json({ ok: false, unknown: acted.unknown }, 400)
-      if ("stale" in acted) return c.json({ ok: false, stale: acted.stale }, 409)
-      return c.json({ ok: true, batch: acted.batch, undoMs: acted.undoMs }, 200)
+      const { thread, arrived, act } = c.req.valid("json")
+      const acted = inbox.act({ id: thread, arrived }, act)
+      if (!acted) return c.text("Thread not found", 404)
+      if (acted === "stale")
+        return c.text("The thread changed since the page showed it", 409)
+      return c.json({ ok: true, ...acted }, 200)
     })
-    .post(
-      "/api/undo",
-      valid("json", z.object({ batch: nonEmpty("batch must be a non-empty string") })),
-      (c) => {
-        const threads = inbox.undo(c.req.valid("json").batch)
-        return threads
-          ? c.json({ ok: true, threads }, 200)
-          : c.text("Too late to undo: it is past its deadline", 409)
-      },
+    .post("/api/undo", valid("json", UndoBody), (c) =>
+      inbox.undo(c.req.valid("json").undoId)
+        ? c.json({ ok: true }, 200)
+        : c.text("Too late to undo: it is past its deadline", 409),
     )
     .post("/api/dismiss", valid("json", DismissBody), (c) => {
       inbox.dismiss(c.req.valid("json").thread)

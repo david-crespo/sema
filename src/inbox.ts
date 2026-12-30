@@ -143,8 +143,10 @@ interface Arrival {
 /** User action held in memory during its undo window, and while GitHub throttles requests or
  *  a newer sighting is yet to be judged. */
 interface Held {
+  /** Identifies the action in an Undo request. */
+  undoId: string
   act: UserAct
-  threads: ShownThread[]
+  thread: ShownThread
   undoable: boolean
   /** Timestamp (Date.now()) when the undo window closed. */
   dueAt: number
@@ -189,8 +191,8 @@ export class Inbox {
   /** Start time and completeness of the last sync. */
   #pulled = { at: -1, complete: false }
   #error: string | null = null
-  /** Pending user actions keyed by Undo batch ID. */
-  #held = new Map<string, Held>()
+  /** Pending user actions, oldest first. */
+  #held = new Set<Held>()
   /** Set by flush(); blocks new actions and Undo during shutdown. */
   #flushing = false
   /** Last failed user action per thread; cleared on retry, dismiss, or inbox exit. */
@@ -296,14 +298,10 @@ export class Inbox {
     }
   }
 
-  #heldThreads(): ShownThread[] {
-    return [...this.#held.values()].flatMap((h) => h.threads)
-  }
-
   /** Held-action threads with no newer arrivals, hidden from the inbox view. */
   #hidden(): Set<number> {
     return new Set(
-      this.#heldThreads().flatMap((t) =>
+      [...this.#held].flatMap(({ thread: t }) =>
         this.#store.unchanged(t.id, t.arrived) ? [t.id] : [],
       ),
     )
@@ -371,10 +369,10 @@ export class Inbox {
         void this.apiDiffs.sweep()
       })
       .then((complete) => {
-        for (const [batch, held] of this.#held) {
+        for (const held of this.#held) {
           if (!held.waiting || this.#ctx.closed) continue
           held.synced = complete
-          this.#due(batch, held)
+          this.#due(held)
         }
         return complete
       })
@@ -385,7 +383,7 @@ export class Inbox {
     clearTimeout(this.#syncTimer)
     if (this.#ctx.closed || this.#syncing || this.#nextSync) return
     const open = Date.now() - this.#lastAsked < OPEN_MS
-    const waiting = [...this.#held.values()].some((h) => h.waiting)
+    const waiting = [...this.#held].some((h) => h.waiting)
     const every = open || waiting ? this.#pollMs : this.#idleSyncMs
     if (!every) return
     const at = Math.max(this.#syncedAt + Math.max(every, this.#pollMs), this.#ctx.notBefore)
@@ -552,7 +550,7 @@ export class Inbox {
     const marked: RuleDone[] = []
     for (const d of decided) {
       if (this.#ctx.closed) break
-      if (this.#heldThreads().some((h) => h.id === d.id)) continue
+      if ([...this.#held].some((h) => h.thread.id === d.id)) continue
       const t = this.#store.threadData(d.id)!.detail
       if ((await this.#deliver(d, ["done"], t)) !== null) continue
       log(`action ${d.actor} done ${nameOf(t)}`)
@@ -855,41 +853,42 @@ export class Inbox {
   }
 
   /** Hold a user action for the undo window before sending.
-   *  Refuses if any thread is unknown, has newer arrivals, or already has a held action. */
-  act(shown: ShownThread[], act: UserAct) {
+   *  Refuses if the thread is unknown (null), or has newer arrivals or a held action ("stale"). */
+  act(
+    thread: ShownThread,
+    act: UserAct,
+  ): { undoId: string; undoMs: number } | "stale" | null {
     this.#ctx.open()
     if (this.#flushing) throw new Error("sema is shutting down")
-    const { threads, stale, unknown } = this.#store.current(shown)
-    if (unknown.length) return { unknown }
-    const hidden = this.#hidden()
-    stale.push(...threads.flatMap((t) => (hidden.has(t.id) ? [t.id] : [])))
-    if (stale.length) return { stale }
-    const batch = crypto.randomUUID()
+    if (!this.#store.hasThread(thread.id)) return null
+    if (!this.#store.unchanged(thread.id, thread.arrived) || this.#hidden().has(thread.id))
+      return "stale"
     const held: Held = {
+      undoId: crypto.randomUUID(),
       act,
-      threads,
+      thread,
       undoable: true,
       dueAt: 0,
       waiting: false,
       synced: null,
       timer: undefined,
     }
-    held.timer = setTimeout(() => this.#due(batch, held), this.#undoMs)
-    this.#held.set(batch, held)
-    for (const t of threads) this.#errors.delete(t.id)
+    held.timer = setTimeout(() => this.#due(held), this.#undoMs)
+    this.#held.add(held)
+    this.#errors.delete(thread.id)
     this.#ctx.changed()
-    return { batch, undoMs: Math.max(0, this.#undoMs - UNDO_GRACE_MS) }
+    return { undoId: held.undoId, undoMs: Math.max(0, this.#undoMs - UNDO_GRACE_MS) }
   }
 
-  /** Cancel a held action before its undo deadline, returning its thread IDs or null. */
-  undo(batch: string): number[] | null {
+  /** Cancel a held action. Returns false if its undo deadline has passed. */
+  undo(undoId: string): boolean {
     this.#ctx.open()
-    const held = this.#held.get(batch)
-    if (!held?.undoable) return null
+    const held = [...this.#held].find((h) => h.undoId === undoId)
+    if (!held?.undoable) return false
     clearTimeout(held.timer)
-    this.#held.delete(batch)
+    this.#held.delete(held)
     this.#ctx.changed()
-    return held.threads.map((t) => t.id)
+    return true
   }
 
   dismiss(threadId: number) {
@@ -914,7 +913,7 @@ export class Inbox {
   }
 
   /** Enqueue a held action once its undo window closes, or delay/drop if throttled. */
-  #due(batch: string, held: Held) {
+  #due(held: Held) {
     if (held.undoable) held.dueAt = Date.now()
     held.undoable = false
     held.waiting = false
@@ -922,85 +921,74 @@ export class Inbox {
     const wait = this.#ctx.notBefore - Date.now()
     if (wait > 0) held.synced = null
     if (wait > 0 && this.#flushing) {
-      for (const t of held.threads) {
-        const { detail } = this.#store.threadData(t.id)!
-        log(`dropped user ${held.act} ${nameOf(detail)}: GitHub is throttling requests`)
-      }
-      this.#held.delete(batch)
+      const { detail } = this.#store.threadData(held.thread.id)!
+      log(`dropped user ${held.act} ${nameOf(detail)}: GitHub is throttling requests`)
+      this.#held.delete(held)
       return
     }
     if (wait > 0) {
-      held.timer = setTimeout(() => this.#due(batch, held), wait)
+      held.timer = setTimeout(() => this.#due(held), wait)
       return
     }
-    void this.#run(() => this.#send(batch, held)).catch((e: unknown) => {
+    void this.#run(() => this.#send(held)).catch((e: unknown) => {
       logError("Sending stopped", e)
-      this.#held.delete(batch)
+      this.#held.delete(held)
       this.#ctx.changed()
     })
   }
 
-  /** Deliver a held user action thread by thread after a fresh sync (live mode only).
-   *  Skips threads with newer arrivals, pauses remaining threads if throttled, and keeps
-   *  holding threads with a deferred sighting until a later sync judges it. */
-  async #send(batch: string, held: Held) {
+  /** Deliver a held user action after a fresh sync (live mode only). Drops it if the thread
+   *  has newer arrivals, retries it once throttling ends, and keeps holding it while the
+   *  thread has a deferred sighting, until a later sync judges that. */
+  async #send(held: Held) {
     if (this.#ctx.closed) return
-    if (this.#ctx.throttled) return this.#due(batch, held)
-    const live = this.#ctx.mode === "live"
+    if (this.#ctx.throttled) return this.#due(held)
     // Reuse a complete sync that already started after the deadline.
     const synced =
       held.synced ??
-      (!live ||
+      (this.#ctx.mode !== "live" ||
         (this.#pulled.complete && this.#pulled.at >= held.dueAt) ||
         (await this.#sync()))
     held.synced = null
-    for (const next of held.threads) {
-      if (this.#ctx.closed) break
-      if (this.#ctx.throttled) return this.#due(batch, held)
-      const { detail } = this.#store.threadData(next.id)!
-      const name = `user ${held.act} ${nameOf(detail)}`
-      const kinds: ActionKind[] =
-        held.act === "unsubscribe" ? ["unsubscribe", "done"] : ["done"]
-      const repo = detail.repo.toLowerCase()
-      const skipped = this.#ctx.skips(repo)
-      const newer = !skipped && !this.#unchanged(next.id, { arrived: next.arrived })
-      // Whether the newer sighting adds anything isn't known until it is judged.
-      const deferred =
-        synced &&
-        newer &&
-        this.#store.unchanged(next.id, next.arrived) &&
-        this.#deferred(next.id)
-      if (deferred && !this.#flushing) continue
-      const drop = !synced
-        ? "the sync failed"
-        : skipped
-          ? `${repo} is in skipRepos`
-          : deferred
-            ? "sema is shutting down before judging a newer update"
-            : newer
-              ? "newer activity"
-              : null
-      const fail = (kind: ActionKind, error: string) =>
-        this.#errors.set(next.id, { threadId: next.id, title: detail.title, kind, error })
-      if (drop) log(`dropped ${name}: ${drop}`)
-      if (!synced) fail(kinds[0]!, this.#error ?? "the sync failed")
-      else if (skipped) fail(kinds[0]!, `${detail.repo} is in skipRepos, nothing was sent`)
-      const stopped = drop
-        ? null
-        : await this.#deliver({ actor: "user", ...next }, kinds, detail)
-      if (stopped?.error !== undefined) fail(stopped.kind, stopped.error)
-      // Throttled mid-batch; reschedule the remaining threads.
-      else if (stopped && !this.#ctx.closed) return this.#due(batch, held)
-      held.threads = held.threads.filter((t) => t !== next)
-      this.#ctx.changed()
-    }
-    if (held.threads.length && !this.#ctx.closed) {
-      // During shutdown, there is no later sync to wait for.
-      if (this.#flushing) return this.#due(batch, held)
+    if (this.#ctx.closed) return
+    if (this.#ctx.throttled) return this.#due(held)
+
+    const { id, arrived } = held.thread
+    const { detail } = this.#store.threadData(id)!
+    const name = `user ${held.act} ${nameOf(detail)}`
+    const kinds: ActionKind[] =
+      held.act === "unsubscribe" ? ["unsubscribe", "done"] : ["done"]
+    const repo = detail.repo.toLowerCase()
+    const skipped = this.#ctx.skips(repo)
+    const newer = !skipped && !this.#unchanged(id, { arrived })
+    // Whether the newer sighting adds anything isn't known until it is judged.
+    const deferred =
+      synced && newer && this.#store.unchanged(id, arrived) && this.#deferred(id)
+    // During shutdown, there is no later sync to wait for.
+    if (deferred && !this.#flushing) {
       held.waiting = true
       return this.#scheduleSync()
     }
-    this.#held.delete(batch)
+    const drop = !synced
+      ? "the sync failed"
+      : skipped
+        ? `${repo} is in skipRepos`
+        : deferred
+          ? "sema is shutting down before judging a newer update"
+          : newer
+            ? "newer activity"
+            : null
+    const fail = (kind: ActionKind, error: string) =>
+      this.#errors.set(id, { threadId: id, title: detail.title, kind, error })
+    if (drop) log(`dropped ${name}: ${drop}`)
+    if (!synced) fail(kinds[0]!, this.#error ?? "the sync failed")
+    else if (skipped) fail(kinds[0]!, `${detail.repo} is in skipRepos, nothing was sent`)
+    const stopped = drop
+      ? null
+      : await this.#deliver({ actor: "user", ...held.thread }, kinds, detail)
+    if (stopped?.error !== undefined) fail(stopped.kind, stopped.error)
+    else if (stopped && !this.#ctx.closed) return this.#due(held)
+    this.#held.delete(held)
     this.#ctx.changed()
   }
 
@@ -1061,10 +1049,10 @@ export class Inbox {
     if (this.#flushing || this.#ctx.closed) return
     this.#flushing = true
     // Skip actions with neither a timer nor a sync to wait for; they are already queued.
-    for (const [batch, held] of this.#held) {
+    for (const held of this.#held) {
       if (held.timer === undefined && !held.waiting) continue
       clearTimeout(held.timer)
-      this.#due(batch, held)
+      this.#due(held)
     }
     await this.idle()
   }
@@ -1074,7 +1062,7 @@ export class Inbox {
     if (this.#ctx.closed) return
     this.#ctx.close()
     clearTimeout(this.#syncTimer)
-    for (const held of this.#held.values()) clearTimeout(held.timer)
+    for (const held of this.#held) clearTimeout(held.timer)
     this.#held.clear()
     await this.#queue
     this.#store.close()

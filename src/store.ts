@@ -41,7 +41,6 @@ import {
   type Mode,
   type PreviousSighting,
   type RuleActor,
-  type ShownThread,
   type ThreadKind,
   type ThreadNotification,
   type ThreadRow,
@@ -1148,23 +1147,6 @@ export class Store {
         newestAt: text(r.newest_at),
         events: r.events_json === null ? null : json(Events, r.events_json),
       }))
-  }
-
-  /** Partition UI-supplied threads into deduplicated unchanged threads, stale IDs, and unknown IDs. */
-  current(shown: ShownThread[]): {
-    threads: ShownThread[]
-    stale: number[]
-    unknown: number[]
-  } {
-    const threads = new Map<number, ShownThread>()
-    const stale: number[] = []
-    const unknown: number[] = []
-    for (const t of shown) {
-      if (!this.hasThread(t.id)) unknown.push(t.id)
-      else if (this.unchanged(t.id, t.arrived)) threads.set(t.id, t)
-      else stale.push(t.id)
-    }
-    return { threads: [...threads.values()], stale, unknown }
   }
 
   /** Record a thread open at `arrived` (monotonically) and mark `keys` seen.

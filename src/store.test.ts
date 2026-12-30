@@ -486,25 +486,6 @@ describe("Store", () => {
     expect(sight(store, "1", 12, "subscribed", {}, { filter })).toBe("filter")
   })
 
-  test("current() classifies shown sightings as current, stale, or unknown", () => {
-    const store = makeStore()
-    for (const id of ["1", "2"]) {
-      const n = makeNotification({ id })
-      record(store, n, makeSighting(n))
-    }
-    const n = makeNotification({ id: "2", updatedAt: "2026-11-20T11:00:00.000Z" })
-    record(store, n, makeSighting(n))
-    const shown = [id("1"), id("2"), 99].map((id) => ({
-      id,
-      arrived: store.sightingAt(id, T0) ?? 0,
-    }))
-    expect(store.current(shown)).toEqual({
-      threads: [{ id: id("1"), arrived: store.sightingAt(id("1"), T0) }],
-      stale: [id("2")],
-      unknown: [99],
-    })
-  })
-
   test("automatic rules: merged-by-user and unsubscribed non-addressed", () => {
     const store = makeStore()
 

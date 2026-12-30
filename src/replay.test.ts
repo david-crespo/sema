@@ -96,69 +96,60 @@ test("replays a scripted history with the expected GitHub writes and stored acti
     await new Promise((r) => setTimeout(r, 20))
     await inbox.idle()
   }
-  const batch = (acted: ReturnType<Inbox["act"]>) => acted.batch!
+  const undo = (acted: ReturnType<Inbox["act"]>) => {
+    if (!acted || acted === "stale") throw new Error("refused")
+    inbox.undo(acted.undoId)
+  }
 
   // Automatic rules (merged and filter) act during the initial sync.
   await inbox.sync()
   await settle()
 
   inbox.act(
-    [
-      {
-        id: store.threadOf("done")!,
-        arrived: store.sightingAt(store.threadOf("done")!, T0)!,
-      },
-    ],
+    {
+      id: store.threadOf("done")!,
+      arrived: store.sightingAt(store.threadOf("done")!, T0)!,
+    },
     "done",
   )
   await settle()
 
-  inbox.undo(
-    batch(
-      inbox.act(
-        [
-          {
-            id: store.threadOf("undone")!,
-            arrived: store.sightingAt(store.threadOf("undone")!, T0)!,
-          },
-        ],
-        "done",
-      ),
+  undo(
+    inbox.act(
+      {
+        id: store.threadOf("undone")!,
+        arrived: store.sightingAt(store.threadOf("undone")!, T0)!,
+      },
+      "done",
     ),
   )
   await settle()
 
   inbox.act(
-    [
-      {
-        id: store.threadOf("unsub")!,
-        arrived: store.sightingAt(store.threadOf("unsub")!, T0)!,
-      },
-    ],
+    {
+      id: store.threadOf("unsub")!,
+      arrived: store.sightingAt(store.threadOf("unsub")!, T0)!,
+    },
     "unsubscribe",
   )
   await settle()
 
   failures.set("unsubscribe fail", new Error("GitHub 422"))
   inbox.act(
-    [
-      {
-        id: store.threadOf("fail")!,
-        arrived: store.sightingAt(store.threadOf("fail")!, T0)!,
-      },
-    ],
+    {
+      id: store.threadOf("fail")!,
+      arrived: store.sightingAt(store.threadOf("fail")!, T0)!,
+    },
     "unsubscribe",
   )
   await settle()
 
   // Simulate newer GitHub activity arriving before the queued done is sent.
   inbox.act(
-    [
-      {
-        id: store.threadOf("stale")!,
-        arrived: store.sightingAt(store.threadOf("stale")!, T0)!,
-      },
-    ],
+    {
+      id: store.threadOf("stale")!,
+      arrived: store.sightingAt(store.threadOf("stale")!, T0)!,
+    },
     "done",
   )
   listing.set("stale", sighting("stale", T1))
@@ -167,12 +158,10 @@ test("replays a scripted history with the expected GitHub writes and stored acti
 
   // Unsubscribe first, then verify the unsubscribed rule clears later quiet activity.
   inbox.act(
-    [
-      {
-        id: store.threadOf("muted")!,
-        arrived: store.sightingAt(store.threadOf("muted")!, T0)!,
-      },
-    ],
+    {
+      id: store.threadOf("muted")!,
+      arrived: store.sightingAt(store.threadOf("muted")!, T0)!,
+    },
     "unsubscribe",
   )
   await settle()
@@ -183,17 +172,13 @@ test("replays a scripted history with the expected GitHub writes and stored acti
   await settle()
 
   // Undo an unsubscribe within the undo window so nothing is sent.
-  inbox.undo(
-    batch(
-      inbox.act(
-        [
-          {
-            id: store.threadOf("unsubUndone")!,
-            arrived: store.sightingAt(store.threadOf("unsubUndone")!, T0)!,
-          },
-        ],
-        "unsubscribe",
-      ),
+  undo(
+    inbox.act(
+      {
+        id: store.threadOf("unsubUndone")!,
+        arrived: store.sightingAt(store.threadOf("unsubUndone")!, T0)!,
+      },
+      "unsubscribe",
     ),
   )
   await settle()

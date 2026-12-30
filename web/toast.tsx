@@ -12,8 +12,8 @@ import { list, threadId } from "./route.ts"
 
 interface Toast {
   text: string
-  /** Undo batch ID, or null if the toast has no Undo button. */
-  batch: string | null
+  /** ID to undo the action with, or null if the toast has no Undo button. */
+  undoId: string | null
   redo?: () => void
   /** Expiration timestamp (`Date.now()`); held toasts dismiss on pointer release. */
   deadline: number
@@ -35,13 +35,13 @@ export function showToast(
   text: string,
   {
     ms = 5000,
-    batch = null,
+    undoId = null,
     redo,
-  }: { ms?: number; batch?: string | null; redo?: () => void } = {},
+  }: { ms?: number; undoId?: string | null; redo?: () => void } = {},
 ) {
   clearTimeout(timer)
   gen++
-  toast.value = { text, batch, redo, deadline: ms > 0 ? Date.now() + ms : Infinity }
+  toast.value = { text, undoId, redo, deadline: ms > 0 ? Date.now() + ms : Infinity }
   still()
   if (ms > 0) timer = setTimeout(expire, ms)
 }
@@ -56,7 +56,7 @@ export function hideToast() {
 // Dismiss non-Undo toasts when navigating to another view.
 effect(() => {
   void [threadId.value, list.value]
-  if (toast.peek()?.batch === null) hideToast()
+  if (toast.peek()?.undoId === null) hideToast()
 })
 
 /** Hide the toast at its deadline unless a pointer is currently holding it. */
@@ -163,7 +163,7 @@ export function UndoBar({ onUndo }: { onUndo: () => void }) {
           Redo
         </button>
       )}
-      {t && t.batch !== null && (
+      {t && t.undoId !== null && (
         <button type="button" class="undo-btn shrink-0" onClick={onUndo}>
           Undo
         </button>

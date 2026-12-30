@@ -1284,11 +1284,11 @@ test.describe("acting on threads", () => {
     start,
     allowErrors,
   }) => {
-    allowErrors(/status of 400/)
+    allowErrors(/status of 404/)
     putThread(github, { id: "a", title: "Crash on save", kind: "Issue" })
     const sema = await start()
     await page.route("**/api/act", (route) =>
-      route.fulfill({ status: 400, json: { ok: false, unknown: ["a"] } }),
+      route.fulfill({ status: 404, body: "Thread not found" }),
     )
     await page.goto(sema.url)
     await openThread(page, "Crash on save")

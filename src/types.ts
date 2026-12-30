@@ -72,14 +72,12 @@ export interface ShownThread {
   arrived: number
 }
 
-/** Response for POST /api/act (`batch` identifies the held action; `undoMs` is the Undo window). */
+/** Response for POST /api/act (`undoId` identifies the held action; `undoMs` is the Undo window). */
 export const Acted = z.object({
   ok: z.literal(true),
-  batch: z.string(),
+  undoId: z.string(),
   undoMs: z.number(),
 })
-/** Response for POST /api/undo with the restored thread IDs. */
-export const Undone = z.object({ ok: z.literal(true), threads: z.array(z.number()) })
 
 /** Kind of persisted notification action (`done` or `unsubscribe`). */
 export const ActionKind = z.enum(USER_ACTS)
