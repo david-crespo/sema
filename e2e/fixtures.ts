@@ -35,12 +35,21 @@ export const test = base.extend<{
     },
     { auto: true },
   ],
-  start: async ({ github, page }, use) => {
+  start: async ({ github, page }, use, testInfo) => {
+    // The server runs in this process. Its log is printed only if the test fails.
+    const { log, error } = console
+    const lines: string[] = []
+    console.log = console.error = (line: string) => void lines.push(line)
     let sema: Sema | undefined
-    await use(async (options) => (sema = await startSema(github.client, options)))
-    // Close the page first so pending requests do not fail during server shutdown.
-    await page.close()
-    await sema?.close()
+    try {
+      await use(async (options) => (sema = await startSema(github.client, options)))
+      // Close the page first so pending requests do not fail during server shutdown.
+      await page.close()
+      await sema?.close()
+    } finally {
+      Object.assign(console, { log, error })
+      if (testInfo.status !== testInfo.expectedStatus) log(lines.join("\n"))
+    }
   },
 })
 
