@@ -31,7 +31,15 @@ const answers: [path: RegExp, body: unknown][] = [
     ],
   ],
   [/^\/repos\/acme\/widgets$/, { allow_squash_merge: true }],
-  [/^\/repos\/acme\/widgets\/pulls\/\d+$/, { state: "open", user: { login: "alice" } }],
+  [
+    /^\/repos\/acme\/widgets\/pulls\/\d+$/,
+    {
+      state: "open",
+      user: { login: "alice" },
+      head: { sha: "abc", ref: "fix", repo: { full_name: "acme/widgets" } },
+    },
+  ],
+  [/^\/repos\/acme\/widgets\/activity$/, []],
   [/^\/repos\/acme\/widgets\/(issues|pulls)\/\d+\/(timeline|comments|files)$/, []],
 ]
 

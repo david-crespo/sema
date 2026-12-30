@@ -121,6 +121,9 @@ function makeClient(title = "Fix server", body?: string): GitHubClient {
     async getReviewComments() {
       return []
     },
+    async getPushes() {
+      return []
+    },
     async getFiles() {
       return []
     },

@@ -38,6 +38,8 @@ const STEPS = [
   "bump", // the notification's time changes, with no news but anything quiet
   "label", // never changes the notification's time
   "own", // a comment by the user
+  "push", // by bob, of a commit from before the pull request
+  "ownPush",
   "ci",
   "elsewhere", // the user marks the pull request's notification done on GitHub
   // In sema
@@ -69,6 +71,9 @@ interface Bump {
   /** Whether a timeline was missing, so that sema can't tell what this brought. */
   blind?: boolean
 }
+
+/** When it happened on GitHub. A commit's own date is when it was written. */
+const timeOf = (b: Bump) => (b.event?.event === "committed" ? b.at : (b.event?.at ?? b.at))
 
 /** The user's last close, unless someone else did anything at or after it. */
 function ownClose(events: readonly TimelineEvent[]): string | null {
@@ -117,6 +122,9 @@ class World {
   /** Requests since the fault was set. */
   #sent = 0
   #nextId = 1
+  /** Who pushed each commit, which has only a Git author name. */
+  #pushers = new Map<TimelineEvent, "me" | "bob">()
+  #whose = (e: TimelineEvent) => this.#pushers.get(e) ?? (e.who as "me" | "bob")
 
   readonly github: GitHubClient = {
     ...this.#fake.client,
@@ -132,13 +140,19 @@ class World {
         for (const b of this.#bumps) {
           if (b.id !== n.id || b.listed) continue
           b.listed = n.updatedAt
-          b.late = b.id === "pr" && (b.event?.at ?? b.at) <= this.#readAt
+          b.late = b.id === "pr" && timeOf(b) <= this.#readAt
           b.blind = this.#blind
           // sema counts what bob did as read on GitHub once the user has closed the pull
-          // request or commented after it, or two minutes after it if it has text.
+          // request or commented after it, or two minutes after it if it has text. That
+          // doesn't go for a push.
           const own = this.#events.findLast((e) => e.who === "me" && e.event !== "reopened")
           const margin = b.event?.event === "commented" ? 120_000 : 0
-          if (own && b.event && Date.parse(own.at!) - margin > Date.parse(b.event.at!))
+          if (
+            own &&
+            b.event &&
+            b.event.event !== "committed" &&
+            Date.parse(own.at!) - margin > Date.parse(b.event.at!)
+          )
             b.by = "me"
         }
       }
@@ -186,7 +200,10 @@ class World {
       }
       this.#done.set(id, at)
       this.#doneRead = this.#pressed()
-        ? new Set([...this.#press!.read, ...[...this.#read].filter((e) => e.who === "me")])
+        ? new Set([
+            ...this.#press!.read,
+            ...[...this.#read].filter((e) => this.#whose(e) === "me"),
+          ])
         : this.#read
       // The user's Done is finished, so later requests aren't covered by it.
       if (!this.#left(this.#known).length) this.#press = null
@@ -197,6 +214,7 @@ class World {
     const { state } = this.#fake
     state.subjects[PR_URL]!.state = "open"
     state.runs["o/r"] = []
+    state.pushes["o/r#7"] = []
   }
 
   /** Bumps with news, up to what `known` has, that no accepted Done covers. */
@@ -236,8 +254,7 @@ class World {
     if (!events) return "no timeline read in this sync"
     const close = ownClose(events)
     if (!close) return "not closed by the user, or someone acted since"
-    if (left.some((b) => b.by === "bob" && (b.event?.at ?? b.at) > close))
-      return "news since the close"
+    if (left.some((b) => b.by === "bob" && timeOf(b) > close)) return "news since the close"
     if (left.some((b) => b.listed === this.#mentioned && b.listed! >= close && !b.blind))
       return "a new mention since the close"
     // sema may never have stored an update that was gone before it was judged.
@@ -294,7 +311,7 @@ class World {
       p &&
       !p.failed &&
       !this.#bumps.some((b) => b.blind) &&
-      this.#events.every((e) => e.who === "me" || p.read.has(e)) &&
+      this.#events.every((e) => this.#whose(e) === "me" || p.read.has(e)) &&
       left.every((b) => b.at <= (p.shown.get(b.id) ?? "")) &&
       left.every((b) => this.#listed.has(b.id)) &&
       // An update that turns out to be a new mention cancels Done.
@@ -349,7 +366,7 @@ class World {
     n.subject.latestCommentUrl = this.#latestComment
     const event =
       by === "bob" ? this.#events.at(-1)! : (this.#quiet ?? (by && this.#events.at(-1)!))
-    this.#bump("pr", (event?.who as Bump["by"]) ?? by, n, event)
+    this.#bump("pr", event ? this.#whose(event) : by, n, event)
     this.#quiet = null
   }
 
@@ -383,6 +400,28 @@ class World {
         this.#comment(step === "own" ? "me" : "bob", "text")
         this.#bumpPull(step === "own" ? "me" : "bob")
         return true
+      case "push":
+      case "ownPush": {
+        if (!this.#open) return false
+        const subject = state.subjects[PR_URL]!
+        const before = subject.head?.sha ?? HEAD_SHA
+        const after = String(this.#nextId++).padStart(40, "0")
+        const who = step === "push" ? "bob" : "me"
+        subject.head = { sha: after }
+        const push = { who, at: now, forced: false, before, after }
+        state.pushes["o/r#7"] = [...state.pushes["o/r#7"]!, push]
+        const commit: TimelineEvent = {
+          event: "committed",
+          sha: after,
+          who: "Me Myself",
+          at: "2026-11-01T10:00:00.000Z",
+          parents: [before],
+        }
+        this.#events.push(commit)
+        this.#pushers.set(commit, who)
+        this.#bumpPull(who)
+        return true
+      }
       case "mention":
         this.#reason = "mention"
         this.#comment("bob", "@me")

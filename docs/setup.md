@@ -22,11 +22,11 @@ Sema can't verify what a fine-grained token covers at startup, so check these se
 - **Repository access** includes only the repositories you need.
 - **Permissions** match the actions you want to take.
 
-| To                 | Permissions                                        |
-| ------------------ | -------------------------------------------------- |
-| Read               | Actions, Issues, Pull requests, and Metadata: read |
-| Merge              | Same as read, plus Contents: read and write        |
-| Turn on auto-merge | Same as merge, plus Pull requests: read and write  |
+| To                 | Permissions                                                  |
+| ------------------ | ------------------------------------------------------------ |
+| Read               | Actions, Contents, Issues, Pull requests, and Metadata: read |
+| Merge              | Same as read, plus Contents: read and write                  |
+| Turn on auto-merge | Same as merge, plus Pull requests: read and write            |
 
 Write access to Contents also lets anyone who has the token push commits.
 

@@ -14,7 +14,9 @@ import {
   type NewsEventKind,
   type NewsItem,
   type PreviousSighting,
+  type Push,
   type RuleMatch,
+  type Timeline,
   type TimelineEvent,
 } from "./types.ts"
 
@@ -124,23 +126,50 @@ export function autoMergesIn(events: readonly TimelineEvent[]) {
   return { merges, enabled }
 }
 
-/** SHAs of commits force-pushed by `me`. Because a force push rewrites the branch,
- *  the new head and all preceding commits belong to that push; later commits have no pusher. */
-function forcePushedBy(events: readonly TimelineEvent[], me: Me): ReadonlySet<string> {
-  const heads = new Set(
-    events.flatMap((e) => (e.sha && isForcePush(e) && e.who === me.login ? [e.sha] : [])),
+/** Known pushes to a PR's branch, oldest first, with any force pushes that only its
+ *  timeline shows. The rest of a timeline doesn't say who pushed. */
+function pushesOf({ events, pushes }: Timeline): Push[] {
+  const known = pushes ?? []
+  const missing = events.flatMap((e): Push[] =>
+    e.event === "head_ref_force_pushed" &&
+    e.sha &&
+    !known.some((p) => p.forced && p.after === e.sha)
+      ? [{ who: e.who, at: e.at ?? "", forced: true, before: "", after: e.sha }]
+      : [],
   )
-  const last = events.findLastIndex(
-    (e) => e.event === "committed" && !!e.sha && heads.has(e.sha),
-  )
-  return new Set(
-    events
-      .slice(0, last + 1)
-      .flatMap((e) => (e.event === "committed" && e.sha ? [e.sha] : [])),
-  )
+  return [...known, ...missing].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0))
 }
 
-const isForcePush = (e: TimelineEvent) => e.event === "head_ref_force_pushed"
+/** SHAs of commits that `me` pushed. A commit belongs to the first push that has it in its
+ *  history, but a force push by `me` takes over every commit on the branch. A commit that
+ *  no known push brought isn't included. */
+function pushedBy(timeline: Timeline, me: Me): ReadonlySet<string> {
+  const commits = timeline.events.filter((e) => e.event === "committed" && !!e.sha)
+  // Older stored timelines lack parents, but list each commit after its parent.
+  const parents = new Map(
+    commits.map((e, i) => [e.sha!, e.parents ?? (i ? [commits[i - 1]!.sha!] : [])]),
+  )
+  /** Listed commits in the history of `head`, including itself. */
+  const history = (head: string) => {
+    const found = new Set<string>()
+    const next = [head]
+    for (const sha of next) {
+      if (!parents.has(sha) || found.has(sha)) continue
+      found.add(sha)
+      next.push(...parents.get(sha)!)
+    }
+    return found
+  }
+  const pushers = new Map<string, string | null>()
+  for (const push of pushesOf(timeline)) {
+    const takesAll = push.forced && push.who === me.login
+    // Unknown when a force push replaced `before`, since GitHub no longer lists it.
+    const old = history(push.before)
+    for (const sha of history(push.after))
+      if (takesAll || (!old.has(sha) && !pushers.has(sha))) pushers.set(sha, push.who)
+  }
+  return new Set([...pushers].flatMap(([sha, who]) => (who === me.login ? [sha] : [])))
+}
 
 /** Return a predicate for non-commit events performed by `me`. Excludes auto-merges
  *  (and their paired close), which GitHub attributes to the enabler even though they happen later. */
@@ -161,16 +190,16 @@ interface Opening {
   createdAt: string | null
 }
 
-/** Return a predicate for events belonging to `me`: own non-commit actions, own
- *  force-pushed commits, and commits dated at or before `me` opened the PR.
- *  Later pushes of older commits are caught by `unknownPush`. */
+/** Return a predicate for events belonging to `me`: own non-commit actions, commits
+ *  `me` pushed, and commits dated at or before `me` opened the PR.
+ *  Later pushes of older commits are caught by `othersPushed`. */
 export function ownIn(
-  events: readonly TimelineEvent[],
+  timeline: Timeline,
   t: Opening,
   me: Me,
 ): (e: TimelineEvent) => boolean {
-  const acted = actedIn(events, me)
-  const pushed = forcePushedBy(events, me)
+  const acted = actedIn(timeline.events, me)
+  const pushed = pushedBy(timeline, me)
   const opened = t.author === me.login && t.createdAt ? Date.parse(t.createdAt) : null
   return (e) =>
     e.event === "committed"
@@ -268,9 +297,9 @@ export function closedByOwn(
 /** True if `me` acted between `previous` and `updatedAt` with no undated or unread external news
  *  in or after that window (ignoring label/milestone changes and non-commit items read on GitHub).
  *  First sightings require `me` to have opened the thread or read its opening post; later PR
- *  sightings require known heads and no unattributed push. */
+ *  sightings require known heads and that only `me` pushed. */
 export function onlyOwn(
-  events: readonly TimelineEvent[],
+  timeline: Timeline,
   t: {
     kind: string
     author: string | null
@@ -281,20 +310,22 @@ export function onlyOwn(
   previous: PreviousSighting | null,
   me: Me,
 ): boolean {
+  const { events } = timeline
   const { readAt, read } = readByOwn(events, me)
   const opened = t.author === me.login || (!!t.createdAt && readAt(t.createdAt))
   if (!previous && !opened) return false
-  const own = ownIn(events, t, me)
+  const own = ownIn(timeline, t, me)
   const pr = t.kind === "PullRequest" && previous
-  if (pr && (!pr.headSha || !t.headSha || unknownPush(events, pr, t.headSha, me)))
+  if (pr && (!pr.headSha || !t.headSha || othersPushed(timeline, pr, t.headSha, me)))
     return false
+  const pushed = pr && pr.headSha !== t.headSha
   const since = events.filter(
     (e) =>
       (!e.at || e.at > (previous?.updatedAt ?? "")) &&
       !(pr && e.event === "committed" && e.at && e.at > pr.polledAt),
   )
   return (
-    since.some((e) => e.at && e.at <= t.updatedAt && own(e)) &&
+    (pushed || since.some((e) => e.at && e.at <= t.updatedAt && own(e))) &&
     since.every(
       (e) =>
         own(e) ||
@@ -305,38 +336,53 @@ export function onlyOwn(
   )
 }
 
-/** True if `head` changed since `previous` without a force push by `me` to `head`.
- *  Catches pushes whose commits predate `previous` or are not in the timeline yet. */
-export const unknownPush = (
-  events: readonly TimelineEvent[],
+/** Whether the PR's head is known to have changed since `previous`. */
+const headMoved = (
+  previous: PreviousSighting | null,
+  head: string | null,
+): head is string => !!previous?.headSha && !!head && head !== previous.headSha
+
+/** True if `head` changed since `previous`, unless every push in between was by `me`.
+ *  A force push by `me` counts for everything before it. Works back from `head`, so it
+ *  doesn't depend on commit dates or on the timeline listing the new commits yet. */
+export function othersPushed(
+  timeline: Timeline,
   previous: PreviousSighting | null,
   head: string | null,
   me: Me,
-) =>
-  !!previous?.headSha &&
-  !!head &&
-  head !== previous.headSha &&
-  !events.some((e) => isForcePush(e) && e.who === me.login && e.sha === head)
+): boolean {
+  if (!headMoved(previous, head)) return false
+  let at = head
+  for (const push of pushesOf(timeline).toReversed()) {
+    if (push.after !== at) continue
+    if (push.who !== me.login) return true
+    if (push.forced || push.before === previous!.headSha) return false
+    at = push.before
+  }
+  return true
+}
 
-/** True if the PR head changed since `previous` and the new commit is missing from `events`. */
+/** True if the PR head changed since `previous` and `timeline` doesn't have it yet, as a
+ *  commit or (when the pushes could be read) as a push. */
 export const lacksHead = (
-  events: readonly TimelineEvent[],
+  { events, pushes }: Timeline,
   previous: PreviousSighting | null,
   head: string | null,
 ) =>
-  !!previous?.headSha &&
-  !!head &&
-  head !== previous.headSha &&
-  !events.some((e) => e.event === "committed" && e.sha === head)
+  headMoved(previous, head) &&
+  !(
+    events.some((e) => e.event === "committed" && e.sha === head) &&
+    (!pushes || pushes.some((p) => p.after === head))
+  )
 
 /** Classify what changed since `previous` (`activity`, `own`, `changed`, or `same`;
- *  see Found in AGENTS.md) by comparing `events` and opening body against `before`.
+ *  see Found in AGENTS.md) by comparing its events and opening body against `before`.
  *
  *  Also returns keys of new external activity (`added`). Falls back to `onlyOwn` when
  *  there is no prior stored timeline. Events newer than `previous.polledAt`
  *  (or commits after the prior head) still count as new when an earlier fetch lagged. */
 export function foundSince(
-  events: TimelineEvent[],
+  timeline: Timeline,
   t: {
     kind: string
     author: string | null
@@ -349,8 +395,9 @@ export function foundSince(
   before: { events: TimelineEvent[] | null; body: string | null },
   me: Me,
 ): { found: Found; added: string[] } {
+  const { events } = timeline
   const listed = (es: TimelineEvent[]) => newsOf(es, null, me.login)
-  const own = ownIn(events, t, me)
+  const own = ownIn(timeline, t, me)
   const byOthers = (es: TimelineEvent[]) =>
     listed(es).flatMap((e) =>
       own(e) || UNNOTIFIED_EVENTS.has(e.event) ? [] : [itemKey(e)],
@@ -360,7 +407,7 @@ export function foundSince(
   const unread = (e: TimelineEvent) => e.event === "committed" || !read(e)
   if (!previous || !before.events) {
     const dated = events.filter((e) => e.at && e.at > (previous?.updatedAt ?? ""))
-    const found = onlyOwn(events, t, previous, me) ? "own" : "activity"
+    const found = onlyOwn(timeline, t, previous, me) ? "own" : "activity"
     return { found, added: byOthers(dated.filter(unread)) }
   }
   const was = new Map(before.events.map((e) => [itemKey(e), e]))
@@ -377,9 +424,9 @@ export function foundSince(
   )
   const added = byOthers(fresh.filter(unread))
   // Head SHA can advance before the timeline lists the new commits.
-  if (added.length || unknownPush(events, previous, t.headSha, me))
+  if (added.length || othersPushed(timeline, previous, t.headSha, me))
     return { found: "activity", added }
-  if (fresh.some(own)) return { found: "own", added }
+  if (fresh.some(own) || headMoved(previous, t.headSha)) return { found: "own", added }
   const items = listed(events)
   const keys = new Set(items.map(itemKey))
   // Resolved state is undefined when unavailable or from older stored timelines.
@@ -399,17 +446,17 @@ export function foundSince(
 
 /** Return external news since the user's last clear. */
 export function newItems(
-  events: TimelineEvent[],
+  timeline: Timeline,
   t: Opening & { kind: string },
   clearedSince: string | null,
   clearedActor: ClearActor | null,
   me: Me,
 ): { cleared: boolean; items: NewsItem[] } {
   const since = match(clearedActor)
-    .with("merged", () => mergedByUserAt(events, t, me.login) ?? clearedSince)
+    .with("merged", () => mergedByUserAt(timeline.events, t, me.login) ?? clearedSince)
     .with("user", "own", null, () => clearedSince)
     .exhaustive()
-  const own = ownIn(events, t, me)
-  const items = newsOf(events, since, me.login).filter((e) => !own(e))
+  const own = ownIn(timeline, t, me)
+  const items = newsOf(timeline.events, since, me.login).filter((e) => !own(e))
   return { cleared: since !== null, items }
 }

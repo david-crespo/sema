@@ -22,7 +22,7 @@ import {
   lacksHead,
   newsOf,
   ownIn,
-  unknownPush,
+  othersPushed,
 } from "./judge.ts"
 import { log, logError } from "./log.ts"
 import { Pages } from "./page.ts"
@@ -51,6 +51,7 @@ import {
   type ShownThread,
   type ThreadNotification,
   type ThreadRef,
+  type Timeline,
   type TimelineEvent,
   type UserAct,
   type WorkflowRun,
@@ -136,7 +137,7 @@ export interface InboxOptions {
 
 /** Data fetched for a thread's latest arriving notification during a sync. */
 interface Arrival {
-  events: TimelineEvent[] | null
+  timeline: Timeline | null
   files: ChangedFile[] | null | undefined
 }
 
@@ -471,9 +472,10 @@ export class Inbox {
             }
             this.#unsettled.delete(n.id)
             if (this.#ctx.closed) return
-            const { failure, events = null } = judged
-            const { id, sighting } = db.record(n, { ...subject, found, events, files }, key)
-            arrivals.set(id, { events, files })
+            const { failure, timeline = null } = judged
+            const fetched = { ...subject, found, timeline, files }
+            const { id, sighting } = db.record(n, fetched, key)
+            arrivals.set(id, { timeline, files })
             if (sighting !== null) {
               newSightings++
               if (failure) this.#timelineFailed({ ...t, id }, sighting, failure)
@@ -577,24 +579,26 @@ export class Inbox {
       if (failedChecks.has(t.id)) return
       if (!this.#unchanged(t.id, { listed: true })) return
       const arrival = arrivals.get(t.id)
-      const has = (events: TimelineEvent[] | null) =>
-        !!events && (!t.latestCommentUrl || hasLatestComment(events, t.latestCommentUrl))
+      const has = (timeline: Timeline | null) =>
+        !!timeline &&
+        (!t.latestCommentUrl || hasLatestComment(timeline.events, t.latestCommentUrl))
       const previous = this.#store.previousSighting(t.id, t.updatedAt)
-      const rule = async (events: TimelineEvent[] | null): Promise<RuleDone | null> => {
+      const rule = async (timeline: Timeline | null): Promise<RuleDone | null> => {
+        const events = timeline?.events
         const news = events
           ? newsOf(events, previous?.updatedAt ?? null, me.login)
           : newsWithoutTimeline(t.kind)
         const filter = await this.#filter(
           {
             ...t,
-            events,
+            timeline,
             items: news,
-            unknownPush: unknownPush(events ?? [], previous, t.headSha, me),
-            timelineMissing: !events && isIssueOrPr(t),
+            othersPushed: !!timeline && othersPushed(timeline, previous, t.headSha, me),
+            timelineMissing: !timeline && isIssueOrPr(t),
           },
           async () => (!isPull(t) ? null : arrival ? arrival.files : this.#changedFiles(t)),
         )
-        const closedOwn = events && closedByOwn(events, me)
+        const closedOwn = events ? closedByOwn(events, me) : null
         const done = decide({ ...t, closedOwn, news, filter })
         return (
           done && {
@@ -605,13 +609,13 @@ export class Inbox {
           }
         )
       }
-      let events: TimelineEvent[] | null = null
-      if (arrival) events = has(arrival.events) ? arrival.events : null
+      let timeline: Timeline | null = null
+      if (arrival) timeline = has(arrival.timeline) ? arrival.timeline : null
       else if (isIssueOrPr(t)) {
-        if (!has(t.events) || (await rule(t.events))) events = await this.#refetch(t)
-        if (!events) return
+        if (!has(t.timeline) || (await rule(t.timeline))) timeline = await this.#refetch(t)
+        if (!timeline) return
       }
-      const done = await rule(events)
+      const done = await rule(timeline)
       if (done && !this.#ctx.closed) decided.push(done)
     })
     return decided
@@ -627,15 +631,15 @@ export class Inbox {
       newestAt: string
       latestCommentUrl: string | null
     },
-  ): Promise<TimelineEvent[] | null> {
+  ): Promise<Timeline | null> {
     if (this.#timelineFailures.spent(t.sighting) || this.#ctx.throttled) return null
     try {
-      const events = await this.#timelines.fetch(t, t.latestCommentUrl)
+      const timeline = await this.#timelines.fetch(t, t.latestCommentUrl)
       this.#timelineFailures.reset(t.sighting)
       if (this.#ctx.closed) return null
-      this.#store.saveTimeline(t.id, t.newestAt, events)
+      this.#store.saveTimeline(t.id, t.newestAt, timeline)
       this.#ctx.changed()
-      return events
+      return timeline
     } catch (e) {
       return this.#timelineFailed(t, t.sighting, e)
     }
@@ -658,14 +662,14 @@ export class Inbox {
         notification: string
         createdAt: string | null
         updatedAt: string
-        events: TimelineEvent[] | null
+        timeline: Timeline | null
         items: NewsItem[] | null
       },
     files: () => Promise<ChangedFile[] | null | undefined>,
   ): Promise<RuleMatch | null> {
     const { rules } = this.#filters
     const me = thread.items ? await this.#ctx.who().catch(() => NOBODY) : NOBODY
-    const own = ownIn(thread.events ?? [], thread, me)
+    const own = ownIn(thread.timeline ?? { events: [], pushes: null }, thread, me)
     const t = {
       ...thread,
       items: thread.items?.map((e) => ({ ...e, own: own(e) })) ?? null,
@@ -796,24 +800,24 @@ export class Inbox {
     previousBody: string | null
   }): Promise<{
     found: Found | null
-    /** True when the timeline does not yet include the PR's new head commit. */
+    /** True when the timeline does not yet include the PR's new head. */
     behind?: boolean
-    events?: TimelineEvent[]
+    timeline?: Timeline
     failure?: unknown
   }> {
     if (!isIssueOrPr(t)) return { found: null }
     const previous = this.#store.previousSighting(t.id, t.updatedAt)
-    const before = previous && this.#store.timeline(t.id!, previous.updatedAt)
+    const before = previous && this.#store.timeline(t.id!, previous.updatedAt)?.events
     try {
-      const [me, events] = await Promise.all([
+      const [me, timeline] = await Promise.all([
         this.#ctx.who(),
         this.#timelines.fetch(t, t.latestCommentUrl),
       ])
       const { found, added } = foundSince(
-        events,
+        timeline,
         t,
         previous,
-        { events: before, body: t.previousBody },
+        { events: before ?? null, body: t.previousBody },
         me,
       )
       const on = `${nameOf(t)} at ${t.updatedAt}`
@@ -828,7 +832,7 @@ export class Inbox {
           .with("same", () => log(`nothing new on ${on}, and no change found`))
           .with("own", () => {})
           .exhaustive()
-      return { found, events, behind: lacksHead(events, previous, t.headSha) }
+      return { found, timeline, behind: lacksHead(timeline, previous, t.headSha) }
     } catch (e) {
       return { found: null, failure: e }
     }

@@ -143,9 +143,9 @@ export interface FilterInput {
   cleared: boolean
   /** New items since the previous sighting, or null without a complete timeline. */
   items: FilterItem[] | null
-  /** True when an unattributed push arrived (its commits may be absent from `items`
-   *  because commit timestamps use author dates). */
-  unknownPush?: boolean
+  /** True when a push arrived that isn't known to be the user's (its commits may be absent
+   *  from `items` because commit timestamps use author dates). */
+  othersPushed?: boolean
   /** True for an issue or PR whose current timeline could not be fetched. */
   timelineMissing?: boolean
   /** Changed PR file paths, or null if not yet loaded. */
@@ -298,7 +298,7 @@ export function evaluateFilters(
     const actors = c.itemActors
     const others = items?.filter((i) => !i.own) ?? []
     if (actors) {
-      if (input.unknownPush || !others.length) return null
+      if (input.othersPushed || !others.length) return null
       for (const item of others) {
         const login = actorLogin(item)
         if (!login || !actors.has(login.toLowerCase())) return null

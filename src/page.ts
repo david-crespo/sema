@@ -36,6 +36,7 @@ import {
   type ThreadContent,
   type ThreadItem,
   type ThreadRef,
+  type Timeline,
   type TimelineEvent,
 } from "./types.ts"
 
@@ -163,12 +164,13 @@ export function toThreadItem(e: NewsItem, seen: boolean): ThreadItem {
 /** Compute the thread's activity list and seen flags shared by inbox rows and thread pages. */
 function activityOf(
   t: StoredThread,
-  events: TimelineEvent[],
+  timeline: Timeline,
   me: Me,
   seen: ReadonlySet<string>,
 ) {
   const d = t.detail
-  const { cleared, items: news } = newItems(events, d, t.clearedSince, t.clearedActor, me)
+  const { events } = timeline
+  const { cleared, items: news } = newItems(timeline, d, t.clearedSince, t.clearedActor, me)
   // Treat own items, pre-clear items, and items read on GitHub as seen without storing them.
   const all = newsOf(events, null, me.login)
   const { at: readAt, read } = readByOwn(events, me)
@@ -238,9 +240,9 @@ export class Pages {
     if (row === undefined) {
       const { store, viewer } = this.#ctx
       const t = store.threadData(id)
-      const events = t && isIssueOrPr(t.detail) && store.timeline(id, t.newestUpdatedAt)
+      const timeline = t && isIssueOrPr(t.detail) && store.timeline(id, t.newestUpdatedAt)
       const activity =
-        events && viewer ? activityOf(t, events, viewer, store.seenKeys(id)) : null
+        timeline && viewer ? activityOf(t, timeline, viewer, store.seenKeys(id)) : null
       const readAt = activity?.readAt
       const read =
         opened || (!!readAt && Date.parse(shownAt) + READ_MARGIN_MS < Date.parse(readAt))
@@ -355,19 +357,20 @@ export class Pages {
         autoMerge: false,
         readAt: null,
       }
-    const [me, events] = await Promise.all(
+    const [me, timeline] = await Promise.all(
       storedOnly
         ? [this.#ctx.viewer, this.#ctx.store.timeline(d.id, t.newestUpdatedAt)]
         : [
             this.#ctx.who().catch(() => NOBODY),
-            this.#timelines.events({ ...d, updatedAt: t.newestUpdatedAt }),
+            this.#timelines.get({ ...d, updatedAt: t.newestUpdatedAt }),
           ],
     )
-    if (!me || !events) return null
+    if (!me || !timeline) return null
     this.#ctx.open()
+    const { events } = timeline
     const { cleared, listed, all, readAt } = activityOf(
       t,
-      events,
+      timeline,
       me,
       this.#ctx.store.seenKeys(d.id),
     )

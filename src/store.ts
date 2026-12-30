@@ -27,6 +27,7 @@ import {
   DIRECT_REASONS,
   FailedRun,
   Found,
+  Push,
   ThreadComment,
   ThreadSize,
   ThreadState,
@@ -44,11 +45,12 @@ import {
   type ThreadKind,
   type ThreadNotification,
   type ThreadRow,
+  type Timeline,
   type WorkflowRun,
   type ThreadDetail,
 } from "./types.ts"
 
-export const SCHEMA_VERSION = 19
+export const SCHEMA_VERSION = 20
 
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(", ")
 
@@ -159,7 +161,10 @@ const TABLES = `
   CREATE TABLE timelines (
     thread_id INTEGER PRIMARY KEY REFERENCES threads (id),
     updated_at TEXT NOT NULL,
-    events_json TEXT NOT NULL
+    events_json TEXT NOT NULL,
+    -- JSON-encoded Push[] for a PR, oldest first, or null if never fetched. May be older
+    -- than events_json, since a failed fetch keeps what an earlier one found.
+    pushes_json TEXT
   ) STRICT;
   -- Cached PR changed files at a given head SHA.
   CREATE TABLE pull_files (
@@ -196,6 +201,7 @@ const TABLES = `
 /** Per-version SQL migration steps (literal SQL; never reference TABLES).
  *  Starts at the oldest live or rollback schema version (src/schema-17.sql). */
 const MIGRATIONS: Record<number, string> = {
+  19: "ALTER TABLE timelines ADD COLUMN pushes_json TEXT;",
   18: `ALTER TABLE threads ADD COLUMN head_sha TEXT;
        UPDATE threads SET head_sha = (SELECT head_sha FROM sightings
          WHERE thread_id = threads.id ORDER BY updated_at DESC, id DESC LIMIT 1);`,
@@ -256,7 +262,7 @@ export interface FetchedSighting {
   /** Change classification since the previous sighting (see foundSince), or null if unjudged. */
   found: Found | null
   /** Timeline fetched for this sighting, if available. */
-  events?: TimelineEvent[] | null
+  timeline?: Timeline | null
   /** PR changed files at `headSha`, if fetched. */
   files?: ChangedFile[] | null
 }
@@ -309,7 +315,7 @@ export interface Judged {
   /** Timestamp of the thread's newest sighting (freshness baseline for timeline refetches). */
   newestAt: string
   /** Stored timeline if at least as fresh as `updatedAt`. */
-  events: TimelineEvent[] | null
+  timeline: Timeline | null
 }
 
 export interface TimelineTarget {
@@ -362,6 +368,14 @@ const num = (v: Value): number | null => (v === null || v === undefined ? null :
 const json = <T>(schema: z.ZodType<T>, v: Value): T => schema.parse(JSON.parse(text(v)))
 const Labels = z.array(z.string())
 const Events = z.array(TimelineEvent)
+const Pushes = z.array(Push)
+const timelineOf = (r: Record<string, Value>): Timeline | null =>
+  r.events_json === null
+    ? null
+    : {
+        events: json(Events, r.events_json!),
+        pushes: r.pushes_json === null ? null : json(Pushes, r.pushes_json!),
+      }
 const Files = z.array(ChangedFile)
 const Runs = z.array(FailedRun)
 
@@ -747,7 +761,7 @@ export class Store {
             .get(key)!.id,
         )
       this.#writeSubject(id, fetched, n.privateRepo, updatedAt)
-      if (fetched.events) this.saveTimeline(id, updatedAt, fetched.events)
+      if (fetched.timeline) this.saveTimeline(id, updatedAt, fetched.timeline)
       if (fetched.files !== undefined) this.saveFiles(id, fetched.headSha, fetched.files)
 
       const { changes, lastInsertRowid } = this.#db
@@ -978,26 +992,31 @@ export class Store {
   }
 
   /** Stored timeline for `threadId` if at least as fresh as `minUpdatedAt`. */
-  timeline(threadId: number, minUpdatedAt: string): TimelineEvent[] | null {
+  timeline(threadId: number, minUpdatedAt: string): Timeline | null {
     const row = this.#db
-      .prepare("SELECT events_json FROM timelines WHERE thread_id = ? AND updated_at >= ?")
+      .prepare("SELECT * FROM timelines WHERE thread_id = ? AND updated_at >= ?")
       .get(threadId, minUpdatedAt)
-    return row ? json(Events, row.events_json) : null
+    return row ? timelineOf(row) : null
   }
 
-  /** Persist a timeline snapshot through `updatedAt` (ignores older snapshots). */
-  saveTimeline(threadId: number, updatedAt: string, events: TimelineEvent[]) {
+  /** Persist a timeline snapshot through `updatedAt` (ignores older snapshots). Unknown
+   *  pushes leave the stored ones in place. */
+  saveTimeline(threadId: number, updatedAt: string, { events, pushes }: Timeline) {
     const result = this.#db
       .prepare(
-        `INSERT INTO timelines (thread_id, updated_at, events_json)
-         VALUES (?, ?, ?)
+        `INSERT INTO timelines (thread_id, updated_at, events_json, pushes_json)
+         VALUES (?, ?, ?, ?)
          ON CONFLICT (thread_id) DO UPDATE SET
            updated_at = excluded.updated_at,
-           events_json = excluded.events_json
+           events_json = excluded.events_json,
+           pushes_json = coalesce(excluded.pushes_json, timelines.pushes_json)
          WHERE excluded.updated_at > timelines.updated_at OR
-           (excluded.updated_at = timelines.updated_at AND excluded.events_json != timelines.events_json)`,
+           (excluded.updated_at = timelines.updated_at AND
+             (excluded.events_json != timelines.events_json OR
+               excluded.pushes_json IS NOT NULL AND
+               excluded.pushes_json IS NOT timelines.pushes_json))`,
       )
-      .run(threadId, updatedAt, JSON.stringify(events))
+      .run(threadId, updatedAt, JSON.stringify(events), pushes && JSON.stringify(pushes))
     if (result.changes) this.#revised(threadId)
   }
 
@@ -1116,7 +1135,7 @@ export class Store {
            s.id AS sighting, s.notification_id, s.reason, s.updated_at,
            s.latest_comment_url, t.head_sha,
            ${addressed("s")} AS addressed,
-           tl.events_json
+           tl.events_json, tl.pushes_json
          FROM ${THREADS}
            JOIN sightings s ON s.id = ts.judged_sighting_id
            LEFT JOIN timelines tl ON tl.thread_id = t.id AND tl.updated_at >= s.updated_at
@@ -1145,7 +1164,7 @@ export class Store {
         unsubscribed: r.unsubscribed === 1,
         arrived: Number(r.arrived_sighting_id),
         newestAt: text(r.newest_at),
-        events: r.events_json === null ? null : json(Events, r.events_json),
+        timeline: timelineOf(r),
       }))
   }
 

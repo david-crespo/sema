@@ -418,7 +418,7 @@ describe("Store", () => {
       sighting: recorded,
       state: "completed",
       sole: true,
-      events: null,
+      timeline: null,
     })
   })
 
@@ -669,16 +669,25 @@ describe("Store", () => {
     expect(store.seenKeys(id("t-1"))).toEqual(new Set(["commented:1", "commented:2"]))
 
     // judged() includes timeline events only while they match the judged sighting.
-    expect(judged("t-1")?.events).toBeNull()
-    store.saveTimeline(id("t-1"), "2026-11-20T10:00:00.000Z", [
-      { event: "commented", id: 1, who: "bob", at: "2026-11-20T10:00:00.000Z", body: "hi" },
-    ])
-    expect(judged("t-1")?.events).toHaveLength(1)
-    expect(store.timeline(id("t-1"), "2026-11-20T10:00:00.000Z")).toHaveLength(1)
+    expect(judged("t-1")?.timeline).toBeNull()
+    const hi = { event: "commented", id: 1, who: "bob", at: T0, body: "hi" }
+    store.saveTimeline(id("t-1"), T0, { events: [hi], pushes: null })
+    expect(judged("t-1")?.timeline?.events).toHaveLength(1)
+    expect(store.timeline(id("t-1"), T0)?.pushes).toBeNull()
+    const pushes = [{ who: "bob", at: T0, forced: false, before: "a", after: "b" }]
+    store.saveTimeline(id("t-1"), T0, { events: [hi], pushes })
+    expect(store.timeline(id("t-1"), T0)?.pushes).toEqual(pushes)
+    // A failed fetch keeps the pushes found before.
+    store.saveTimeline(id("t-1"), "2026-11-20T10:30:00.000Z", {
+      events: [hi],
+      pushes: null,
+    })
+    expect(store.timeline(id("t-1"), T0)?.pushes).toEqual(pushes)
+    expect(store.timeline(id("t-1"), "2026-11-20T10:00:00.000Z")?.events).toHaveLength(1)
     expect(store.timeline(id("t-1"), "2026-11-20T11:00:00.000Z")).toBeNull()
     const later = makeNotification({ id: "t-1", updatedAt: "2026-11-20T11:00:00.000Z" })
     record(store, later, makeSighting(later))
-    expect(judged("t-1")?.events).toBeNull()
+    expect(judged("t-1")?.timeline).toBeNull()
   })
 
   test("stores changed files for only the latest head commit", () => {

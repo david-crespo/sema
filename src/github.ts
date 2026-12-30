@@ -23,6 +23,7 @@ import {
   MergeMethod,
   type MergeInfo,
   type MergeState,
+  type Push,
   REACTIONS,
   type Reactors,
   type ThreadNotification,
@@ -114,6 +115,8 @@ export interface GitHubReads {
   getReactors(repo: string, comment: CommentRef): Promise<Reactors>
   getTimeline(repo: string, number: number): Promise<TimelineEvent[]>
   getReviewComments(repo: string, number: number): Promise<TimelineEvent[]>
+  /** Fetch the latest 100 pushes to a PR's branch, oldest first, or null if the head repo was deleted. */
+  getPushes(repo: string, number: number): Promise<Push[] | null>
   /** Fetch PR changed files in GitHub's order, or null on 422 or if the list may be truncated. */
   getFiles(repo: string, number: number): Promise<ChangedFile[] | null>
   /** Fetch REST IDs of root comments for resolved review threads, or null without an owner fine-grained token. */
@@ -439,6 +442,7 @@ const RawEvent = z.object({
   state: z.string().nullish(),
   message: z.string().nullish(),
   author: z.object({ name: z.string().nullish(), date: CanonicalIso.nullish() }).nullish(),
+  parents: z.array(z.object({ sha: z.string() })).nullish(),
   requested_reviewer: Login,
   requested_team: z.object({ slug: z.string() }).nullish(),
   rename: z.object({ from: z.string(), to: z.string() }).nullish(),
@@ -467,6 +471,30 @@ type RawEvent = z.infer<typeof RawEvent>
 
 /** Single comment reaction (`user` is null for deleted accounts). */
 const Reaction = z.object({ content: z.string(), user: Login })
+
+const PullHead = z.object({
+  head: z.object({
+    ref: z.string(),
+    repo: z.object({ full_name: z.string() }).nullable(),
+  }),
+})
+
+/** Entry in a repo's activity, which lists every update of its branches. */
+const Activity = z
+  .object({
+    activity_type: z.string(),
+    actor: Login,
+    timestamp: CanonicalIso,
+    before: z.string(),
+    after: z.string(),
+  })
+  .transform((a): Push => ({
+    who: a.actor?.login ?? null,
+    at: a.timestamp,
+    forced: a.activity_type === "force_push",
+    before: a.before,
+    after: a.after,
+  }))
 
 /** PR file entry from GitHub (`copied` maps to `added`; `changed` and `unchanged` map to `modified`). */
 const PullFile = z
@@ -564,6 +592,7 @@ function eventOf(e: RawEvent, repo: string, event = e.event ?? ""): TimelineEven
     event,
     ...(e.id != null && { id: e.id }),
     ...(sha && { sha }),
+    ...(e.parents && { parents: e.parents.map((p) => p.sha) }),
     who:
       event === "committed"
         ? (e.author?.name ?? null)
@@ -1070,6 +1099,17 @@ export function createGitHubClient(
         RawEvent,
       )
       return raw.map((e) => eventOf(e, repo, "review_comment"))
+    },
+
+    async getPushes(repo, number) {
+      const what = "listing the pushes to a pull request"
+      const pull = await getJson(`${API}/repos/${repo}/pulls/${number}`, PullHead, what)
+      const { ref, repo: from } = pull.head
+      if (!from) return null
+      // A fork's pushes are in the fork's activity, not the base repo's.
+      const branch = encodeURIComponent(`refs/heads/${ref}`)
+      const url = `${API}/repos/${from.full_name}/activity?ref=${branch}&per_page=100`
+      return (await getJson(url, z.array(Activity), what)).reverse()
     },
 
     async getFiles(repo: string, number: number): Promise<ChangedFile[] | null> {

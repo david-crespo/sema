@@ -28,6 +28,8 @@ import {
   itemKey,
   newsOf,
   onlyOwn,
+  othersPushed,
+  ownIn,
   readByOwn,
 } from "./judge.ts"
 import { Store } from "./store.ts"
@@ -40,6 +42,7 @@ import {
   type ThreadNotification,
   type TimelineEvent,
   type Mode,
+  type Push,
   type WorkflowRun,
 } from "./types.ts"
 
@@ -1507,7 +1510,9 @@ describe("Inbox", () => {
         state.subjects[pr9] = { ...state.subjects[pr9], head: { sha: "beef" } }
         state.timelines["o/r#9"] = [commit]
         await syncIdle(inbox)
-        expect(store.timeline(id("c"), checkSuite("c", 1).updatedAt)).toEqual([commit])
+        expect(store.timeline(id("c"), checkSuite("c", 1).updatedAt)?.events).toEqual([
+          commit,
+        ])
         expect(store.threadData(id("c"))?.detail.headSha).toBe("beef")
         expect(store.pullAt("o/r", "beef")).toBe(9)
         expect(store.judged()[0]?.headSha).toBe("beef")
@@ -1601,6 +1606,236 @@ describe("Inbox", () => {
     })
   })
 
+  describe("pushes", () => {
+    const commit = (sha: string, minute = 0): TimelineEvent => ({
+      event: "committed",
+      sha,
+      who: "Me Myself",
+      at: at(minute),
+    })
+    const push = (
+      who: string | null,
+      minute: number,
+      before: string,
+      after: string,
+      forced = false,
+    ): Push => ({ who, at: at(minute), forced, before, after })
+    const NONE = "0".repeat(40)
+    const me = { login: "me" }
+
+    describe("ownIn", () => {
+      const graph = (parents: Record<string, string[]>) =>
+        Object.entries(parents).map(([sha, parents]) => ({ ...commit(sha), parents }))
+      /** The commits in `events` that count as the user's. */
+      const mine = (events: TimelineEvent[], ...pushes: Push[]) => {
+        const own = ownIn({ events, pushes }, { author: "bob", createdAt: null }, me)
+        return events.flatMap((e) => (e.event === "committed" && own(e) ? [e.sha] : []))
+      }
+      /** Commits a to d in a row, on top of the base branch. */
+      const line = graph({ a: ["base"], b: ["a"], c: ["b"], d: ["c"] })
+
+      test("goes by who pushed a commit first", () => {
+        const deleted = push("me", 3, "d", NONE)
+        expect(
+          mine(line, push("me", 1, NONE, "b"), push("bob", 2, "b", "d"), deleted),
+        ).toEqual(["a", "b"])
+        // The branch was made at the tip of the base branch
+        expect(
+          mine(line, push("bob", 1, NONE, "base"), push("me", 2, "base", "d")),
+        ).toEqual(["a", "b", "c", "d"])
+      })
+
+      test("leaves out commits whose push is missing", () => {
+        expect(mine(line, push("me", 1, NONE, "a"), push("me", 3, "c", "d"))).toEqual([
+          "a",
+          "d",
+        ])
+      })
+
+      test("counts every commit on the branch at the user's force push", () => {
+        const forced = push("me", 2, "x", "c", true)
+        expect(
+          mine(line, push("bob", 1, NONE, "a"), forced, push("bob", 3, "c", "d")),
+        ).toEqual(["a", "b", "c"])
+      })
+
+      test("doesn't count a force push by someone else, except for commits it kept", () => {
+        const forced = push("bob", 2, "x", "d", true)
+        expect(mine(line, push("me", 1, NONE, "b"), forced)).toEqual(["a", "b"])
+        // Which of its commits x had isn't known
+        expect(mine(line, push("me", 1, NONE, "x"), forced)).toEqual([])
+      })
+
+      test("credits a merged branch's commits to the push of the merge", () => {
+        // GitHub lists f and g before a, which was pushed first
+        const merged = graph({ f: ["base"], g: ["f"], a: ["base"], m: ["a", "g"] })
+        const pushes = [push("me", 1, NONE, "a"), push("bob", 2, "a", "m")]
+        expect(mine(merged, ...pushes)).toEqual(["a"])
+      })
+
+      test("falls back to the timeline's force pushes", () => {
+        const forced = { ...event("head_ref_force_pushed", "me", 2), sha: "b" }
+        const old = [commit("a"), commit("b"), commit("c"), forced]
+        for (const pushes of [null, [push("bob", 1, NONE, "x")]]) {
+          const own = ownIn({ events: old, pushes }, { author: "bob", createdAt: null }, me)
+          expect(old.map(own)).toEqual([true, true, false, true])
+        }
+      })
+    })
+
+    test("othersPushed follows the pushes back from the new head", () => {
+      const others = (head: string | null, ...pushes: Push[]) =>
+        othersPushed(
+          { events: [], pushes },
+          { updatedAt: T0, polledAt: T0, headSha: "a" },
+          head,
+          me,
+        )
+      const ab = push("me", 1, "a", "b")
+      const bc = push("me", 2, "b", "c")
+      expect({
+        same: others("a", push("bob", 1, NONE, "a")),
+        unknown: others(null),
+        mine: others("c", push("bob", 0, NONE, "a"), ab, bc),
+        "mine, then the branch was deleted": others("b", ab, push("me", 2, "b", NONE)),
+        "bob in between": others("c", push("bob", 1, "a", "b"), bc),
+        "bob force-pushed the old head back": others("b", push("bob", 3, "c", "b", true)),
+        "mine by force, over bob's": others(
+          "c",
+          push("bob", 1, "a", "b"),
+          push("me", 2, "b", "c", true),
+        ),
+        "not listed yet": others("c", ab),
+        "a push missing in between": others("d", ab, push("me", 3, "c", "d")),
+      }).toEqual({
+        same: false,
+        unknown: false,
+        mine: false,
+        "mine, then the branch was deleted": false,
+        "bob in between": true,
+        "bob force-pushed the old head back": true,
+        "mine by force, over bob's": false,
+        "not listed yet": true,
+        "a push missing in between": true,
+      })
+    })
+
+    /** Syncs a PR of the user's that is in the inbox, and opens it. `pushed` then moves its
+     *  head to b, and GitHub lists it again. */
+    const inInbox = async () => {
+      const { state, client } = makeFakeGitHub()
+      const head = (sha: string) =>
+        (state.subjects[PR_URL] = { ...state.subjects[PR_URL], head: { sha } })
+      head("a")
+      const events = [{ ...commit("a"), parents: ["base"] }, comment(1, "bob", 1)]
+      state.timelines["o/r#7"] = events
+      state.pushes["o/r#7"] = [push("me", 0, NONE, "a")]
+      state.inbox = [prSighting("1", 1)]
+      const { inbox, store } = makeInbox(client)
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.parse(at(1)) })
+      onTestFinished(() => void vi.useRealTimers())
+      await syncIdle(inbox)
+      inbox.markSeen(id("1"), arrivedAt(id("1"), at(1)), ["committed:a", "commented:1"])
+      const pushed = async (...pushes: Push[]) => {
+        vi.setSystemTime(at(5))
+        head("b")
+        // Written before the previous sighting
+        events.push({ ...commit("b"), parents: ["a"] })
+        state.pushes["o/r#7"]!.push(...pushes)
+        state.inbox = [prSighting("1", 5)]
+        await syncIdle(inbox)
+      }
+      /** The newest update sema has stored, and whether the row has its dot. */
+      const row = async () => ({
+        newest: store.threadData(id("1"))!.newestUpdatedAt,
+        unseen: (await inbox.view()).rows[0]!.unseen,
+      })
+      return { state, inbox, store, pushed, row }
+    }
+
+    test("by the user don't make a thread look new, unlike anyone else's", async () => {
+      const unseen = async (who: string) => {
+        const { pushed, row } = await inInbox()
+        expect(await row()).toEqual({ newest: at(1), unseen: false })
+        await pushed(push(who, 5, "a", "b"))
+        return (await row()).unseen
+      }
+      expect([await unseen("me"), await unseen("bob")]).toEqual([false, true])
+    })
+
+    test("that GitHub doesn't list yet are waited for, then count as someone else's", async () => {
+      const { state, inbox, pushed, row } = await inInbox()
+      await pushed()
+      expect(await row()).toEqual({ newest: at(1), unseen: false })
+      state.pushes["o/r#7"]!.push(push("me", 5, "a", "b"))
+      await syncIdle(inbox)
+      expect(await row()).toEqual({ newest: at(5), unseen: false })
+
+      const missing = await inInbox()
+      await missing.pushed()
+      vi.setSystemTime(Date.parse(at(5)) + 31_000)
+      await syncIdle(missing.inbox)
+      expect((await missing.row()).unseen).toBe(true)
+    })
+
+    test("count as someone else's when they can't be read", async () => {
+      const log = captureLog()
+      const { state, store, pushed, row } = await inInbox()
+      state.pushesError = new Error("GitHub 403 listing pushes")
+      await pushed(push("me", 5, "a", "b"))
+      expect((await row()).unseen).toBe(true)
+      expect(log).toContain(
+        "stderr: couldn't read the pushes of o/r#7: GitHub 403 listing pushes",
+      )
+      // The ones read before are kept
+      expect(store.timeline(id("1"), at(5))?.pushes).toEqual([push("me", 0, NONE, "a")])
+    })
+
+    test("by the user don't stop an itemActors filter, unlike anyone else's", async () => {
+      tmp = mkdtempSync(join(tmpdir(), "sema-inbox-"))
+      const filtersPath = join(tmp, "filters.json")
+      const rules = [{ id: "bots", name: "bots", itemActors: ["ci[bot]"] }]
+      writeFileSync(filtersPath, JSON.stringify({ rules }))
+      const inboxAfter = async (who: string) => {
+        const { state, client } = makeFakeGitHub()
+        // Opened with one commit, then pushed to again before the first notification
+        state.subjects[PR_URL] = {
+          ...state.subjects[PR_URL],
+          user: { login: "me" },
+          created_at: at(1),
+          head: { sha: "b" },
+        }
+        state.inbox = [prSighting("1", 4, "author")]
+        state.timelines["o/r#7"] = [
+          { ...commit("a"), parents: ["base"] },
+          { ...commit("b", 2), parents: ["a"] },
+          comment(1, "ci[bot]", 3),
+        ]
+        state.pushes["o/r#7"] = [push("me", 0, NONE, "a"), push(who, 2, "a", "b")]
+        const { inbox } = makeInbox(client, { filtersPath })
+        await syncIdle(inbox)
+        return rowIds(inbox)
+      }
+      expect(await inboxAfter("me")).toEqual([])
+      expect(await inboxAfter("bob")).toEqual([id("1")])
+      // The filter goes by who acted, but a bot's commit has only a Git author name
+      expect(await inboxAfter("ci[bot]")).toEqual([id("1")])
+    })
+
+    test("aren't requested for issues", async () => {
+      const { state, client } = makeFakeGitHub()
+      state.inbox = [
+        prSighting("1", T0, "subscribed", {
+          subject: { kind: "Issue", url: "https://api.github.com/repos/o/r/issues/7" },
+        }),
+      ]
+      const { inbox } = makeInbox(client)
+      await syncIdle(inbox)
+      expect(state.timelineFetches).toBe(1)
+      expect(state.pushFetches).toBe(0)
+    })
+  })
+
   describe("resolved review threads", () => {
     const setup = () => {
       const fake = makeFakeGitHub()
@@ -1636,7 +1871,7 @@ describe("Inbox", () => {
       expect(await resolvedOf(inbox)).toEqual(expected)
       expect(await resolvedOf(inbox, true)).toEqual(expected)
       // Unresolved root comments store false in the timeline, omitted from the page response.
-      expect(store.timeline(id("1"), T1)?.map((e) => [e.id, e.resolved])).toEqual([
+      expect(store.timeline(id("1"), T1)?.events.map((e) => [e.id, e.resolved])).toEqual([
         [1, true],
         [2, undefined],
         [3, false],
@@ -1665,7 +1900,7 @@ describe("Inbox", () => {
         ["review_comment:2", undefined],
         ["review_comment:3", undefined],
       ])
-      expect(store.timeline(id("1"), T1)?.map((e) => e.resolved)).toEqual([
+      expect(store.timeline(id("1"), T1)?.events.map((e) => e.resolved)).toEqual([
         undefined,
         undefined,
         undefined,
@@ -1739,7 +1974,7 @@ describe("Inbox", () => {
       ])
       expect(state.bodyHtmlFetches.toSorted()).toEqual(REFRESHED)
       expect(store.threadData(id("1"))!.detail.bodyHtml).toBe(shot(0))
-      expect(store.timeline(id("1"), T1)!.map((e) => e.bodyHtml)).toContain(shot(1))
+      expect(store.timeline(id("1"), T1)!.events.map((e) => e.bodyHtml)).toContain(shot(1))
       // storedOnly returns null without hitting GitHub when private upload URLs need refreshing.
       expect(await inbox.pages.thread(id("1"), { storedOnly: true })).toBeNull()
       expect(state.bodyHtmlFetches).toHaveLength(4)
@@ -2112,7 +2347,7 @@ describe("Inbox", () => {
       createdAt: string | null = at(0),
     ) =>
       onlyOwn(
-        events,
+        { events, pushes: null },
         { kind: "PullRequest", author, createdAt, updatedAt: at(10), headSha: "c0ffee" },
         null,
         me,
@@ -2298,7 +2533,7 @@ describe("Inbox", () => {
       previousHead: string | null = "a",
     ) =>
       onlyOwn(
-        [comment, ...events],
+        { events: [comment, ...events], pushes: null },
         {
           kind: "PullRequest",
           author: "me",
@@ -2354,30 +2589,23 @@ describe("Inbox", () => {
       expect(own([forced], "a")).toBe(false)
     })
 
+    /** Runs `onlyOwn` on alice's issue at T1 following a T0 sighting. */
+    const onIssue = (...events: TimelineEvent[]) =>
+      onlyOwn(
+        { events, pushes: null },
+        { kind: "Issue", author: "alice", createdAt: null, updatedAt: T1, headSha: null },
+        { updatedAt: T0, polledAt: T0, headSha: null },
+        me,
+      )
+
     test("skips head SHA checks on issues", () => {
-      const issue = {
-        kind: "Issue",
-        author: "alice",
-        createdAt: null,
-        updatedAt: T1,
-        headSha: null,
-      }
-      const previous = { updatedAt: T0, polledAt: T0, headSha: null }
       expect([
-        onlyOwn([comment], issue, previous, me),
-        onlyOwn([comment, { ...comment, id: 2, who: "bob" }], issue, previous, me),
+        onIssue(comment),
+        onIssue(comment, { ...comment, id: 2, who: "bob" }),
       ]).toEqual([true, false])
     })
 
     test("ignores non-news, label, and milestone events by others, but rejects other news", () => {
-      const issue = {
-        kind: "Issue",
-        author: "alice",
-        createdAt: null,
-        updatedAt: T1,
-        headSha: null,
-      }
-      const previous = { updatedAt: T0, polledAt: T0, headSha: null }
       const assigned: TimelineEvent = {
         event: "assigned",
         id: 3,
@@ -2392,12 +2620,12 @@ describe("Inbox", () => {
         at: "2026-11-20T10:10:00.000Z",
       })
       expect([
-        onlyOwn([by("added_to_project_v2", "bot"), assigned], issue, previous, me),
-        onlyOwn([{ ...by("subscribed", "bob"), at: null }, assigned], issue, previous, me),
-        onlyOwn([by("milestoned", "bob"), assigned], issue, previous, me),
-        onlyOwn([{ ...by("labeled", "bob"), at: null }, assigned], issue, previous, me),
-        onlyOwn([by("renamed", "bob"), assigned], issue, previous, me),
-        onlyOwn([{ ...by("unassigned", "bob"), at: null }, assigned], issue, previous, me),
+        onIssue(by("added_to_project_v2", "bot"), assigned),
+        onIssue({ ...by("subscribed", "bob"), at: null }, assigned),
+        onIssue(by("milestoned", "bob"), assigned),
+        onIssue({ ...by("labeled", "bob"), at: null }, assigned),
+        onIssue(by("renamed", "bob"), assigned),
+        onIssue({ ...by("unassigned", "bob"), at: null }, assigned),
       ]).toEqual([true, true, true, true, false, false])
     })
 
@@ -2557,7 +2785,7 @@ describe("Inbox", () => {
         body: "Opening",
       },
       prev: typeof previous | null = previous,
-    ) => foundSince(events, t, prev, before, me)
+    ) => foundSince({ events, pushes: null }, t, prev, before, me)
     const since = (...args: Parameters<typeof judged>) => judged(...args).found
     const bobLater: TimelineEvent = { ...comment, id: 2, at: "2026-11-20T10:30:00.000Z" }
 
@@ -3327,10 +3555,13 @@ describe("Inbox", () => {
     expect(await Promise.all([bodies(), bodies()])).toEqual([["first"], ["first"]])
     expect(state.timelineFetches).toBe(fetches + 1)
 
-    store.saveTimeline(id("1"), T0, [
-      { event: "commented", id: 99, who: "bob", at: T0, body: "first" },
-      { event: "commented", id: 100, who: "carol", at: T0, body: "second" },
-    ])
+    store.saveTimeline(id("1"), T0, {
+      events: [
+        { event: "commented", id: 99, who: "bob", at: T0, body: "first" },
+        { event: "commented", id: 100, who: "carol", at: T0, body: "second" },
+      ],
+      pushes: null,
+    })
     expect(await bodies()).toEqual(["first", "second"])
     expect(state.timelineFetches).toBe(fetches + 1)
   })
@@ -3507,7 +3738,7 @@ describe("Inbox", () => {
       await t.sync()
       // The stored timeline ends at the user's merge; GitHub's timeline has a later reply.
       const merged = event("merged", "me", 5)
-      t.store.saveTimeline(id("c"), at(10), [merged])
+      t.store.saveTimeline(id("c"), at(10), { events: [merged], pushes: null })
       t.state.timelineError = null
       t.state.timelines["o/r#7"] = [
         merged,
@@ -3975,7 +4206,7 @@ describe("Inbox", () => {
       timeline.push(comment(2, "carol", 7))
       writeRules(filtersPath, [{ ...BOTS, itemActors: ["ci[bot]", "bob"] }])
       expect(await settle()).toEqual([id("t")])
-      expect(store.timeline(id("t"), at(5))?.map((e) => e.id)).toEqual([1, 905, 2])
+      expect(store.timeline(id("t"), at(5))?.events.map((e) => e.id)).toEqual([1, 905, 2])
       const fetches = state.timelineFetches
       expect(await settle()).toEqual([id("t")])
       expect(state.timelineFetches).toBe(fetches)
@@ -3997,7 +4228,7 @@ describe("Inbox", () => {
       state.timelineError = null
       state.timelines["o/r#7"].push(comment(2, "carol", 10))
       await syncIdle(inbox)
-      expect(store.timeline(id("a"), at(20))?.map((e) => e.id)).toEqual([1, 2])
+      expect(store.timeline(id("a"), at(20))?.events.map((e) => e.id)).toEqual([1, 2])
     })
 
     test("resets the failed timeline fetch counter after a successful sweep fetch", async () => {

@@ -12,6 +12,7 @@ import type {
   ChangedFile,
   MergeMethod,
   MergeState,
+  Push,
   Reactors,
   ThreadNotification,
   TimelineEvent,
@@ -107,6 +108,10 @@ export function makeFakeGitHub() {
     resolvedError: null as Error | null,
     timelineFetches: 0,
     timelineError: null as Error | null,
+    /** Pushes to a PR's branch keyed by "repo#number", oldest first. */
+    pushes: {} as Record<string, Push[]>,
+    pushFetches: 0,
+    pushesError: null as Error | null,
     /** PR changed files keyed by "repo#number" (null simulates an unavailable list). */
     files: {} as Record<string, ChangedFile[] | null>,
     fileFetches: 0,
@@ -289,6 +294,11 @@ export function makeFakeGitHub() {
       state.resolvedFetches++
       if (state.resolvedError) throw state.resolvedError
       return state.resolved[`${repo}#${number}`] ?? []
+    },
+    async getPushes(repo, number) {
+      state.pushFetches++
+      if (state.pushesError) throw state.pushesError
+      return state.pushes[`${repo}#${number}`] ?? null
     },
     async getFiles(repo: string, number: number) {
       state.fileFetches++

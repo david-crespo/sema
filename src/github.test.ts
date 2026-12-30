@@ -725,6 +725,9 @@ describe("github client", () => {
       ["merged", "alice", "2025-07-18T02:45:44.000Z"],
       ["closed", "alice", "2025-07-18T02:45:44.000Z"],
     ])
+    expect(events[0]).toMatchObject({
+      parents: ["3da27b7e41d489f748c1085ffead568ee04594eb"],
+    })
     expect(events[5]!.sha).toBe("2c6de5dcf99030a8e37bc62cfb55ca7057551c07")
     const [commit, review, comment] = events
     expect(commit).toMatchObject({
@@ -769,6 +772,64 @@ describe("github client", () => {
       user: { login: "bob" },
       head: { sha: payloads.pull.head.sha },
       changed_files: payloads.pull.changed_files,
+    })
+  })
+
+  describe("getPushes", () => {
+    const head = { ref: "fix#1", repo: { full_name: "bob/core" } }
+
+    test("reads a recorded activity list from the head repo, oldest first", async () => {
+      const { client, sent } = tokenClient(ONE_TOKEN, (url) =>
+        Response.json(url.includes("/pulls/") ? { head } : payloads.activity),
+      )
+      const pushes = (await client.getPushes("acme/core", 7))!
+      expect(pushes.map((p) => [p.who, p.at, p.forced])).toEqual([
+        ["bob", "2026-12-07T23:46:12.000Z", false],
+        ["bob", "2026-12-08T00:08:18.000Z", false],
+        ["bob", "2026-12-08T02:28:30.000Z", true],
+        ["bob", "2026-12-11T17:44:54.000Z", true],
+        // Deleting the branch
+        ["bob", "2026-12-11T19:05:06.000Z", false],
+      ])
+      // Each push starts where the one before it ended.
+      expect(pushes.slice(1).map((p) => p.before)).toEqual(
+        pushes.slice(0, -1).map((p) => p.after),
+      )
+      expect(sent.map((s) => s.split(" ").slice(0, 2).join(" "))).toEqual([
+        "GET /repos/acme/core/pulls/7",
+        "GET /repos/bob/core/activity?ref=refs%2Fheads%2Ffix%231&per_page=100",
+      ])
+    })
+
+    test("returns null for a deleted fork without asking for its pushes", async () => {
+      const { client, sent } = tokenClient(ONE_TOKEN, () =>
+        Response.json({ head: { ref: "fix", repo: null } }),
+      )
+      expect(await client.getPushes("acme/core", 7)).toBeNull()
+      expect(sent).toHaveLength(1)
+    })
+
+    test("rejects refused and malformed responses without logging their contents", async () => {
+      const log = captureLog()
+      const [push] = payloads.activity
+      const answers = [
+        Response.json({ message: "private" }, { status: 403 }),
+        Response.json([{ ...push, timestamp: "private" }]),
+        Response.json([{ ...push, after: undefined }]),
+        new Response("private"),
+      ]
+      const { client } = tokenClient(ONE_TOKEN, (url) =>
+        url.includes("/pulls/") ? Response.json({ head }) : answers.shift()!,
+      )
+      while (answers.length)
+        await expect(client.getPushes("acme/core", 7)).rejects.toThrow()
+      const operation = "GET listing the pushes to a pull request"
+      expect(log).toEqual([
+        `stderr: GitHub 403 ${operation}: Forbidden`,
+        `stderr: GitHub 200 ${operation}: unexpected response`,
+        `stderr: GitHub 200 ${operation}: unexpected response`,
+        `stderr: GitHub 200 ${operation}: invalid JSON`,
+      ])
     })
   })
 

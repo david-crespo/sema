@@ -52,7 +52,7 @@ export async function fetchThreadSubject(
   github: Pick<GitHubClient, "getSubject">,
   n: ThreadNotification,
   stored: ThreadDetail | null = null,
-): Promise<Omit<FetchedSighting, "found" | "events">> {
+): Promise<Omit<FetchedSighting, "found" | "timeline">> {
   const { subject, repo } = n
   const number = Number(subject.url?.match(/\/(?:issues|pulls)\/(\d+)$/)?.[1]) || null
   const s = subject.url ? await github.getSubject(subject.url) : null
@@ -134,13 +134,13 @@ export class RunOnlyPulls {
             title: s.title ?? pull.title,
             ...detailOf(s, pull.repo, pull.kind),
           }
-          const events =
+          const timeline =
             subject.state !== pull.state || subject.headSha !== pull.headSha
               ? await this.#timelines.fetch(pull)
               : null
           if (this.#ctx.closed) return
-          if (events) store.saveTimeline(id, t.newestUpdatedAt, events)
-          if (store.saveSubject(id, subject) || events) this.#ctx.changed()
+          if (timeline) store.saveTimeline(id, t.newestUpdatedAt, timeline)
+          if (store.saveSubject(id, subject) || timeline) this.#ctx.changed()
           if (got.etag) this.#etags.set(id, got.etag)
           else this.#etags.delete(id)
         } catch (e) {

@@ -193,6 +193,18 @@ export const REACTIONS = [
 export const Reactions = z.partialRecord(z.enum(REACTIONS), z.number())
 export type Reactions = z.infer<typeof Reactions>
 
+/** One update of a branch, moving it from commit `before` to `after`. */
+export const Push = z.object({
+  /** Login of whoever pushed, or null for a deleted account. */
+  who: z.string().nullable(),
+  /** Canonical UTC ISO-8601 timestamp. */
+  at: z.string(),
+  forced: z.boolean(),
+  before: z.string(),
+  after: z.string(),
+})
+export type Push = z.infer<typeof Push>
+
 /** Response for GET /api/reactions: reactor logins per non-empty reaction, in order. */
 export const Reactors = z.partialRecord(z.enum(REACTIONS), z.array(z.string()))
 export type Reactors = z.infer<typeof Reactors>
@@ -238,9 +250,19 @@ export const TimelineEvent = z.object({
   inReplyTo: z.number().optional(),
   /** Resolved state on a review thread's root comment; omitted if unknown. */
   resolved: z.boolean().optional(),
+  /** A commit's parent SHAs (absent on older stored events). */
+  parents: z.array(z.string()).optional(),
   reactions: Reactions.optional(),
 })
 export type TimelineEvent = z.infer<typeof TimelineEvent>
+
+/** What GitHub says happened on an issue or PR. */
+export interface Timeline {
+  /** Timeline events and PR review comments. */
+  events: TimelineEvent[]
+  /** Latest pushes to a PR's branch, oldest first, or null if unknown or not a PR. */
+  pushes: Push[] | null
+}
 
 /** Return the GitHub login for an event, or null for `committed` events whose
  *  `who` is a Git author display name rather than a login (see ownIn). */

@@ -6,7 +6,7 @@ At each sync, `sema` checks threads in the inbox against three rules, in this or
 2. **Unsubscribed:** you unsubscribed, and nothing new mentions you.
 3. **Filter:** a rule in `filters.json` matches.
 
-Your force-pushes count as your activity, including every commit on the branch when you pushed. So do the commits you opened a pull request with, meaning those dated no later than the pull request itself. For any other push, the timeline doesn't show who pushed, and a commit's Git author name isn't proof. `sema` treats those pushes as someone else's activity even when the author name matches yours. An `itemActors` filter won't clear that notification, and its thread looks new in the inbox.
+Your own pushes count as your activity, so they don't make a thread look new. `sema` goes by who GitHub says pushed, because a commit's Git author name isn't proof. A force-push of yours counts for every commit on the branch at the time. The commits you opened a pull request with are yours too, meaning those dated no later than the pull request itself. If `sema` can't tell who pushed, it treats the push as someone else's. An `itemActors` filter never clears a notification with someone else's push.
 
 The first two never mark a thread done when the notification newly mentions you or your team, requests your review, assigns you, or is about a failed run of yours. The exception is a run that failed before you merged or closed the pull request. Filters ignore all of this unless the rule has `skipIfAddressed`.
 
