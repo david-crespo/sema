@@ -9,12 +9,26 @@ import { startSema, type Sema, type SemaOptions } from "./sema.ts"
 export { expect }
 export type FakeGitHub = ReturnType<typeof makeFakeGitHub>
 
-export const test = base.extend<{
-  github: FakeGitHub
-  /** Allow expected console or page errors matching `pattern` (e.g., an intentional 409). */
-  allowErrors: (pattern: RegExp) => void
-  start: (options?: SemaOptions) => Promise<Sema>
-}>({
+export const test = base.extend<
+  {
+    github: FakeGitHub
+    /** Allow expected console or page errors matching `pattern` (e.g., an intentional 409). */
+    allowErrors: (pattern: RegExp) => void
+    start: (options?: SemaOptions) => Promise<Sema>
+  },
+  { serverLog: string[] }
+>({
+  /** Lines the server logged, since it runs in this process. Captured until the worker exits,
+   *  because the last request of a test can be logged after the test ends. */
+  serverLog: [
+    // oxlint-disable-next-line no-empty-pattern -- Playwright needs the destructuring
+    async ({}, use) => {
+      const lines: string[] = []
+      console.log = console.error = (line: string) => void lines.push(line)
+      await use(lines)
+    },
+    { scope: "worker" },
+  ],
   // oxlint-disable-next-line no-empty-pattern -- Playwright needs the destructuring
   github: async ({}, use) => {
     const github = makeFakeGitHub()
@@ -35,11 +49,8 @@ export const test = base.extend<{
     },
     { auto: true },
   ],
-  start: async ({ github, page }, use, testInfo) => {
-    // The server runs in this process. Its log is printed only if the test fails.
-    const { log, error } = console
-    const lines: string[] = []
-    console.log = console.error = (line: string) => void lines.push(line)
+  start: async ({ github, page, serverLog }, use, testInfo) => {
+    serverLog.length = 0
     let sema: Sema | undefined
     try {
       await use(async (options) => (sema = await startSema(github.client, options)))
@@ -47,8 +58,8 @@ export const test = base.extend<{
       await page.close()
       await sema?.close()
     } finally {
-      Object.assign(console, { log, error })
-      if (testInfo.status !== testInfo.expectedStatus) log(lines.join("\n"))
+      if (testInfo.status !== testInfo.expectedStatus)
+        process.stdout.write(`${serverLog.join("\n")}\n`)
     }
   },
 })
