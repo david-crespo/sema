@@ -1818,12 +1818,14 @@ test("hides actions in another tab while Done is pending and restores them on Un
   start,
 }) => {
   putThread(github, { id: "a", title: "Widget" })
-  const sema = await start({ undoMs: 2000 })
+  const sema = await start({ undoMs: 15000 })
   const reader = await page.context().newPage()
   const url = `${sema.url}thread/${sema.id("a")}`
   await reader.goto(url)
   const done = (p: Page) => p.getByRole("button", { name: "Done", exact: true })
   await expect(done(reader)).toBeVisible()
+  // Chromium slows down a tab in the background, which can hold up clicks.
+  await page.bringToFront()
   await page.goto(url)
   await done(page).click()
   await expect(done(reader)).toHaveCount(0)

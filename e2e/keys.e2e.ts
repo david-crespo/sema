@@ -216,7 +216,7 @@ test.describe("keyboard", () => {
     await expect(undoButton).toBeVisible()
     await page.keyboard.press("?")
     await expect(page.getByRole("dialog", { name: "Keyboard" })).toContainText(
-      "z or ⌘ZUndo",
+      /z or (⌘Z|Ctrl\+Z)Undo/,
     )
     await page.keyboard.press("Meta+z")
     await page.keyboard.press("?")
