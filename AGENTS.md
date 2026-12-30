@@ -65,7 +65,7 @@ Sema takes over GitHub actions one feature at a time. New features don't go in `
 ## Working here
 
 - `npm run dev` rebuilds the page and restarts the server on changes.
-- Run `npm run fmt`, then `npm run ci`, then `npm run e2e`. The browser tests need Playwright's browsers (`npx playwright install chromium webkit`). Run `ci` and `e2e` outside Claude Code's sandbox, which blocks binding a port.
+- Run `npm run fmt`, then `npm run ci`, then `npm run e2e`. The browser tests need Playwright's browsers (`npx playwright install chromium webkit`). Run `ci` and `e2e` outside Claude Code's sandbox, which blocks binding a port. GitHub Actions runs both on pull requests and `main`.
 - vitest's "expected fail" results are `test.fails` cases in `src/review2.test.ts` for known gaps.
 - The server serves `dist/`; `npm run e2e` builds it first, or run `npm run build` before viewing `web/` changes another way.
 - `Store.check` runs after every test opening a store (`src/test-setup.ts`, `e2e/sema.ts`). Add new stored-state invariants to `Store.check` and **Invariants** above. `src/invariants.test.ts` also fuzzes syncs, actions, restarts, 304s, and changes to `filters.json` against protocol and polling invariants (no `done`/`unsubscribe` for an unstored notification time, no rule action on a notification done elsewhere or without a fresh timeline, no `done` by a filter that `filters.json` no longer has or that a keep rule overrides, poll interval observed, no sync/rule merge, and every listed notification stored on quiet syncs).
